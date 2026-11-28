@@ -17,6 +17,7 @@ const LIGHT_RING_MASK = LIGHT_RING_SIZE - 1;
 const _sharedQueue = new Int32Array(LIGHT_RING_SIZE);
 const _blockSeedIndices = new Int32Array(4096);
 const _blockSeedLevels = new Uint8Array(4096);
+const _colTopY = new Int16Array(256);
 
 let opacityByRaw = null;
 let emissionByRaw = null;
@@ -39,17 +40,18 @@ function computeInitialLightMap(voxelData) {
     };
 
     // ======================================================
-    // PHASE 1: 天空光 (SkyLight) ＋ 発光ブロック同時収集
+    // PHASE 1: 天空光 (SkyLight) ＋ 発光ブロック同時収集 ＋ 256列ハイトマップ記録
     // ======================================================
-    let chunkMaxAttenY = -1;
     let bSeedCount = 0;
 
     // 1-A: 直射日光 15 の垂直降下
     for (let x = 0; x < 16; x = (x + 1) | 0) {
         const xBase = (x << 12) | 0;
+        const xCol = x << 4;
         for (let z = 0; z < 16; z = (z + 1) | 0) {
             const xzBase = (xBase | (z << 8)) | 0;
             let directSun = true;
+            let topY = -1;
 
             for (let y = 255; y >= 0; y = (y - 1) | 0) {
                 const idx = (xzBase | y) | 0;
@@ -69,7 +71,7 @@ function computeInitialLightMap(voxelData) {
                     if (opacity === 0) {
                         lightData[idx] = 0xF0;
                     } else {
-                        if (y > chunkMaxAttenY) chunkMaxAttenY = y;
+                        topY = y;
                         directSun = false;
                         if (opacity < 15) {
                             const atten = 15 - opacity;
@@ -81,30 +83,34 @@ function computeInitialLightMap(voxelData) {
                     }
                 }
             }
+            _colTopY[xCol | z] = topY;
         }
     }
 
-    // 1-A2: ハイトマップ境界シード抽出（空中の完全直射層をスキップ）
-    const scanMaxY = chunkMaxAttenY < 255 ? (chunkMaxAttenY + 1) : 255;
-    if (scanMaxY >= 0) {
-        for (let x = 0; x < 16; x = (x + 1) | 0) {
-            const xBase = (x << 12) | 0;
-            for (let z = 0; z < 16; z = (z + 1) | 0) {
-                const xzBase = (xBase | (z << 8)) | 0;
-                for (let y = 0; y <= scanMaxY; y = (y + 1) | 0) {
-                    const idx = (xzBase | y) | 0;
-                    const sky = (lightData[idx] >> 4) & 15;
-                    if (sky <= 1) continue;
+    // 1-A2: ハイトマップ差分による崖面シード抽出（平地・空・地下の90%超をスキップ）
+    for (let x = 0; x < 16; x = (x + 1) | 0) {
+        const xBase = (x << 12) | 0;
+        const xCol = x << 4;
+        for (let z = 0; z < 16; z = (z + 1) | 0) {
+            const myTop = _colTopY[xCol | z];
+            let maxNTop = myTop;
+            if (x < 15 && _colTopY[(xCol + 16) | z] > maxNTop) maxNTop = _colTopY[(xCol + 16) | z];
+            if (x > 0 && _colTopY[(xCol - 16) | z] > maxNTop) maxNTop = _colTopY[(xCol - 16) | z];
+            if (z < 15 && _colTopY[xCol | (z + 1)] > maxNTop) maxNTop = _colTopY[xCol | (z + 1)];
+            if (z > 0 && _colTopY[xCol | (z - 1)] > maxNTop) maxNTop = _colTopY[xCol | (z - 1)];
 
-                    let needSpread = false;
-                    if (x < 15 && ((lightData[idx + CS_CH] >> 4) & 15) < sky - 1 && opacityByRaw[voxelData[idx + CS_CH]] < 15) needSpread = true;
-                    else if (x > 0 && ((lightData[idx - CS_CH] >> 4) & 15) < sky - 1 && opacityByRaw[voxelData[idx - CS_CH]] < 15) needSpread = true;
-                    else if (z < 15 && ((lightData[idx + CH] >> 4) & 15) < sky - 1 && opacityByRaw[voxelData[idx + CH]] < 15) needSpread = true;
-                    else if (z > 0 && ((lightData[idx - CH] >> 4) & 15) < sky - 1 && opacityByRaw[voxelData[idx - CH]] < 15) needSpread = true;
-                    else if (y > 0 && ((lightData[idx - 1] >> 4) & 15) < sky - 1 && opacityByRaw[voxelData[idx - 1]] < 15) needSpread = true;
-                    else if (y < 255 && ((lightData[idx + 1] >> 4) & 15) < sky - 1 && opacityByRaw[voxelData[idx + 1]] < 15) needSpread = true;
+            if (maxNTop <= myTop) continue;
 
-                    if (needSpread) pushLocal(idx);
+            const xzBase = (xBase | (z << 8)) | 0;
+            for (let y = myTop + 1; y <= maxNTop; y = (y + 1) | 0) {
+                const idx = (xzBase | y) | 0;
+                if (
+                    (x < 15 && lightData[idx + CS_CH] < 0xE0 && opacityByRaw[voxelData[idx + CS_CH]] < 15) ||
+                    (x > 0 && lightData[idx - CS_CH] < 0xE0 && opacityByRaw[voxelData[idx - CS_CH]] < 15) ||
+                    (z < 15 && lightData[idx + CH] < 0xE0 && opacityByRaw[voxelData[idx + CH]] < 15) ||
+                    (z > 0 && lightData[idx - CH] < 0xE0 && opacityByRaw[voxelData[idx - CH]] < 15)
+                ) {
+                    pushLocal(idx);
                 }
             }
         }

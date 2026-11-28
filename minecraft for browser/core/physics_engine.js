@@ -23,15 +23,33 @@ export const PLAYER_RADIUS = 0.3;
 export const PLAYER_HEIGHT = 1.8;
 export const SNEAK_HEIGHT = 1.65;
 
-const JUMP_INITIAL_SPEED = 0.2;
-const UP_DECEL = 0.018;
-const DOWN_ACCEL = 0.007;
-const MAX_FALL_SPEED = -1;
-
-const FLIGHT_SPEED = 0.225;
-const NORMAL_DASH_MULTIPLIER = 0.130;
-const FLIGHT_DASH_MULTIPLIER = 0.350;
-const WALK_SPEED = 0.08;
+// Minecraft Java Edition 20 TPS 物理定数 (LivingEntity.java / Player.java / LocalPlayer.java 準拠)
+const JAVA_GRAVITY = 0.08;
+const JAVA_AIR_DRAG_Y = 0.98;
+const JAVA_BLOCK_FRICTION = 0.6;
+const JAVA_AIR_DRAG_XZ = 0.91;
+const JAVA_GROUND_DRAG_XZ = JAVA_BLOCK_FRICTION * JAVA_AIR_DRAG_XZ; // 0.546
+const JAVA_INPUT_DAMPING = 0.98;        // LocalPlayer#aiStep の入力係数
+const JAVA_WALK_SPEED = 0.1;            // 定常 4.317 blocks/s
+const JAVA_SPRINT_MULT = 1.3;           // 定常 5.612 blocks/s
+const JAVA_SNEAK_INPUT_MULT = 0.3;      // 定常 1.295 blocks/s
+const JAVA_AIR_ACCEL = 0.02;
+const JAVA_AIR_SPRINT_ACCEL = 0.026;    // 0.02 * 1.3
+const JAVA_JUMP_VELOCITY = 0.42;        // 最高到達高度 1.2522 blocks
+const JAVA_SPRINT_JUMP_BOOST = 0.2;     // ダッシュジャンプ水平ブースト
+const JAVA_FLY_SPEED = 0.05;            // 定常 10.89 blocks/s（ダッシュ時 2倍 = 21.78 blocks/s）
+const JAVA_FLY_VERTICAL_ACCEL = 0.15;   // abilities.flyingSpeed * 3.0 -> 定常 7.50 blocks/s
+const JAVA_FLY_VERTICAL_DRAG = 0.6;     // Player#travel 垂直ドラッグ
+const JAVA_WATER_ACCEL = 0.02;
+const JAVA_WATER_SWIM_UP = 0.04;        // LivingEntity#jumpInLiquid
+const JAVA_WATER_GRAVITY = 0.005;       // getFluidFallingAdjustedMovement (gravity / 16)
+const JAVA_WATER_DRAG = 0.8;
+const JAVA_WATER_SPRINT_DRAG = 0.9;
+const JAVA_WATER_EXIT_BOOST = 0.3;      // 水面岸上がりジャンプ
+const JAVA_LADDER_MAX_XZ = 0.15;
+const JAVA_LADDER_MAX_DOWN = -0.15;     // 降下 3.00 blocks/s
+const JAVA_LADDER_CLIMB_Y = 0.2;        // 重力後 0.1176 -> 登り 2.35 blocks/s
+const JAVA_VELOCITY_EPSILON = 0.003;    // LivingEntity#aiStep ゼロカット
 
 const MAX_STEP_HEIGHT = 0.6;
 const SNEAK_BACKOFF_STEP = 0.05;
@@ -68,6 +86,11 @@ export function createPhysicsEngine(deps) {
     } = deps;
 
     let jumpCooldown = 0;
+    let lastHorizontalCollision = false;
+    let pendingPhysicsMode = "normal";   // "normal" | "flight" | "water"
+    let pendingGroundFriction = JAVA_AIR_DRAG_XZ;
+    let pendingOnLadder = false;
+    let pendingWaterSprint = false;
 
     // --- GC防止用 再利用オブジェクト・バッファ群 ---
     const _tempAABB = new THREE.Box3();
@@ -393,6 +416,7 @@ export function createPhysicsEngine(deps) {
     function axisSeparatedCollisionResolve(dt) {
         const pos = player.position;
         const vel = player.velocity;
+        lastHorizontalCollision = false;
 
         let dx = vel.x * dt;
         let dy = vel.y * dt;
@@ -482,6 +506,7 @@ export function createPhysicsEngine(deps) {
         pos.y += resY;
         pos.z += resZ;
 
+        lastHorizontalCollision = hitX || hitZ;
         if (hitX) vel.x = 0;
         if (hitZ) vel.z = 0;
         if (hitGround || hitCeiling || (steppedUp && !wasUnderwater)) vel.y = 0;
@@ -534,23 +559,44 @@ export function createPhysicsEngine(deps) {
     // ======================================================
     // 2. 移動・重力・ハシゴ・飛行・水中物理
     // ======================================================
-    function getDesiredHorizontalVelocity(multiplier = 1) {
+    /**
+     * 本家 Java Edition Entity#moveRelative 準拠の水平加速加算
+     * （LocalPlayer#aiStep と同じく入力に 0.98 乗算、スニーク時はさらに 0.3 乗算、長さ>1 のみ正規化）
+     */
+    function applyJavaMoveRelative(accel, applySneakScale = false) {
+        let forward = 0;
+        let strafe = 0;
+        if (keys["w"] || keys["arrowup"]) forward += 1;
+        if (keys["s"] || keys["arrowdown"]) forward -= 1;
+        if (keys["a"] || keys["arrowleft"]) strafe -= 1;
+        if (keys["d"] || keys["arrowright"]) strafe += 1;
+
+        if (forward === 0 && strafe === 0) return false;
+
+        forward *= JAVA_INPUT_DAMPING;
+        strafe *= JAVA_INPUT_DAMPING;
+        if (applySneakScale) {
+            forward *= JAVA_SNEAK_INPUT_MULT;
+            strafe *= JAVA_SNEAK_INPUT_MULT;
+        }
+
+        const lenSq = forward * forward + strafe * strafe;
+        if (lenSq < 1e-7) return false;
+
+        let scale = accel;
+        if (lenSq > 1.0) {
+            scale /= Math.sqrt(lenSq);
+        }
+
         const yaw = getYaw();
         const sinY = Math.sin(yaw);
         const cosY = Math.cos(yaw);
         _vForward.set(-sinY, 0, -cosY);
         _vRight.set(cosY, 0, -sinY);
 
-        _vDesired.set(0, 0, 0);
-        if (keys["w"] || keys["arrowup"]) _vDesired.add(_vForward);
-        if (keys["s"] || keys["arrowdown"]) _vDesired.addScaledVector(_vForward, -1);
-        if (keys["a"] || keys["arrowleft"]) _vDesired.addScaledVector(_vRight, -1);
-        if (keys["d"] || keys["arrowright"]) _vDesired.add(_vRight);
-
-        if (_vDesired.lengthSq() > 0) {
-            _vDesired.normalize().multiplyScalar(multiplier);
-        }
-        return _vDesired;
+        player.velocity.x += (_vForward.x * forward + _vRight.x * strafe) * scale;
+        player.velocity.z += (_vForward.z * forward + _vRight.z * strafe) * scale;
+        return true;
     }
 
     function isOnLadder() {
@@ -604,84 +650,77 @@ export function createPhysicsEngine(deps) {
     function updateNormalPhysics() {
         const dashActive = getDashActive();
         const sneakActive = getSneakActive();
-        const flightMode = getFlightMode();
-        const wasUnderwater = getWasUnderwater();
-
-        let speed = dashActive ? NORMAL_DASH_MULTIPLIER : WALK_SPEED;
-        if (sneakActive) speed *= 0.3;
-
-        getDesiredHorizontalVelocity(speed);
-        _tmpDesiredVel.copy(_vDesired);
-
-        const lerpFactor = player.onGround ? 0.2 : 0.05;
-        player.velocity.x += (_tmpDesiredVel.x - player.velocity.x) * lerpFactor;
-        player.velocity.z += (_tmpDesiredVel.z - player.velocity.z) * lerpFactor;
-
-        if (Math.abs(player.velocity.x) < 0.001) player.velocity.x = 0;
-        if (Math.abs(player.velocity.z) < 0.001) player.velocity.z = 0;
-
         const onLadder = isOnLadder();
-        if (onLadder) {
-            player.velocity.y = 0;
-            if (keys["w"] || keys["arrowup"] || keys[" "]) {
-                player.velocity.y = 0.05;
-            } else if (keys["s"] || keys["arrowdown"]) {
-                player.velocity.y = -0.05;
-            } else if (sneakActive) {
-                player.velocity.y = 0;
-            } else {
-                player.velocity.y = -0.05;
-            }
-            setJumpRequest(false);
-        } else if (!flightMode) {
-            if (player.velocity.y >= 0) {
-                player.velocity.y -= UP_DECEL;
-            } else {
-                player.velocity.y -= DOWN_ACCEL;
-                if (player.velocity.y < MAX_FALL_SPEED) {
-                    player.velocity.y = MAX_FALL_SPEED;
-                }
-            }
+
+        pendingPhysicsMode = "normal";
+        pendingOnLadder = onLadder;
+
+        // 1. 本家 LivingEntity#aiStep: ジャンプキーを離したら連打クールダウン解除、長押し時は 10 ticks 間隔
+        if (!keys[" "] && !getJumpRequest()) {
+            jumpCooldown = 0;
+        } else if (jumpCooldown > 0) {
+            jumpCooldown--;
         }
 
-        if (jumpCooldown > 0) jumpCooldown--;
-
-        if (getJumpRequest() && player.onGround && !flightMode && !wasUnderwater && jumpCooldown === 0 && !onLadder) {
-            if (dashActive) {
-                player.velocity.x *= 1.1;
-                player.velocity.z *= 1.1;
+        // 2. 本家 LivingEntity#jumpFromGround: 地上ジャンプ（travel() より先に発火）
+        if ((getJumpRequest() || keys[" "]) && player.onGround && jumpCooldown === 0 && !onLadder) {
+            player.velocity.y = JAVA_JUMP_VELOCITY;
+            if (dashActive && !sneakActive) {
+                const yaw = getYaw();
+                player.velocity.x += -Math.sin(yaw) * JAVA_SPRINT_JUMP_BOOST;
+                player.velocity.z += -Math.cos(yaw) * JAVA_SPRINT_JUMP_BOOST;
             }
-            player.velocity.y = JUMP_INITIAL_SPEED;
-            player.onGround = false;
-            setJumpRequest(false);
             jumpCooldown = 10;
+            setJumpRequest(false);
+        } else {
+            setJumpRequest(false);
+        }
+
+        // 3. 本家 LivingEntity#travel: 移動前の onGround 状態で摩擦係数と加速度を決定
+        const wasOnGround = player.onGround;
+        pendingGroundFriction = wasOnGround ? JAVA_GROUND_DRAG_XZ : JAVA_AIR_DRAG_XZ;
+
+        let accel;
+        if (wasOnGround) {
+            const moveSpeed = (dashActive && !sneakActive)
+                ? (JAVA_WALK_SPEED * JAVA_SPRINT_MULT)
+                : JAVA_WALK_SPEED;
+            accel = moveSpeed * (0.21600002 / (JAVA_BLOCK_FRICTION * JAVA_BLOCK_FRICTION * JAVA_BLOCK_FRICTION));
+        } else {
+            accel = (dashActive && !sneakActive) ? JAVA_AIR_SPRINT_ACCEL : JAVA_AIR_ACCEL;
+        }
+
+        applyJavaMoveRelative(accel, sneakActive);
+
+        // 4. 本家 LivingEntity#handleOnClimbable: ハシゴ上の速度クランプ＆スニークしがみつき
+        if (onLadder) {
+            player.velocity.x = Math.max(-JAVA_LADDER_MAX_XZ, Math.min(JAVA_LADDER_MAX_XZ, player.velocity.x));
+            player.velocity.z = Math.max(-JAVA_LADDER_MAX_XZ, Math.min(JAVA_LADDER_MAX_XZ, player.velocity.z));
+            if (player.velocity.y < JAVA_LADDER_MAX_DOWN) {
+                player.velocity.y = JAVA_LADDER_MAX_DOWN;
+            }
+            if (sneakActive && player.velocity.y < 0) {
+                player.velocity.y = 0;
+            }
         }
     }
 
     function updateFlightPhysics() {
-        const flightMode = getFlightMode();
         const dashActive = getDashActive();
 
-        let baseSpeed = WALK_SPEED;
-        if (flightMode && !dashActive) baseSpeed = 0.15;
-        const speed = dashActive ? FLIGHT_DASH_MULTIPLIER : baseSpeed;
-        const accel = flightMode ? 0.05 : 0.5;
+        pendingPhysicsMode = "flight";
+        pendingOnLadder = false;
+        jumpCooldown = 0;
+        setJumpRequest(false);
 
-        const desiredVel = getDesiredHorizontalVelocity(speed);
-        _tmpDesiredVel.copy(desiredVel);
+        // 本家 Player#travel: 水平は abilities.flyingSpeed (0.05 / ダッシュ 0.10)、垂直は ±0.15
+        const flyAccel = dashActive ? (JAVA_FLY_SPEED * 2.0) : JAVA_FLY_SPEED;
+        applyJavaMoveRelative(flyAccel, false);
 
-        player.velocity.x += (_tmpDesiredVel.x - player.velocity.x) * accel;
-        player.velocity.z += (_tmpDesiredVel.z - player.velocity.z) * accel;
-
-        let targetVertical = 0;
-        if (keys[" "] || keys["spacebar"]) {
-            targetVertical = FLIGHT_SPEED * 0.75;
-        } else if (keys["shift"] && flightMode) {
-            targetVertical = -FLIGHT_SPEED * 0.75;
-        }
-
-        const verticalAccel = (targetVertical === 0) ? 0.06 : 0.3;
-        player.velocity.y += (targetVertical - player.velocity.y) * verticalAccel;
+        let vertDelta = 0;
+        if (keys[" "] || keys["spacebar"]) vertDelta += JAVA_FLY_VERTICAL_ACCEL;
+        if (keys["shift"]) vertDelta -= JAVA_FLY_VERTICAL_ACCEL;
+        player.velocity.y += vertDelta;
     }
 
     function updateOnGround() {
@@ -739,47 +778,77 @@ export function createPhysicsEngine(deps) {
     }
 
     function updateUnderwaterPhysics() {
-        const TARGET_SWIM_SPEED = 0.08;
-        const DASH_MULTIPLIER = 1.6;
-        const ACCELERATION = 0.15;
-        const WATER_DRAG = 0.08;
-        const NATURAL_SINK_SPEED = -0.10;
+        const dashActive = getDashActive();
+        const sneakActive = getSneakActive();
 
-        const effectiveSpeed = getDashActive() ? TARGET_SWIM_SPEED * DASH_MULTIPLIER : TARGET_SWIM_SPEED;
+        pendingPhysicsMode = "water";
+        pendingOnLadder = false;
+        pendingWaterSprint = dashActive && !sneakActive;
+        jumpCooldown = 0;
 
-        const yaw = getYaw();
-        const sinY = Math.sin(yaw);
-        const cosY = Math.cos(yaw);
-        _swimForward.set(-sinY, 0, -cosY);
-        _swimRight.set(cosY, 0, -sinY);
-        _swimVel.set(0, 0, 0);
+        // 本家 LivingEntity#travel (水中): 水平加速 0.02、浮上/潜水 ±0.04
+        applyJavaMoveRelative(JAVA_WATER_ACCEL, false);
 
-        if (keys["w"] || keys["arrowup"]) _swimVel.add(_swimForward);
-        if (keys["s"] || keys["arrowdown"]) _swimVel.sub(_swimForward);
-        if (keys["d"] || keys["arrowright"]) _swimVel.add(_swimRight);
-        if (keys["a"] || keys["arrowleft"]) _swimVel.sub(_swimRight);
-
-        if (_swimVel.lengthSq() > 0) {
-            _swimVel.normalize().multiplyScalar(effectiveSpeed);
+        if (pendingWaterSprint && (keys["w"] || keys["arrowup"])) {
+            camera.getWorldDirection(_swimLookDir);
+            player.velocity.y += _swimLookDir.y * 0.024;
         }
 
-        camera.getWorldDirection(_swimLookDir);
-        if (keys["w"] || keys["arrowup"]) {
-            _swimVel.y += _swimLookDir.y * effectiveSpeed;
+        if (keys[" "] || getJumpRequest()) {
+            player.velocity.y += JAVA_WATER_SWIM_UP;
+        } else if (keys["shift"] || sneakActive) {
+            player.velocity.y -= JAVA_WATER_SWIM_UP;
+        }
+        setJumpRequest(false);
+    }
+
+    /**
+     * 本家 Java Edition の移動後フェーズ（重力・摩擦・空気抵抗・飛行ドラッグ・ハシゴ登り・岸上がり・ゼロカット）
+     */
+    function applyPostMovePhysics() {
+        const vel = player.velocity;
+
+        if (pendingPhysicsMode === "flight") {
+            vel.x *= JAVA_AIR_DRAG_XZ;
+            vel.z *= JAVA_AIR_DRAG_XZ;
+            vel.y *= JAVA_FLY_VERTICAL_DRAG;
+        } else if (pendingPhysicsMode === "water") {
+            const dragXZ = pendingWaterSprint ? JAVA_WATER_SPRINT_DRAG : JAVA_WATER_DRAG;
+            vel.x *= dragXZ;
+            vel.z *= dragXZ;
+            vel.y *= JAVA_WATER_DRAG;
+
+            // 本家 getFluidFallingAdjustedMovement: 緩やかな自然沈降
+            if (!pendingWaterSprint) {
+                vel.y -= JAVA_WATER_GRAVITY;
+            }
+
+            // 本家 LivingEntity#travel: 水面で岸の壁にぶつかりながら浮上すると岸へ跳び上がる
+            if (lastHorizontalCollision && (keys[" "] || keys["w"] || keys["arrowup"])) {
+                _moveTempVec.set(player.position.x, player.position.y + 0.6, player.position.z);
+                if (!checkAABBCollision(getPlayerAABB(_moveTempVec))) {
+                    vel.y = JAVA_WATER_EXIT_BOOST;
+                }
+            }
+        } else {
+            // 通常モード（地上・空中・ハシゴ）
+            if (pendingOnLadder && (lastHorizontalCollision || keys[" "])) {
+                vel.y = JAVA_LADDER_CLIMB_Y;
+            }
+
+            vel.y = (vel.y - JAVA_GRAVITY) * JAVA_AIR_DRAG_Y;
+            if (pendingOnLadder && getSneakActive() && vel.y < 0) {
+                vel.y = 0;
+            }
+
+            vel.x *= pendingGroundFriction;
+            vel.z *= pendingGroundFriction;
         }
 
-        if (keys[" "]) {
-            _swimVel.y = effectiveSpeed;
-        } else if (keys["shift"]) {
-            _swimVel.y = -effectiveSpeed;
-        } else if (!keys["w"] && !keys["arrowup"]) {
-            _swimVel.y = NATURAL_SINK_SPEED;
-        }
-
-        player.velocity.x = THREE.MathUtils.lerp(player.velocity.x, _swimVel.x, ACCELERATION);
-        player.velocity.z = THREE.MathUtils.lerp(player.velocity.z, _swimVel.z, ACCELERATION);
-        player.velocity.y = THREE.MathUtils.lerp(player.velocity.y, _swimVel.y, 0.04);
-        player.velocity.multiplyScalar(1 - WATER_DRAG);
+        // 本家 LivingEntity#aiStep: 0.003 未満の微小速度をゼロカット
+        if (Math.abs(vel.x) < JAVA_VELOCITY_EPSILON) vel.x = 0;
+        if (Math.abs(vel.y) < JAVA_VELOCITY_EPSILON) vel.y = 0;
+        if (Math.abs(vel.z) < JAVA_VELOCITY_EPSILON) vel.z = 0;
     }
 
     // ======================================================
@@ -1011,10 +1080,16 @@ export function createPhysicsEngine(deps) {
         updateOnGround,
         isPlayerEntireBodyInWater,
         updateUnderwaterPhysics,
+        applyPostMovePhysics,
         raycastVoxel,
         getTargetBlockByDDA,
         reset() {
             jumpCooldown = 0;
+            lastHorizontalCollision = false;
+            pendingPhysicsMode = "normal";
+            pendingGroundFriction = JAVA_AIR_DRAG_XZ;
+            pendingOnLadder = false;
+            pendingWaterSprint = false;
         }
     };
 }

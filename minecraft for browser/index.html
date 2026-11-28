@@ -36,22 +36,42 @@
     </div>
 
     <div id="settings-menu" class="overlay-screen" style="display: none;">
-      <h2 class="mc-title" style="font-size: 24px; margin-bottom: 20px;">設定</h2>
+      <h2 class="mc-title" style="font-size: 26px; margin-bottom: 14px;">設定</h2>
 
       <div class="menu-buttons settings-grid">
         <div class="setting-item">
-          <span>描画距離: <span id="renderDistVal">6</span></span>
-          <input type="range" id="range-render-dist" min="0" max="16" value="6">
+          <span>描画距離: <span id="renderDistVal">6 チャンク</span></span>
+          <input type="range" id="range-render-dist" min="2" max="32" value="6">
         </div>
 
         <div class="setting-item">
-          <span>明るさ: <span id="brightnessVal">50</span>%</span>
+          <span>シミュレーション距離: <span id="simDistVal">4 チャンク</span></span>
+          <input type="range" id="range-sim-dist" min="2" max="12" value="4">
+        </div>
+
+        <div class="setting-item">
+          <span>視野角 (FOV): <span id="fovVal">70 (標準)</span></span>
+          <input type="range" id="range-fov" min="30" max="110" value="70">
+        </div>
+
+        <div class="setting-item">
+          <span>明るさ: <span id="brightnessVal">50%</span></span>
           <input type="range" id="brightnessSlider" min="0" max="100" value="50">
         </div>
 
+        <div class="setting-item setting-item-wide">
+          <span>視点感度: <span id="mouseSensVal">100%</span></span>
+          <input type="range" id="range-mouse-sens" min="20" max="200" value="100">
+        </div>
+
+        <button id="btn-toggle-bobbing" class="mc-button setting-toggle-btn" type="button">画面の揺れ: ON</button>
+        <button id="btn-toggle-clouds" class="mc-button setting-toggle-btn" type="button">雲の表示: ON</button>
+        <button id="btn-toggle-fov-fx" class="mc-button setting-toggle-btn" type="button">動的視野(ダッシュ): ON</button>
+        <button id="btn-toggle-highdpi" class="mc-button setting-toggle-btn" type="button">高精細描画: ON</button>
+
         <div class="mc-button-row">
-          <button id="btn-settings-reset" class="mc-button half">リセット</button>
-          <button id="btn-settings-back" class="mc-button half">完了</button>
+          <button id="btn-settings-reset" class="mc-button half" type="button">リセット</button>
+          <button id="btn-settings-back" class="mc-button half" type="button">完了</button>
         </div>
       </div>
     </div>
@@ -151,10 +171,38 @@
     <div id="inventory-panel">
       <div id="inventory-header">
         <div id="inventory-tabs" role="tablist"></div>
+        <div id="inventory-mode-title" style="display: none;">持ち物・クラフト</div>
         <button id="btn-inventory-close" aria-label="閉じる">×</button>
       </div>
       <div id="inventory"></div>
+      <div id="survival-inventory-view" style="display: none;">
+        <div id="crafting-area">
+          <div class="crafting-left">
+            <div class="crafting-header-row">
+              <span class="inv-section-label">クラフト</span>
+              <div class="crafting-header-btns">
+                <button type="button" id="btn-craft-grid-toggle" class="inv-mini-btn">2×2</button>
+                <button type="button" id="btn-recipe-book-toggle" class="inv-mini-btn">レシピ</button>
+              </div>
+            </div>
+            <div class="crafting-work-row">
+              <div id="crafting-grid" class="crafting-grid grid-2x2"></div>
+              <div class="crafting-arrow">→</div>
+              <div id="crafting-output-slot" class="inv-slot output-slot"></div>
+            </div>
+          </div>
+          <div id="recipe-book-panel" style="display: none;">
+            <div class="inv-section-label">レシピ一覧（クリックで配置）</div>
+            <div id="recipe-book-list"></div>
+          </div>
+        </div>
+        <div class="inv-section-label">持ち物（27スロット）</div>
+        <div id="player-main-inventory" class="inv-slot-grid"></div>
+        <div class="inv-section-label">ホットバー（9スロット）</div>
+        <div id="player-hotbar-inventory" class="inv-slot-grid"></div>
+      </div>
     </div>
+    <div id="inv-cursor-item" style="display: none;"></div>
   </div>
 
   <div id="touch-controls-top">

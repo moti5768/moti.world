@@ -9,6 +9,9 @@ const ID_SNOW = BLOCK_TYPES.SNOW;
 const ID_WATER = BLOCK_TYPES.WATER;
 const ID_LEAVES = BLOCK_TYPES.LEAVES_OAK;
 const ID_LOG = BLOCK_TYPES.LOG_OAK;
+const ID_MUSHROOM_BLOCK_RED = BLOCK_TYPES.MUSHROOM_BLOCK_RED;
+const ID_MUSHROOM_BLOCK_BROWN = BLOCK_TYPES.MUSHROOM_BLOCK_BROWN;
+const ID_MUSHROOM_STEM = BLOCK_TYPES.MUSHROOM_STEM;
 const ID_TALLGRASS = BLOCK_TYPES.TALLGRASS;
 const ID_FLOWER = BLOCK_TYPES.FLOWER;
 const ID_ROSE = BLOCK_TYPES.FLOWER_ROSE;
@@ -46,8 +49,38 @@ function canGrowTreeAt(baseX, baseY, baseZ, getBlock) {
         const off = TREE_OFFSETS[i];
         const b0 = getBlock(baseX + off[0], baseY, baseZ + off[1]) & 0xFFF;
         const b1 = getBlock(baseX + off[0], baseY + 1, baseZ + off[1]) & 0xFFF;
-        if (b0 === ID_LOG || b0 === ID_LEAVES || b1 === ID_LOG) {
+        if (isStructureBlock(b0) || isStructureBlock(b1)) {
             return false;
+        }
+    }
+    return true;
+}
+
+function isStructureBlock(id) {
+    return (
+        id === ID_LOG ||
+        id === ID_LEAVES ||
+        id === ID_MUSHROOM_STEM ||
+        id === ID_MUSHROOM_BLOCK_RED ||
+        id === ID_MUSHROOM_BLOCK_BROWN
+    );
+}
+
+/**
+ * 樹冠・巨大キノコ笠の 3D 空間に既存の別構造物（木・巨大キノコ）が無いか事前確認
+ */
+function hasStructureClearance(baseX, baseY, baseZ, radius, height, getBlock) {
+    if (!getBlock) return true;
+    const minY = baseY + 1;
+    const maxY = Math.min(254, baseY + height + 1);
+    for (let y = minY; y <= maxY; y++) {
+        // 下段は幹周囲のみ、上段（樹冠・笠の高さ）は半径いっぱいを確認
+        const r = (y < baseY + 3) ? 1 : radius;
+        for (let x = -r; x <= r; x++) {
+            for (let z = -r; z <= r; z++) {
+                const b = getBlock(baseX + x, y, baseZ + z) & 0xFFF;
+                if (isStructureBlock(b)) return false;
+            }
         }
     }
     return true;
@@ -182,7 +215,7 @@ export const Features = {
         }
     },
 
-    // 🌳 沼地の木（本家 Beta 1.8 WorldGenSwamp 準拠: 幅広な平たい傘状オーク）
+    // 🌳 沼地の木（本家 Java Edition WorldGenSwamp 完全準拠: 高さ 5〜8、下2段=半径3・上2段=半径2・四隅落とし）
     SWAMP_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0) => {
         const baseX = lx | 0;
         const baseY = ly | 0;
@@ -191,7 +224,8 @@ export const Features = {
         if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return;
 
         const next = makeCoordRng(worldX, baseY, worldZ, 0x5BA49);
-        const height = 5 + (next() % 3); // 5..7
+        const height = 5 + (next() % 4); // 5..8 (Java: 5 + rand.nextInt(4))
+        if (!hasStructureClearance(baseX, baseY, baseZ, 3, height, getBlock)) return;
 
         if (getBlock) {
             const below = getBlock(baseX, baseY - 1, baseZ) & 0xFFF;
@@ -201,21 +235,103 @@ export const Features = {
         }
 
         for (let y = height - 3; y <= height; y++) {
-            const dy = y - height;
-            const radius = 2 - (dy >> 1); // 下2段=半径3、上2段=半径2
+            const dy = y - height; // -3, -2, -1, 0
+            // Java のゼロ方向整数除算と完全一致: dy=-3,-2 -> radius=3 / dy=-1,0 -> radius=2
+            const radius = 2 - Math.trunc(dy / 2);
 
             for (let x = -radius; x <= radius; x++) {
                 const absX = Math.abs(x);
                 for (let z = -radius; z <= radius; z++) {
                     const absZ = Math.abs(z);
-                    if (absX === radius && absZ === radius && (dy === 0 || (next() & 1) === 0)) continue;
-                    setBlock(baseX + x, baseY + y, baseZ + z, ID_LEAVES, true);
+                    if (absX === radius && absZ === radius && radius > 0) continue;
+                    setBlock(baseX + x, baseY + y, baseZ + z, ID_LEAVES, false);
                 }
             }
         }
 
         for (let y = 0; y < height; y++) {
             setBlock(baseX, baseY + y, baseZ, ID_LOG, true);
+        }
+    },
+
+    // 🍄 巨大赤キノコ（本家 Java Edition WorldGenBigMushroom 準拠: ドーム笠）
+    HUGE_RED_MUSHROOM: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0) => {
+        if (!ID_MUSHROOM_BLOCK_RED || !ID_MUSHROOM_STEM) return;
+        const baseX = lx | 0;
+        const baseY = ly | 0;
+        const baseZ = lz | 0;
+
+        if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return;
+
+        const next = makeCoordRng(worldX, baseY, worldZ, 0x7ED15);
+        const height = 4 + (next() % 3); // 4..6
+        if (!hasStructureClearance(baseX, baseY, baseZ, 3, height, getBlock)) return;
+
+        if (getBlock) {
+            const below = getBlock(baseX, baseY - 1, baseZ) & 0xFFF;
+            if (below === ID_GRASS || below === ID_SNOW) {
+                setBlock(baseX, baseY - 1, baseZ, ID_DIRT, true);
+            }
+        }
+
+        // 柄（幹）
+        for (let y = 0; y < height; y++) {
+            setBlock(baseX, baseY + y, baseZ, ID_MUSHROOM_STEM, true);
+        }
+
+        // ドーム状の赤キノコ笠（天面 3x3 ＋ 下3段は半径2の丸め外周）
+        for (let y = height - 3; y <= height; y++) {
+            const isTop = (y === height);
+            const radius = isTop ? 1 : 2;
+            for (let x = -radius; x <= radius; x++) {
+                const absX = Math.abs(x);
+                for (let z = -radius; z <= radius; z++) {
+                    const absZ = Math.abs(z);
+                    if (!isTop) {
+                        // 四隅を欠き、内側を空洞にしたドーム外壁
+                        if (absX === 2 && absZ === 2) continue;
+                        if (absX < 2 && absZ < 2) continue;
+                    }
+                    setBlock(baseX + x, baseY + y, baseZ + z, ID_MUSHROOM_BLOCK_RED, false);
+                }
+            }
+        }
+    },
+
+    // 🍄 巨大茶キノコ（本家 Java Edition WorldGenBigMushroom 準拠: 7x7 平笠）
+    HUGE_BROWN_MUSHROOM: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0) => {
+        if (!ID_MUSHROOM_BLOCK_BROWN || !ID_MUSHROOM_STEM) return;
+        const baseX = lx | 0;
+        const baseY = ly | 0;
+        const baseZ = lz | 0;
+
+        if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return;
+
+        const next = makeCoordRng(worldX, baseY, worldZ, 0xB8007);
+        const height = 4 + (next() % 3); // 4..6
+        if (!hasStructureClearance(baseX, baseY, baseZ, 3, height, getBlock)) return;
+
+        if (getBlock) {
+            const below = getBlock(baseX, baseY - 1, baseZ) & 0xFFF;
+            if (below === ID_GRASS || below === ID_SNOW) {
+                setBlock(baseX, baseY - 1, baseZ, ID_DIRT, true);
+            }
+        }
+
+        // 柄（幹）
+        for (let y = 0; y < height; y++) {
+            setBlock(baseX, baseY + y, baseZ, ID_MUSHROOM_STEM, true);
+        }
+
+        // 最上段に半径3（7x7・四隅欠き）の平たい茶キノコ笠
+        const capY = baseY + height;
+        for (let x = -3; x <= 3; x++) {
+            const absX = Math.abs(x);
+            for (let z = -3; z <= 3; z++) {
+                const absZ = Math.abs(z);
+                if (absX === 3 && absZ === 3) continue;
+                setBlock(baseX + x, capY, baseZ + z, ID_MUSHROOM_BLOCK_BROWN, false);
+            }
         }
     },
 

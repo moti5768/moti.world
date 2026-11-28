@@ -1,0 +1,470 @@
+"use strict";
+import { getBlockStateProp, hasBlockStateProp } from '../blockstate.js';
+
+/* ======================================================
+   【ルートテーブル（ドロップ定義）エンジン】(world/loot_table_engine.js)
+   - loot_tables/blocks/<block_name>.json を自動読込＆キャッシュ
+   - Minecraft Java Edition / Bedrock Edition 両方の JSON 書式に対応
+     (pools / rolls / weight / entries / set_count / random_chance / alternatives)
+   - JSON 未配置ブロックは Java Edition 準拠フォールバックで安全に解決
+   ====================================================== */
+
+// Java版・統合版のアイテムID表記揺れを本エンジンの BLOCK_TYPES キーへ正規化するエイリアス表
+const ITEM_NAME_ALIASES = Object.freeze({
+    air: "SKY",
+    grass: "GRASS",
+    grass_block: "GRASS",
+    dirt: "DIRT",
+    stone: "STONE",
+    cobblestone: "COBBLE_STONE",
+    mossy_cobblestone: "COBBLE_STONE_MOSSY",
+    cobblestone_mossy: "COBBLE_STONE_MOSSY",
+    sand: "SAND",
+    sandstone: "SANDSTONE",
+    gravel: "GRAVEL",
+    snow: "SNOW",
+    snow_block: "SNOW",
+    bedrock: "BEDROCK",
+    oak_log: "LOG_OAK",
+    log: "LOG_OAK",
+    log_oak: "LOG_OAK",
+    oak_leaves: "LEAVES_OAK",
+    leaves: "LEAVES_OAK",
+    leaves_oak: "LEAVES_OAK",
+    oak_planks: "PLANKS_OAK",
+    planks: "PLANKS_OAK",
+    planks_oak: "PLANKS_OAK",
+    oak_sapling: "SAPLING_OAK",
+    sapling: "SAPLING_OAK",
+    sapling_oak: "SAPLING_OAK",
+    brick: "BRICK",
+    bricks: "BRICK",
+    brick_block: "BRICK",
+    white_wool: "WHITE_WOOL",
+    wool: "WHITE_WOOL",
+    white_carpet: "WHITE_WOOL_CARPET",
+    carpet: "WHITE_WOOL_CARPET",
+    white_wool_carpet: "WHITE_WOOL_CARPET",
+    glass: "GLASS",
+    glass_pane: "GLASS_PANE",
+    glowstone: "GLOWSTONE",
+    glowstone_dust: "GLOWSTONE",
+    torch: "TORCH",
+    ladder: "LADDER",
+    chest: "CHEST",
+    furnace: "FURNACE",
+    oak_fence: "PLANKS_OAK_FENCE",
+    fence: "PLANKS_OAK_FENCE",
+    planks_oak_fence: "PLANKS_OAK_FENCE",
+    oak_door: "OAK_DOOR",
+    wooden_door: "OAK_DOOR",
+    oak_trapdoor: "OAK_TRAPDOOR",
+    trapdoor: "OAK_TRAPDOOR",
+    stone_stairs: "STONE_STAIRS",
+    cobblestone_stairs: "COBBLESTONE_STAIRS",
+    oak_stairs: "PLANKS_OAK_STAIRS",
+    planks_oak_stairs: "PLANKS_OAK_STAIRS",
+    stone_slab: "STONE_SLAB",
+    cobblestone_slab: "COBBLESTONE_SLAB",
+    smooth_stone_slab: "SMOOTHSTONE_SLAB",
+    smoothstone_slab: "SMOOTHSTONE_SLAB",
+    brick_slab: "BRICK_SLAB",
+    oak_slab: "PLANKS_OAK_SLAB",
+    wooden_slab: "PLANKS_OAK_SLAB",
+    planks_oak_slab: "PLANKS_OAK_SLAB",
+    dandelion: "FLOWER",
+    yellow_flower: "FLOWER",
+    flower: "FLOWER",
+    poppy: "FLOWER_ROSE",
+    red_flower: "FLOWER_ROSE",
+    flower_rose: "FLOWER_ROSE",
+    tall_grass: "TALLGRASS",
+    short_grass: "TALLGRASS",
+    tallgrass: "TALLGRASS",
+    dead_bush: "DEADBUSH",
+    deadbush: "DEADBUSH",
+    red_mushroom: "MUSHROOM_RED",
+    mushroom_red: "MUSHROOM_RED",
+    brown_mushroom: "MUSHROOM_BROWN",
+    mushroom_brown: "MUSHROOM_BROWN",
+    red_mushroom_block: "MUSHROOM_BLOCK_RED",
+    brown_mushroom_block: "MUSHROOM_BLOCK_BROWN",
+    mushroom_stem: "MUSHROOM_STEM",
+    coal_ore: "COAL_ORE",
+    coal: "COAL_ORE",
+    iron_ore: "IRON_ORE",
+    raw_iron: "IRON_ORE",
+    gold_ore: "GOLD_ORE",
+    raw_gold: "GOLD_ORE",
+    redstone_ore: "REDSTONE_ORE",
+    lapis_ore: "LAPIS_ORE",
+    lapis_lazuli: "LAPIS_ORE",
+    emerald_ore: "EMERALD_ORE",
+    emerald: "EMERALD_ORE",
+    redstone: "REDSTONE_WIRE",
+    redstone_dust: "REDSTONE_WIRE",
+    redstone_wire: "REDSTONE_WIRE",
+    redstone_block: "REDSTONE_BLOCK",
+    redstone_lamp: "REDSTONE_LAMP",
+    lit_redstone_lamp: "REDSTONE_LAMP",
+    lever: "LEVER",
+    redstone_torch: "REDSTONE_TORCH",
+    unlit_redstone_torch: "REDSTONE_TORCH",
+    repeater: "REDSTONE_REPEATER",
+    unpowered_repeater: "REDSTONE_REPEATER",
+    powered_repeater: "REDSTONE_REPEATER",
+    redstone_repeater: "REDSTONE_REPEATER",
+    comparator: "REDSTONE_COMPARATOR",
+    unpowered_comparator: "REDSTONE_COMPARATOR",
+    powered_comparator: "REDSTONE_COMPARATOR",
+    redstone_comparator: "REDSTONE_COMPARATOR",
+    stone_button: "STONE_BUTTON",
+    oak_button: "OAK_BUTTON",
+    wooden_button: "OAK_BUTTON",
+    stone_pressure_plate: "STONE_PRESSURE_PLATE",
+    oak_pressure_plate: "OAK_PRESSURE_PLATE",
+    wooden_pressure_plate: "OAK_PRESSURE_PLATE",
+    piston: "PISTON",
+    sticky_piston: "STICKY_PISTON"
+});
+
+function stripNamespace(str) {
+    if (typeof str !== "string") return "";
+    const trimmed = str.trim().toLowerCase();
+    const colon = trimmed.indexOf(":");
+    return colon >= 0 ? trimmed.slice(colon + 1) : trimmed;
+}
+
+function rollNumberSpec(spec, defaultVal = 1) {
+    if (typeof spec === "number" && Number.isFinite(spec)) {
+        return Math.round(spec);
+    }
+    if (spec && typeof spec === "object") {
+        if (typeof spec.value === "number") return Math.round(spec.value);
+        const min = Number.isFinite(spec.min) ? spec.min : defaultVal;
+        const max = Number.isFinite(spec.max) ? spec.max : min;
+        if (max <= min) return Math.round(min);
+        return Math.floor(min + Math.random() * (max - min + 1));
+    }
+    return defaultVal;
+}
+
+export function createLootTableEngine(deps) {
+    const {
+        BLOCK_CONFIG,
+        BLOCK_TYPES,
+        getBlockConfiguration,
+        keyToId,
+        idToKey,
+        basePath = "loot_tables/blocks"
+    } = deps;
+
+    // ブロック定義の name -> key 高速逆引きマップ
+    const nameToKeyMap = new Map();
+    for (const [k, cfg] of Object.entries(BLOCK_CONFIG)) {
+        if (cfg && typeof cfg.name === "string") {
+            nameToKeyMap.set(cfg.name.toLowerCase(), k);
+        }
+    }
+
+    // 読込済み JSON キャッシュ: Map<blockName, object | null>
+    const tableCache = new Map();
+    const inflightFetches = new Set();
+
+    function resolveItemNameToBlockId(rawName) {
+        const clean = stripNamespace(rawName);
+        if (!clean) return 0;
+
+        // 1. エイリアス表
+        const aliasKey = ITEM_NAME_ALIASES[clean];
+        if (aliasKey) {
+            const bid = keyToId(aliasKey);
+            if (bid > 0) return bid;
+        }
+
+        // 2. BLOCK_CONFIG の name 直接一致
+        const mappedKey = nameToKeyMap.get(clean);
+        if (mappedKey) {
+            const bid = keyToId(mappedKey);
+            if (bid > 0) return bid;
+        }
+
+        // 3. 大文字キー直接一致
+        const directId = keyToId(clean.toUpperCase());
+        return directId > 0 ? directId : 0;
+    }
+
+    function evaluateConditions(conditions) {
+        if (!Array.isArray(conditions) || conditions.length === 0) return true;
+        for (let i = 0; i < conditions.length; i++) {
+            const c = conditions[i];
+            if (!c || typeof c !== "object") continue;
+            const kind = stripNamespace(c.condition || "");
+
+            if (kind === "random_chance" || kind === "random_chance_with_looting") {
+                const chance = Number(c.chance);
+                if (Number.isFinite(chance) && Math.random() >= chance) return false;
+            } else if (kind === "inverted") {
+                if (c.term && evaluateConditions([c.term])) return false;
+            }
+        }
+        return true;
+    }
+
+    function applyFunctions(baseCount, functions) {
+        let count = baseCount;
+        if (!Array.isArray(functions)) return count;
+
+        for (let i = 0; i < functions.length; i++) {
+            const fn = functions[i];
+            if (!fn || typeof fn !== "object") continue;
+            if (!evaluateConditions(fn.conditions)) continue;
+
+            const kind = stripNamespace(fn.function || "");
+            if (kind === "set_count") {
+                const rolled = rollNumberSpec(fn.count, 1);
+                count = fn.add === true ? (count + rolled) : rolled;
+            }
+        }
+        return Math.max(0, count | 0);
+    }
+
+    function evaluateEntry(entry, outDrops) {
+        if (!entry || typeof entry !== "object") return false;
+        if (!evaluateConditions(entry.conditions)) return false;
+
+        const kind = stripNamespace(entry.type || "item");
+        if (kind === "empty") return true;
+
+        if (kind === "alternatives" && Array.isArray(entry.children)) {
+            for (let i = 0; i < entry.children.length; i++) {
+                if (evaluateEntry(entry.children[i], outDrops)) return true;
+            }
+            return false;
+        }
+
+        if (kind === "group" && Array.isArray(entry.children)) {
+            let any = false;
+            for (let i = 0; i < entry.children.length; i++) {
+                if (evaluateEntry(entry.children[i], outDrops)) any = true;
+            }
+            return any;
+        }
+
+        if (kind === "item") {
+            const bid = resolveItemNameToBlockId(entry.name);
+            if (bid <= 0 || bid === BLOCK_TYPES.SKY) return false;
+            const count = applyFunctions(1, entry.functions);
+            if (count <= 0) return false;
+            outDrops.push({ blockId: bid, key: idToKey(bid), count });
+            return true;
+        }
+
+        return false;
+    }
+
+    function evaluateLootTableJson(json, outDrops) {
+        if (!json || !Array.isArray(json.pools)) return;
+
+        for (let p = 0; p < json.pools.length; p++) {
+            const pool = json.pools[p];
+            if (!pool || !Array.isArray(pool.entries) || pool.entries.length === 0) continue;
+            if (!evaluateConditions(pool.conditions)) continue;
+
+            const rolls = Math.max(0, rollNumberSpec(pool.rolls, 1));
+            let totalWeight = 0;
+            for (let e = 0; e < pool.entries.length; e++) {
+                const w = Number(pool.entries[e]?.weight);
+                totalWeight += (Number.isFinite(w) && w > 0) ? w : 1;
+            }
+            if (totalWeight <= 0) continue;
+
+            for (let r = 0; r < rolls; r++) {
+                let pick = Math.random() * totalWeight;
+                let chosen = pool.entries[pool.entries.length - 1];
+                for (let e = 0; e < pool.entries.length; e++) {
+                    const w = Number(pool.entries[e]?.weight);
+                    pick -= (Number.isFinite(w) && w > 0) ? w : 1;
+                    if (pick <= 0) {
+                        chosen = pool.entries[e];
+                        break;
+                    }
+                }
+                const beforeLen = outDrops.length;
+                evaluateEntry(chosen, outDrops);
+                // プール全体に functions がある場合は新規追加分へ適用
+                if (Array.isArray(pool.functions) && outDrops.length > beforeLen) {
+                    for (let k = beforeLen; k < outDrops.length; k++) {
+                        outDrops[k].count = applyFunctions(outDrops[k].count, pool.functions);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * loot_tables/blocks/<name>.json を非同期先読みしてキャッシュする（同一ブロックは1回のみ通信）
+     */
+    function prefetchBlockLoot(blockId) {
+        const cfg = getBlockConfiguration(blockId);
+        if (!cfg || !cfg.name) return;
+        const blockName = cfg.name.toLowerCase();
+        if (tableCache.has(blockName) || inflightFetches.has(blockName)) return;
+
+        inflightFetches.add(blockName);
+        fetch(`${basePath}/${blockName}.json`, { cache: "no-cache" })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((json) => {
+                tableCache.set(blockName, json || null);
+            })
+            .catch(() => {
+                tableCache.set(blockName, null);
+            })
+            .finally(() => {
+                inflightFetches.delete(blockName);
+            });
+    }
+
+    /**
+     * 任意の loot_tables/index.json（ファイル名配列）が置かれている場合は一括先読み
+     */
+    async function preloadManifest(manifestPath = "loot_tables/index.json") {
+        try {
+            const res = await fetch(manifestPath, { cache: "no-cache" });
+            if (!res.ok) return 0;
+            const list = await res.json();
+            if (!Array.isArray(list)) return 0;
+
+            let loaded = 0;
+            await Promise.all(list.map(async (entry) => {
+                const name = String(entry || "").replace(/\.json$/i, "").toLowerCase();
+                if (!name || tableCache.has(name)) return;
+                try {
+                    const r = await fetch(`${basePath}/${name}.json`, { cache: "no-cache" });
+                    if (r.ok) {
+                        tableCache.set(name, await r.json());
+                        loaded++;
+                    } else {
+                        tableCache.set(name, null);
+                    }
+                } catch (_) {
+                    tableCache.set(name, null);
+                }
+            }));
+            return loaded;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    /**
+     * JSON 未配置時の Java Edition 準拠デフォルトドロップ解決
+     */
+    function resolveFallbackDrops(blockId, meta) {
+        const bid = blockId | 0;
+        if (bid <= 0 || bid === BLOCK_TYPES.SKY) return [];
+        if (
+            bid === BLOCK_TYPES.BEDROCK ||
+            bid === BLOCK_TYPES.WATER ||
+            bid === BLOCK_TYPES.LAVA ||
+            bid === BLOCK_TYPES.PISTON_HEAD ||
+            bid === BLOCK_TYPES.GLASS ||
+            bid === BLOCK_TYPES.GLASS_PANE ||
+            bid === BLOCK_TYPES.TALLGRASS ||
+            bid === BLOCK_TYPES.DEADBUSH
+        ) {
+            return [];
+        }
+
+        const cfg = getBlockConfiguration(bid);
+        if (!cfg) return [];
+
+        // ドアは上半分破壊時の二重ドロップを防止
+        if (cfg.redstoneRole === "door" && hasBlockStateProp(bid, "half")) {
+            if (getBlockStateProp(bid, meta, "half") === "upper") {
+                return [];
+            }
+        }
+
+        // ダブルスラブは 2 個ドロップ
+        if (cfg.isSlab === true && hasBlockStateProp(bid, "type")) {
+            const count = (getBlockStateProp(bid, meta, "type") === "double") ? 2 : 1;
+            return [{ blockId: bid, key: idToKey(bid), count }];
+        }
+
+        if (bid === BLOCK_TYPES.STONE) {
+            const cobble = BLOCK_TYPES.COBBLE_STONE;
+            return [{ blockId: cobble, key: idToKey(cobble), count: 1 }];
+        }
+        if (bid === BLOCK_TYPES.GRASS) {
+            const dirt = BLOCK_TYPES.DIRT;
+            return [{ blockId: dirt, key: idToKey(dirt), count: 1 }];
+        }
+        if (bid === BLOCK_TYPES.LEAVES_OAK) {
+            if (Math.random() < 0.05) {
+                const sapling = BLOCK_TYPES.SAPLING_OAK;
+                return [{ blockId: sapling, key: idToKey(sapling), count: 1 }];
+            }
+            return [];
+        }
+        if (bid === BLOCK_TYPES.MUSHROOM_STEM) {
+            return [];
+        }
+        if (bid === BLOCK_TYPES.MUSHROOM_BLOCK_RED || bid === BLOCK_TYPES.MUSHROOM_BLOCK_BROWN) {
+            // Java Edition 準拠: UniformInt(-6, 2) を 0..2 にクランプ（7/9で0個、1/9で1個、1/9で2個）
+            const count = Math.floor(Math.random() * 9) - 6;
+            if (count <= 0) return [];
+            const dropId = (bid === BLOCK_TYPES.MUSHROOM_BLOCK_RED)
+                ? BLOCK_TYPES.MUSHROOM_RED
+                : BLOCK_TYPES.MUSHROOM_BROWN;
+            return [{ blockId: dropId, key: idToKey(dropId), count }];
+        }
+        if (bid === BLOCK_TYPES.REDSTONE_REPEATER_ON) {
+            const rep = BLOCK_TYPES.REDSTONE_REPEATER;
+            return [{ blockId: rep, key: idToKey(rep), count: 1 }];
+        }
+        if (bid === BLOCK_TYPES.REDSTONE_ORE) {
+            const dust = BLOCK_TYPES.REDSTONE_WIRE;
+            const count = 4 + ((Math.random() * 2) | 0); // 4〜5個
+            return [{ blockId: dust, key: idToKey(dust), count }];
+        }
+
+        return [{ blockId: bid, key: idToKey(bid), count: 1 }];
+    }
+
+    /**
+     * ブロック破壊時のドロップ一覧を同期解決する
+     * @returns {Array<{ blockId: number, key: string, count: number }>}
+     */
+    function resolveBlockDrops(blockId, meta = 0) {
+        const bid = blockId | 0;
+        const cfg = getBlockConfiguration(bid);
+        if (!cfg || bid === BLOCK_TYPES.SKY) return [];
+
+        // ドア上半分だけは JSON 有無に関わらず二重ドロップ防止
+        if (cfg.redstoneRole === "door" && hasBlockStateProp(bid, "half")) {
+            if (getBlockStateProp(bid, meta, "half") === "upper") return [];
+        }
+
+        const blockName = (cfg.name || "").toLowerCase();
+        if (blockName && !tableCache.has(blockName)) {
+            prefetchBlockLoot(bid);
+        }
+
+        const customJson = blockName ? tableCache.get(blockName) : null;
+        if (customJson) {
+            const drops = [];
+            evaluateLootTableJson(customJson, drops);
+            return drops.filter((d) => d && d.blockId > 0 && d.count > 0);
+        }
+
+        return resolveFallbackDrops(bid, meta);
+    }
+
+    return {
+        resolveItemNameToBlockId,
+        prefetchBlockLoot,
+        preloadManifest,
+        resolveBlockDrops
+    };
+}

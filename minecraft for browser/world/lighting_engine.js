@@ -13,11 +13,23 @@ import {
    ====================================================== */
 
 export const LIGHT_LEVEL_FACTORS = new Float32Array(16);
-const DEFAULT_BRIGHTNESS = 0.5; // マイクラの設定「明るさ: 50%」に相当
 for (let i = 0; i <= 15; i++) {
-    const f = Math.pow(0.8, 15 - i);
-    const level = f / (f * (1.0 - DEFAULT_BRIGHTNESS) + DEFAULT_BRIGHTNESS);
-    LIGHT_LEVEL_FACTORS[i] = Math.max(0.03, level);
+    // Java Edition DimensionType#fillBrightnessRamp (Overworld: ambientLight = 0.0)
+    // ※明るさスライダー(0%〜100%)に応じた notGamma 補正はシェーダー側でリアルタイム適用する
+    const f = i / 15.0;
+    LIGHT_LEVEL_FACTORS[i] = f / (4.0 - 3.0 * f);
+}
+
+/**
+ * Java Edition LightTexture#updateLightTexture 準拠のガンマ補間 (gamma: 0.0=暗い 〜 1.0=明るい)
+ */
+export function applyJavaGamma(rawLevel, gamma = 0.5) {
+    const g = gamma < 0.0 ? 0.0 : (gamma > 1.0 ? 1.0 : gamma);
+    const base = Math.max(0.0, Math.min(1.0, rawLevel)) * 0.96 + 0.03;
+    const inv = 1.0 - base;
+    const notGamma = 1.0 - inv * inv * inv * inv;
+    const lit = base * (1.0 - g) + notGamma * g;
+    return Math.max(0.0, Math.min(1.0, lit * 0.96 + 0.03));
 }
 
 const LIGHT_DIR_DX = new Int8Array([1, -1, 0, 0, 0, 0]);
@@ -57,6 +69,7 @@ export function createLightingEngine(deps) {
     const _sharedQueue = new Int32Array(LIGHT_RING_SIZE);
     const _blockSeedIndices = new Int32Array(4096);
     const _blockSeedLevels = new Uint8Array(4096);
+    const _colTopY = new Int16Array(256);
 
     const _incRemX = new Int32Array(INC_RING_SIZE);
     const _incRemY = new Int32Array(INC_RING_SIZE);
@@ -65,6 +78,42 @@ export function createLightingEngine(deps) {
     const _incAddX = new Int32Array(INC_RING_SIZE);
     const _incAddY = new Int32Array(INC_RING_SIZE);
     const _incAddZ = new Int32Array(INC_RING_SIZE);
+
+    // 関数スコープ限定の2エントリチャンクキャッシュ（BFS中の Map.get を約90%削減・ゼロGC）
+    // ※ encodeChunkKey(-1, -1) === -1 との衝突を避けるため 32bit 範囲外の番兵値を使用
+    const EMPTY_CHUNK_KEY = 0x100000000;
+    let _c0Key = EMPTY_CHUNK_KEY, _c0Vox = null, _c0Light = null;
+    let _c1Key = EMPTY_CHUNK_KEY, _c1Vox = null, _c1Light = null;
+    let _curVox = null, _curLight = null;
+
+    function _resetChunkCache() {
+        _c0Key = EMPTY_CHUNK_KEY; _c0Vox = null; _c0Light = null;
+        _c1Key = EMPTY_CHUNK_KEY; _c1Vox = null; _c1Light = null;
+        _curVox = null; _curLight = null;
+    }
+
+    function _loadChunkPair(cx, cz) {
+        const key = encodeChunkKey(cx, cz);
+        if (key === _c0Key) {
+            _curVox = _c0Vox;
+            _curLight = _c0Light;
+            return;
+        }
+        if (key === _c1Key) {
+            const tv = _c1Vox, tl = _c1Light;
+            _c1Key = _c0Key; _c1Vox = _c0Vox; _c1Light = _c0Light;
+            _c0Key = key; _c0Vox = tv; _c0Light = tl;
+            _curVox = tv;
+            _curLight = tl;
+            return;
+        }
+        const vData = getLoadedVoxelData(cx, cz);
+        const lMap = chunkLightCache.get(key) || null;
+        _c1Key = _c0Key; _c1Vox = _c0Vox; _c1Light = _c0Light;
+        _c0Key = key; _c0Vox = vData; _c0Light = lMap;
+        _curVox = vData;
+        _curLight = lMap;
+    }
 
     function _markKeyDirty(outDirty, key, mask) {
         if (outDirty instanceof Map) {
@@ -109,22 +158,30 @@ export function createLightingEngine(deps) {
         return lMap[wy | ((wz & 15) << 8) | ((wx & 15) << 12)];
     }
 
-    function _getWorldRawLoaded(wx, wy, wz) {
+    function _getWorldRawFast(wx, wy, wz) {
         if (wy < 0 || wy >= CH) return 0;
-        const vData = getLoadedVoxelData(wx >> 4, wz >> 4);
-        if (!vData) return -1;
-        return vData[wy | ((wz & 15) << 8) | ((wx & 15) << 12)];
+        _loadChunkPair(wx >> 4, wz >> 4);
+        if (!_curVox) return -1;
+        return _curVox[wy | ((wz & 15) << 8) | ((wx & 15) << 12)];
     }
 
-    function _getWorldBlockIdLoaded(wx, wy, wz) {
-        const raw = _getWorldRawLoaded(wx, wy, wz);
+    function _getWorldBlockIdFast(wx, wy, wz) {
+        const raw = _getWorldRawFast(wx, wy, wz);
         return raw < 0 ? -1 : getRawBlockId(raw);
+    }
+
+    function _getWorldLightFast(wx, wy, wz) {
+        if (wy < 0) return 0;
+        if (wy >= CH) return 0xF0;
+        _loadChunkPair(wx >> 4, wz >> 4);
+        if (!_curLight) return -1;
+        return _curLight[wy | ((wz & 15) << 8) | ((wx & 15) << 12)];
     }
 
     function _setWorldSkyLight(wx, wy, wz, val, outDirtyChunks) {
         if (wy < 0 || wy >= CH) return;
-        const key = encodeChunkKey(wx >> 4, wz >> 4);
-        const lMap = chunkLightCache.get(key);
+        _loadChunkPair(wx >> 4, wz >> 4);
+        const lMap = _curLight;
         if (!lMap) return;
         const idx = wy | ((wz & 15) << 8) | ((wx & 15) << 12);
         const prev = lMap[idx];
@@ -137,8 +194,8 @@ export function createLightingEngine(deps) {
 
     function _setWorldBlockLight(wx, wy, wz, val, outDirtyChunks) {
         if (wy < 0 || wy >= CH) return;
-        const key = encodeChunkKey(wx >> 4, wz >> 4);
-        const lMap = chunkLightCache.get(key);
+        _loadChunkPair(wx >> 4, wz >> 4);
+        const lMap = _curLight;
         if (!lMap) return;
         const idx = wy | ((wz & 15) << 8) | ((wx & 15) << 12);
         const prev = lMap[idx];
@@ -156,7 +213,7 @@ export function createLightingEngine(deps) {
             const z = _incAddZ[addHead];
             addHead = (addHead + 1) & INC_RING_MASK;
 
-            const cell = getWorldLightCell(x, y, z);
+            const cell = _getWorldLightFast(x, y, z);
             if (cell < 0) continue;
             const val = cell & 15;
             if (val <= 1) continue;
@@ -167,19 +224,22 @@ export function createLightingEngine(deps) {
                 const nz = z + LIGHT_DIR_DZ[i];
                 if (ny < 0 || ny >= CH) continue;
 
-                const nBlockId = _getWorldBlockIdLoaded(nx, ny, nz);
-                if (nBlockId < 0) continue;
-                const nOpacity = getBlockLightOpacity(nBlockId);
+                _loadChunkPair(nx >> 4, nz >> 4);
+                const nv = _curVox;
+                const nl = _curLight;
+                if (!nv || !nl) continue;
+
+                const nIdx = ny | ((nz & 15) << 8) | ((nx & 15) << 12);
+                const nOpacity = blockLightOpacity[getRawBlockId(nv[nIdx])];
                 if (nOpacity >= 15) continue;
 
-                const decay = nOpacity > 1 ? nOpacity : 1;
-                const nextVal = val - decay;
+                const nextVal = val - (nOpacity > 1 ? nOpacity : 1);
                 if (nextVal <= 0) continue;
 
-                const nCell = getWorldLightCell(nx, ny, nz);
-                if (nCell < 0) continue;
-                if (nextVal > (nCell & 15)) {
-                    _setWorldBlockLight(nx, ny, nz, nextVal, outDirtyChunks);
+                const prev = nl[nIdx];
+                if (nextVal > (prev & 15)) {
+                    nl[nIdx] = (prev & 0xF0) | (nextVal & 15);
+                    _markLightDirty(outDirtyChunks, nx, ny, nz);
                     const nextTail = (addTail + 1) & INC_RING_MASK;
                     if (nextTail !== addHead) {
                         _incAddX[addTail] = nx;
@@ -199,7 +259,7 @@ export function createLightingEngine(deps) {
             const z = _incAddZ[addHead];
             addHead = (addHead + 1) & INC_RING_MASK;
 
-            const cell = getWorldLightCell(x, y, z);
+            const cell = _getWorldLightFast(x, y, z);
             if (cell < 0) continue;
             const val = (cell >> 4) & 15;
             if (val <= 1) continue;
@@ -210,24 +270,24 @@ export function createLightingEngine(deps) {
                 const nz = z + LIGHT_DIR_DZ[i];
                 if (ny < 0 || ny >= CH) continue;
 
-                const nBlockId = _getWorldBlockIdLoaded(nx, ny, nz);
-                if (nBlockId < 0) continue;
-                const nOpacity = getBlockLightOpacity(nBlockId);
+                _loadChunkPair(nx >> 4, nz >> 4);
+                const nv = _curVox;
+                const nl = _curLight;
+                if (!nv || !nl) continue;
+
+                const nIdx = ny | ((nz & 15) << 8) | ((nx & 15) << 12);
+                const nOpacity = blockLightOpacity[getRawBlockId(nv[nIdx])];
                 if (nOpacity >= 15) continue;
 
-                let nextVal;
-                if (i === 3 && val === 15) {
-                    nextVal = 15 - nOpacity;
-                } else {
-                    const decay = nOpacity > 1 ? nOpacity : 1;
-                    nextVal = val - decay;
-                }
+                const nextVal = (i === 3 && val === 15)
+                    ? (15 - nOpacity)
+                    : (val - (nOpacity > 1 ? nOpacity : 1));
                 if (nextVal <= 0) continue;
 
-                const nCell = getWorldLightCell(nx, ny, nz);
-                if (nCell < 0) continue;
-                if (nextVal > ((nCell >> 4) & 15)) {
-                    _setWorldSkyLight(nx, ny, nz, nextVal, outDirtyChunks);
+                const prev = nl[nIdx];
+                if (nextVal > ((prev >> 4) & 15)) {
+                    nl[nIdx] = ((nextVal & 15) << 4) | (prev & 15);
+                    _markLightDirty(outDirtyChunks, nx, ny, nz);
                     const nextTail = (addTail + 1) & INC_RING_MASK;
                     if (nextTail !== addHead) {
                         _incAddX[addTail] = nx;
@@ -252,8 +312,9 @@ export function createLightingEngine(deps) {
 
         if (oldOpacity === newOpacity && oldEmit === newEmit) return;
 
-        const centerKey = encodeChunkKey(wx >> 4, wz >> 4);
-        const centerMap = chunkLightCache.get(centerKey);
+        _resetChunkCache();
+        _loadChunkPair(wx >> 4, wz >> 4);
+        const centerMap = _curLight;
         if (!centerMap) return;
 
         const centerIdx = wy | ((wz & 15) << 8) | ((wx & 15) << 12);
@@ -261,7 +322,7 @@ export function createLightingEngine(deps) {
         const currentSky = (currentCell >> 4) & 15;
         const currentBlock = currentCell & 15;
 
-        // 1. ブロック光 (BlockLight): 削除BFS -> 加算BFS
+        // 1. ブロック光 (BlockLight): 削除BFS -> 加算BFS（屋外など周囲BlockLight=0時は早期スキップ）
         {
             let remHead = 0, remTail = 0;
             let addHead = 0, addTail = 0;
@@ -291,16 +352,21 @@ export function createLightingEngine(deps) {
                         const nx = x + LIGHT_DIR_DX[i], ny = y + LIGHT_DIR_DY[i], nz = z + LIGHT_DIR_DZ[i];
                         if (ny < 0 || ny >= CH) continue;
 
-                        const nCell = getWorldLightCell(nx, ny, nz);
+                        const nCell = _getWorldLightFast(nx, ny, nz);
                         if (nCell < 0) continue;
                         const nVal = nCell & 15;
                         if (nVal === 0) continue;
 
-                        const nRaw = _getWorldRawLoaded(nx, ny, nz);
+                        const nRaw = _getWorldRawFast(nx, ny, nz);
                         const nEmit = nRaw >= 0 ? getBlockLightEmission(getRawBlockId(nRaw), getRawLocalState(nRaw)) : 0;
 
                         if (nVal < oldVal) {
                             if (nEmit > 0) {
+                                // Java Edition 準拠: 強い外部光源が乗っていた発光ブロックは自身の nEmit へ降格してゴーストライトを防止
+                                if (nVal > nEmit) {
+                                    _setWorldBlockLight(nx, ny, nz, nEmit, outDirtyChunks);
+                                    pushRem(nx, ny, nz, nVal);
+                                }
                                 pushAdd(nx, ny, nz);
                             } else {
                                 _setWorldBlockLight(nx, ny, nz, 0, outDirtyChunks);
@@ -319,18 +385,20 @@ export function createLightingEngine(deps) {
             } else if (newOpacity < 15) {
                 for (let i = 0; i < 6; i++) {
                     const nx = wx + LIGHT_DIR_DX[i], ny = wy + LIGHT_DIR_DY[i], nz = wz + LIGHT_DIR_DZ[i];
-                    const nCell = getWorldLightCell(nx, ny, nz);
+                    const nCell = _getWorldLightFast(nx, ny, nz);
                     if (nCell >= 0 && (nCell & 15) > 1) {
                         pushAdd(nx, ny, nz);
                     }
                 }
             }
 
-            _runBlockLightAddBFS(addHead, addTail, outDirtyChunks);
+            if (addHead !== addTail) {
+                _runBlockLightAddBFS(addHead, addTail, outDirtyChunks);
+            }
         }
 
-        // 2. 天空光 (SkyLight): 垂直直射処理 -> 削除BFS -> 加算BFS
-        {
+        // 2. 天空光 (SkyLight): 垂直直射処理 -> 削除BFS -> 加算BFS（不透明度変化なしならスキップ）
+        if (oldOpacity !== newOpacity) {
             let remHead = 0, remTail = 0;
             let addHead = 0, addTail = 0;
 
@@ -347,7 +415,7 @@ export function createLightingEngine(deps) {
                 addTail = nt;
             };
 
-            const aboveCell = (wy < CH - 1) ? getWorldLightCell(wx, wy + 1, wz) : 0xF0;
+            const aboveCell = (wy < CH - 1) ? _getWorldLightFast(wx, wy + 1, wz) : 0xF0;
             const aboveSky = aboveCell >= 0 ? ((aboveCell >> 4) & 15) : 15;
             const expectedDirectSky = (newOpacity >= 15) ? 0 : (aboveSky === 15 ? (15 - newOpacity) : 0);
 
@@ -357,7 +425,7 @@ export function createLightingEngine(deps) {
 
                 if (currentSky === 15 && expectedDirectSky < 15) {
                     for (let y = wy - 1; y >= 0; y--) {
-                        const c = getWorldLightCell(wx, y, wz);
+                        const c = _getWorldLightFast(wx, y, wz);
                         if (c < 0) break;
                         const s = (c >> 4) & 15;
                         if (s === 15) {
@@ -377,7 +445,7 @@ export function createLightingEngine(deps) {
                         const nx = x + LIGHT_DIR_DX[i], ny = y + LIGHT_DIR_DY[i], nz = z + LIGHT_DIR_DZ[i];
                         if (ny < 0 || ny >= CH) continue;
 
-                        const nCell = getWorldLightCell(nx, ny, nz);
+                        const nCell = _getWorldLightFast(nx, ny, nz);
                         if (nCell < 0) continue;
                         const nVal = (nCell >> 4) & 15;
                         if (nVal === 0) continue;
@@ -395,7 +463,7 @@ export function createLightingEngine(deps) {
             if (newOpacity < 15) {
                 if (expectedDirectSky === 15) {
                     for (let y = wy; y >= 0; y--) {
-                        const bid = _getWorldBlockIdLoaded(wx, y, wz);
+                        const bid = _getWorldBlockIdFast(wx, y, wz);
                         if (bid < 0) break;
                         const op = getBlockLightOpacity(bid);
                         if (op >= 15) break;
@@ -404,7 +472,7 @@ export function createLightingEngine(deps) {
                             pushAdd(wx, y, wz);
                         } else {
                             const atten = 15 - op;
-                            const c = getWorldLightCell(wx, y, wz);
+                            const c = _getWorldLightFast(wx, y, wz);
                             if (c >= 0 && atten > ((c >> 4) & 15)) {
                                 _setWorldSkyLight(wx, y, wz, atten, outDirtyChunks);
                                 pushAdd(wx, y, wz);
@@ -413,7 +481,7 @@ export function createLightingEngine(deps) {
                         }
                     }
                 } else if (expectedDirectSky > 0) {
-                    const c = getWorldLightCell(wx, wy, wz);
+                    const c = _getWorldLightFast(wx, wy, wz);
                     if (c >= 0 && expectedDirectSky > ((c >> 4) & 15)) {
                         _setWorldSkyLight(wx, wy, wz, expectedDirectSky, outDirtyChunks);
                         pushAdd(wx, wy, wz);
@@ -422,21 +490,26 @@ export function createLightingEngine(deps) {
 
                 for (let i = 0; i < 6; i++) {
                     const nx = wx + LIGHT_DIR_DX[i], ny = wy + LIGHT_DIR_DY[i], nz = wz + LIGHT_DIR_DZ[i];
-                    const nCell = getWorldLightCell(nx, ny, nz);
+                    const nCell = _getWorldLightFast(nx, ny, nz);
                     if (nCell >= 0 && ((nCell >> 4) & 15) > 1) {
                         pushAdd(nx, ny, nz);
                     }
                 }
             }
 
-            _runSkyLightAddBFS(addHead, addTail, outDirtyChunks);
+            if (addHead !== addTail) {
+                _runSkyLightAddBFS(addHead, addTail, outDirtyChunks);
+            }
         }
+
+        _resetChunkCache();
     }
 
     function syncBorderLightFromNeighbors(chunkKey, voxelData, outDirtyChunks = null) {
         const lightData = chunkLightCache.get(chunkKey);
         if (!lightData || !voxelData) return;
 
+        _resetChunkCache();
         decodeChunkKey(chunkKey, _localLightCoord);
         const cx = _localLightCoord.cx | 0;
         const cz = _localLightCoord.cz | 0;
@@ -461,7 +534,7 @@ export function createLightingEngine(deps) {
         let skyTail = 0;
         let blkTail = 0;
 
-        // 1. 天空光 (SkyLight): 隣接4チャンクとの双方向境界シード（流入 ＋ 流出）
+        // 1パス統合: 上空(0xF0===0xF0)・地下(0x00===0x00)を一発スキップし SkyLight / BlockLight を同時収集
         for (let i = 0; i < 6; i++) {
             const nm = nMaps[i];
             const nv = nVoxels[i];
@@ -484,15 +557,20 @@ export function createLightingEngine(deps) {
                 for (let y = 0; y < CH; y++) {
                     const idx = myCol | y;
                     const nIdx = nCol | y;
-                    const mySky = (lightData[idx] >> 4) & 15;
-                    const nSky = (nm[nIdx] >> 4) & 15;
+                    let myCell = lightData[idx];
+                    let nCell = nm[nIdx];
+                    if (myCell === nCell) continue;
 
+                    // --- SkyLight 双方向 ---
+                    const mySky = (myCell >> 4) & 15;
+                    const nSky = (nCell >> 4) & 15;
                     if (nSky > mySky + 1) {
-                        const myOp = getBlockLightOpacity(getRawBlockId(voxelData[idx]));
+                        const myOp = blockLightOpacity[getRawBlockId(voxelData[idx])];
                         if (myOp < 15) {
                             const nextSky = nSky - (myOp > 1 ? myOp : 1);
                             if (nextSky > mySky) {
-                                lightData[idx] = (nextSky << 4) | (lightData[idx] & 15);
+                                myCell = (nextSky << 4) | (myCell & 15);
+                                lightData[idx] = myCell;
                                 _markLightDirty(outDirtyChunks, myWx, y, myWz);
                                 if (skyTail < INC_RING_MASK) {
                                     _incAddX[skyTail] = myWx;
@@ -503,17 +581,53 @@ export function createLightingEngine(deps) {
                             }
                         }
                     } else if (nv && mySky > nSky + 1) {
-                        const nOp = getBlockLightOpacity(getRawBlockId(nv[nIdx]));
+                        const nOp = blockLightOpacity[getRawBlockId(nv[nIdx])];
                         if (nOp < 15) {
                             const nextSky = mySky - (nOp > 1 ? nOp : 1);
                             if (nextSky > nSky) {
-                                nm[nIdx] = (nextSky << 4) | (nm[nIdx] & 15);
+                                nCell = (nextSky << 4) | (nCell & 15);
+                                nm[nIdx] = nCell;
                                 _markLightDirty(outDirtyChunks, nWx, y, nWz);
                                 if (skyTail < INC_RING_MASK) {
                                     _incAddX[skyTail] = nWx;
                                     _incAddY[skyTail] = y;
                                     _incAddZ[skyTail] = nWz;
                                     skyTail++;
+                                }
+                            }
+                        }
+                    }
+
+                    // --- BlockLight 双方向（シードは _incRem バッファへ一時退避しゼロGC） ---
+                    const myBlk = myCell & 15;
+                    const nBlk = nCell & 15;
+                    if (nBlk > myBlk + 1) {
+                        const myOp = blockLightOpacity[getRawBlockId(voxelData[idx])];
+                        if (myOp < 15) {
+                            const nextBlk = nBlk - (myOp > 1 ? myOp : 1);
+                            if (nextBlk > myBlk) {
+                                lightData[idx] = (myCell & 0xF0) | nextBlk;
+                                _markLightDirty(outDirtyChunks, myWx, y, myWz);
+                                if (blkTail < INC_RING_MASK) {
+                                    _incRemX[blkTail] = myWx;
+                                    _incRemY[blkTail] = y;
+                                    _incRemZ[blkTail] = myWz;
+                                    blkTail++;
+                                }
+                            }
+                        }
+                    } else if (nv && myBlk > nBlk + 1) {
+                        const nOp = blockLightOpacity[getRawBlockId(nv[nIdx])];
+                        if (nOp < 15) {
+                            const nextBlk = myBlk - (nOp > 1 ? nOp : 1);
+                            if (nextBlk > nBlk) {
+                                nm[nIdx] = (nCell & 0xF0) | nextBlk;
+                                _markLightDirty(outDirtyChunks, nWx, y, nWz);
+                                if (blkTail < INC_RING_MASK) {
+                                    _incRemX[blkTail] = nWx;
+                                    _incRemY[blkTail] = y;
+                                    _incRemZ[blkTail] = nWz;
+                                    blkTail++;
                                 }
                             }
                         }
@@ -525,71 +639,14 @@ export function createLightingEngine(deps) {
         if (skyTail > 0) {
             _runSkyLightAddBFS(0, skyTail, outDirtyChunks);
         }
-
-        // 2. ブロック光 (BlockLight): 隣接4チャンクとの双方向境界シード（流入 ＋ 流出）
-        for (let i = 0; i < 6; i++) {
-            const nm = nMaps[i];
-            const nv = nVoxels[i];
-            if (!nm) continue;
-
-            for (let s = 0; s < 16; s++) {
-                let x = 0, z = 0, nLx = 0, nLz = 0;
-                if (i === 0) { x = 15; z = s; nLx = 0; nLz = s; }
-                else if (i === 1) { x = 0; z = s; nLx = 15; nLz = s; }
-                else if (i === 4) { x = s; z = 15; nLx = s; nLz = 0; }
-                else if (i === 5) { x = s; z = 0; nLx = s; nLz = 15; }
-
-                const myCol = (z << 8) | (x << 12);
-                const nCol = (nLz << 8) | (nLx << 12);
-                const myWx = baseX + x;
-                const myWz = baseZ + z;
-                const nWx = myWx + LIGHT_DIR_DX[i];
-                const nWz = myWz + LIGHT_DIR_DZ[i];
-
-                for (let y = 0; y < CH; y++) {
-                    const idx = myCol | y;
-                    const nIdx = nCol | y;
-                    const myBlk = lightData[idx] & 15;
-                    const nBlk = nm[nIdx] & 15;
-
-                    if (nBlk > myBlk + 1) {
-                        const myOp = getBlockLightOpacity(getRawBlockId(voxelData[idx]));
-                        if (myOp < 15) {
-                            const nextBlk = nBlk - (myOp > 1 ? myOp : 1);
-                            if (nextBlk > myBlk) {
-                                lightData[idx] = (lightData[idx] & 0xF0) | nextBlk;
-                                _markLightDirty(outDirtyChunks, myWx, y, myWz);
-                                if (blkTail < INC_RING_MASK) {
-                                    _incAddX[blkTail] = myWx;
-                                    _incAddY[blkTail] = y;
-                                    _incAddZ[blkTail] = myWz;
-                                    blkTail++;
-                                }
-                            }
-                        }
-                    } else if (nv && myBlk > nBlk + 1) {
-                        const nOp = getBlockLightOpacity(getRawBlockId(nv[nIdx]));
-                        if (nOp < 15) {
-                            const nextBlk = myBlk - (nOp > 1 ? nOp : 1);
-                            if (nextBlk > nBlk) {
-                                nm[nIdx] = (nm[nIdx] & 0xF0) | nextBlk;
-                                _markLightDirty(outDirtyChunks, nWx, y, nWz);
-                                if (blkTail < INC_RING_MASK) {
-                                    _incAddX[blkTail] = nWx;
-                                    _incAddY[blkTail] = y;
-                                    _incAddZ[blkTail] = nWz;
-                                    blkTail++;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if (blkTail > 0) {
+            _incAddX.set(_incRemX.subarray(0, blkTail));
+            _incAddY.set(_incRemY.subarray(0, blkTail));
+            _incAddZ.set(_incRemZ.subarray(0, blkTail));
             _runBlockLightAddBFS(0, blkTail, outDirtyChunks);
         }
+
+        _resetChunkCache();
     }
 
     function generateChunkLightMap(chunkKey, voxelData) {
@@ -634,22 +691,26 @@ export function createLightingEngine(deps) {
             nVoxels[i] = getLoadedVoxelData(ncx, ncz);
         }
 
-        // PHASE 1: 天空光 (SkyLight) ＋ 発光ブロック同時収集
-        let chunkMaxAttenY = -1;
+        _resetChunkCache();
+
+        // PHASE 1: 天空光 (SkyLight) ＋ 発光ブロック同時収集 ＋ 256列ハイトマップ記録
         let bSeedCount = 0;
 
         for (let x = 0; x < 16; x = (x + 1) | 0) {
             const xBase = (x << 12) | 0;
+            const xCol = x << 4;
             for (let z = 0; z < 16; z = (z + 1) | 0) {
                 const xzBase = (xBase | (z << 8)) | 0;
                 let directSun = true;
+                let topY = -1;
 
                 for (let y = 255; y >= 0; y = (y - 1) | 0) {
                     const idx = (xzBase | y) | 0;
-                    const type = getRawBlockId(voxelData[idx]);
+                    const raw = voxelData[idx];
+                    const type = getRawBlockId(raw);
 
                     if (type !== 0) {
-                        const emit = getBlockLightEmission(type, getRawLocalState(voxelData[idx]));
+                        const emit = getBlockLightEmission(type, getRawLocalState(raw));
                         if (emit > 0 && bSeedCount < 4096) {
                             _blockSeedIndices[bSeedCount] = idx;
                             _blockSeedLevels[bSeedCount] = emit;
@@ -658,11 +719,11 @@ export function createLightingEngine(deps) {
                     }
 
                     if (directSun) {
-                        const opacity = getBlockLightOpacity(type);
+                        const opacity = blockLightOpacity[type];
                         if (opacity === 0) {
                             lightData[idx] = 0xF0;
                         } else {
-                            if (y > chunkMaxAttenY) chunkMaxAttenY = y;
+                            topY = y;
                             directSun = false;
                             if (opacity < 15) {
                                 const atten = 15 - opacity;
@@ -674,29 +735,34 @@ export function createLightingEngine(deps) {
                         }
                     }
                 }
+                _colTopY[xCol | z] = topY;
             }
         }
 
-        const scanMaxY = chunkMaxAttenY < 255 ? (chunkMaxAttenY + 1) : 255;
-        if (scanMaxY >= 0) {
-            for (let x = 0; x < 16; x = (x + 1) | 0) {
-                const xBase = (x << 12) | 0;
-                for (let z = 0; z < 16; z = (z + 1) | 0) {
-                    const xzBase = (xBase | (z << 8)) | 0;
-                    for (let y = 0; y <= scanMaxY; y = (y + 1) | 0) {
-                        const idx = (xzBase | y) | 0;
-                        const sky = (lightData[idx] >> 4) & 15;
-                        if (sky <= 1) continue;
+        // 1-A2: ハイトマップ差分による崖面シード抽出（平地・空・地下の90%超を丸ごとスキップ）
+        for (let x = 0; x < 16; x = (x + 1) | 0) {
+            const xBase = (x << 12) | 0;
+            const xCol = x << 4;
+            for (let z = 0; z < 16; z = (z + 1) | 0) {
+                const myTop = _colTopY[xCol | z];
+                let maxNTop = myTop;
+                if (x < 15 && _colTopY[(xCol + 16) | z] > maxNTop) maxNTop = _colTopY[(xCol + 16) | z];
+                if (x > 0 && _colTopY[(xCol - 16) | z] > maxNTop) maxNTop = _colTopY[(xCol - 16) | z];
+                if (z < 15 && _colTopY[xCol | (z + 1)] > maxNTop) maxNTop = _colTopY[xCol | (z + 1)];
+                if (z > 0 && _colTopY[xCol | (z - 1)] > maxNTop) maxNTop = _colTopY[xCol | (z - 1)];
 
-                        let needSpread = false;
-                        if (x < 15 && ((lightData[idx + CS_CH] >> 4) & 15) < sky - 1 && getBlockLightOpacity(getRawBlockId(voxelData[idx + CS_CH])) < 15) needSpread = true;
-                        else if (x > 0 && ((lightData[idx - CS_CH] >> 4) & 15) < sky - 1 && getBlockLightOpacity(getRawBlockId(voxelData[idx - CS_CH])) < 15) needSpread = true;
-                        else if (z < 15 && ((lightData[idx + CH] >> 4) & 15) < sky - 1 && getBlockLightOpacity(getRawBlockId(voxelData[idx + CH])) < 15) needSpread = true;
-                        else if (z > 0 && ((lightData[idx - CH] >> 4) & 15) < sky - 1 && getBlockLightOpacity(getRawBlockId(voxelData[idx - CH])) < 15) needSpread = true;
-                        else if (y > 0 && ((lightData[idx - 1] >> 4) & 15) < sky - 1 && getBlockLightOpacity(getRawBlockId(voxelData[idx - 1])) < 15) needSpread = true;
-                        else if (y < 255 && ((lightData[idx + 1] >> 4) & 15) < sky - 1 && getBlockLightOpacity(getRawBlockId(voxelData[idx + 1])) < 15) needSpread = true;
+                if (maxNTop <= myTop) continue;
 
-                        if (needSpread) pushLocal(idx);
+                const xzBase = (xBase | (z << 8)) | 0;
+                for (let y = myTop + 1; y <= maxNTop; y = (y + 1) | 0) {
+                    const idx = (xzBase | y) | 0;
+                    if (
+                        (x < 15 && lightData[idx + CS_CH] < 0xE0 && blockLightOpacity[getRawBlockId(voxelData[idx + CS_CH])] < 15) ||
+                        (x > 0 && lightData[idx - CS_CH] < 0xE0 && blockLightOpacity[getRawBlockId(voxelData[idx - CS_CH])] < 15) ||
+                        (z < 15 && lightData[idx + CH] < 0xE0 && blockLightOpacity[getRawBlockId(voxelData[idx + CH])] < 15) ||
+                        (z > 0 && lightData[idx - CH] < 0xE0 && blockLightOpacity[getRawBlockId(voxelData[idx - CH])] < 15)
+                    ) {
+                        pushLocal(idx);
                     }
                 }
             }
@@ -908,6 +974,7 @@ export function createLightingEngine(deps) {
             _runBlockLightAddBFS(0, crossBlkTail, pendingChunkUpdates);
         }
 
+        _resetChunkCache();
         return lightData;
     }
 
@@ -920,6 +987,7 @@ export function createLightingEngine(deps) {
         syncBorderLightFromNeighbors,
         generateChunkLightMap,
         clear() {
+            _resetChunkCache();
             chunkLightCache.clear();
         }
     };

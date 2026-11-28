@@ -30,6 +30,8 @@ export const NEIGHBOR_BIT_PZ = 1 << 2; // +Z (cx, cz + 1)
 export const NEIGHBOR_BIT_NZ = 1 << 3; // -Z (cx, cz - 1)
 
 const FACE_FW = new Float32Array([0.8, 0.8, 1.0, 0.5, 0.65, 0.65]);
+// Java Edition 準拠の4段階 Ambient Occlusion 減衰係数 (0:両側+角遮蔽 〜 3:遮蔽なし)
+const AO_CURVE = new Float32Array([0.52, 0.70, 0.85, 1.0]);
 
 const CUBE_VERTICES = new Int8Array([
     1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, // 0: px
@@ -855,6 +857,87 @@ export function createChunkMesher(deps) {
             return !!(mat && mat.userData && mat.userData.shaderUniforms && mat.userData.shaderUniforms.biomeTintMode > 0);
         }
 
+        function isAOBlocked(ax, ay, az) {
+            const t = get(ax, ay, az);
+            return (t !== 0 && isOpaqueBlock[t] === 1) ? 1 : 0;
+        }
+
+        /**
+         * Java Edition Ambient Occlusion (4頂点 × 2bit = 8bitパック) を算出
+         * 各頂点順 v0..v3 は emitGreedyQuad と 100% 一致
+         */
+        function computeFaceAOPack(faceIdx, x, y, z) {
+            let s0a, s0b, c0, s1a, s1b, c1, s2a, s2b, c2, s3a, s3b, c3;
+
+            if (faceIdx === 2) {
+                const ny = y + 1;
+                const xm = isAOBlocked(x - 1, ny, z);
+                const xp = isAOBlocked(x + 1, ny, z);
+                const zm = isAOBlocked(x, ny, z - 1);
+                const zp = isAOBlocked(x, ny, z + 1);
+                s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1);
+                s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1);
+                s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1);
+                s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1);
+            } else if (faceIdx === 3) {
+                const ny = y - 1;
+                const xm = isAOBlocked(x - 1, ny, z);
+                const xp = isAOBlocked(x + 1, ny, z);
+                const zm = isAOBlocked(x, ny, z - 1);
+                const zp = isAOBlocked(x, ny, z + 1);
+                s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1);
+                s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1);
+                s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1);
+                s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1);
+            } else if (faceIdx === 0) {
+                const nx = x + 1;
+                const ym = isAOBlocked(nx, y - 1, z);
+                const yp = isAOBlocked(nx, y + 1, z);
+                const zm = isAOBlocked(nx, y, z - 1);
+                const zp = isAOBlocked(nx, y, z + 1);
+                s0a = ym; s0b = zp; c0 = (ym & zp) ? 1 : isAOBlocked(nx, y - 1, z + 1);
+                s1a = ym; s1b = zm; c1 = (ym & zm) ? 1 : isAOBlocked(nx, y - 1, z - 1);
+                s2a = yp; s2b = zm; c2 = (yp & zm) ? 1 : isAOBlocked(nx, y + 1, z - 1);
+                s3a = yp; s3b = zp; c3 = (yp & zp) ? 1 : isAOBlocked(nx, y + 1, z + 1);
+            } else if (faceIdx === 1) {
+                const nx = x - 1;
+                const ym = isAOBlocked(nx, y - 1, z);
+                const yp = isAOBlocked(nx, y + 1, z);
+                const zm = isAOBlocked(nx, y, z - 1);
+                const zp = isAOBlocked(nx, y, z + 1);
+                s0a = ym; s0b = zm; c0 = (ym & zm) ? 1 : isAOBlocked(nx, y - 1, z - 1);
+                s1a = ym; s1b = zp; c1 = (ym & zp) ? 1 : isAOBlocked(nx, y - 1, z + 1);
+                s2a = yp; s2b = zp; c2 = (yp & zp) ? 1 : isAOBlocked(nx, y + 1, z + 1);
+                s3a = yp; s3b = zm; c3 = (yp & zm) ? 1 : isAOBlocked(nx, y + 1, z - 1);
+            } else if (faceIdx === 4) {
+                const nz = z + 1;
+                const xm = isAOBlocked(x - 1, y, nz);
+                const xp = isAOBlocked(x + 1, y, nz);
+                const ym = isAOBlocked(x, y - 1, nz);
+                const yp = isAOBlocked(x, y + 1, nz);
+                s0a = xm; s0b = ym; c0 = (xm & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz);
+                s1a = xp; s1b = ym; c1 = (xp & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz);
+                s2a = xp; s2b = yp; c2 = (xp & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz);
+                s3a = xm; s3b = yp; c3 = (xm & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz);
+            } else {
+                const nz = z - 1;
+                const xm = isAOBlocked(x - 1, y, nz);
+                const xp = isAOBlocked(x + 1, y, nz);
+                const ym = isAOBlocked(x, y - 1, nz);
+                const yp = isAOBlocked(x, y + 1, nz);
+                s0a = xp; s0b = ym; c0 = (xp & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz);
+                s1a = xm; s1b = ym; c1 = (xm & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz);
+                s2a = xm; s2b = yp; c2 = (xm & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz);
+                s3a = xp; s3b = yp; c3 = (xp & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz);
+            }
+
+            const ao0 = (s0a & s0b) ? 0 : (3 - (s0a + s0b + c0));
+            const ao1 = (s1a & s1b) ? 0 : (3 - (s1a + s1b + c1));
+            const ao2 = (s2a & s2b) ? 0 : (3 - (s2a + s2b + c2));
+            const ao3 = (s3a & s3b) ? 0 : (3 - (s3a + s3b + c3));
+            return ao0 | (ao1 << 2) | (ao2 << 4) | (ao3 << 6);
+        }
+
         releaseBatchMap(_opaqueBatchMap);
         releaseBatchMap(_waterBatchMap);
         _greedyMatToId.clear();
@@ -868,19 +951,29 @@ export function createChunkMesher(deps) {
             ((typeof getChunkBiomeColors === "function") ? getChunkBiomeColors(cx, cz) : null);
 
         function emitGreedyQuad(faceIdx, key, x0, y0, z0, w, h) {
-            const mat = _greedyIdToMat[key >>> 12];
+            const mat = _greedyIdToMat[key >>> 20];
             if (!mat) return;
-            const biomeIdx = (key >>> 8) & 15;
+            const biomeIdx = (key >>> 16) & 15;
+            const aoPack = (key >>> 8) & 0xFF;
 
             const batch = getOrAcquireBatch(_opaqueBatchMap, mat);
             ensureBatchCapacity(batch, 4, 6);
 
             const light = key & 0xFF;
             const fw255 = FACE_FW[faceIdx] * 255.0;
-            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * fw255 + 0.5) | 0;
-            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * fw255 + 0.5) | 0;
+            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
             if (sByte > 255) sByte = 255;
             if (bByte > 255) bByte = 255;
+
+            const ao0 = aoPack & 3;
+            const ao1 = (aoPack >>> 2) & 3;
+            const ao2 = (aoPack >>> 4) & 3;
+            const ao3 = (aoPack >>> 6) & 3;
+            let sh0 = (fw255 * AO_CURVE[ao0] + 0.5) | 0; if (sh0 > 255) sh0 = 255;
+            let sh1 = (fw255 * AO_CURVE[ao1] + 0.5) | 0; if (sh1 > 255) sh1 = 255;
+            let sh2 = (fw255 * AO_CURVE[ao2] + 0.5) | 0; if (sh2 > 255) sh2 = 255;
+            let sh3 = (fw255 * AO_CURVE[ao3] + 0.5) | 0; if (sh3 > 255) sh3 = 255;
 
             const vBase = batch.vCount;
             const p0 = vBase * 3;
@@ -927,10 +1020,10 @@ export function createChunkMesher(deps) {
                 pos[p0 + 9] = x0 + w; pos[p0 + 10] = y0 + h; pos[p0 + 11] = z0;
             }
 
-            col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = 0;
-            col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = 0;
-            col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = 0;
-            col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = 0;
+            col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = sh0;
+            col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = sh1;
+            col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = sh2;
+            col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = sh3;
 
             let br = 255, bg = 255, bb = 255;
             if (biomeIdx > 0 && biomeTintTable) {
@@ -954,12 +1047,22 @@ export function createChunkMesher(deps) {
             uv[u0 + 4] = w; uv[u0 + 5] = h;
             uv[u0 + 6] = 0; uv[u0 + 7] = h;
 
-            idx[i0] = vBase;
-            idx[i0 + 1] = vBase + 1;
-            idx[i0 + 2] = vBase + 2;
-            idx[i0 + 3] = vBase;
-            idx[i0 + 4] = vBase + 2;
-            idx[i0 + 5] = vBase + 3;
+            // Java Edition 準拠の対角線フリップ（角の影の異方性・黒い筋を解消）
+            if (ao0 + ao2 < ao1 + ao3) {
+                idx[i0] = vBase + 1;
+                idx[i0 + 1] = vBase + 2;
+                idx[i0 + 2] = vBase + 3;
+                idx[i0 + 3] = vBase + 1;
+                idx[i0 + 4] = vBase + 3;
+                idx[i0 + 5] = vBase;
+            } else {
+                idx[i0] = vBase;
+                idx[i0 + 1] = vBase + 1;
+                idx[i0 + 2] = vBase + 2;
+                idx[i0 + 3] = vBase;
+                idx[i0 + 4] = vBase + 2;
+                idx[i0 + 5] = vBase + 3;
+            }
 
             batch.vCount = vBase + 4;
             batch.iCount = i0 + 6;
@@ -972,16 +1075,29 @@ export function createChunkMesher(deps) {
                     const key = mask[rowOff + u];
                     if (key === 0) { u++; continue; }
 
+                    // 勾配方向に一様な辺のみ Greedy 結合を許可（角の影の引き伸ばしを完全防止）
+                    const aoPack = (key >>> 8) & 0xFF;
+                    const ao0 = aoPack & 3;
+                    const ao1 = (aoPack >>> 2) & 3;
+                    const ao2 = (aoPack >>> 4) & 3;
+                    const ao3 = (aoPack >>> 6) & 3;
+                    const canExpandU = (ao0 === ao1 && ao3 === ao2);
+                    const canExpandV = (ao0 === ao3 && ao1 === ao2);
+
                     let w = 1;
-                    while (u + w < uSize && mask[rowOff + u + w] === key) w++;
+                    if (canExpandU) {
+                        while (u + w < uSize && mask[rowOff + u + w] === key) w++;
+                    }
 
                     let h = 1;
-                    outer: while (v + h < vSize) {
-                        const nextRow = (v + h) * uSize + u;
-                        for (let k = 0; k < w; k++) {
-                            if (mask[nextRow + k] !== key) break outer;
+                    if (canExpandV) {
+                        outer: while (v + h < vSize) {
+                            const nextRow = (v + h) * uSize + u;
+                            for (let k = 0; k < w; k++) {
+                                if (mask[nextRow + k] !== key) break outer;
+                            }
+                            h++;
                         }
-                        h++;
                     }
 
                     for (let dv = 0; dv < h; dv++) {
@@ -1033,14 +1149,15 @@ export function createChunkMesher(deps) {
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
-                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 8) : 0;
+                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 16) : 0;
 
                         const upType = hasPistonAnim ? get(x, y + 1, z) : ((y < H_MAX) ? getRawBlockId(voxelData[vIdx + 1]) : 0);
                         if (shouldShowFace(type, myOp, myCs, upType, x, y + 1, z) && mats) {
                             const baseMat = mats[2] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 12) | bShift | getLightLevel(x, y + 1, z);
+                            const aoPack = computeFaceAOPack(2, x, y, z);
+                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y + 1, z);
                             hasPos = true;
                         } else {
                             _greedyMaskPos[cellIdx] = 0;
@@ -1051,7 +1168,8 @@ export function createChunkMesher(deps) {
                             const baseMat = mats[3] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 12) | bShift | getLightLevel(x, y - 1, z);
+                            const aoPack = computeFaceAOPack(3, x, y, z);
+                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y - 1, z);
                             hasNeg = true;
                         } else {
                             _greedyMaskNeg[cellIdx] = 0;
@@ -1090,14 +1208,15 @@ export function createChunkMesher(deps) {
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
-                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 8) : 0;
+                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 16) : 0;
 
                         const pxType = hasPistonAnim ? get(x + 1, y, z) : ((x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z));
                         if (shouldShowFace(type, myOp, myCs, pxType, x + 1, y, z) && mats) {
                             const baseMat = mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 12) | bShift | getLightLevel(x + 1, y, z);
+                            const aoPack = computeFaceAOPack(0, x, y, z);
+                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x + 1, y, z);
                             hasPos = true;
                         } else {
                             _greedyMaskPos[cellIdx] = 0;
@@ -1108,7 +1227,8 @@ export function createChunkMesher(deps) {
                             const baseMat = mats[1] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 12) | bShift | getLightLevel(x - 1, y, z);
+                            const aoPack = computeFaceAOPack(1, x, y, z);
+                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x - 1, y, z);
                             hasNeg = true;
                         } else {
                             _greedyMaskNeg[cellIdx] = 0;
@@ -1146,14 +1266,15 @@ export function createChunkMesher(deps) {
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
-                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 8) : 0;
+                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 16) : 0;
 
                         const pzType = hasPistonAnim ? get(x, y, z + 1) : ((z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1));
                         if (shouldShowFace(type, myOp, myCs, pzType, x, y, z + 1) && mats) {
                             const baseMat = mats[4] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 12) | bShift | getLightLevel(x, y, z + 1);
+                            const aoPack = computeFaceAOPack(4, x, y, z);
+                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y, z + 1);
                             hasPos = true;
                         } else {
                             _greedyMaskPos[cellIdx] = 0;
@@ -1164,7 +1285,8 @@ export function createChunkMesher(deps) {
                             const baseMat = mats[5] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 12) | bShift | getLightLevel(x, y, z - 1);
+                            const aoPack = computeFaceAOPack(5, x, y, z);
+                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y, z - 1);
                             hasNeg = true;
                         } else {
                             _greedyMaskNeg[cellIdx] = 0;
@@ -1315,11 +1437,12 @@ export function createChunkMesher(deps) {
                             const light = grp.useSelfLight
                                 ? getLightLevel(x, y, z)
                                 : getLightLevel(x + grp.wdx, y + grp.wdy, z + grp.wdz);
-                            const fw255 = grp.fw255;
-                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * fw255 + 0.5) | 0;
-                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * fw255 + 0.5) | 0;
+                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                            let fwByte = (grp.fw255 + 0.5) | 0;
                             if (sByte > 255) sByte = 255;
                             if (bByte > 255) bByte = 255;
+                            if (fwByte > 255) fwByte = 255;
 
                             const vBase = batch.vCount;
                             const bPos = batch.pos;
@@ -1336,7 +1459,7 @@ export function createChunkMesher(deps) {
                                 bPos[p + 2] = gPos[o + 2] + wz;
                                 bCol[p] = sByte;
                                 bCol[p + 1] = bByte;
-                                bCol[p + 2] = 0;
+                                bCol[p + 2] = fwByte;
                                 bBCol[p] = br;
                                 bBCol[p + 1] = bg;
                                 bBCol[p + 2] = bb;
@@ -1390,11 +1513,12 @@ export function createChunkMesher(deps) {
 
                             const fw = (wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65;
                             const light = getLightLevel(x + wNX, y + wNY, z + wNZ);
-                            const fw255 = fw * 255.0;
-                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * fw255 + 0.5) | 0;
-                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * fw255 + 0.5) | 0;
+                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                            let fwByte = (fw * 255.0 + 0.5) | 0;
                             if (sByte > 255) sByte = 255;
                             if (bByte > 255) bByte = 255;
+                            if (fwByte > 255) fwByte = 255;
 
                             const vBase = batch.vCount;
                             let p = vBase * 3;
@@ -1410,7 +1534,7 @@ export function createChunkMesher(deps) {
                                 bPos[p + 2] = _v1.z + wz;
                                 bCol[p] = sByte;
                                 bCol[p + 1] = bByte;
-                                bCol[p + 2] = 0;
+                                bCol[p + 2] = fwByte;
                                 bBCol[p] = 255;
                                 bBCol[p + 1] = 255;
                                 bBCol[p + 2] = 255;
@@ -1473,11 +1597,12 @@ export function createChunkMesher(deps) {
                             ensureBatchCapacity(batch, 4, 6);
 
                             const light = key & 0xFF;
-                            const fw255 = style.fw255;
-                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * fw255 + 0.5) | 0;
-                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * fw255 + 0.5) | 0;
+                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                            let fwByte = (style.fw255 + 0.5) | 0;
                             if (sByte > 255) sByte = 255;
                             if (bByte > 255) bByte = 255;
+                            if (fwByte > 255) fwByte = 255;
 
                             const vBase = batch.vCount;
                             const p0 = vBase * 3;
@@ -1505,10 +1630,10 @@ export function createChunkMesher(deps) {
                                 pos[p0 + 9] = x0; pos[p0 + 10] = yPos; pos[p0 + 11] = z0 + h;
                             }
 
-                            col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = 0;
-                            col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = 0;
-                            col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = 0;
-                            col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = 0;
+                            col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = fwByte;
+                            col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = fwByte;
+                            col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = fwByte;
+                            col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = fwByte;
 
                             bCol[p0] = 255; bCol[p0 + 1] = 255; bCol[p0 + 2] = 255;
                             bCol[p0 + 3] = 255; bCol[p0 + 4] = 255; bCol[p0 + 5] = 255;
@@ -1615,12 +1740,717 @@ export function createChunkMesher(deps) {
         return container;
     }
 
+    // ======================================================
+    // 【Web Worker メッシュ生成ブリッジ】(既存同期パスと100%並列共存)
+    // ======================================================
+    let _workerMatRegistry = [null]; // 1-based: matId -> THREE.Material
+
+    /**
+     * mesh_worker.js 初期化用の不変ルックアップテーブル一式をメインスレッドで構築する
+     */
+    function buildWorkerInitData(maxBlockIds, grassPalette, foliagePalette) {
+        const matToId = new Map();
+        const matList = [null];
+        const matBiomeModes = [0]; // 0:なし, 1:grass, 2:foliage
+
+        const registerMat = (mat) => {
+            if (!mat) return 0;
+            let id = matToId.get(mat);
+            if (id !== undefined) return id;
+            id = matList.length;
+            matList.push(mat);
+            matToId.set(mat, id);
+
+            const su = mat.userData && mat.userData.shaderUniforms;
+            let bMode = 0;
+            if (su && su.biomeTintMode > 0) {
+                bMode = (su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F) ? 2 : 1;
+            }
+            matBiomeModes.push(bMode);
+            return id;
+        };
+
+        const rawToBlockId = new Uint16Array(65536);
+        const rawFlags = new Uint8Array(65536);
+        const rawToCubeStyle = new Uint16Array(65536);
+
+        const styleKeyToId = new Map();
+        const styleFaceMatsList = [0, 0, 0, 0, 0, 0];
+        const styleLeafCoreMatsList = [0, 0, 0, 0, 0, 0];
+        let styleCount = 0;
+
+        for (let raw = 1; raw < 65536; raw++) {
+            const id = getRawBlockId(raw) | 0;
+            if (id <= 0 || id >= maxBlockIds) continue;
+            const cfg = blockConfigFastArray[id];
+            if (!cfg) continue;
+
+            const meta = getRawLocalState(raw) | 0;
+            rawToBlockId[raw] = id;
+
+            const isLogRot = (isLogBlock[id] === 1 && meta !== 0);
+            const isGreedy = (isGreedyCubeBlock[id] === 1 && !isLogRot);
+            const isCustom = (isCustomGeometryBlock[id] === 1 || isLogRot);
+            const isLeaf = (isLeavesBlock && isLeavesBlock[id] === 1);
+
+            let fl = 0;
+            if (isOpaqueBlock[id] === 1) fl |= 1;
+            if (isGreedy) fl |= 2;
+            if (isCustom) fl |= 4;
+            if (cullSameBlock[id] === 1) fl |= 8;
+            if (isLeaf) fl |= 16;
+            rawFlags[raw] = fl;
+
+            if (isGreedy) {
+                const styleKey = cfg.hasStateMaterials ? ((id << 12) | meta) : (id << 12);
+                let sid = styleKeyToId.get(styleKey);
+                if (sid === undefined) {
+                    sid = ++styleCount;
+                    styleKeyToId.set(styleKey, sid);
+                    const mats = getBlockMaterialsFast(id, cfg.hasStateMaterials ? meta : 0);
+                    for (let f = 0; f < 6; f++) {
+                        const baseMat = Array.isArray(mats) ? (mats[f] || mats[0]) : mats;
+                        styleFaceMatsList.push(registerMat(baseMat));
+                        styleLeafCoreMatsList.push(isLeaf ? registerMat(getOpaqueLeafMaterial(baseMat)) : 0);
+                    }
+                }
+                rawToCubeStyle[raw] = sid;
+            }
+        }
+
+        _workerMatRegistry = matList;
+
+        return {
+            bedrockLevel: BEDROCK_LEVEL,
+            lightLevelFactors: new Float32Array(LIGHT_LEVEL_FACTORS),
+            grassPalette: new Uint8Array(grassPalette),
+            foliagePalette: new Uint8Array(foliagePalette),
+            rawToBlockId,
+            rawFlags,
+            rawToCubeStyle,
+            styleFaceMats: new Uint16Array(styleFaceMatsList),
+            styleLeafCoreMats: new Uint16Array(styleLeafCoreMatsList),
+            matBiomeMode: new Uint8Array(matBiomeModes)
+        };
+    }
+
+    /**
+     * 1チャンク分の入力＋境界2マス余白をゼロコピー転送用にパックする
+     */
+    function packWorkerChunkJob(cx, cz, voxelData, lightMap, chunkBiomeColors) {
+        const missingNeighborMask = populateChunkBoundaryView(cx, cz, voxelData, lightMap);
+        const transferables = [];
+
+        const voxelCopy = new Uint16Array(voxelData);
+        const lightCopy = new Uint8Array(lightMap);
+        transferables.push(voxelCopy.buffer, lightCopy.buffer);
+
+        let biomeIdsBuf = null;
+        if (chunkBiomeColors && chunkBiomeColors.ids) {
+            const bCopy = new Uint8Array(chunkBiomeColors.ids);
+            biomeIdsBuf = bCopy.buffer;
+            transferables.push(bCopy.buffer);
+        }
+
+        // +X / -X 隣接（2マス幅 x 16 x 256 = 8192要素の連続コピー）
+        let voxPX = null, voxNX = null, voxPZ = null, voxNZ = null;
+        let lightPX = null, lightNX = null, lightPZ = null, lightNZ = null;
+
+        const nVoxPX = _boundaryVoxelGrid[7]; // dx=+1, dz=0
+        if (nVoxPX) {
+            const arr = nVoxPX.slice(0, 8192);
+            voxPX = arr.buffer;
+            transferables.push(voxPX);
+        }
+        const nVoxNX = _boundaryVoxelGrid[1]; // dx=-1, dz=0
+        if (nVoxNX) {
+            const arr = nVoxNX.slice(57344, 65536);
+            voxNX = arr.buffer;
+            transferables.push(voxNX);
+        }
+        const nVoxPZ = _boundaryVoxelGrid[5]; // dx=0, dz=+1
+        if (nVoxPZ) {
+            const arr = new Uint16Array(8192);
+            for (let x = 0; x < 16; x++) {
+                const s = x << 12;
+                arr.set(nVoxPZ.subarray(s, s + 512), x << 9);
+            }
+            voxPZ = arr.buffer;
+            transferables.push(voxPZ);
+        }
+        const nVoxNZ = _boundaryVoxelGrid[3]; // dx=0, dz=-1
+        if (nVoxNZ) {
+            const arr = new Uint16Array(8192);
+            for (let x = 0; x < 16; x++) {
+                const s = (x << 12) | (14 << 8);
+                arr.set(nVoxNZ.subarray(s, s + 512), x << 9);
+            }
+            voxNZ = arr.buffer;
+            transferables.push(voxNZ);
+        }
+
+        // 4斜め角の1列（チャンク角のAO計算用: 4 x 256 = 1024）
+        let voxCorners = null;
+        let cornerMask = 0;
+        const cGridIdx = [0, 2, 6, 8]; // (-1,-1), (-1,+1), (+1,-1), (+1,+1)
+        const cSrcOff = [
+            (15 << 12) | (15 << 8),
+            (15 << 12),
+            (15 << 8),
+            0
+        ];
+        let cornerArr = null;
+        for (let c = 0; c < 4; c++) {
+            const nV = _boundaryVoxelGrid[cGridIdx[c]];
+            if (!nV) continue;
+            if (!cornerArr) cornerArr = new Uint16Array(1024);
+            cornerArr.set(nV.subarray(cSrcOff[c], cSrcOff[c] + 256), c << 8);
+            cornerMask |= (1 << c);
+        }
+        if (cornerArr) {
+            voxCorners = cornerArr.buffer;
+            transferables.push(voxCorners);
+        }
+
+        // 4近傍の1マス幅ライト
+        const nLightPX = _boundaryLightGrid[7];
+        if (nLightPX) {
+            const arr = nLightPX.slice(0, 4096);
+            lightPX = arr.buffer;
+            transferables.push(lightPX);
+        }
+        const nLightNX = _boundaryLightGrid[1];
+        if (nLightNX) {
+            const arr = nLightNX.slice(61440, 65536);
+            lightNX = arr.buffer;
+            transferables.push(lightNX);
+        }
+        const nLightPZ = _boundaryLightGrid[5];
+        if (nLightPZ) {
+            const arr = new Uint8Array(4096);
+            for (let x = 0; x < 16; x++) {
+                const s = x << 12;
+                arr.set(nLightPZ.subarray(s, s + 256), x << 8);
+            }
+            lightPZ = arr.buffer;
+            transferables.push(lightPZ);
+        }
+        const nLightNZ = _boundaryLightGrid[3];
+        if (nLightNZ) {
+            const arr = new Uint8Array(4096);
+            for (let x = 0; x < 16; x++) {
+                const s = (x << 12) | (15 << 8);
+                arr.set(nLightNZ.subarray(s, s + 256), x << 8);
+            }
+            lightNZ = arr.buffer;
+            transferables.push(lightNZ);
+        }
+
+        return {
+            missingNeighborMask,
+            transferables,
+            payload: {
+                voxelBuf: voxelCopy.buffer,
+                lightBuf: lightCopy.buffer,
+                biomeIdsBuf,
+                voxPX, voxNX, voxPZ, voxNZ,
+                voxCorners, cornerMask,
+                lightPX, lightNX, lightPZ, lightNZ,
+                missingNeighborMask
+            }
+        };
+    }
+
+    function buildCubeMeshFromWorkerPayload(cube, useFadeIn, baseX, baseZ, minY, maxY) {
+        if (!cube || !cube.groups || cube.groups.length === 0) return null;
+
+        const geom = new THREE.BufferGeometry();
+        const pos = new Float32Array(cube.pos);
+        const col = new Uint8Array(cube.col);
+        const bCol = new Uint8Array(cube.bCol);
+        const uv = new Float32Array(cube.uv);
+        const idx = cube.isUint16Idx ? new Uint16Array(cube.idx) : new Uint32Array(cube.idx);
+
+        geom.setAttribute('position', new THREE.BufferAttribute(pos, 3).onUpload(releaseUploadedTypedArray));
+        geom.setAttribute('color', new THREE.BufferAttribute(col, 3, true).onUpload(releaseUploadedTypedArray));
+        geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(bCol, 3, true).onUpload(releaseUploadedTypedArray));
+        geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2).onUpload(releaseUploadedTypedArray));
+        geom.setIndex(new THREE.BufferAttribute(idx, 1).onUpload(releaseUploadedTypedArray));
+
+        const materials = [];
+        const g = cube.groups;
+        for (let i = 0; i < g.length; i += 3) {
+            const originMat = _workerMatRegistry[g[i + 2]];
+            if (!originMat) continue;
+            const matIndex = materials.length;
+            materials.push(useFadeIn ? createFadeCloneMaterial(originMat) : originMat);
+            geom.addGroup(g[i], g[i + 1], matIndex);
+        }
+        if (materials.length === 0) {
+            geom.dispose();
+            return null;
+        }
+
+        const boxMinY = BEDROCK_LEVEL + minY;
+        const boxMaxY = BEDROCK_LEVEL + ((maxY + 1) < CH_H ? (maxY + 1) : CH_H);
+        const halfH = (boxMaxY - boxMinY) * 0.5;
+        geom.boundingBox = new THREE.Box3(
+            new THREE.Vector3(baseX, boxMinY, baseZ),
+            new THREE.Vector3(baseX + CH_S, boxMaxY, baseZ + CH_S)
+        );
+        geom.boundingSphere = new THREE.Sphere(
+            new THREE.Vector3(baseX + 8.0, (boxMinY + boxMaxY) * 0.5, baseZ + 8.0),
+            Math.sqrt(64.0 + halfH * halfH + 64.0)
+        );
+
+        const mesh = new THREE.Mesh(geom, materials.length === 1 ? materials[0] : materials);
+        mesh.renderOrder = 0;
+        mesh.frustumCulled = false;
+        mesh.matrixAutoUpdate = false;
+        mesh.updateMatrix();
+        if (useFadeIn) mesh.userData.finalizeFade = finalizeChunkMeshFade;
+        return mesh;
+    }
+
+    /**
+     * Worker が抽出したカスタム形状・横原木座標リストのみをピンポイント構築する（PASS 1 スキップ）
+     */
+    function buildCustomOnlySectionMeshes(cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, biomeTintTable, minY, maxY) {
+        const baseX = cx * CH_S;
+        const baseZ = cz * CH_S;
+        const yStart = sy << 4;
+
+        function getRawLocal(x, y, z) {
+            if (y < 0 || y >= CH_H) return 0;
+            if (((x | z) & ~15) === 0) return voxelData[y | (z << 8) | (x << 12)];
+            const dx = (x >> 4) + 1;
+            const dz = (z >> 4) + 1;
+            if (dx < 0 || dx > 2 || dz < 0 || dz > 2) return 0;
+            const nData = _boundaryVoxelGrid[dx * 3 + dz];
+            return nData ? nData[y | ((z & 15) << 8) | ((x & 15) << 12)] : 0;
+        }
+
+        function get(x, y, z) {
+            return getRawBlockId(getRawLocal(x, y, z));
+        }
+
+        function getLightLevel(lx, ly, lz) {
+            if (ly < 0) return 0;
+            if (ly >= CH_H) return 0xF0;
+            if (((lx | lz) & ~15) === 0) return lightMap[ly | (lz << 8) | (lx << 12)];
+            const dx = (lx >> 4) + 1;
+            const dz = (lz >> 4) + 1;
+            if (dx >= 0 && dx <= 2 && dz >= 0 && dz <= 2) {
+                const nlMap = _boundaryLightGrid[dx * 3 + dz];
+                if (nlMap) return nlMap[ly | ((lz & 15) << 8) | ((lx & 15) << 12)];
+            }
+            const clampedX = lx < 0 ? 0 : (lx > 15 ? 15 : lx);
+            const clampedZ = lz < 0 ? 0 : (lz > 15 ? 15 : lz);
+            const colBase = (clampedZ << 8) | (clampedX << 12);
+            const selfLight = lightMap[colBase | ly];
+            if (selfLight !== 0) return selfLight;
+            if (ly + 1 < CH_H) {
+                const aboveLight = lightMap[colBase | (ly + 1)];
+                if (aboveLight !== 0) return aboveLight;
+            }
+            return ly >= 62 ? 0xF0 : 0;
+        }
+
+        function shouldShowFaceSimple(myType, myOpaque, myCullSame, nType) {
+            if (nType === 0) return true;
+            if (isOpaqueBlock[nType] === 1) return false;
+            if (myOpaque === 1) return true;
+            if (myCullSame === 1) return nType !== myType;
+            return true;
+        }
+
+        releaseBatchMap(_opaqueBatchMap);
+        releaseBatchMap(_waterBatchMap);
+        _greedyMatToId.clear();
+        _greedyIdToMat.length = 1;
+        _liquidStyleMap.clear();
+        _liquidStyles.length = 1;
+        let liquidTopLayerMask = 0;
+        let liquidBotLayerMask = 0;
+
+        for (let ci = 0; ci < customCoords.length; ci++) {
+            const vIdx = customCoords[ci];
+            const raw = voxelData[vIdx];
+            if (raw === 0) continue;
+
+            const y = vIdx & 255;
+            const z = (vIdx >> 8) & 15;
+            const x = vIdx >> 12;
+            const wx = baseX + x;
+            const wy = BEDROCK_LEVEL + y;
+            const wz = baseZ + z;
+
+            const type = getRawBlockId(raw);
+            const meta = getRawLocalState(raw);
+
+            if (isCustomGeometryBlock[type] === 1) {
+                const cfg = blockConfigFastArray[type];
+                if (!cfg) continue;
+
+                const gType = cfg.geometryType;
+                const isLiquid = (gType === "water");
+                const cullAdj = cfg.cullAdjacentFaces !== false;
+                const aboveType = (y < 255) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
+                let visMask = 63;
+
+                if (cullAdj) {
+                    const myOp = isOpaqueBlock[type];
+                    const myCs = cullSameBlock[type];
+                    const myLiquidRank = isLiquid
+                        ? ((aboveType === type || ((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)))
+                        : 0;
+
+                    const showHorizFace = (nx, nz, nRaw) => {
+                        const nType = getRawBlockId(nRaw);
+                        if (isLiquid && nType === type) {
+                            const nMeta = getRawLocalState(nRaw);
+                            const nAboveType = (y < 255) ? get(nx, y + 1, nz) : 0;
+                            const nRank = (nAboveType === type || ((nMeta >> 3) & 1) !== 0) ? 9 : (8 - (nMeta & 7));
+                            return myLiquidRank > nRank;
+                        }
+                        return shouldShowFaceSimple(type, myOp, myCs, nType);
+                    };
+
+                    visMask = 0;
+                    if (x < 15) {
+                        if (showHorizFace(x + 1, z, voxelData[vIdx + STRIDE_X])) visMask |= 1;
+                    } else if (!isLiquid || _boundaryVoxelGrid[7] !== null) {
+                        if (showHorizFace(16, z, getRawLocal(16, y, z))) visMask |= 1;
+                    }
+                    if (x > 0) {
+                        if (showHorizFace(x - 1, z, voxelData[vIdx - STRIDE_X])) visMask |= 2;
+                    } else if (!isLiquid || _boundaryVoxelGrid[1] !== null) {
+                        if (showHorizFace(-1, z, getRawLocal(-1, y, z))) visMask |= 2;
+                    }
+                    if (shouldShowFaceSimple(type, myOp, myCs, aboveType)) visMask |= 4;
+                    if (shouldShowFaceSimple(type, myOp, myCs, (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0)) visMask |= 8;
+                    if (z < 15) {
+                        if (showHorizFace(x, z + 1, voxelData[vIdx + STRIDE_Z])) visMask |= 16;
+                    } else if (!isLiquid || _boundaryVoxelGrid[5] !== null) {
+                        if (showHorizFace(x, 16, getRawLocal(x, y, 16))) visMask |= 16;
+                    }
+                    if (z > 0) {
+                        if (showHorizFace(x, z - 1, voxelData[vIdx - STRIDE_Z])) visMask |= 32;
+                    } else if (!isLiquid || _boundaryVoxelGrid[3] !== null) {
+                        if (showHorizFace(x, -1, getRawLocal(x, y, -1))) visMask |= 32;
+                    }
+                    if (visMask === 0) continue;
+                }
+
+                const shapeMeta = resolveDynamicShapeMeta(type, cfg, meta, x, y, z, aboveType, get, getRawLocal);
+                const transformMeta = getTransformMeta(type, meta);
+                const bakedGroups = getBakedCustomTemplate(type, cfg, shapeMeta, transformMeta);
+                if (!bakedGroups || bakedGroups.length === 0) continue;
+
+                const allMats = getBlockMaterialsFast(type, meta);
+                if (!allMats) continue;
+
+                const isWaterBlock = (type === BLOCK_TYPES.WATER || cfg.isWater === true);
+                const targetBatchMap = isWaterBlock ? _waterBatchMap : _opaqueBatchMap;
+                const liqFlat = isLiquid ? getLiquidFlatInfo(type, shapeMeta, transformMeta, bakedGroups) : null;
+                const lySec = y - yStart;
+
+                let br = 255, bg = 255, bb = 255;
+                if (biomeTintTable && cfg.biomeTint) {
+                    const bIdx3 = ((z << 4) | x) * 3;
+                    const arr = (cfg.biomeTint === "foliage") ? biomeTintTable.foliageCell : biomeTintTable.grassCell;
+                    br = arr[bIdx3]; bg = arr[bIdx3 + 1]; bb = arr[bIdx3 + 2];
+                }
+
+                for (let g = 0, gLen = bakedGroups.length; g < gLen; g++) {
+                    const grp = bakedGroups[g];
+                    if (cullAdj && !cfg.isLadder && ((visMask >> grp.dir) & 1) === 0) continue;
+
+                    const targetMat = allMats[grp.matIdx] || allMats[0];
+                    if (!targetMat) continue;
+
+                    if (liqFlat) {
+                        if (grp.dir === 2 && liqFlat.top) {
+                            const lightTop = getLightLevel(x, y + 1, z);
+                            const sid = getLiquidStyleId(targetMat, liqFlat.top.yOff, liqFlat.top.fw255, isWaterBlock);
+                            _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 8) | lightTop;
+                            liquidTopLayerMask |= (1 << lySec);
+                            continue;
+                        }
+                        if (grp.dir === 3 && liqFlat.bot) {
+                            const lightBot = getLightLevel(x, y - 1, z);
+                            const sid = getLiquidStyleId(targetMat, liqFlat.bot.yOff, liqFlat.bot.fw255, isWaterBlock);
+                            _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 8) | lightBot;
+                            liquidBotLayerMask |= (1 << lySec);
+                            continue;
+                        }
+                    }
+
+                    const batch = getOrAcquireBatch(targetBatchMap, targetMat);
+                    const vc = grp.vertCount;
+                    const ic = grp.idxCount;
+                    ensureBatchCapacity(batch, vc, ic);
+
+                    const light = grp.useSelfLight
+                        ? getLightLevel(x, y, z)
+                        : getLightLevel(x + grp.wdx, y + grp.wdy, z + grp.wdz);
+                    let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                    let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                    let fwByte = (grp.fw255 + 0.5) | 0;
+                    if (sByte > 255) sByte = 255;
+                    if (bByte > 255) bByte = 255;
+                    if (fwByte > 255) fwByte = 255;
+
+                    const vBase = batch.vCount;
+                    const bPos = batch.pos, bCol = batch.col, bBCol = batch.bCol, bIdx = batch.idx, gPos = grp.pos;
+                    let p = vBase * 3;
+                    for (let o = 0, len3 = vc * 3; o < len3; o += 3) {
+                        bPos[p] = gPos[o] + wx; bPos[p + 1] = gPos[o + 1] + wy; bPos[p + 2] = gPos[o + 2] + wz;
+                        bCol[p] = sByte; bCol[p + 1] = bByte; bCol[p + 2] = fwByte;
+                        bBCol[p] = br; bBCol[p + 1] = bg; bBCol[p + 2] = bb;
+                        p += 3;
+                    }
+                    batch.uv.set(grp.uv, vBase * 2);
+                    const gIdx = grp.idx;
+                    let ip = batch.iCount;
+                    for (let k = 0; k < ic; k++) bIdx[ip++] = vBase + gIdx[k];
+                    batch.vCount = vBase + vc;
+                    batch.iCount = ip;
+                }
+            } else if (isLogBlock[type] === 1 && meta !== 0) {
+                const myOp = isOpaqueBlock[type];
+                const myCs = cullSameBlock[type];
+                let visMask = 0;
+                if (shouldShowFaceSimple(type, myOp, myCs, (x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z))) visMask |= 1;
+                if (shouldShowFaceSimple(type, myOp, myCs, (x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(x - 1, y, z))) visMask |= 2;
+                if (shouldShowFaceSimple(type, myOp, myCs, (y < 255) ? getRawBlockId(voxelData[vIdx + 1]) : 0)) visMask |= 4;
+                if (shouldShowFaceSimple(type, myOp, myCs, (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0)) visMask |= 8;
+                if (shouldShowFaceSimple(type, myOp, myCs, (z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1))) visMask |= 16;
+                if (shouldShowFaceSimple(type, myOp, myCs, (z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, z - 1))) visMask |= 32;
+                if (visMask === 0) continue;
+
+                const logMat = getLogRotationMatrixReadOnly(meta);
+                _r1.extractRotation(logMat);
+                const baseMats = getBlockMaterialsFast(type);
+                if (!baseMats) continue;
+
+                for (let faceIdx = 0; faceIdx < 6; faceIdx++) {
+                    const offset = faceIdx * 12;
+                    _n1.set(CUBE_NORMALS[offset], CUBE_NORMALS[offset + 1], CUBE_NORMALS[offset + 2]).applyMatrix4(_r1);
+                    const wNX = Math.round(_n1.x), wNY = Math.round(_n1.y), wNZ = Math.round(_n1.z);
+                    const wBit = (wNX > 0) ? 0 : (wNX < 0) ? 1 : (wNY > 0) ? 2 : (wNY < 0) ? 3 : (wNZ > 0) ? 4 : 5;
+                    if (((visMask >> wBit) & 1) === 0) continue;
+
+                    const targetMat = baseMats[faceIdx] || baseMats[0];
+                    if (!targetMat) continue;
+
+                    const batch = getOrAcquireBatch(_opaqueBatchMap, targetMat);
+                    ensureBatchCapOrAlias(batch, 4, 6);
+
+                    const fw = (wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65;
+                    const light = getLightLevel(x + wNX, y + wNY, z + wNZ);
+                    let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                    let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                    let fwByte = (fw * 255.0 + 0.5) | 0;
+                    if (sByte > 255) sByte = 255;
+                    if (bByte > 255) bByte = 255;
+                    if (fwByte > 255) fwByte = 255;
+
+                    const vBase = batch.vCount;
+                    let p = vBase * 3;
+                    const bPos = batch.pos, bCol = batch.col, bBCol = batch.bCol;
+                    for (let j = 0; j < 12; j += 3) {
+                        const oj = offset + j;
+                        _v1.set(CUBE_VERTICES[oj], CUBE_VERTICES[oj + 1], CUBE_VERTICES[oj + 2]).applyMatrix4(logMat);
+                        bPos[p] = _v1.x + wx; bPos[p + 1] = _v1.y + wy; bPos[p + 2] = _v1.z + wz;
+                        bCol[p] = sByte; bCol[p + 1] = bByte; bCol[p + 2] = fwByte;
+                        bBCol[p] = 255; bBCol[p + 1] = 255; bBCol[p + 2] = 255;
+                        p += 3;
+                    }
+                    batch.uv.set(CUBE_UVS, vBase * 2);
+                    const i0 = batch.iCount;
+                    batch.idx[i0] = vBase; batch.idx[i0 + 1] = vBase + 1; batch.idx[i0 + 2] = vBase + 2;
+                    batch.idx[i0 + 3] = vBase; batch.idx[i0 + 4] = vBase + 2; batch.idx[i0 + 5] = vBase + 3;
+                    batch.vCount = vBase + 4;
+                    batch.iCount = i0 + 6;
+                }
+            }
+        }
+
+        if (liquidTopLayerMask !== 0 || liquidBotLayerMask !== 0) {
+            const emitLiquidSlice = (maskBuf, isTop, ly) => {
+                const layerOff = ly << 8;
+                const yWorldBase = BEDROCK_LEVEL + yStart + ly;
+                for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                    const rowOff = layerOff | (z << 4);
+                    for (let x = 0; x < CH_S;) {
+                        const key = maskBuf[rowOff | x];
+                        if (key === 0) { x++; continue; }
+                        let w = 1;
+                        while (x + w < CH_S && maskBuf[rowOff | (x + w)] === key) w++;
+                        let h = 1;
+                        outerL: while (z + h < CH_S) {
+                            const nextRow = layerOff | ((z + h) << 4);
+                            for (let k = 0; k < w; k++) {
+                                if (maskBuf[nextRow | (x + k)] !== key) break outerL;
+                            }
+                            h++;
+                        }
+                        for (let dz = 0; dz < h; dz++) {
+                            const clrRow = layerOff | ((z + dz) << 4);
+                            for (let dx = 0; dx < w; dx++) maskBuf[clrRow | (x + dx)] = 0;
+                        }
+                        const style = _liquidStyles[key >>> 8];
+                        if (style) {
+                            const batch = getOrAcquireBatch(style.isWaterBatch ? _waterBatchMap : _opaqueBatchMap, style.mat);
+                            ensureBatchCapacity(batch, 4, 6);
+                            const light = key & 0xFF;
+                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                            let fwByte = (style.fw255 + 0.5) | 0;
+                            if (sByte > 255) sByte = 255;
+                            if (bByte > 255) bByte = 255;
+                            if (fwByte > 255) fwByte = 255;
+                            const vBase = batch.vCount, p0 = vBase * 3, u0 = vBase * 2, i0 = batch.iCount;
+                            const pos = batch.pos, col = batch.col, bCol = batch.bCol, uv = batch.uv, idx = batch.idx;
+                            const x0 = baseX + x, z0 = baseZ + z, yPos = yWorldBase + style.yOff;
+                            if (isTop) {
+                                pos[p0] = x0; pos[p0 + 1] = yPos; pos[p0 + 2] = z0 + h;
+                                pos[p0 + 3] = x0 + w; pos[p0 + 4] = yPos; pos[p0 + 5] = z0 + h;
+                                pos[p0 + 6] = x0 + w; pos[p0 + 7] = yPos; pos[p0 + 8] = z0;
+                                pos[p0 + 9] = x0; pos[p0 + 10] = yPos; pos[p0 + 11] = z0;
+                            } else {
+                                pos[p0] = x0; pos[p0 + 1] = yPos; pos[p0 + 2] = z0;
+                                pos[p0 + 3] = x0 + w; pos[p0 + 4] = yPos; pos[p0 + 5] = z0;
+                                pos[p0 + 6] = x0 + w; pos[p0 + 7] = yPos; pos[p0 + 8] = z0 + h;
+                                pos[p0 + 9] = x0; pos[p0 + 10] = yPos; pos[p0 + 11] = z0 + h;
+                            }
+                            for (let k = 0; k < 12; k += 3) {
+                                col[p0 + k] = sByte; col[p0 + k + 1] = bByte; col[p0 + k + 2] = fwByte;
+                                bCol[p0 + k] = 255; bCol[p0 + k + 1] = 255; bCol[p0 + k + 2] = 255;
+                            }
+                            uv[u0] = 0; uv[u0 + 1] = 0; uv[u0 + 2] = w; uv[u0 + 3] = 0;
+                            uv[u0 + 4] = w; uv[u0 + 5] = h; uv[u0 + 6] = 0; uv[u0 + 7] = h;
+                            idx[i0] = vBase; idx[i0 + 1] = vBase + 1; idx[i0 + 2] = vBase + 2;
+                            idx[i0 + 3] = vBase; idx[i0 + 4] = vBase + 2; idx[i0 + 5] = vBase + 3;
+                            batch.vCount = vBase + 4;
+                            batch.iCount = i0 + 6;
+                        }
+                        x += w;
+                    }
+                }
+            };
+            for (let ly = 0; ly < SECTION_HEIGHT; ly++) {
+                if (((liquidTopLayerMask >> ly) & 1) !== 0) emitLiquidSlice(_liquidTopMask, true, ly);
+                if (((liquidBotLayerMask >> ly) & 1) !== 0) emitLiquidSlice(_liquidBotMask, false, ly);
+            }
+        }
+
+        const customOpaqueMesh = buildCombinedMeshFromBatches(_opaqueBatchMap, 0, useFadeIn, baseX, baseZ, maxY, minY);
+        const waterMesh = buildCombinedMeshFromBatches(_waterBatchMap, 10, useFadeIn, baseX, baseZ, maxY, minY);
+        releaseBatchMap(_opaqueBatchMap);
+        releaseBatchMap(_waterBatchMap);
+        return { customOpaqueMesh, waterMesh };
+    }
+
+    function ensureBatchCapOrAlias(batch, v, i) {
+        ensureBatchCapacity(batch, v, i);
+    }
+
+    /**
+     * mesh_worker.js の出力からチャンク Object3D を組み立てる（メインスレッド負荷を最小化）
+     */
+    function assembleChunkFromWorkerResult(cx, cz, voxelData, lightMap, workerResult, useFadeIn = false) {
+        const baseX = cx * CH_S;
+        const baseZ = cz * CH_S;
+        const container = new THREE.Object3D();
+        container.userData.cx = cx;
+        container.userData.cz = cz;
+        const sections = new Array(SECTIONS_PER_CHUNK).fill(null);
+        const hasWorkerVis = !!(workerResult && workerResult.sectionVisBuf);
+        const sectionVis = hasWorkerVis
+            ? new Uint16Array(workerResult.sectionVisBuf)
+            : new Uint16Array(SECTIONS_PER_CHUNK);
+        container.userData.sections = sections;
+        container.userData.sectionVis = sectionVis;
+
+        const currentMissing = populateChunkBoundaryView(cx, cz, voxelData, lightMap);
+        const workerMissing = workerResult.missingNeighborMask | 0;
+        container.userData.missingNeighborMask = workerMissing | currentMissing;
+
+        let chunkBiomeColors = null;
+        const workerSecs = workerResult.sections;
+
+        for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
+            if (!hasWorkerVis) {
+                sectionVis[sy] = computeSectionVisibility(voxelData, sy);
+            }
+            const ws = workerSecs[sy];
+            if (!ws) continue;
+
+            const cubeMesh = ws.cube
+                ? buildCubeMeshFromWorkerPayload(ws.cube, useFadeIn, baseX, baseZ, ws.minY, ws.maxY)
+                : null;
+
+            let customOpaqueMesh = null;
+            let waterMesh = null;
+            if (ws.customBuf) {
+                if (!chunkBiomeColors && typeof getChunkBiomeColors === "function") {
+                    chunkBiomeColors = getChunkBiomeColors(cx, cz);
+                }
+                const customCoords = new Uint16Array(ws.customBuf);
+                const built = buildCustomOnlySectionMeshes(
+                    cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, chunkBiomeColors, ws.minY, ws.maxY
+                );
+                customOpaqueMesh = built.customOpaqueMesh;
+                waterMesh = built.waterMesh;
+            }
+
+            if (!cubeMesh && !customOpaqueMesh && !waterMesh) continue;
+
+            const secGroup = new THREE.Object3D();
+            secGroup.userData.sy = sy;
+            if (cubeMesh) secGroup.add(cubeMesh);
+            if (customOpaqueMesh) {
+                secGroup.add(customOpaqueMesh);
+                secGroup.userData.customDetailMesh = customOpaqueMesh;
+            }
+            if (waterMesh) secGroup.add(waterMesh);
+
+            const boxMinY = BEDROCK_LEVEL + ws.minY;
+            const boxMaxY = BEDROCK_LEVEL + ((ws.maxY + 1) < CH_H ? (ws.maxY + 1) : CH_H);
+            secGroup.userData.boundingBox = new THREE.Box3(
+                new THREE.Vector3(baseX, boxMinY, baseZ),
+                new THREE.Vector3(baseX + CH_S, boxMaxY, baseZ + CH_S)
+            );
+            secGroup.matrixAutoUpdate = false;
+            secGroup.updateMatrix();
+            secGroup.updateMatrixWorld(true);
+
+            container.add(secGroup);
+            sections[sy] = secGroup;
+            if (typeof onSectionBuilt === "function") onSectionBuilt();
+        }
+
+        recomputeChunkBoundingBox(container);
+        container.matrixAutoUpdate = false;
+        container.updateMatrix();
+        container.updateMatrixWorld(true);
+        return {
+            container,
+            needsBorderSync: ((workerMissing & ~currentMissing) !== 0)
+        };
+    }
+
     return {
         populateChunkBoundaryView,
         recomputeChunkBoundingBox,
         computeSectionVisibility,
         buildChunkSectionMesh,
         generateChunkMeshMultiTexture,
+        buildWorkerInitData,
+        packWorkerChunkJob,
+        assembleChunkFromWorkerResult,
         clearTemplateCache() {
             _bakedCustomTemplateCache.clear();
             _liquidFlatInfoCache.clear();

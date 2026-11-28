@@ -82,14 +82,16 @@ export function createInputController(deps) {
         setJumpRequest,
         addLookDelta,
         onInteractBlock,
+        isHoldMiningMode,
+        onMiningStateChange,
+        onDropHeldItem,
         onResumeClock,
         onResetAccumulators,
         onToggleChunkBorders,
         onSpawnDebugMob,
         onClearMobs,
         onToggleGameMode,
-        onApplyRenderDistance,
-        onApplyBrightness
+        getLookSensitivity = () => 1.0
     } = deps;
 
     const pauseMenu = document.getElementById("pause-menu");
@@ -135,13 +137,26 @@ export function createInputController(deps) {
             clearInterval(interactIntervalIds[key]);
             interactIntervalIds[key] = null;
         }
+        if ((key === "left" || key === "touch") && typeof onMiningStateChange === "function") {
+            onMiningStateChange(false);
+        }
     }
 
     function startInteraction(action, key = "default") {
         if (!isGameplayInputActive()) return;
         if (interactIntervalIds[key] != null) {
             clearInterval(interactIntervalIds[key]);
+            interactIntervalIds[key] = null;
         }
+
+        // サバイバル採掘時は長押しホールド状態として硬度ベース採掘へ委譲
+        if (action === "destroy" && typeof isHoldMiningMode === "function" && isHoldMiningMode()) {
+            if (typeof onMiningStateChange === "function") {
+                onMiningStateChange(true);
+            }
+            return;
+        }
+
         onInteractBlock(action);
         interactIntervalIds[key] = setInterval(() => {
             if (!isGameplayInputActive()) {
@@ -160,6 +175,9 @@ export function createInputController(deps) {
         setSneakActive(false);
         setJumpRequest(false);
         f3Pressed = false;
+        if (typeof onMiningStateChange === "function") {
+            onMiningStateChange(false);
+        }
         stopInteraction("left");
         stopInteraction("right");
         stopInteraction("touch");
@@ -283,6 +301,14 @@ export function createInputController(deps) {
             return;
         }
 
+        if (code === "KeyQ" && !e.repeat) {
+            e.preventDefault();
+            if (typeof onDropHeldItem === "function") {
+                onDropHeldItem(!!(e.ctrlKey || keys["ctrl"]));
+            }
+            return;
+        }
+
         if (code === "Space") {
             e.preventDefault();
             if (e.repeat) return;
@@ -290,15 +316,23 @@ export function createInputController(deps) {
             if (getCanFly() && now - lastSpaceTime < TAP_THRESHOLD) {
                 setFlightMode(!getFlightMode());
                 setJumpRequest(false);
+            } else if (!getFlightMode()) {
+                setJumpRequest(true);
             }
             lastSpaceTime = now;
             keys[" "] = true;
             return;
         }
 
+        if (code === "ControlLeft" || code === "ControlRight") {
+            keys["ctrl"] = true;
+            if (keys["w"] || keys["arrowup"]) setDashActive(true);
+            return;
+        }
+
         if (code === "KeyW" && !e.repeat) {
             const now = performance.now();
-            if (now - lastWPressTime < TAP_THRESHOLD) setDashActive(true);
+            if (keys["ctrl"] || (now - lastWPressTime < TAP_THRESHOLD)) setDashActive(true);
             lastWPressTime = now;
         }
 
@@ -314,6 +348,7 @@ export function createInputController(deps) {
     document.addEventListener("keyup", (e) => {
         const code = e.code;
         if (code === "F3") f3Pressed = false;
+        if (code === "ControlLeft" || code === "ControlRight") keys["ctrl"] = false;
         if (code === "KeyW") setDashActive(false);
         if (code === "ShiftLeft" || code === "ShiftRight") setSneakActive(false);
 
@@ -339,7 +374,8 @@ export function createInputController(deps) {
 
     window.addEventListener("mousemove", (e) => {
         if (!pointerLocked || !isGameplayInputActive()) return;
-        addLookDelta(-e.movementX * MOUSE_SENSITIVITY, -e.movementY * MOUSE_SENSITIVITY);
+        const sens = getLookSensitivity();
+        addLookDelta(-e.movementX * MOUSE_SENSITIVITY * sens, -e.movementY * MOUSE_SENSITIVITY * sens);
     });
 
     document.addEventListener("pointerlockchange", () => {
@@ -404,38 +440,6 @@ export function createInputController(deps) {
     if (btnOpenSettings) btnOpenSettings.addEventListener("click", () => toggleSettingsMenu(true, false));
     if (btnOpenSettingsPause) btnOpenSettingsPause.addEventListener("click", () => toggleSettingsMenu(true, true));
     if (btnSettingsBack) btnSettingsBack.addEventListener("click", () => toggleSettingsMenu(false));
-
-    if (rangeRenderDist) {
-        rangeRenderDist.addEventListener("input", (e) => {
-            const val = parseInt(e.target.value, 10);
-            if (renderDistValLabel) renderDistValLabel.innerText = val;
-            clearTimeout(renderDistanceTimeout);
-            renderDistanceTimeout = setTimeout(() => {
-                if (typeof onApplyRenderDistance === "function") onApplyRenderDistance(val);
-            }, 300);
-        });
-    }
-
-    if (brightnessSlider) {
-        brightnessSlider.addEventListener("input", () => {
-            const val = parseInt(brightnessSlider.value, 10);
-            if (brightnessValLabel) brightnessValLabel.innerText = val;
-            if (typeof onApplyBrightness === "function") onApplyBrightness(val);
-        });
-    }
-
-    if (btnSettingsReset) {
-        btnSettingsReset.addEventListener("click", () => {
-            if (rangeRenderDist) {
-                rangeRenderDist.value = 6;
-                if (typeof onApplyRenderDistance === "function") onApplyRenderDistance(6);
-            }
-            if (brightnessSlider) {
-                brightnessSlider.value = 50;
-                if (typeof onApplyBrightness === "function") onApplyBrightness(50);
-            }
-        });
-    }
 
     // --- モバイル・タッチUI統合管理 ---
     function bindCanvasTouchControls() {
@@ -506,21 +510,28 @@ export function createInputController(deps) {
                 const now = performance.now();
                 if (getCanFly() && now - lastJumpTime < TAP_THRESHOLD) {
                     setFlightMode(!getFlightMode());
+                    keys[" "] = false;
                     setJumpRequest(false);
-                } else if (getFlightMode()) {
-                    keys[" "] = true;
                 } else {
-                    setJumpRequest(true);
+                    // 飛行・水中浮上・ハシゴ登り・連続ジャンプのすべてで共通して Space 押下扱いとする
+                    keys[" "] = true;
+                    if (!getFlightMode()) {
+                        setJumpRequest(true);
+                    }
                 }
                 lastJumpTime = now;
             };
             const onJumpEnd = (e) => {
                 e.preventDefault(); e.stopPropagation();
-                if (getFlightMode()) keys[" "] = false;
+                keys[" "] = false;
+                setJumpRequest(false);
             };
             btnJump.addEventListener("touchstart", onJumpStart, { passive: false });
             btnJump.addEventListener("touchend", onJumpEnd, { passive: false });
             btnJump.addEventListener("touchcancel", onJumpEnd, { passive: false });
+            btnJump.addEventListener("mousedown", onJumpStart);
+            btnJump.addEventListener("mouseup", onJumpEnd);
+            btnJump.addEventListener("mouseleave", onJumpEnd);
         }
 
         const btnSneak = document.getElementById("btn-sneak");
@@ -619,7 +630,8 @@ export function createInputController(deps) {
                 if (touch.identifier === lookTouchId) {
                     const dx = touch.clientX - lastTouchX;
                     const dy = touch.clientY - lastTouchY;
-                    addLookDelta(-dx * TOUCH_SENSITIVITY, -dy * TOUCH_SENSITIVITY);
+                    const sens = getLookSensitivity();
+                    addLookDelta(-dx * TOUCH_SENSITIVITY * sens, -dy * TOUCH_SENSITIVITY * sens);
                     lastTouchX = touch.clientX;
                     lastTouchY = touch.clientY;
                     if (!hasMovedSinceTouchStart && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) {

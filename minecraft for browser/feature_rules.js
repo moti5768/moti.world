@@ -51,13 +51,15 @@ export const FeatureRules = {
         ]
     },
 
-    // 湿地 (Swampland): 幅広な沼地の木 ＋ 豊富なキノコ ＋ 下草 ＋ 枯れ木（Beta 1.8: trees=2, mushrooms=8, deadBush=1）
+    // 湿地 (Swampland): 沼地の木 ＋ 巨大キノコ(茶/赤) ＋ 豊富な小キノコ ＋ 下草 ＋ 枯れ木
     [BIOME_TYPES.SWAMPLAND]: {
         attempts: 24,
         rules: [
             { feature: 'SWAMP_TREE', chance: 0.14, isStructure: true },
-            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.22, isStructure: false },
-            { feature: 'MUSHROOM_RED_PATCH', chance: 0.14, isStructure: false },
+            { feature: 'HUGE_BROWN_MUSHROOM', chance: 0.06, isStructure: true },
+            { feature: 'HUGE_RED_MUSHROOM', chance: 0.05, isStructure: true },
+            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.20, isStructure: false },
+            { feature: 'MUSHROOM_RED_PATCH', chance: 0.12, isStructure: false },
             { feature: 'GRASS_PATCH', chance: 0.18, isStructure: false },
             { feature: 'DEADBUSH', chance: 0.08, isStructure: false }
         ]

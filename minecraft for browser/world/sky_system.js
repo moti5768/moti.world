@@ -10,39 +10,81 @@ import * as THREE from '../build/three.module.js';
 
 export const TICKS_PER_DAY = 24000;
 
-const CELESTIAL_ORBIT_RADIUS = 1500; // 描画距離(2500)より内側、雲より外側に配置
+const CELESTIAL_ORBIT_RADIUS = 1400; // スカイドーム(1800)・朝焼けファン(1600)より内側に配置
+const SKY_DOME_RADIUS = 1800;
+const STAR_SPHERE_RADIUS = 1500;
+const TWO_PI = Math.PI * 2.0;
 
-const SKY_COLORS = {
-    DAY: { r: 120, g: 167, b: 255 },
-    SUNSET: { r: 240, g: 160, b: 80 },
-    NIGHT: { r: 10, g: 10, b: 20 },
-    DAWN: { r: 255, g: 180, b: 100 }
-};
+// Java Edition Overworld 標準フォグベース色 (0xC0D8FF)
+const OVERWORLD_FOG_BASE_R = 192 / 255;
+const OVERWORLD_FOG_BASE_G = 216 / 255;
+const OVERWORLD_FOG_BASE_B = 255 / 255;
 
 /**
- * Minecraft 準拠の空の明るさ係数 (0.1 〜 1.0)
- * 0: 日の出, 6000: 正午, 12000: 日没, 18000: 真夜中
+ * Java Edition DimensionType#timeOfDay 完全準拠 (0.0=正午, 0.25付近=日没, 0.5=真夜中, 0.75付近=日の出)
+ */
+export function getJavaTimeOfDay(ticks) {
+    let d = (ticks / TICKS_PER_DAY) - 0.25;
+    d = d - Math.floor(d);
+    const e = 0.5 - Math.cos(d * Math.PI) * 0.5;
+    return (d * 2.0 + e) / 3.0;
+}
+
+/**
+ * Java Edition ClientLevel#getSkyColor / getCloudColor 共通の太陽高度係数 (0.0 〜 1.0)
+ */
+function getSunHeightFactor(timeOfDay) {
+    const f = Math.cos(timeOfDay * TWO_PI) * 2.0 + 0.5;
+    return f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);
+}
+
+/**
+ * Java Edition DimensionSpecialEffects#getSunriseColor 完全準拠
+ */
+function computeSunriseColor(timeOfDay, out) {
+    const g = Math.cos(timeOfDay * TWO_PI);
+    if (g < -0.4 || g > 0.4) {
+        out.a = 0.0;
+        return false;
+    }
+    const i = (g / 0.4) * 0.5 + 0.5;
+    let a = 1.0 - (1.0 - Math.sin(i * Math.PI)) * 0.99;
+    a = a * a;
+    out.r = i * 0.3 + 0.7;
+    out.g = i * i * 0.7 + 0.2;
+    out.b = 0.2;
+    out.a = a;
+    return true;
+}
+
+/**
+ * Java Edition Biome#calculateSkyColor(temperature) 完全準拠
+ */
+function calculateBiomeSkyColorRGB(temperature, out) {
+    const f = Math.max(-1.0, Math.min(1.0, temperature / 3.0));
+    const h = 0.62222224 - f * 0.05;
+    const s = 0.5 + f * 0.1;
+    // HSV(h, s, 1.0) -> RGB
+    const h6 = ((h % 1.0) + 1.0) % 1.0 * 6.0;
+    const sector = Math.floor(h6);
+    const frac = h6 - sector;
+    const p = 1.0 - s;
+    const q = 1.0 - s * frac;
+    const t = 1.0 - s * (1.0 - frac);
+    if (sector === 0) { out.r = 1; out.g = t; out.b = p; }
+    else if (sector === 1) { out.r = q; out.g = 1; out.b = p; }
+    else if (sector === 2) { out.r = p; out.g = 1; out.b = t; }
+    else if (sector === 3) { out.r = p; out.g = q; out.b = 1; }
+    else if (sector === 4) { out.r = t; out.g = p; out.b = 1; }
+    else { out.r = 1; out.g = p; out.b = q; }
+}
+
+/**
+ * ブロック用スカイライト係数 (0.12 〜 1.0、Java Edition の非線形天体角度に完全同期)
  */
 export function getSkyLightFactor(time) {
-    // --- 昼間 ---
-    if (time >= 0 && time < 11000) return 1.0;
-
-    // --- 日没（夕焼け） ---
-    if (time >= 11000 && time < 13000) {
-        const t = (time - 11000) / 2000;
-        return THREE.MathUtils.lerp(1.0, 0.1, t);
-    }
-
-    // --- 深夜（22800まで維持） ---
-    if (time >= 13000 && time < 22800) return 0.1;
-
-    // --- 朝焼け（22800から日の出の24000にかけて一気に明るくする） ---
-    if (time >= 22800 && time < 24000) {
-        const t = (time - 22800) / 1200;
-        return THREE.MathUtils.lerp(0.1, 1.0, t);
-    }
-
-    return 1.0;
+    const sunH = getSunHeightFactor(getJavaTimeOfDay(time));
+    return 0.12 + 0.88 * sunH;
 }
 
 /**
@@ -61,26 +103,186 @@ export function createSkySystem(deps) {
         camera,
         getRenderer,
         getPlayer,
-        getBrightnessMultiplier,
+        getRenderDistance = () => 6,
+        getBiomeTemperature = () => 0.8,
         sharedSkyUniform
     } = deps;
 
+    let skyDomeMesh = null;
+    let skyDomeUniforms = null;
+    let sunriseMesh = null;
+    let sunriseUniforms = null;
     let sunMesh = null;
     let moonMesh = null;
+    let moonTexture = null;
     let starGroup = null;
+    let starMaterial = null;
 
+    // 日またぎ自動検知による月齢カウンタ (0..7)
+    let dayCounter = 0;
+    let lastObservedTime = -1;
+    let lastMoonPhase = -1;
+
+    // バイオーム空色の滑らかな遷移補間
+    const _targetBiomeSky = { r: 120 / 255, g: 167 / 255, b: 1.0 };
+    const _smoothBiomeSky = { r: 120 / 255, g: 167 / 255, b: 1.0 };
+    const _sunriseCol = { r: 0, g: 0, b: 0, a: 0 };
+    const _skyColorObj = new THREE.Color();
+    const _fogColorObj = new THREE.Color();
+    const _voidColorObj = new THREE.Color();
+    const _cloudColorObj = { r: 1.0, g: 1.0, b: 1.0 };
     const _tmpCamDir = new THREE.Vector3();
     const _tmpSunDir = new THREE.Vector3();
-    const _skyColorObj = new THREE.Color();
+
+    /**
+     * Java Edition LevelRenderer#renderSky の上部空プレーン(y=+16)＋下部ボイド(y=-16)の
+     * 幾何学的距離フォグによる天頂〜地平線グラデーションを単一ドームで完全再現
+     */
+    function initSkyDome() {
+        if (skyDomeMesh) return;
+
+        skyDomeUniforms = {
+            uSkyColor: { value: new THREE.Color(0x78A7FF) },
+            uFogColor: { value: new THREE.Color(0xC0D8FF) },
+            uVoidColor: { value: new THREE.Color(0x182540) },
+            uFogStart: { value: 24.0 },
+            uFogEnd: { value: 128.0 }
+        };
+
+        const mat = new THREE.ShaderMaterial({
+            uniforms: skyDomeUniforms,
+            side: THREE.BackSide,
+            depthWrite: false,
+            depthTest: true,
+            fog: false,
+            vertexShader: `
+                varying vec3 vLocalPos;
+                void main() {
+                    vLocalPos = position;
+                    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                }
+            `,
+            fragmentShader: `
+                uniform vec3 uSkyColor;
+                uniform vec3 uFogColor;
+                uniform vec3 uVoidColor;
+                uniform float uFogStart;
+                uniform float uFogEnd;
+                varying vec3 vLocalPos;
+
+                void main() {
+                    vec3 dir = normalize(vLocalPos);
+                    float y = dir.y;
+                    float span = max(uFogEnd - uFogStart, 1.0);
+                    vec3 col;
+                    if (y >= 0.0) {
+                        float dist = 16.0 / max(y, 0.0001);
+                        float fogFactor = clamp((dist - uFogStart) / span, 0.0, 1.0);
+                        col = mix(uSkyColor, uFogColor, fogFactor);
+                    } else {
+                        float dist = 16.0 / max(-y, 0.0001);
+                        float fogFactor = clamp((dist - uFogStart) / span, 0.0, 1.0);
+                        col = mix(uVoidColor, uFogColor, fogFactor);
+                    }
+                    gl_FragColor = vec4(col, 1.0);
+                }
+            `
+        });
+
+        const geo = new THREE.SphereGeometry(SKY_DOME_RADIUS, 32, 20);
+        skyDomeMesh = new THREE.Mesh(geo, mat);
+        skyDomeMesh.renderOrder = -30;
+        skyDomeMesh.frustumCulled = false;
+        scene.add(skyDomeMesh);
+    }
+
+    /**
+     * Java Edition LevelRenderer#renderSky の朝焼け・夕焼け 16分割三角ファンを完全再現
+     */
+    function initSunriseFan() {
+        if (sunriseMesh) return;
+
+        const SEGMENTS = 16;
+        const positions = new Float32Array((SEGMENTS + 2) * 3);
+        const alphas = new Float32Array(SEGMENTS + 2);
+        const indices = [];
+
+        // 中心頂点 (0, 100, 0), alpha = 1.0
+        positions[0] = 0.0;
+        positions[1] = 100.0;
+        positions[2] = 0.0;
+        alphas[0] = 1.0;
+
+        for (let j = 0; j <= SEGMENTS; j++) {
+            const o = (j * TWO_PI) / SEGMENTS;
+            const p = Math.sin(o);
+            const q = Math.cos(o);
+            const idx = (j + 1) * 3;
+            positions[idx] = p * 120.0;
+            positions[idx + 1] = q * 120.0;
+            positions[idx + 2] = -q * 40.0; // シェーダー側で uSunriseColor.a を乗算
+            alphas[j + 1] = 0.0;
+        }
+
+        for (let j = 0; j < SEGMENTS; j++) {
+            indices.push(0, j + 1, j + 2);
+        }
+
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute("aAlpha", new THREE.BufferAttribute(alphas, 1));
+        geo.setIndex(indices);
+
+        sunriseUniforms = {
+            uSunriseColor: { value: new THREE.Vector4(1.0, 0.5, 0.2, 0.0) }
+        };
+
+        const mat = new THREE.ShaderMaterial({
+            uniforms: sunriseUniforms,
+            transparent: true,
+            depthWrite: false,
+            depthTest: true,
+            side: THREE.DoubleSide,
+            fog: false,
+            vertexShader: `
+                uniform vec4 uSunriseColor;
+                attribute float aAlpha;
+                varying float vAlpha;
+                void main() {
+                    vec3 pos = position;
+                    pos.z *= uSunriseColor.a;
+                    vAlpha = aAlpha * uSunriseColor.a;
+                    gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+                }
+            `,
+            fragmentShader: `
+                uniform vec4 uSunriseColor;
+                varying float vAlpha;
+                void main() {
+                    if (vAlpha <= 0.002) discard;
+                    gl_FragColor = vec4(uSunriseColor.rgb, vAlpha);
+                }
+            `
+        });
+
+        sunriseMesh = new THREE.Mesh(geo, mat);
+        sunriseMesh.scale.setScalar(16.0);
+        sunriseMesh.rotation.order = "XYZ";
+        sunriseMesh.renderOrder = -28;
+        sunriseMesh.frustumCulled = false;
+        sunriseMesh.visible = false;
+        scene.add(sunriseMesh);
+    }
 
     function initSunMoon() {
         if (sunMesh && moonMesh) return;
         const loader = new THREE.TextureLoader();
 
-        // --- 太陽の設定 ---
+        // --- 太陽（テクスチャ内の太陽コア占有率を補正し、Java Edition 本家の見かけ角サイズ約8.6°へ一致） ---
         const sunTex = loader.load('textures/environment/sun.png');
         sunTex.magFilter = THREE.NearestFilter;
         sunTex.minFilter = THREE.NearestFilter;
+        sunTex.generateMipmaps = false;
 
         const sunMat = new THREE.MeshBasicMaterial({
             map: sunTex,
@@ -88,25 +290,24 @@ export function createSkySystem(deps) {
             side: THREE.DoubleSide,
             depthWrite: false,
             blending: THREE.AdditiveBlending,
-            color: new THREE.Color(0xbbbbbb),
+            color: new THREE.Color(0xffffff),
             fog: false
         });
-        sunMesh = new THREE.Mesh(new THREE.PlaneGeometry(450, 450), sunMat);
+        sunMesh = new THREE.Mesh(new THREE.PlaneGeometry(520, 520), sunMat);
         sunMesh.renderOrder = -20;
         sunMesh.frustumCulled = false;
         scene.add(sunMesh);
 
-        // --- 月の設定 ---
-        const moonTex = loader.load('textures/environment/moon_phases.png');
-        moonTex.magFilter = THREE.NearestFilter;
-        moonTex.minFilter = THREE.NearestFilter;
-
-        // moon_phases.png から「満月」の区画だけを表示
-        moonTex.repeat.set(0.25, 0.5);
-        moonTex.offset.set(0, 0.5);
+        // --- 月（テクスチャ内の月コア占有率を補正し、Java Edition 本家の見かけ角サイズ約5.7°へ一致） ---
+        moonTexture = loader.load('textures/environment/moon_phases.png');
+        moonTexture.magFilter = THREE.NearestFilter;
+        moonTexture.minFilter = THREE.NearestFilter;
+        moonTexture.generateMipmaps = false;
+        moonTexture.repeat.set(0.25, 0.5);
+        moonTexture.offset.set(0, 0.5);
 
         const moonMat = new THREE.MeshBasicMaterial({
-            map: moonTex,
+            map: moonTexture,
             transparent: true,
             side: THREE.DoubleSide,
             depthWrite: false,
@@ -114,147 +315,213 @@ export function createSkySystem(deps) {
             color: new THREE.Color(0xffffff),
             fog: false
         });
-        moonMesh = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), moonMat);
+        moonMesh = new THREE.Mesh(new THREE.PlaneGeometry(360, 360), moonMat);
         moonMesh.renderOrder = -20;
         moonMesh.frustumCulled = false;
         scene.add(moonMesh);
     }
 
+    /**
+     * Java Edition LevelRenderer#createStars 準拠（固定シード10842・1500個の四角い星）
+     */
     function initStars() {
         if (starGroup) return;
         starGroup = new THREE.Group();
 
-        const starConfigs = [
-            { count: 100, size: 3.0, alpha: 1.0 }, // 大きい星 (少なく、明るい)
-            { count: 700, size: 1.5, alpha: 0.6 }  // 小さい星 (多く、少し暗い)
-        ];
+        let seed = 10842;
+        const nextRand = () => {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            return seed / 4294967296;
+        };
 
-        for (let c = 0; c < starConfigs.length; c++) {
-            const config = starConfigs[c];
-            const positions = new Float32Array(config.count * 3);
+        const STAR_COUNT = 1500;
+        const positions = [];
+        const indices = [];
+        const up = new THREE.Vector3(0, 1, 0);
+        const dir = new THREE.Vector3();
+        const right = new THREE.Vector3();
+        const tangent = new THREE.Vector3();
+        let vCount = 0;
 
-            for (let i = 0; i < config.count; i++) {
-                const theta = Math.random() * Math.PI * 2;
-                const phi = Math.acos((Math.random() * 2) - 1);
-                const r = CELESTIAL_ORBIT_RADIUS * 0.9;
+        for (let i = 0; i < STAR_COUNT; i++) {
+            const rx = nextRand() * 2.0 - 1.0;
+            const ry = nextRand() * 2.0 - 1.0;
+            const rz = nextRand() * 2.0 - 1.0;
+            const sq = rx * rx + ry * ry + rz * rz;
+            if (sq >= 1.0 || sq < 0.01) continue;
 
-                positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-                positions[i * 3 + 1] = r * Math.cos(phi);
-                positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+            const inv = 1.0 / Math.sqrt(sq);
+            dir.set(rx * inv, ry * inv, rz * inv);
+
+            const halfSize = (0.15 + nextRand() * 0.1) * (STAR_SPHERE_RADIUS / 100.0);
+            const rot = nextRand() * TWO_PI;
+            const cosR = Math.cos(rot);
+            const sinR = Math.sin(rot);
+
+            if (Math.abs(dir.y) > 0.99) right.set(1, 0, 0);
+            else right.crossVectors(up, dir).normalize();
+            tangent.crossVectors(dir, right).normalize();
+
+            const cx = dir.x * STAR_SPHERE_RADIUS;
+            const cy = dir.y * STAR_SPHERE_RADIUS;
+            const cz = dir.z * STAR_SPHERE_RADIUS;
+
+            const corners = [
+                [-halfSize, -halfSize],
+                [halfSize, -halfSize],
+                [halfSize, halfSize],
+                [-halfSize, halfSize]
+            ];
+
+            for (let c = 0; c < 4; c++) {
+                const lx = corners[c][0] * cosR - corners[c][1] * sinR;
+                const ly = corners[c][0] * sinR + corners[c][1] * cosR;
+                positions.push(
+                    cx + right.x * lx + tangent.x * ly,
+                    cy + right.y * lx + tangent.y * ly,
+                    cz + right.z * lx + tangent.z * ly
+                );
             }
-
-            const geo = new THREE.BufferGeometry();
-            geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-
-            const mat = new THREE.PointsMaterial({
-                color: 0xffffff,
-                size: config.size,
-                sizeAttenuation: false,
-                transparent: true,
-                opacity: 0,
-                depthTest: true,
-                depthWrite: false,
-                fog: false
-            });
-            mat.userData = { baseAlpha: config.alpha };
-
-            const mesh = new THREE.Points(geo, mat);
-            mesh.renderOrder = -25;
-            mesh.frustumCulled = false;
-            starGroup.add(mesh);
+            indices.push(vCount, vCount + 1, vCount + 2, vCount, vCount + 2, vCount + 3);
+            vCount += 4;
         }
 
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+        geo.setIndex(indices);
+
+        starMaterial = new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            transparent: true,
+            opacity: 0.0,
+            side: THREE.DoubleSide,
+            depthTest: true,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending,
+            fog: false
+        });
+
+        const mesh = new THREE.Mesh(geo, starMaterial);
+        mesh.renderOrder = -25;
+        mesh.frustumCulled = false;
+        starGroup.add(mesh);
         starGroup.renderOrder = -25;
         scene.add(starGroup);
     }
 
-    function updateSkyAndFogColor(time, sunY, sunDir) {
-        let baseR, baseG, baseB;
+    function updateSkyAndFogColor(renderTime, timeOfDay, sunAngle, playerPos) {
+        // 1. バイオーム温度からベース空色を計算し、バイオーム境界移動時に滑らかに補間
+        const temp = typeof getBiomeTemperature === "function" ? getBiomeTemperature() : 0.8;
+        calculateBiomeSkyColorRGB(Number.isFinite(temp) ? temp : 0.8, _targetBiomeSky);
+        _smoothBiomeSky.r += (_targetBiomeSky.r - _smoothBiomeSky.r) * 0.06;
+        _smoothBiomeSky.g += (_targetBiomeSky.g - _smoothBiomeSky.g) * 0.06;
+        _smoothBiomeSky.b += (_targetBiomeSky.b - _smoothBiomeSky.b) * 0.06;
 
-        // --- A. ベースカラーの決定 ---
-        if (time >= 22000 || time < 2000) {
-            let t;
-            if (time >= 22000) {
-                t = (time - 22000) / 2000;
-                baseR = THREE.MathUtils.lerp(SKY_COLORS.NIGHT.r, SKY_COLORS.DAWN.r, t);
-                baseG = THREE.MathUtils.lerp(SKY_COLORS.NIGHT.g, SKY_COLORS.DAWN.g, t);
-                baseB = THREE.MathUtils.lerp(SKY_COLORS.NIGHT.b, SKY_COLORS.DAWN.b, t);
-            } else {
-                t = time / 2000;
-                baseR = THREE.MathUtils.lerp(SKY_COLORS.DAWN.r, SKY_COLORS.DAY.r, t);
-                baseG = THREE.MathUtils.lerp(SKY_COLORS.DAWN.g, SKY_COLORS.DAY.g, t);
-                baseB = THREE.MathUtils.lerp(SKY_COLORS.DAWN.b, SKY_COLORS.DAY.b, t);
-            }
-        } else if (time >= 2000 && time < 10000) {
-            baseR = SKY_COLORS.DAY.r; baseG = SKY_COLORS.DAY.g; baseB = SKY_COLORS.DAY.b;
-        } else if (time >= 10000 && time < 13000) {
-            let t;
-            if (time < 12000) {
-                t = (time - 10000) / 2000;
-                baseR = THREE.MathUtils.lerp(SKY_COLORS.DAY.r, SKY_COLORS.SUNSET.r, t);
-                baseG = THREE.MathUtils.lerp(SKY_COLORS.DAY.g, SKY_COLORS.SUNSET.g, t);
-                baseB = THREE.MathUtils.lerp(SKY_COLORS.DAY.b, SKY_COLORS.SUNSET.b, t);
-            } else {
-                t = (time - 12000) / 1000;
-                baseR = THREE.MathUtils.lerp(SKY_COLORS.SUNSET.r, SKY_COLORS.NIGHT.r, t);
-                baseG = THREE.MathUtils.lerp(SKY_COLORS.SUNSET.g, SKY_COLORS.NIGHT.g, t);
-                baseB = THREE.MathUtils.lerp(SKY_COLORS.SUNSET.b, SKY_COLORS.NIGHT.b, t);
-            }
-        } else {
-            baseR = SKY_COLORS.NIGHT.r; baseG = SKY_COLORS.NIGHT.g; baseB = SKY_COLORS.NIGHT.b;
-        }
+        // 2. Java Edition ClientLevel#getSkyColor: 太陽高度係数で天頂空色を決定
+        const sunH = getSunHeightFactor(timeOfDay);
+        const skyR = _smoothBiomeSky.r * sunH;
+        const skyG = _smoothBiomeSky.g * sunH;
+        const skyB = _smoothBiomeSky.b * sunH;
+        _skyColorObj.setRGB(skyR, skyG, skyB);
 
-        let r = baseR, g = baseG, b = baseB;
+        // 3. Java Edition OverworldEffects#getBrightnessDependentFogColor
+        let fogR = OVERWORLD_FOG_BASE_R * (sunH * 0.94 + 0.06);
+        let fogG = OVERWORLD_FOG_BASE_G * (sunH * 0.94 + 0.06);
+        let fogB = OVERWORLD_FOG_BASE_B * (sunH * 0.91 + 0.09);
 
-        // --- B. 視線による方向別カラー補正 ---
-        camera.getWorldDirection(_tmpCamDir);
+        // 4. Java Edition FogRenderer#setupColor: 描画距離に応じた天頂色とフォグ色のブレンド
+        const renderDist = Math.max(2, Math.min(32, (typeof getRenderDistance === "function" ? getRenderDistance() : 6)));
+        const distRatio = 0.25 + (0.75 * renderDist) / 32.0;
+        const skyBlend = 1.0 - Math.pow(distRatio, 0.25);
+        fogR += (skyR - fogR) * skyBlend;
+        fogG += (skyG - fogG) * skyBlend;
+        fogB += (skyB - fogB) * skyBlend;
 
-        const isSunrise = (time >= 21000 || time < 3000);
-        const isSunset = (time >= 9000 && time < 14000);
+        // 5. Java Edition DimensionSpecialEffects#getSunriseColor & FogRenderer 視線方向ブレンド
+        const hasSunrise = computeSunriseColor(timeOfDay, _sunriseCol);
+        const isSunriseSide = Math.sin(sunAngle) < 0.0; // true: 東(+X), false: 西(-X)
 
-        if (isSunrise || isSunset) {
-            const dotSun = _tmpCamDir.dot(sunDir);
-            if (dotSun > 0) {
-                const heightFactor = Math.max(0, 1 - Math.abs(sunDir.y) * 1.5);
-                const glow = Math.pow(dotSun, 3) * 0.8 * heightFactor;
-                const target = isSunrise ? SKY_COLORS.DAWN : SKY_COLORS.SUNSET;
-
-                r = THREE.MathUtils.lerp(r, target.r, glow);
-                g = THREE.MathUtils.lerp(g, target.g, glow);
-                b = THREE.MathUtils.lerp(b, target.b, glow);
+        if (hasSunrise && _sunriseCol.a > 0.001) {
+            camera.getWorldDirection(_tmpCamDir);
+            const sunAxisX = isSunriseSide ? 1.0 : -1.0;
+            const dot = _tmpCamDir.x * sunAxisX;
+            if (dot > 0.0) {
+                const k = dot * _sunriseCol.a;
+                fogR = fogR * (1.0 - k) + _sunriseCol.r * k;
+                fogG = fogG * (1.0 - k) + _sunriseCol.g * k;
+                fogB = fogB * (1.0 - k) + _sunriseCol.b * k;
             }
         }
 
-        // --- C. 太陽直視時の眩しさ ---
-        if (sunY > 0) {
-            const lookAtSunFactor = _tmpCamDir.dot(sunDir);
-            if (lookAtSunFactor > 0.92) {
-                const intensity = Math.pow(lookAtSunFactor, 25) * 35 * Math.max(0, sunDir.y);
-                r += intensity; g += intensity * 0.9; b += intensity * 0.7;
-            }
-        }
-
-        // --- D. 最終適用 ---
-        const brightnessMult = typeof getBrightnessMultiplier === "function" ? getBrightnessMultiplier() : 1.0;
-        const m = brightnessMult / 255;
-        _skyColorObj.setRGB(
-            Math.max(0, Math.min(1, r * m)),
-            Math.max(0, Math.min(1, g * m)),
-            Math.max(0, Math.min(1, b * m))
+        _fogColorObj.setRGB(
+            Math.max(0.0, Math.min(1.0, fogR)),
+            Math.max(0.0, Math.min(1.0, fogG)),
+            Math.max(0.0, Math.min(1.0, fogB))
         );
 
+        // 6. Java Edition LevelRenderer 下部ボイド色
+        _voidColorObj.setRGB(
+            skyR * 0.2 + 0.04 * sunH,
+            skyG * 0.2 + 0.04 * sunH,
+            skyB * 0.6 + 0.10 * sunH
+        );
+
+        // 7. Java Edition ClientLevel#getCloudColor（雲 RGB 色）
+        _cloudColorObj.r = sunH * 0.9 + 0.1;
+        _cloudColorObj.g = sunH * 0.9 + 0.1;
+        _cloudColorObj.b = sunH * 0.85 + 0.15;
+
+        // 8. スカイドーム＆朝焼けファンへ反映
+        if (skyDomeMesh && skyDomeUniforms) {
+            skyDomeMesh.position.copy(playerPos);
+            skyDomeUniforms.uSkyColor.value.copy(_skyColorObj);
+            skyDomeUniforms.uFogColor.value.copy(_fogColorObj);
+            skyDomeUniforms.uVoidColor.value.copy(_voidColorObj);
+            const fogFar = Math.max(96.0, renderDist * 16.0);
+            skyDomeUniforms.uFogStart.value = fogFar * 0.22;
+            skyDomeUniforms.uFogEnd.value = fogFar;
+        }
+
+        if (sunriseMesh && sunriseUniforms) {
+            if (hasSunrise && _sunriseCol.a > 0.002) {
+                sunriseMesh.visible = true;
+                sunriseMesh.position.copy(playerPos);
+                sunriseMesh.rotation.set(Math.PI * 0.5, 0.0, isSunriseSide ? Math.PI * 1.5 : Math.PI * 0.5);
+                sunriseUniforms.uSunriseColor.value.set(_sunriseCol.r, _sunriseCol.g, _sunriseCol.b, _sunriseCol.a);
+            } else {
+                sunriseMesh.visible = false;
+            }
+        }
+
         const renderer = typeof getRenderer === "function" ? getRenderer() : null;
-        if (renderer) renderer.setClearColor(_skyColorObj);
-        if (scene.fog) scene.fog.color.copy(_skyColorObj);
-        if (sharedSkyUniform) sharedSkyUniform.value = getSkyLightFactor(time);
+        if (renderer) renderer.setClearColor(_fogColorObj);
+        if (scene.fog) scene.fog.color.copy(_fogColorObj);
+        if (sharedSkyUniform) sharedSkyUniform.value = getSkyLightFactor(renderTime);
     }
 
     function updateSunMoonPosition(renderTime) {
         const player = typeof getPlayer === "function" ? getPlayer() : null;
         if (!sunMesh || !moonMesh || !player) return;
 
-        const angle = (renderTime / TICKS_PER_DAY) * Math.PI * 2;
-        _tmpSunDir.set(Math.cos(angle), Math.sin(angle), 0).normalize();
+        // 日またぎを自動検知して月齢(0..7)を進める
+        if (lastObservedTime >= 0 && (lastObservedTime - renderTime) > 12000) {
+            dayCounter++;
+        }
+        lastObservedTime = renderTime;
+
+        const phase = ((dayCounter % 8) + 8) % 8;
+        if (moonTexture && phase !== lastMoonPhase) {
+            const col = phase % 4;
+            const row = Math.floor(phase / 4);
+            moonTexture.offset.set(col * 0.25, (1 - row) * 0.5);
+            lastMoonPhase = phase;
+        }
+
+        const timeOfDay = getJavaTimeOfDay(renderTime);
+        const sunAngle = timeOfDay * TWO_PI;
+
+        // Java Edition 軌道: +X=東(日の出), +Y=正午, -X=西(日没), -Y=真夜中
+        _tmpSunDir.set(-Math.sin(sunAngle), Math.cos(sunAngle), 0.0).normalize();
 
         const sunX = _tmpSunDir.x * CELESTIAL_ORBIT_RADIUS;
         const sunY = _tmpSunDir.y * CELESTIAL_ORBIT_RADIUS;
@@ -265,35 +532,33 @@ export function createSkySystem(deps) {
         moonMesh.position.set(player.position.x - sunX, player.position.y - sunY, player.position.z);
         moonMesh.lookAt(player.position);
 
-        sunMesh.visible = (sunY > -150);
-        moonMesh.visible = (sunY < 150);
+        sunMesh.visible = (sunY > -260);
+        moonMesh.visible = (sunY < 260);
 
-        updateSkyAndFogColor(renderTime, sunY, _tmpSunDir);
+        updateSkyAndFogColor(renderTime, timeOfDay, sunAngle, player.position);
     }
 
     function updateStars(renderTime) {
         const player = typeof getPlayer === "function" ? getPlayer() : null;
-        if (!starGroup || !player) return;
+        if (!starGroup || !starMaterial || !player) return;
 
-        const nightFactor = 1.0 - getSkyLightFactor(renderTime);
-        const twinkle = 0.9 + Math.sin(performance.now() * 0.001) * 0.1;
-        const globalAlpha = 0.65;
+        const timeOfDay = getJavaTimeOfDay(renderTime);
+        const sunAngle = timeOfDay * TWO_PI;
 
-        for (let i = 0; i < starGroup.children.length; i++) {
-            const mesh = starGroup.children[i];
-            const typeAlpha = mesh.material.userData.baseAlpha || 1.0;
-            mesh.material.opacity = nightFactor * twinkle * globalAlpha * typeAlpha;
-        }
+        // Java Edition Level#getStarBrightness 完全準拠
+        const f = 1.0 - Math.max(0.0, Math.min(1.0, Math.cos(sunAngle) * 2.0 + 0.25));
+        const starBrightness = f * f * 0.5;
 
-        const angle = (renderTime / TICKS_PER_DAY) * Math.PI * 2;
-        starGroup.rotation.z = angle;
+        starMaterial.opacity = Math.min(1.0, starBrightness * 1.45);
+        starGroup.rotation.z = sunAngle;
         starGroup.position.copy(player.position);
-
-        starGroup.visible = starGroup.children[0].material.opacity > 0.001;
+        starGroup.visible = starBrightness > 0.005;
     }
 
     return {
         init() {
+            initSkyDome();
+            initSunriseFan();
             initSunMoon();
             initStars();
         },
@@ -301,6 +566,9 @@ export function createSkySystem(deps) {
             updateSunMoonPosition(renderTime);
             updateStars(renderTime);
             return getSkyLightFactor(renderTime);
+        },
+        getCloudColor() {
+            return _cloudColorObj;
         },
         updateSunMoonPosition,
         updateStars

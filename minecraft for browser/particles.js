@@ -5,6 +5,7 @@ import { getBlockMaterials, BLOCK_TYPES, getBlockConfiguration, applyRotationToC
 
 /* ======================================================
    【three.js r128 最適化版】InstancedMesh パーティクルシステム（64 Draw Calls -> 1 Draw Call）
+   ※既存コード完全維持
    ====================================================== */
 const PARTICLE_GRID = 4;
 const PARTICLE_COUNT = PARTICLE_GRID * PARTICLE_GRID * PARTICLE_GRID; // 64
@@ -192,6 +193,8 @@ const _validCandidates = new Array(4);
 const _tempRotatedBox = new THREE.Box3();
 
 export const updateBlockParticles = delta => {
+    updateAddedParticles(delta);
+
     const meshes = activeParticleMeshes;
     if (meshes.length === 0) return;
 
@@ -335,4 +338,764 @@ function getBlockHeight(id) {
         default:
             return 1.0;
     }
+}
+
+/* ======================================================
+   【新規追加ブロック】Java Edition 完全準拠 採掘破片 ＆ 環境エフェクトパーティクル
+   ※上記既存コードとは完全分離（固定 20 TPS 離散物理 ＋ 8x8 ドット絵コマ送り）
+   ====================================================== */
+const JAVA_TICK_DT = 1.0 / 20.0;
+let addedTickAccum = 0.0;
+const _addScaleTmp = new THREE.Vector3(1, 1, 1);
+const _addVelTmp = { x: 0, y: 0, z: 0 };
+
+function computeJavaParticleVel(vx, vy, vz, out) {
+    const xd = vx + (Math.random() * 2.0 - 1.0) * 0.4;
+    const yd = vy + (Math.random() * 2.0 - 1.0) * 0.4;
+    const zd = vz + (Math.random() * 2.0 - 1.0) * 0.4;
+    const speed = (Math.random() + Math.random() + 1.0) * 0.15;
+    const len = Math.hypot(xd, yd, zd) || 1.0;
+    const scale = (speed / len) * 0.4;
+    out.x = xd * scale;
+    out.y = yd * scale + 0.1;
+    out.z = zd * scale;
+}
+
+// --- A. 単粒ブロック破片プール（採掘ひび割れ crack / ダッシュ足元 sprint / 着地） ---
+const CRACK_SLOTS = 48;
+const MAX_CRACK_BUCKETS = 4;
+const crackBuckets = [];
+
+function createCrackBucket(texture) {
+    const geo = new THREE.PlaneGeometry(1, 1).center();
+    const uvOffsets = new Float32Array(CRACK_SLOTS * 2);
+    const uvAttr = new THREE.InstancedBufferAttribute(uvOffsets, 2);
+    uvAttr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('aUvOffset', uvAttr);
+
+    const mat = getOrCreateMaterialForTexture(texture);
+    const mesh = new THREE.InstancedMesh(geo, mat, CRACK_SLOTS);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    for (let i = 0; i < CRACK_SLOTS; i++) {
+        mesh.setMatrixAt(i, _pZeroMatrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.visible = false;
+    scene.add(mesh);
+
+    return {
+        texture,
+        mesh,
+        uvAttr,
+        posX: new Float32Array(CRACK_SLOTS),
+        posY: new Float32Array(CRACK_SLOTS),
+        posZ: new Float32Array(CRACK_SLOTS),
+        prevX: new Float32Array(CRACK_SLOTS),
+        prevY: new Float32Array(CRACK_SLOTS),
+        prevZ: new Float32Array(CRACK_SLOTS),
+        velX: new Float32Array(CRACK_SLOTS),
+        velY: new Float32Array(CRACK_SLOTS),
+        velZ: new Float32Array(CRACK_SLOTS),
+        size: new Float32Array(CRACK_SLOTS),
+        age: new Int16Array(CRACK_SLOTS),
+        lifetime: new Int16Array(CRACK_SLOTS),
+        onGround: new Uint8Array(CRACK_SLOTS),
+        alive: new Uint8Array(CRACK_SLOTS),
+        aliveCount: 0,
+        cursor: 0,
+        lastUsed: 0
+    };
+}
+
+function getOrAcquireCrackBucket(texture) {
+    const now = performance.now();
+    for (let i = 0; i < crackBuckets.length; i++) {
+        if (crackBuckets[i].texture === texture) {
+            crackBuckets[i].lastUsed = now;
+            if (crackBuckets[i].mesh.parent !== scene) scene.add(crackBuckets[i].mesh);
+            return crackBuckets[i];
+        }
+    }
+    if (crackBuckets.length < MAX_CRACK_BUCKETS) {
+        const b = createCrackBucket(texture);
+        b.lastUsed = now;
+        crackBuckets.push(b);
+        return b;
+    }
+
+    let target = crackBuckets[0];
+    for (let i = 1; i < crackBuckets.length; i++) {
+        const cand = crackBuckets[i];
+        if (cand.aliveCount === 0 && target.aliveCount > 0) target = cand;
+        else if (cand.lastUsed < target.lastUsed) target = cand;
+    }
+    target.texture = texture;
+    target.mesh.material = getOrCreateMaterialForTexture(texture);
+    if (target.mesh.parent !== scene) scene.add(target.mesh);
+    target.alive.fill(0);
+    target.aliveCount = 0;
+    for (let i = 0; i < CRACK_SLOTS; i++) {
+        target.mesh.setMatrixAt(i, _pZeroMatrix);
+    }
+    target.mesh.instanceMatrix.needsUpdate = true;
+    target.lastUsed = now;
+    return target;
+}
+
+function resolveShardTexture(blockType) {
+    if ((blockType | 0) === BLOCK_TYPES.GRASS) {
+        const dirtTex = getBlockMaterials(BLOCK_TYPES.DIRT)?.[0]?.map;
+        if (dirtTex) return dirtTex;
+    }
+    return getBlockMaterials(blockType)?.[0]?.map || null;
+}
+
+function pushJavaShard(blockType, x, y, z, rawVx, rawVy, rawVz, power, sizeScale) {
+    const texture = resolveShardTexture(blockType);
+    if (!texture) return;
+    const b = getOrAcquireCrackBucket(texture);
+
+    let slot = -1;
+    for (let i = 0; i < CRACK_SLOTS; i++) {
+        const idx = (b.cursor + i) % CRACK_SLOTS;
+        if (b.alive[idx] === 0) {
+            slot = idx;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = b.cursor;
+        b.aliveCount = Math.max(0, b.aliveCount - 1);
+    }
+    b.cursor = (slot + 1) % CRACK_SLOTS;
+
+    computeJavaParticleVel(rawVx, rawVy, rawVz, _addVelTmp);
+    const fullSize = (0.1 * (Math.random() * 0.5 + 0.5)) * 2.0 * sizeScale;
+    const lifeTicks = Math.max(4, Math.floor(4.0 / (Math.random() * 0.9 + 0.1)));
+
+    b.posX[slot] = b.prevX[slot] = x;
+    b.posY[slot] = b.prevY[slot] = y;
+    b.posZ[slot] = b.prevZ[slot] = z;
+    b.velX[slot] = _addVelTmp.x * power;
+    b.velY[slot] = (_addVelTmp.y - 0.1) * power + 0.1;
+    b.velZ[slot] = _addVelTmp.z * power;
+    b.size[slot] = fullSize;
+    b.age[slot] = 0;
+    b.lifetime[slot] = lifeTicks;
+    b.onGround[slot] = 0;
+    b.alive[slot] = 1;
+    b.aliveCount++;
+
+    b.uvAttr.setXY(slot, Math.random() * 0.75, Math.random() * 0.75);
+    b.uvAttr.needsUpdate = true;
+
+    _pPosTmp.set(x, y, z);
+    _addScaleTmp.setScalar(fullSize);
+    _pMat4.compose(_pPosTmp, camera.quaternion, _addScaleTmp);
+    b.mesh.setMatrixAt(slot, _pMat4);
+    b.mesh.instanceMatrix.needsUpdate = true;
+    b.mesh.visible = true;
+}
+
+/**
+ * サバイバル採掘中の 1 粒ひび割れ破片（Java Edition ParticleEngine#crack 準拠）
+ */
+export function spawnBlockCrackParticle(hitPoint, hitNormal, blockType) {
+    if (!hitPoint || !hitNormal) return;
+    const nx = hitNormal.x || 0;
+    const ny = hitNormal.y || 0;
+    const nz = hitNormal.z || 0;
+
+    const bx = Math.floor(hitPoint.x - nx * 0.01);
+    const by = Math.floor(hitPoint.y - ny * 0.01);
+    const bz = Math.floor(hitPoint.z - nz * 0.01);
+
+    let px = bx + 0.1 + Math.random() * 0.8;
+    let py = by + 0.1 + Math.random() * 0.8;
+    let pz = bz + 0.1 + Math.random() * 0.8;
+
+    if (nx < -0.5) px = bx - 0.1;
+    else if (nx > 0.5) px = bx + 1.1;
+    if (ny < -0.5) py = by - 0.1;
+    else if (ny > 0.5) py = by + 1.1;
+    if (nz < -0.5) pz = bz - 0.1;
+    else if (nz > 0.5) pz = bz + 1.1;
+
+    pushJavaShard(blockType, px, py, pz, 0, 0, 0, 0.2, 0.6);
+}
+
+/**
+ * ダッシュ歩行・高所着地時の足元破片（Java Edition Entity#spawnSprintParticle 準拠）
+ */
+export function spawnBlockSprintParticle(x, y, z, blockType, count = 1, power = 1.0) {
+    const n = Math.max(1, Math.min(12, count | 0));
+    for (let i = 0; i < n; i++) {
+        const px = x + (Math.random() - 0.5) * 0.6;
+        const py = y + 0.1;
+        const pz = z + (Math.random() - 0.5) * 0.6;
+        pushJavaShard(blockType, px, py, pz, 0, 0.15, 0, 0.45 * power, 0.8);
+    }
+}
+
+function tickCrackBuckets20() {
+    for (let bi = 0; bi < crackBuckets.length; bi++) {
+        const b = crackBuckets[bi];
+        if (b.aliveCount === 0) continue;
+
+        for (let slot = 0; slot < CRACK_SLOTS; slot++) {
+            if (b.alive[slot] === 0) continue;
+
+            b.prevX[slot] = b.posX[slot];
+            b.prevY[slot] = b.posY[slot];
+            b.prevZ[slot] = b.posZ[slot];
+
+            b.age[slot]++;
+            if (b.age[slot] >= b.lifetime[slot]) {
+                b.alive[slot] = 0;
+                b.aliveCount--;
+                b.mesh.setMatrixAt(slot, _pZeroMatrix);
+                continue;
+            }
+
+            let vx = b.velX[slot];
+            let vy = b.velY[slot] - 0.04;
+            let vz = b.velZ[slot];
+
+            let px = b.posX[slot] + vx;
+            let py = b.posY[slot] + vy;
+            let pz = b.posZ[slot] + vz;
+
+            const bx = Math.floor(px), by = Math.floor(py), bz = Math.floor(pz);
+            const raw = getVoxelAtWorld(bx, by, bz, true);
+            const id = getRawBlockId(raw);
+            if (id !== BLOCK_TYPES.SKY && id !== BLOCK_TYPES.WATER && id !== BLOCK_TYPES.LAVA) {
+                const cfg = getBlockConfiguration(id);
+                if (!cfg || cfg.collision !== false) {
+                    const topY = by + getBlockHeight(id);
+                    if (vy < 0 && py < topY && b.prevY[slot] >= topY - 0.25) {
+                        py = topY + 0.01;
+                        vy = 0;
+                        b.onGround[slot] = 1;
+                    } else {
+                        vx = 0;
+                        vz = 0;
+                    }
+                } else {
+                    b.onGround[slot] = 0;
+                }
+            } else {
+                b.onGround[slot] = 0;
+            }
+
+            vx *= 0.98;
+            vy *= 0.98;
+            vz *= 0.98;
+            if (b.onGround[slot] === 1) {
+                vx *= 0.7;
+                vz *= 0.7;
+            }
+
+            b.posX[slot] = px; b.posY[slot] = py; b.posZ[slot] = pz;
+            b.velX[slot] = vx; b.velY[slot] = vy; b.velZ[slot] = vz;
+        }
+
+        if (b.aliveCount <= 0) {
+            b.aliveCount = 0;
+            b.mesh.visible = false;
+            b.mesh.instanceMatrix.needsUpdate = true;
+        }
+    }
+}
+
+function renderCrackBucketsInterpolated(partialTick) {
+    const camQuat = camera.quaternion;
+    const t = partialTick < 0 ? 0 : (partialTick > 1 ? 1 : partialTick);
+
+    for (let bi = 0; bi < crackBuckets.length; bi++) {
+        const b = crackBuckets[bi];
+        if (b.aliveCount === 0) continue;
+
+        for (let slot = 0; slot < CRACK_SLOTS; slot++) {
+            if (b.alive[slot] === 0) continue;
+            const rx = b.prevX[slot] + (b.posX[slot] - b.prevX[slot]) * t;
+            const ry = b.prevY[slot] + (b.posY[slot] - b.prevY[slot]) * t;
+            const rz = b.prevZ[slot] + (b.posZ[slot] - b.prevZ[slot]) * t;
+            _pPosTmp.set(rx, ry, rz);
+            _addScaleTmp.setScalar(b.size[slot]);
+            _pMat4.compose(_pPosTmp, camQuat, _addScaleTmp);
+            b.mesh.setMatrixAt(slot, _pMat4);
+        }
+        b.mesh.instanceMatrix.needsUpdate = true;
+    }
+}
+
+// --- B. Java Edition 16x16 スプライトシート ＆ 環境エフェクトプール (1 Draw Call) ---
+function drawAsciiSprite(ctx, col, row, lines, palette) {
+    const ox = col * 8;
+    const oy = row * 8;
+    for (let y = 0; y < 8; y++) {
+        const line = lines[y];
+        if (!line) continue;
+        for (let x = 0; x < 8; x++) {
+            const color = palette[line[x]];
+            if (!color) continue;
+            ctx.fillStyle = color;
+            ctx.fillRect(ox + x, oy + y, 1, 1);
+        }
+    }
+}
+
+function createJavaParticleSpriteSheet() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, 128, 128);
+
+    const W = { '#': '#ffffff', '+': '#d8d8d8' };
+    const GENERIC_SPRITES = [
+        ["........", "........", "........", "...##...", "...##...", "........", "........", "........"],
+        ["........", "........", "...++...", "..+##+..", "..+##+..", "...++...", "........", "........"],
+        ["........", "........", "..+##+..", "..####..", "..####..", "..+##+..", "........", "........"],
+        ["........", "...++...", "..####..", ".+####+.", "..####..", "...++...", "........", "........"],
+        ["........", "..+##+..", ".######.", ".######.", ".+####+.", "..+##+..", "........", "........"],
+        ["...++...", ".+####+.", ".######.", "+######+", ".######.", ".+####+.", "...++...", "........"],
+        ["..+##+..", ".######.", "########", "########", "########", ".######.", "..+##+..", "........"],
+        ["..####..", ".######.", "########", "########", "########", "########", ".######.", "..####.."]
+    ];
+    for (let i = 0; i < 8; i++) drawAsciiSprite(ctx, i, 0, GENERIC_SPRITES[i], W);
+
+    const SPLASH_PAL = { '#': '#ffffff', '+': '#cce8ff' };
+    const SPLASH_SPRITES = [
+        ["........", "........", "...++...", "..+##+..", "..+##+..", "...++...", "........", "........"],
+        ["........", "...++...", "..+##+..", ".+####+.", "..####..", "...++...", "........", "........"],
+        ["..+..+..", ".+#..#+.", "..+..+..", "........", ".+#..#+.", "..+..+..", "........", "........"],
+        ["........", ".+....+.", "........", "........", "....+...", ".+......", "........", "........"]
+    ];
+    for (let i = 0; i < 4; i++) drawAsciiSprite(ctx, i, 1, SPLASH_SPRITES[i], SPLASH_PAL);
+
+    drawAsciiSprite(ctx, 0, 2, [
+        "........", "..++++..", ".+#..++.", ".+#...+.", ".+....+.", ".++..++.", "..++++..", "........"
+    ], { '#': '#ffffff', '+': '#a8dcff' });
+
+    drawAsciiSprite(ctx, 0, 3, [
+        "........", "...oo...", "..oYYo..", "..oWWo..", ".oYWWYo.", ".oYYYYo.", "..oooo..", "........"
+    ], { 'W': '#ffffcc', 'Y': '#ffdd44', 'o': '#ff7711' });
+
+    drawAsciiSprite(ctx, 1, 3, [
+        "........", "..oooo..", ".oYYYYo.", ".oYWWYo.", ".oYYYYo.", "..oooo..", "........", "........"
+    ], { 'W': '#ffffaa', 'Y': '#ffaa11', 'o': '#cc3300' });
+
+    drawAsciiSprite(ctx, 1, 4, [
+        "...##...", "...##...", "..####..", "########", "########", "..####..", "...##...", "...##..."
+    ], W);
+
+    drawAsciiSprite(ctx, 0, 5, [
+        "........", ".##..##.", "#+#####.", "########", ".######.", "..####..", "...##...", "........"
+    ], { '#': '#ee1111', '+': '#ff8888' });
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    return tex;
+}
+
+const EFFECT_MAX_PARTICLES = 256;
+const TYPE_SMOKE = 0;
+const TYPE_LARGE_SMOKE = 1;
+const TYPE_FLAME = 2;
+const TYPE_REDSTONE = 3;
+const TYPE_LAVA = 4;
+const TYPE_SPLASH = 5;
+const TYPE_BUBBLE = 6;
+const TYPE_CRIT = 7;
+const TYPE_HEART = 8;
+
+const TYPE_NAME_TO_ID = Object.freeze({
+    smoke: TYPE_SMOKE,
+    large_smoke: TYPE_LARGE_SMOKE,
+    flame: TYPE_FLAME,
+    redstone: TYPE_REDSTONE,
+    lava: TYPE_LAVA,
+    splash: TYPE_SPLASH,
+    bubble: TYPE_BUBBLE,
+    crit: TYPE_CRIT,
+    heart: TYPE_HEART
+});
+
+const EffectPool = (() => {
+    let initialized = false;
+    let mesh = null;
+    let colorAttr = null;
+    let tileUvAttr = null;
+
+    const typeArr = new Uint8Array(EFFECT_MAX_PARTICLES);
+    const posX = new Float32Array(EFFECT_MAX_PARTICLES);
+    const posY = new Float32Array(EFFECT_MAX_PARTICLES);
+    const posZ = new Float32Array(EFFECT_MAX_PARTICLES);
+    const prevX = new Float32Array(EFFECT_MAX_PARTICLES);
+    const prevY = new Float32Array(EFFECT_MAX_PARTICLES);
+    const prevZ = new Float32Array(EFFECT_MAX_PARTICLES);
+    const velX = new Float32Array(EFFECT_MAX_PARTICLES);
+    const velY = new Float32Array(EFFECT_MAX_PARTICLES);
+    const velZ = new Float32Array(EFFECT_MAX_PARTICLES);
+    const baseSize = new Float32Array(EFFECT_MAX_PARTICLES);
+    const age = new Int16Array(EFFECT_MAX_PARTICLES);
+    const lifetime = new Int16Array(EFFECT_MAX_PARTICLES);
+    const alive = new Uint8Array(EFFECT_MAX_PARTICLES);
+    let aliveCount = 0;
+    let cursor = 0;
+
+    function setTileUV(slot, col, row) {
+        tileUvAttr.setXY(slot, col * 0.0625, 1.0 - (row + 1) * 0.0625);
+    }
+
+    function updateSpriteFrameForSlot(slot) {
+        const t = typeArr[slot];
+        const a = age[slot];
+        const life = Math.max(1, lifetime[slot]);
+
+        if (t === TYPE_SMOKE || t === TYPE_LARGE_SMOKE || t === TYPE_REDSTONE) {
+            const frame = Math.max(0, Math.min(7, 7 - Math.floor((a * 8) / life)));
+            setTileUV(slot, frame, 0);
+        } else if (t === TYPE_SPLASH) {
+            setTileUV(slot, Math.min(3, Math.floor((a * 4) / life)), 1);
+        } else if (t === TYPE_BUBBLE) {
+            setTileUV(slot, 0, 2);
+        } else if (t === TYPE_FLAME) {
+            setTileUV(slot, 0, 3);
+        } else if (t === TYPE_LAVA) {
+            setTileUV(slot, 1, 3);
+        } else if (t === TYPE_CRIT) {
+            setTileUV(slot, 1, 4);
+        } else if (t === TYPE_HEART) {
+            setTileUV(slot, 0, 5);
+        }
+    }
+
+    function computeRenderSizeForSlot(slot, partialTick) {
+        const t = typeArr[slot];
+        const f = Math.min(1.0, (age[slot] + partialTick) / Math.max(1, lifetime[slot]));
+        const sz = baseSize[slot];
+
+        if (t === TYPE_FLAME) return sz * (1.0 - f * f * 0.5);
+        if (t === TYPE_LAVA) return sz * Math.max(0.05, 1.0 - f * f);
+        if (t === TYPE_SMOKE || t === TYPE_LARGE_SMOKE || t === TYPE_REDSTONE || t === TYPE_CRIT || t === TYPE_HEART) {
+            return sz * Math.max(0.15, Math.min(1.0, f * 32.0));
+        }
+        return sz;
+    }
+
+    function ensureInit() {
+        if (initialized) {
+            if (mesh && mesh.parent !== scene) scene.add(mesh);
+            return;
+        }
+        initialized = true;
+
+        const geo = new THREE.PlaneGeometry(1, 1).center();
+        const colors = new Float32Array(EFFECT_MAX_PARTICLES * 3);
+        colors.fill(1.0);
+        colorAttr = new THREE.InstancedBufferAttribute(colors, 3);
+        colorAttr.setUsage(THREE.DynamicDrawUsage);
+        geo.setAttribute('aEffectColor', colorAttr);
+
+        const tileUvs = new Float32Array(EFFECT_MAX_PARTICLES * 2);
+        tileUvAttr = new THREE.InstancedBufferAttribute(tileUvs, 2);
+        tileUvAttr.setUsage(THREE.DynamicDrawUsage);
+        geo.setAttribute('aTileUv', tileUvAttr);
+
+        const proceduralSheet = createJavaParticleSpriteSheet();
+        const mat = new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            map: proceduralSheet,
+            transparent: false,
+            alphaTest: 0.5,
+            side: THREE.DoubleSide
+        });
+
+        const loader = new THREE.TextureLoader();
+        loader.load(
+            "textures/particle/particles.png",
+            (tex) => {
+                tex.magFilter = THREE.NearestFilter;
+                tex.minFilter = THREE.NearestFilter;
+                tex.generateMipmaps = false;
+                tex.needsUpdate = true;
+                mat.map = tex;
+                mat.needsUpdate = true;
+                if (proceduralSheet) proceduralSheet.dispose();
+            },
+            undefined,
+            () => { }
+        );
+
+        mat.customProgramCacheKey = () => 'mc_java_effect_sheet_v2';
+        mat.onBeforeCompile = (shader) => {
+            shader.vertexShader = `
+                attribute vec3 aEffectColor;
+                attribute vec2 aTileUv;
+                varying vec3 vEffectColor;
+                ${shader.vertexShader}
+            `.replace(
+                '#include <uv_vertex>',
+                `#include <uv_vertex>
+                #ifdef USE_UV
+                    vUv = vUv * 0.0625 + aTileUv;
+                #endif`
+            ).replace(
+                '#include <begin_vertex>',
+                `#include <begin_vertex>
+                vEffectColor = aEffectColor;`
+            );
+            shader.fragmentShader = `
+                varying vec3 vEffectColor;
+                ${shader.fragmentShader}
+            `.replace(
+                '#include <color_fragment>',
+                `#include <color_fragment>
+                diffuseColor.rgb *= vEffectColor;`
+            );
+        };
+
+        mesh = new THREE.InstancedMesh(geo, mat, EFFECT_MAX_PARTICLES);
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        mesh.frustumCulled = false;
+        mesh.matrixAutoUpdate = false;
+        mesh.updateMatrix();
+        for (let i = 0; i < EFFECT_MAX_PARTICLES; i++) {
+            mesh.setMatrixAt(i, _pZeroMatrix);
+        }
+        mesh.instanceMatrix.needsUpdate = true;
+        mesh.visible = false;
+        scene.add(mesh);
+    }
+
+    function spawn(typeName, x, y, z, vx = 0, vy = 0, vz = 0, scaleMult = 1.0) {
+        ensureInit();
+        const t = (TYPE_NAME_TO_ID[typeName] !== undefined) ? TYPE_NAME_TO_ID[typeName] : TYPE_SMOKE;
+
+        let slot = -1;
+        for (let i = 0; i < EFFECT_MAX_PARTICLES; i++) {
+            const idx = (cursor + i) % EFFECT_MAX_PARTICLES;
+            if (alive[idx] === 0) {
+                slot = idx;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = cursor;
+            aliveCount = Math.max(0, aliveCount - 1);
+        }
+        cursor = (slot + 1) % EFFECT_MAX_PARTICLES;
+
+        typeArr[slot] = t;
+        posX[slot] = prevX[slot] = x;
+        posY[slot] = prevY[slot] = y;
+        posZ[slot] = prevZ[slot] = z;
+        age[slot] = 0;
+        alive[slot] = 1;
+        aliveCount++;
+
+        let r = 1, g = 1, b = 1;
+        let sz = 0.2;
+        let life = 20;
+        let dx = vx, dy = vy, dz = vz;
+
+        if (t === TYPE_SMOKE || t === TYPE_LARGE_SMOKE) {
+            const shade = Math.random() * 0.3;
+            r = g = b = shade;
+            const s = (t === TYPE_LARGE_SMOKE ? 2.5 : 1.0) * scaleMult;
+            sz = 0.1 * (Math.random() * 0.5 + 0.5) * 2.0 * s;
+            life = Math.max(1, Math.floor((8.0 / (Math.random() * 0.8 + 0.2)) * (t === TYPE_LARGE_SMOKE ? 1.5 : 1.0)));
+            dx = vx * 0.1 + (Math.random() * 2 - 1) * 0.01;
+            dy = vy * 0.1 + (Math.random() * 2 - 1) * 0.01;
+            dz = vz * 0.1 + (Math.random() * 2 - 1) * 0.01;
+        } else if (t === TYPE_FLAME) {
+            sz = 0.1 * (Math.random() * 0.5 + 0.5) * 2.0 * 0.8 * scaleMult;
+            life = Math.floor(8.0 / (Math.random() * 0.8 + 0.2)) + 4;
+            dx = vx * 0.01 + (Math.random() - Math.random()) * 0.005;
+            dy = vy * 0.01 + (Math.random() - Math.random()) * 0.005;
+            dz = vz * 0.01 + (Math.random() - Math.random()) * 0.005;
+        } else if (t === TYPE_REDSTONE) {
+            const shade = 0.6 + Math.random() * 0.4;
+            r = shade; g = 0.04 * shade; b = 0.04 * shade;
+            sz = 0.1 * (Math.random() * 0.5 + 0.5) * 2.0 * scaleMult;
+            life = Math.max(1, Math.floor(8.0 / (Math.random() * 0.8 + 0.2)));
+            dx = vx * 0.1 + (Math.random() * 2 - 1) * 0.01;
+            dy = vy * 0.1 + 0.01;
+            dz = vz * 0.1 + (Math.random() * 2 - 1) * 0.01;
+        } else if (t === TYPE_LAVA) {
+            sz = 0.1 * (Math.random() * 0.5 + 0.5) * 2.0 * (Math.random() * 0.8 + 0.6) * scaleMult;
+            life = Math.floor(16.0 / (Math.random() * 0.8 + 0.2));
+            dx = (Math.random() * 2 - 1) * 0.06 + vx * 0.2;
+            dy = Math.random() * 0.28 + 0.08;
+            dz = (Math.random() * 2 - 1) * 0.06 + vz * 0.2;
+        } else if (t === TYPE_SPLASH) {
+            r = 0.25; g = 0.55; b = 1.0;
+            sz = 0.1 * (Math.random() * 0.5 + 0.5) * 2.0 * scaleMult;
+            life = Math.floor(8.0 / (Math.random() * 0.8 + 0.2));
+        } else if (t === TYPE_BUBBLE) {
+            sz = (Math.random() * 0.6 + 0.2) * 0.16 * scaleMult;
+            life = Math.floor(8.0 / (Math.random() * 0.8 + 0.2));
+            dx = vx * 0.2 + (Math.random() * 2 - 1) * 0.02;
+            dy = vy * 0.2 + (Math.random() * 2 - 1) * 0.02;
+            dz = vz * 0.2 + (Math.random() * 2 - 1) * 0.02;
+        } else if (t === TYPE_CRIT) {
+            r = 0.95; g = 0.90; b = 0.70;
+            sz = 0.18 * scaleMult;
+            life = Math.max(6, Math.floor(6.0 / (Math.random() * 0.8 + 0.6)));
+        } else if (t === TYPE_HEART) {
+            sz = 0.28 * scaleMult;
+            life = 16;
+            dx = 0; dy = 0.04; dz = 0;
+        }
+
+        velX[slot] = dx; velY[slot] = dy; velZ[slot] = dz;
+        baseSize[slot] = sz;
+        lifetime[slot] = Math.max(1, life);
+
+        colorAttr.setXYZ(slot, r, g, b);
+        colorAttr.needsUpdate = true;
+        updateSpriteFrameForSlot(slot);
+        tileUvAttr.needsUpdate = true;
+
+        _pPosTmp.set(x, y, z);
+        _addScaleTmp.setScalar(computeRenderSizeForSlot(slot, 0));
+        _pMat4.compose(_pPosTmp, camera.quaternion, _addScaleTmp);
+        mesh.setMatrixAt(slot, _pMat4);
+        mesh.instanceMatrix.needsUpdate = true;
+        mesh.visible = true;
+    }
+
+    function tick20() {
+        if (!initialized || aliveCount === 0) return;
+        let uvDirty = false;
+
+        for (let slot = 0; slot < EFFECT_MAX_PARTICLES; slot++) {
+            if (alive[slot] === 0) continue;
+
+            prevX[slot] = posX[slot];
+            prevY[slot] = posY[slot];
+            prevZ[slot] = posZ[slot];
+
+            age[slot]++;
+            if (age[slot] >= lifetime[slot]) {
+                alive[slot] = 0;
+                aliveCount--;
+                mesh.setMatrixAt(slot, _pZeroMatrix);
+                continue;
+            }
+
+            const t = typeArr[slot];
+            let vx = velX[slot], vy = velY[slot], vz = velZ[slot];
+
+            if (t === TYPE_SMOKE || t === TYPE_LARGE_SMOKE) {
+                vy += 0.004;
+                posX[slot] += vx; posY[slot] += vy; posZ[slot] += vz;
+                vx *= 0.96; vy *= 0.96; vz *= 0.96;
+            } else if (t === TYPE_FLAME || t === TYPE_REDSTONE) {
+                posX[slot] += vx; posY[slot] += vy; posZ[slot] += vz;
+                vx *= 0.96; vy *= 0.96; vz *= 0.96;
+            } else if (t === TYPE_LAVA) {
+                if (Math.random() < (age[slot] / lifetime[slot]) * 0.25) {
+                    spawn("smoke", posX[slot], posY[slot], posZ[slot], 0, 0, 0, 0.7);
+                }
+                vy -= 0.03;
+                posX[slot] += vx; posY[slot] += vy; posZ[slot] += vz;
+                vx *= 0.999; vy *= 0.999; vz *= 0.999;
+                const belowId = getVoxelAtWorld(Math.floor(posX[slot]), Math.floor(posY[slot]), Math.floor(posZ[slot]), false);
+                if (belowId !== BLOCK_TYPES.SKY && belowId !== BLOCK_TYPES.LAVA && belowId !== BLOCK_TYPES.WATER) {
+                    vx *= 0.7; vz *= 0.7; vy = 0;
+                }
+            } else if (t === TYPE_SPLASH) {
+                vy -= 0.04;
+                posX[slot] += vx; posY[slot] += vy; posZ[slot] += vz;
+                vx *= 0.98; vy *= 0.98; vz *= 0.98;
+                const bId = getVoxelAtWorld(Math.floor(posX[slot]), Math.floor(posY[slot]), Math.floor(posZ[slot]), false);
+                if (bId !== BLOCK_TYPES.SKY && bId !== BLOCK_TYPES.WATER) {
+                    alive[slot] = 0;
+                    aliveCount--;
+                    mesh.setMatrixAt(slot, _pZeroMatrix);
+                    continue;
+                }
+            } else if (t === TYPE_BUBBLE) {
+                vy += 0.002;
+                posX[slot] += vx; posY[slot] += vy; posZ[slot] += vz;
+                vx *= 0.85; vy *= 0.85; vz *= 0.85;
+                const inId = getVoxelAtWorld(Math.floor(posX[slot]), Math.floor(posY[slot]), Math.floor(posZ[slot]), false);
+                if (inId !== BLOCK_TYPES.WATER) {
+                    alive[slot] = 0;
+                    aliveCount--;
+                    mesh.setMatrixAt(slot, _pZeroMatrix);
+                    continue;
+                }
+            } else if (t === TYPE_CRIT) {
+                vy -= 0.02;
+                posX[slot] += vx; posY[slot] += vy; posZ[slot] += vz;
+                vx *= 0.7; vy *= 0.7; vz *= 0.7;
+            } else if (t === TYPE_HEART) {
+                posX[slot] += vx; posY[slot] += vy; posZ[slot] += vz;
+                vx *= 0.86; vy *= 0.86; vz *= 0.86;
+            }
+
+            velX[slot] = vx; velY[slot] = vy; velZ[slot] = vz;
+            updateSpriteFrameForSlot(slot);
+            uvDirty = true;
+        }
+
+        if (uvDirty) tileUvAttr.needsUpdate = true;
+        if (aliveCount <= 0) {
+            aliveCount = 0;
+            mesh.visible = false;
+            mesh.instanceMatrix.needsUpdate = true;
+        }
+    }
+
+    function renderInterpolated(partialTick) {
+        if (!initialized || aliveCount === 0) return;
+        const camQuat = camera.quaternion;
+        const t = partialTick < 0 ? 0 : (partialTick > 1 ? 1 : partialTick);
+
+        for (let slot = 0; slot < EFFECT_MAX_PARTICLES; slot++) {
+            if (alive[slot] === 0) continue;
+            const rx = prevX[slot] + (posX[slot] - prevX[slot]) * t;
+            const ry = prevY[slot] + (posY[slot] - prevY[slot]) * t;
+            const rz = prevZ[slot] + (posZ[slot] - prevZ[slot]) * t;
+            _pPosTmp.set(rx, ry, rz);
+            _addScaleTmp.setScalar(computeRenderSizeForSlot(slot, t));
+            _pMat4.compose(_pPosTmp, camQuat, _addScaleTmp);
+            mesh.setMatrixAt(slot, _pMat4);
+        }
+        mesh.instanceMatrix.needsUpdate = true;
+    }
+
+    return { spawn, tick20, renderInterpolated };
+})();
+
+export function spawnEffectParticle(type, x, y, z, vx = 0, vy = 0, vz = 0, scaleMult = 1.0) {
+    EffectPool.spawn(type, x, y, z, vx, vy, vz, scaleMult);
+}
+
+function updateAddedParticles(delta) {
+    const dt = Math.min(0.1, Math.max(0, delta || 0));
+    addedTickAccum += dt;
+    let steps = 0;
+    while (addedTickAccum >= JAVA_TICK_DT && steps < 4) {
+        tickCrackBuckets20();
+        EffectPool.tick20();
+        addedTickAccum -= JAVA_TICK_DT;
+        steps++;
+    }
+    if (addedTickAccum > JAVA_TICK_DT) addedTickAccum = 0;
+
+    const partialTick = addedTickAccum / JAVA_TICK_DT;
+    renderCrackBucketsInterpolated(partialTick);
+    EffectPool.renderInterpolated(partialTick);
 }

@@ -139,7 +139,8 @@ function loadOptionalOverlayTexture(path) {
 
 // 全ブロックマテリアルで共有する単一 Uniform（昼夜・明るさ変更を O(1) で全チャンクへ即時反映）
 export const SHARED_SKY_UNIFORM = { value: 1.0 };
-export const SHARED_BRIGHTNESS_UNIFORM = { value: 1.0 };
+export const SHARED_BRIGHTNESS_UNIFORM = { value: 1.0 }; // 手持ち2Dアイテム等の後方互換用
+export const SHARED_GAMMA_UNIFORM = { value: 0.5 };      // Java Edition 明るさ設定 (0.0=暗い 〜 1.0=明るい)
 
 const DEFAULT_GRASS_TINT = new THREE.Color(0x91BD59);
 const DEFAULT_FOLIAGE_TINT = new THREE.Color(0x77AB2F);
@@ -150,7 +151,7 @@ function onBeforeCompileBlock(shader, mat) {
     const defaultTint = (u && u.defaultBiomeTint) ? u.defaultBiomeTint : DEFAULT_GRASS_TINT;
 
     shader.uniforms.u_skyFactor = SHARED_SKY_UNIFORM;
-    shader.uniforms.u_brightness = SHARED_BRIGHTNESS_UNIFORM;
+    shader.uniforms.u_gamma = SHARED_GAMMA_UNIFORM;
     shader.uniforms.u_isLightSource = (u && u.u_isLightSource) ? u.u_isLightSource : { value: 0.0 };
 
     if (biomeTintMode > 0) {
@@ -163,7 +164,7 @@ function onBeforeCompileBlock(shader, mat) {
 
     const vertexHeader = `
         uniform float u_skyFactor;
-        uniform float u_brightness;
+        uniform float u_gamma;
         uniform float u_isLightSource;
         ${biomeTintMode > 0 ? `
         attribute vec3 aBiomeColor;
@@ -174,14 +175,25 @@ function onBeforeCompileBlock(shader, mat) {
 
     const vertexInjection = `
         #include <color_vertex>
-        float skyLight = vColor.r;
-        float blockLight = vColor.g;
+        float skyRaw = vColor.r;
+        float blockRaw = vColor.g;
+        // vColor.b > 0 なら新フォーマット(方向シェード×AO分離)、0 なら手持ち/ドロップ等の後方互換パス
+        float dirShade = (vColor.b > 0.004) ? vColor.b : 1.0;
 
         if (u_isLightSource > 0.5) {
-            vColor.rgb = vec3(1.0);
+            vColor.rgb = vec3(mix(0.88, 1.0, dirShade));
         } else {
-            float lit = max(skyLight * u_skyFactor, blockLight) * u_brightness;
-            vColor.rgb = vec3(clamp(lit, 0.04, 1.0));
+            // Java Edition LightTexture#updateLightTexture 準拠:
+            // 夜空の微青み + 松明光の微暖色を合成 -> 暗所フロア -> notGamma 補間 -> 最終方向シェード×AO乗算
+            vec3 skyTint = mix(vec3(0.76, 0.84, 1.0), vec3(1.0), u_skyFactor);
+            vec3 blkTint = vec3(1.0, 0.93, 0.82);
+            vec3 baseCol = max(skyTint * (skyRaw * u_skyFactor), blkTint * blockRaw);
+            baseCol = clamp(baseCol * 0.96 + vec3(0.03), 0.0, 1.0);
+            vec3 invCol = vec3(1.0) - baseCol;
+            vec3 notGamma = vec3(1.0) - invCol * invCol * invCol * invCol;
+            vec3 litCol = mix(baseCol, notGamma, clamp(u_gamma, 0.0, 1.0));
+            litCol = clamp(litCol * 0.96 + vec3(0.03), 0.0, 1.0);
+            vColor.rgb = litCol * dirShade;
         }
         ${biomeTintMode > 0 ? `
         vBiomeTint = (dot(aBiomeColor, aBiomeColor) > 0.0001) ? aBiomeColor : u_defaultBiomeTint;
@@ -189,7 +201,13 @@ function onBeforeCompileBlock(shader, mat) {
     `;
 
     shader.vertexShader = (vertexHeader + shader.vertexShader)
-        .replace('#include <color_vertex>', vertexInjection);
+        .replace('#include <color_vertex>', vertexInjection)
+        .replace(
+            '#include <fog_vertex>',
+            `#ifdef USE_FOG
+                fogDepth = length( mvPosition.xyz );
+            #endif`
+        );
 
     if (biomeTintMode === 1) {
         shader.fragmentShader = `
@@ -239,9 +257,9 @@ const BLOCK_MATERIALS_CACHE = new Map();
 const GLOBAL_BLOCK_MATERIAL_POOL = new Map();
 const STATE_MATERIALS_CACHE = new Map();
 const FACE_ORDER = ["east", "west", "top", "bottom", "south", "north"];
-const _shaderKeyNone = () => 'mc_block_light_v3_0';
-const _shaderKeyTint = () => 'mc_block_light_v3_1';
-const _shaderKeyOverlay = () => 'mc_block_light_v3_2';
+const _shaderKeyNone = () => 'mc_block_light_v5_0';
+const _shaderKeyTint = () => 'mc_block_light_v5_1';
+const _shaderKeyOverlay = () => 'mc_block_light_v5_2';
 
 export function getOrCreateSharedBlockMaterial(texPath, config, props, override = null, faceName = null) {
     const opacity = (override && override.opacity !== undefined) ? override.opacity : (config.opacity ?? 1.0);
@@ -290,6 +308,7 @@ export function getOrCreateSharedBlockMaterial(texPath, config, props, override 
     mat.userData.shaderUniforms = {
         u_skyFactor: SHARED_SKY_UNIFORM,
         u_brightness: SHARED_BRIGHTNESS_UNIFORM,
+        u_gamma: SHARED_GAMMA_UNIFORM,
         u_isLightSource: { value: isLightSource ? 1.0 : 0.0 },
         biomeTintMode,
         defaultBiomeTint: (biomeTintType === "foliage") ? DEFAULT_FOLIAGE_TINT : DEFAULT_GRASS_TINT,

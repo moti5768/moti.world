@@ -14,6 +14,14 @@ let cloudMaterial = null;
 let cloudScrollX = 0;
 let lastSkyFactor = -1;
 let lastCloudAbove = null;
+let cloudsEnabled = true;
+
+export function setCloudsEnabled(enabled) {
+    cloudsEnabled = !!enabled;
+    if (cloudMesh) {
+        cloudMesh.visible = cloudsEnabled;
+    }
+}
 
 function wrapUnit(v) {
     const r = v % 1;
@@ -122,6 +130,7 @@ function ensureCloudMesh(scene) {
     // 雲は水面(renderOrder=10)より先に描き、半透明水面越しに空と雲が正しく合成されるようにする
     mesh.renderOrder = 5;
     mesh.frustumCulled = false;
+    mesh.visible = cloudsEnabled;
 
     scene.add(mesh);
     cloudMesh = mesh;
@@ -157,10 +166,15 @@ export function updateCloudTiles(delta) {
 }
 
 /**
- * 昼夜サイクルに応じた雲の明るさ（色）を O(1) 更新
+ * 昼夜サイクルに応じた雲の色（Java Edition ClientLevel#getCloudColor 準拠 RGB またはスカラー）を O(1) 更新
  */
 export function updateCloudOpacity(playerPos, currentSkyFactor = 1.0) {
     if (!cloudMaterial) return;
+    if (currentSkyFactor && typeof currentSkyFactor === "object") {
+        cloudMaterial.color.setRGB(currentSkyFactor.r, currentSkyFactor.g, currentSkyFactor.b);
+        lastSkyFactor = -1;
+        return;
+    }
     if (currentSkyFactor !== lastSkyFactor) {
         cloudMaterial.color.setScalar(currentSkyFactor);
         lastSkyFactor = currentSkyFactor;

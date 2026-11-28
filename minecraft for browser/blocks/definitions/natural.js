@@ -13,6 +13,7 @@ function plant(name, texture, size, offsetY, overwrite = false) {
         transparent: true,
         lightOpacity: 0,
         overwrite,
+        hardness: 0.0,
         customCollision: () => getCustomCollision("cross"),
         cullAdjacentFaces: false,
         screenFill: false,
@@ -37,6 +38,7 @@ defineBlocks({
 
     GRASS: {
         name: "grass_block",
+        hardness: 0.6,
         biomeTint: "grass",
         sideOverlay: "textures/blocks/grass_side_overlay.png",
         properties: { snowy: false },
@@ -132,21 +134,23 @@ defineBlocks({
         }
     },
 
-    DIRT: { name: "dirt", textures: { all: "textures/blocks/dirt.png" } },
-    SAND: { name: "sand", isFallingBlock: true, textures: { all: "textures/blocks/sand.png" } },
+    DIRT: { name: "dirt", hardness: 0.5, textures: { all: "textures/blocks/dirt.png" } },
+    SAND: { name: "sand", hardness: 0.5, isFallingBlock: true, textures: { all: "textures/blocks/sand.png" } },
     SANDSTONE: {
         name: "sandstone",
+        hardness: 0.8,
         textures: {
             top: "textures/blocks/sandstone_top.png",
             side: "textures/blocks/sandstone_normal.png",
             bottom: "textures/blocks/sandstone_bottom.png"
         }
     },
-    SNOW: { name: "snow", textures: { all: "textures/blocks/snow.png" } },
-    GRAVEL: { name: "gravel", isFallingBlock: true, textures: { all: "textures/blocks/gravel.png" } },
+    SNOW: { name: "snow", hardness: 0.2, textures: { all: "textures/blocks/snow.png" } },
+    GRAVEL: { name: "gravel", hardness: 0.6, isFallingBlock: true, textures: { all: "textures/blocks/gravel.png" } },
 
     LOG_OAK: {
         name: "log_oak",
+        hardness: 2.0,
         isLog: true,
         textures: {
             top: "textures/blocks/log_oak_top.png",
@@ -157,6 +161,7 @@ defineBlocks({
 
     LEAVES_OAK: {
         name: "leaves_oak",
+        hardness: 0.2,
         biomeTint: "foliage",
         textures: { all: "textures/blocks/leaves_oak.png" },
         geometryType: "leaves",
@@ -164,6 +169,39 @@ defineBlocks({
         cullAdjacentFaces: false,
         lightOpacity: 1,
         screenFill: false
+    },
+
+    MUSHROOM_BLOCK_RED: {
+        name: "red_mushroom_block",
+        creativeTab: "natural",
+        hardness: 0.2,
+        textures: {
+            top: "textures/blocks/mushroom_block_skin_red.png",
+            side: "textures/blocks/mushroom_block_skin_red.png",
+            bottom: "textures/blocks/mushroom_block_inside.png"
+        }
+    },
+
+    MUSHROOM_BLOCK_BROWN: {
+        name: "brown_mushroom_block",
+        creativeTab: "natural",
+        hardness: 0.2,
+        textures: {
+            top: "textures/blocks/mushroom_block_skin_brown.png",
+            side: "textures/blocks/mushroom_block_skin_brown.png",
+            bottom: "textures/blocks/mushroom_block_inside.png"
+        }
+    },
+
+    MUSHROOM_STEM: {
+        name: "mushroom_stem",
+        creativeTab: "natural",
+        hardness: 0.2,
+        textures: {
+            top: "textures/blocks/mushroom_block_inside.png",
+            bottom: "textures/blocks/mushroom_block_inside.png",
+            side: "textures/blocks/mushroom_block_skin_stem.png"
+        }
     },
 
     FLOWER: plant("flower", "textures/blocks/flower.png", 0.4, 0.3, false),

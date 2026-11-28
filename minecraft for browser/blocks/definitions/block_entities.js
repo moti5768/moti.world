@@ -81,5 +81,26 @@ defineBlocks({
             }
             return "consumed";
         }
+    },
+
+    CRAFTING_TABLE: {
+        name: "crafting_table",
+        creativeTab: "functional",
+        fallbackTexture: "textures/blocks/crafting_table_front.png",
+        textures: {
+            top: "textures/blocks/crafting_table_top.png",
+            bottom: "textures/blocks/planks_oak.png",
+            north: "textures/blocks/crafting_table_front.png",
+            south: "textures/blocks/crafting_table_side.png",
+            east: "textures/blocks/crafting_table_side.png",
+            west: "textures/blocks/crafting_table_front.png"
+        },
+        hardness: 2.5,
+        onInteract: ({ openCraftingTable }) => {
+            if (typeof openCraftingTable === "function") {
+                openCraftingTable();
+            }
+            return "consumed";
+        }
     }
 });

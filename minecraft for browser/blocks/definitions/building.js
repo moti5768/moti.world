@@ -151,26 +151,27 @@ const slab = (name, textures, options = {}) => {
 };
 
 defineBlocks({
-    STONE: cube("stone", "textures/blocks/stone.png"),
-    COBBLE_STONE: cube("cobblestone", "textures/blocks/cobblestone.png"),
-    COBBLE_STONE_MOSSY: cube("cobblestone_mossy", "textures/blocks/cobblestone_mossy.png"),
-    COAL_ORE: cube("coal_ore", "textures/blocks/coal_ore.png"),
-    IRON_ORE: cube("iron_ore", "textures/blocks/iron_ore.png"),
-    GOLD_ORE: cube("gold_ore", "textures/blocks/gold_ore.png"),
-    REDSTONE_ORE: cube("redstone_ore", "textures/blocks/redstone_ore.png"),
-    LAPIS_ORE: cube("lapis_ore", "textures/blocks/lapis_ore.png"),
-    EMERALD_ORE: cube("emerald_ore", "textures/blocks/emerald_ore.png"),
-    PLANKS_OAK: cube("planks_oak", "textures/blocks/planks_oak.png"),
-    BRICK: cube("brick", "textures/blocks/brick.png"),
-    BEDROCK: cube("bedrock", "textures/blocks/bedrock.png"),
-    WHITE_WOOL: cube("white_wool", "textures/blocks/wool_colored_white.png"),
+    STONE: cube("stone", "textures/blocks/stone.png", { hardness: 1.5 }),
+    COBBLE_STONE: cube("cobblestone", "textures/blocks/cobblestone.png", { hardness: 2.0 }),
+    COBBLE_STONE_MOSSY: cube("cobblestone_mossy", "textures/blocks/cobblestone_mossy.png", { hardness: 2.0 }),
+    COAL_ORE: cube("coal_ore", "textures/blocks/coal_ore.png", { hardness: 3.0 }),
+    IRON_ORE: cube("iron_ore", "textures/blocks/iron_ore.png", { hardness: 3.0 }),
+    GOLD_ORE: cube("gold_ore", "textures/blocks/gold_ore.png", { hardness: 3.0 }),
+    REDSTONE_ORE: cube("redstone_ore", "textures/blocks/redstone_ore.png", { hardness: 3.0 }),
+    LAPIS_ORE: cube("lapis_ore", "textures/blocks/lapis_ore.png", { hardness: 3.0 }),
+    EMERALD_ORE: cube("emerald_ore", "textures/blocks/emerald_ore.png", { hardness: 3.0 }),
+    PLANKS_OAK: cube("planks_oak", "textures/blocks/planks_oak.png", { hardness: 2.0 }),
+    BRICK: cube("brick", "textures/blocks/brick.png", { hardness: 2.0 }),
+    BEDROCK: cube("bedrock", "textures/blocks/bedrock.png", { hardness: -1 }),
+    WHITE_WOOL: cube("white_wool", "textures/blocks/wool_colored_white.png", { hardness: 0.8 }),
     GLOWSTONE: cube("glowstone", "textures/blocks/glowstone.png", {
         lightLevel: 15,
-        hardness: 1.0,
+        hardness: 0.3,
         redstoneConductive: false
     }),
 
     GLASS: cube("glass", "textures/blocks/glass.png", {
+        hardness: 0.3,
         transparent: true,
         lightOpacity: 0,
         screenFill: false
@@ -192,6 +193,7 @@ defineBlocks({
 
     WHITE_WOOL_CARPET: {
         name: "white_wool_carpet",
+        hardness: 0.1,
         textures: { all: "textures/blocks/wool_colored_white.png" },
         geometryType: "carpet",
         transparent: true,
@@ -206,6 +208,7 @@ defineBlocks({
 
     LADDER: {
         name: "ladder",
+        hardness: 0.4,
         textures: { all: "textures/blocks/ladder.png" },
         geometryType: "ladder",
         transparent: true,

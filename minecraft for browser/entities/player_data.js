@@ -101,7 +101,18 @@ export function createPlayerData() {
         if (Array.isArray(runtime.hotbarKeys)) {
             for (let i = 0; i < 9; i++) {
                 const key = runtime.hotbarKeys[i];
-                data.inventory[i] = key ? { id: `minecraft:${key.toLowerCase()}`, key, count: 64 } : null;
+                if (!key) {
+                    data.inventory[i] = null;
+                } else {
+                    const existing = data.inventory[i];
+                    if (existing && existing.key === key && existing.count > 0) {
+                        // 実インベントリのスタック個数を維持
+                        existing.id = `minecraft:${key.toLowerCase()}`;
+                    } else {
+                        const fallbackCount = (data.gameMode === GAME_MODES.CREATIVE) ? 1 : 64;
+                        data.inventory[i] = { id: `minecraft:${key.toLowerCase()}`, key, count: fallbackCount };
+                    }
+                }
             }
         }
     }
@@ -186,12 +197,127 @@ export function createPlayerData() {
         }
     }
 
+    const MAX_STACK_SIZE = 64;
+
+    function getSlot(slotIdx) {
+        if (slotIdx < 0 || slotIdx >= data.inventory.length) return null;
+        const item = data.inventory[slotIdx];
+        return (item && item.key && item.count > 0) ? item : null;
+    }
+
+    function setSlot(slotIdx, key, count = 1) {
+        if (slotIdx < 0 || slotIdx >= data.inventory.length) return null;
+        const n = count | 0;
+        if (!key || n <= 0) {
+            data.inventory[slotIdx] = null;
+            return null;
+        }
+        const clamped = Math.max(1, Math.min(MAX_STACK_SIZE, n));
+        const rec = { id: `minecraft:${String(key).toLowerCase()}`, key: String(key), count: clamped };
+        data.inventory[slotIdx] = rec;
+        return rec;
+    }
+
+    function clearSlot(slotIdx) {
+        if (slotIdx < 0 || slotIdx >= data.inventory.length) return;
+        data.inventory[slotIdx] = null;
+    }
+
+    /**
+     * アイテムをインベントリへ追加（Java Edition 準拠: ホットバー→メインの順で既存スタック合体→空き枠格納）
+     * @returns {{ added: number, remaining: number }}
+     */
+    function addItem(key, count = 1) {
+        if (!key) return { added: 0, remaining: Math.max(0, count | 0) };
+        const strKey = String(key);
+        let remaining = Math.max(0, count | 0);
+        const initial = remaining;
+        if (remaining <= 0) return { added: 0, remaining: 0 };
+
+        // 1. 既存の同種スタックへ合体 (0..8 ホットバー優先 -> 9..35 メイン)
+        for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
+            const cur = data.inventory[i];
+            if (cur && cur.key === strKey && cur.count < MAX_STACK_SIZE) {
+                const space = MAX_STACK_SIZE - cur.count;
+                const put = Math.min(space, remaining);
+                cur.count += put;
+                remaining -= put;
+            }
+        }
+
+        // 2. 空きスロットへ新規格納 (0..8 ホットバー優先 -> 9..35 メイン)
+        for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
+            if (!data.inventory[i]) {
+                const put = Math.min(MAX_STACK_SIZE, remaining);
+                setSlot(i, strKey, put);
+                remaining -= put;
+            }
+        }
+
+        return { added: initial - remaining, remaining };
+    }
+
+    function consumeSlot(slotIdx, amount = 1) {
+        const cur = getSlot(slotIdx);
+        if (!cur) return 0;
+        const take = Math.min(cur.count, Math.max(0, amount | 0));
+        cur.count -= take;
+        if (cur.count <= 0) {
+            data.inventory[slotIdx] = null;
+        }
+        return take;
+    }
+
+    function countItem(key) {
+        if (!key) return 0;
+        let total = 0;
+        for (let i = 0; i < data.inventory.length; i++) {
+            const cur = data.inventory[i];
+            if (cur && cur.key === key && cur.count > 0) total += cur.count;
+        }
+        return total;
+    }
+
+    /**
+     * 指定キーのアイテムをインベントリ全体から必要個数だけ取り出す（レシピ自動配置用）
+     */
+    function takeItem(key, amount = 1) {
+        let need = Math.max(0, amount | 0);
+        if (!key || need <= 0) return 0;
+        if (countItem(key) < need) return 0;
+
+        let taken = 0;
+        // メインインベントリ(9..35)から優先消費し、足りなければホットバー(0..8)から消費
+        for (let pass = 0; pass < 2 && need > 0; pass++) {
+            const start = pass === 0 ? 9 : 0;
+            const end = pass === 0 ? data.inventory.length : 9;
+            for (let i = start; i < end && need > 0; i++) {
+                const cur = data.inventory[i];
+                if (cur && cur.key === key && cur.count > 0) {
+                    const sub = Math.min(cur.count, need);
+                    cur.count -= sub;
+                    if (cur.count <= 0) data.inventory[i] = null;
+                    taken += sub;
+                    need -= sub;
+                }
+            }
+        }
+        return taken;
+    }
+
     return {
         data,
         reset,
         syncFromRuntime,
         exportNBT,
         importNBT,
+        getSlot,
+        setSlot,
+        clearSlot,
+        addItem,
+        consumeSlot,
+        countItem,
+        takeItem,
         setGameMode(mode) {
             data.gameMode = mode;
             data.abilities.mayfly = (mode === GAME_MODES.CREATIVE || mode === GAME_MODES.SPECTATOR);

@@ -32,6 +32,27 @@ function makeWorldChunkId(worldUid, dimension, chunkKey) {
 }
 
 /**
+ * 保存・読込時の gameMode を数値 (0:Survival, 1:Creative, 2:Adventure, 3:Spectator) へ正規化
+ * ※0(サバイバル)が || 演算子で falsy 扱いされるバグを防ぎ、旧文字列データも救済する
+ */
+function normalizeSavedGameMode(...candidates) {
+    for (let i = 0; i < candidates.length; i++) {
+        const v = candidates[i];
+        if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 3) {
+            return v;
+        }
+        if (typeof v === "string") {
+            const lower = v.trim().toLowerCase();
+            if (lower === "survival" || lower === "0") return 0;
+            if (lower === "creative" || lower === "1") return 1;
+            if (lower === "adventure" || lower === "2") return 2;
+            if (lower === "spectator" || lower === "3") return 3;
+        }
+    }
+    return 1; // デフォルト: Creative
+}
+
+/**
  * DB接続をキャッシュ付きで取得する（接続リーク防止＆バージョン変更時の自動再接続）
  */
 async function openRawDB() {
@@ -145,7 +166,10 @@ async function ensureLegacyMigrated(db) {
                 chunkCount++;
             }
 
-            const restoredGameMode = legacy.worldEntitiesState?.playerData?.gameMode || "creative";
+            const restoredGameMode = normalizeSavedGameMode(
+                legacy.worldEntitiesState?.playerData?.playerGameType,
+                legacy.worldEntitiesState?.playerData?.gameMode
+            );
             worldsStore.put({
                 worldUid: legacy.worldUid,
                 name: "保存済みの世界",
@@ -345,7 +369,11 @@ export async function listWorlds() {
                 worldUid: w.worldUid,
                 name: (typeof w.name === "string" && w.name.trim()) ? w.name.trim() : "新しい世界",
                 seed: w.seed ?? 0,
-                gameMode: w.gameMode || w.worldEntitiesState?.playerData?.gameMode || "creative",
+                gameMode: normalizeSavedGameMode(
+                    w.worldEntitiesState?.playerData?.playerGameType,
+                    w.gameMode,
+                    w.worldEntitiesState?.playerData?.gameMode
+                ),
                 dimension: w.dimension || DEFAULT_DIMENSION,
                 gameTime: w.gameTime ?? 0,
                 chunkCount: w.chunkCount ?? 0,
@@ -423,7 +451,7 @@ export async function deleteWorld(worldUid) {
 export async function saveWorldData({
     seed,
     worldName = null,
-    gameMode = "creative",
+    gameMode = null,
     dimension = DEFAULT_DIMENSION,
     playerPos,
     chunkManager,
@@ -470,7 +498,12 @@ export async function saveWorldData({
         worldUid: activeWorldUid,
         name: finalName,
         seed,
-        gameMode: gameMode || worldEntitiesState?.playerData?.gameMode || existingRecord?.gameMode || "creative",
+        gameMode: normalizeSavedGameMode(
+            gameMode,
+            worldEntitiesState?.playerData?.playerGameType,
+            worldEntitiesState?.playerData?.gameMode,
+            existingRecord?.gameMode
+        ),
         dimension: dimension || DEFAULT_DIMENSION,
         pos: playerPos,
         gameTime,
@@ -564,7 +597,11 @@ export async function loadWorldData(worldUid, dimension = DEFAULT_DIMENSION) {
                 worldUid: world.worldUid,
                 worldName: world.name || "新しい世界",
                 seed: world.seed,
-                gameMode: world.gameMode || world.worldEntitiesState?.playerData?.gameMode || "creative",
+                gameMode: normalizeSavedGameMode(
+                    world.worldEntitiesState?.playerData?.playerGameType,
+                    world.gameMode,
+                    world.worldEntitiesState?.playerData?.gameMode
+                ),
                 dimension: world.dimension || DEFAULT_DIMENSION,
                 pos: world.pos ?? null,
                 gameTime: world.gameTime ?? 6000,

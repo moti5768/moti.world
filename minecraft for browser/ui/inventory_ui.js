@@ -2,10 +2,11 @@
 import * as THREE from '../build/three.module.js';
 
 /* ======================================================
-   【インベントリ・ホットバー・アイテムプレビュー統合UI】(ui/inventory_ui.js)
+   【インベントリ・36スロット持ち物・クラフト・ホットバー統合UI】(ui/inventory_ui.js)
    - 2D / 3D / 専用 itemIcon プレビュー生成と32bitハッシュキャッシュ
-   - クリエイティブタブ自動分類（creativeTab 明示指定を最優先）
-   - ホットバー 9 スロット管理・ツールチップ・開閉状態の一元管理
+   - クリエイティブカタログ ＋ サバイバル 36 スロット（メイン27＋ホットバー9）
+   - アイテム個数の数値表示（HUDホットバー／持ち物／クラフト／カーソル）
+   - 2x2 / 3x3 クラフトグリッド ＆ レシピ一覧ワンクリック配置
    ====================================================== */
 
 const INVENTORY_TABS = [
@@ -13,10 +14,10 @@ const INVENTORY_TABS = [
     { id: "building", label: "建築" },
     { id: "natural", label: "自然" },
     { id: "redstone", label: "レッドストーン" },
-    { id: "functional", label: "機能" }
+    { id: "functional", label: "機能" },
+    { id: "survival", label: "持ち物・クラフト" }
 ];
 
-// creativeTab 未指定ブロック向けのフォールバック分類テーブル
 const NATURAL_FALLBACK_NAMES = new Set([
     "grass_block", "dirt", "sand", "sandstone", "snow", "gravel"
 ]);
@@ -25,19 +26,16 @@ const BUILDING_EXTRA_NAMES = new Set(["sandstone", "glowstone"]);
 
 const HOTBAR_ICON_SIZE_PX = "34px";
 const INVENTORY_ICON_SIZE_PX = "38px";
+const MAX_STACK_SIZE = 64;
 
 function createCanvas(size) {
     return Object.assign(document.createElement("canvas"), { width: size, height: size });
 }
 
-// ID(0~65535)、サイズ(0~255)、タイプ(0:2D / 1:3D / 2:itemIcon) を1つの32bit整数にパック
 function getPreviewHash(id, size, type) {
     return (id << 16) | (size << 8) | type;
 }
 
-/**
- * ブロック定義の creativeTab（明示指定）または属性から所属タブ配列を自動解決する
- */
 function resolveBlockCreativeTabs(cfg) {
     if (cfg.creativeTab) {
         return Array.isArray(cfg.creativeTab) ? cfg.creativeTab : [cfg.creativeTab];
@@ -47,7 +45,6 @@ function resolveBlockCreativeTabs(cfg) {
     const name = cfg.name || "";
     const gType = cfg.geometryType || "cube";
 
-    // 1. レッドストーン系（デフォルト値 "none" を除外し厳密判定）
     const hasRedstoneRole = typeof cfg.redstoneRole === "string" &&
         cfg.redstoneRole.length > 0 &&
         cfg.redstoneRole !== "none";
@@ -61,7 +58,6 @@ function resolveBlockCreativeTabs(cfg) {
         tabs.push("redstone");
     }
 
-    // 2. 機能・装飾系（ドア・トラップドアはレッドストーンと機能の両方に表示）
     if (
         cfg.blockEntityType ||
         cfg.isLadder === true ||
@@ -72,7 +68,6 @@ function resolveBlockCreativeTabs(cfg) {
         tabs.push("functional");
     }
 
-    // 3. 自然系
     if (
         gType === "cross" ||
         gType === "water" ||
@@ -84,12 +79,90 @@ function resolveBlockCreativeTabs(cfg) {
         tabs.push("natural");
     }
 
-    // 4. 建築系
     if (tabs.length === 0 || BUILDING_EXTRA_NAMES.has(name)) {
         tabs.push("building");
     }
 
     return tabs;
+}
+
+/**
+ * playerData 未注入時用の軽量フォールバックストア（段階移行中の安全性保証）
+ */
+function createFallbackInventoryStore() {
+    const inv = new Array(36).fill(null);
+    return {
+        data: { inventory: inv, selectedItemSlot: 0, gameMode: 1 },
+        getSlot(i) {
+            const it = inv[i];
+            return (it && it.key && it.count > 0) ? it : null;
+        },
+        setSlot(i, key, count = 1) {
+            if (i < 0 || i >= 36) return null;
+            if (!key || count <= 0) {
+                inv[i] = null;
+                return null;
+            }
+            inv[i] = { id: `minecraft:${key.toLowerCase()}`, key, count: Math.min(MAX_STACK_SIZE, count | 0) };
+            return inv[i];
+        },
+        clearSlot(i) {
+            if (i >= 0 && i < 36) inv[i] = null;
+        },
+        addItem(key, count = 1) {
+            let rem = Math.max(0, count | 0);
+            const init = rem;
+            for (let i = 0; i < 36 && rem > 0; i++) {
+                if (inv[i] && inv[i].key === key && inv[i].count < MAX_STACK_SIZE) {
+                    const put = Math.min(MAX_STACK_SIZE - inv[i].count, rem);
+                    inv[i].count += put;
+                    rem -= put;
+                }
+            }
+            for (let i = 0; i < 36 && rem > 0; i++) {
+                if (!inv[i]) {
+                    const put = Math.min(MAX_STACK_SIZE, rem);
+                    this.setSlot(i, key, put);
+                    rem -= put;
+                }
+            }
+            return { added: init - rem, remaining: rem };
+        },
+        consumeSlot(i, amount = 1) {
+            const cur = this.getSlot(i);
+            if (!cur) return 0;
+            const take = Math.min(cur.count, Math.max(0, amount | 0));
+            cur.count -= take;
+            if (cur.count <= 0) inv[i] = null;
+            return take;
+        },
+        countItem(key) {
+            let t = 0;
+            for (let i = 0; i < 36; i++) {
+                if (inv[i] && inv[i].key === key) t += inv[i].count;
+            }
+            return t;
+        },
+        takeItem(key, amount = 1) {
+            let need = Math.max(0, amount | 0);
+            if (this.countItem(key) < need) return 0;
+            let taken = 0;
+            for (let pass = 0; pass < 2 && need > 0; pass++) {
+                const s = pass === 0 ? 9 : 0;
+                const e = pass === 0 ? 36 : 9;
+                for (let i = s; i < e && need > 0; i++) {
+                    if (inv[i] && inv[i].key === key) {
+                        const sub = Math.min(inv[i].count, need);
+                        inv[i].count -= sub;
+                        if (inv[i].count <= 0) inv[i] = null;
+                        taken += sub;
+                        need -= sub;
+                    }
+                }
+            }
+            return taken;
+        }
+    };
 }
 
 export function createInventoryUI(deps) {
@@ -101,14 +174,28 @@ export function createInventoryUI(deps) {
         getBlockMaterialsFast,
         idToKey,
         keyToId,
+        playerData = null,
+        recipeEngine = null,
+        getGameMode = null,
         onActiveBlockChanged = null,
-        onOpenChanged = null
+        onOpenChanged = null,
+        onDropOverflow = null
     } = deps;
+
+    const store = playerData || createFallbackInventoryStore();
 
     let activeBlockType = 0;
     let selectedHotbarIndex = 0;
     let isOpen = false;
     let activeInventoryTab = "all";
+
+    // サバイバル＆クラフト UI 状態
+    let craftingGridSize = 2; // 2 (2x2) | 3 (3x3)
+    let isCraftingTableSession = false;
+    let craftingSlots = new Array(9).fill(null); // [{ key, count } | null]
+    let currentCraftMatch = null;
+    let cursorItem = null; // { key, count } | null
+    let recipeBookOpen = false;
 
     const inventoryEntries = [];
     const imageCache = new Map();
@@ -119,7 +206,7 @@ export function createInventoryUI(deps) {
     let lastMouseX = 0;
     let lastMouseY = 0;
 
-    // 3Dプレビュー用オフスクリーン描画リソース（初回使用時に遅延初期化）
+    // 3Dプレビュー用オフスクリーン描画リソース
     let shared3DCanvas = null;
     let sharedRenderer = null;
     let sharedScene = null;
@@ -128,6 +215,11 @@ export function createInventoryUI(deps) {
     const _previewBox = new THREE.Box3();
     const _previewCenter = new THREE.Vector3();
     const _previewOrigin = new THREE.Vector3(0, 0, 0);
+
+    function isSurvivalMode() {
+        const mode = (typeof getGameMode === "function") ? getGameMode() : (store.data?.gameMode ?? 1);
+        return mode === 0; // GAME_MODES.SURVIVAL
+    }
 
     function ensure3DPreviewContext() {
         if (sharedRenderer) return;
@@ -170,7 +262,6 @@ export function createInventoryUI(deps) {
         });
     }
 
-    // --- 2Dプレビュー ---
     function create2DPreview({ id, textures = {}, previewTexture = null, previewOptions = {} }, size) {
         const hashKey = getPreviewHash(id, size, 0);
 
@@ -198,7 +289,6 @@ export function createInventoryUI(deps) {
 
         const src = previewTexture || textures.all || textures.side || textures.top;
         if (!src) {
-            console.warn(`テクスチャ定義なし block: ${id}`);
             drawErrorPattern(ctx, size);
             const cacheCanvas = createCanvas(size);
             cacheCanvas.getContext("2d").drawImage(canvas, 0, 0);
@@ -240,8 +330,7 @@ export function createInventoryUI(deps) {
             const cacheCanvas = createCanvas(size);
             cacheCanvas.getContext("2d").drawImage(canvas, 0, 0);
             previewCache.set(hashKey, cacheCanvas);
-        }).catch((e) => {
-            console.error(`画像読み込み失敗 block: ${id}`, e);
+        }).catch(() => {
             drawErrorPattern(ctx, size);
             const cacheCanvas = createCanvas(size);
             cacheCanvas.getContext("2d").drawImage(canvas, 0, 0);
@@ -252,7 +341,6 @@ export function createInventoryUI(deps) {
         return canvas;
     }
 
-    // --- 3Dプレビュー（共有ジオメトリ・共有テクスチャ保護版） ---
     async function create3DPreview({ id, previewOptions = {}, geometryType }, size) {
         const hashKey = getPreviewHash(id, size, 1);
 
@@ -281,10 +369,7 @@ export function createInventoryUI(deps) {
         const maskedMeta = previewMeta & (cfg.stateMask ?? 0xFFF);
         const sharedGeom = getBlockGeometry(cfg.geometryType, cfg, maskedMeta);
         const sharedMats = getBlockMaterialsFast(id, maskedMeta);
-        if (!sharedGeom || !sharedMats) {
-            console.error(`プレビュー素材取得失敗 id: ${id}`);
-            return previewCanvas;
-        }
+        if (!sharedGeom || !sharedMats) return previewCanvas;
 
         const originalMaterials = Array.isArray(sharedMats) ? sharedMats : [sharedMats];
         const previewMaterials = originalMaterials.map((m) => new THREE.MeshBasicMaterial({
@@ -380,7 +465,6 @@ export function createInventoryUI(deps) {
         }
     }
 
-    // --- 専用 2D アイテムアイコンプレビュー ---
     async function createItemIconPreview(config, size) {
         const rawIcon = config.itemIcon;
         if (!rawIcon) return null;
@@ -439,7 +523,6 @@ export function createInventoryUI(deps) {
             previewCache.set(hashKey, cacheCanvas);
             return canvas;
         } catch (e) {
-            console.warn(`[ItemIcon] 2Dアイテム画像未配置のため通常プレビューへフォールバック (${config.name}): ${iconCfg.texture}`);
             return null;
         }
     }
@@ -459,6 +542,24 @@ export function createInventoryUI(deps) {
 
     const createInventoryItemPreview = (blockConfig) => createItemPreview(blockConfig, 40);
     const createHotbarItemPreview = (blockConfig) => createItemPreview(blockConfig, 64);
+
+    // --- DOM 要素参照 ---
+    const inventoryContainer = document.getElementById("inventory-container");
+    const inventoryTabsEl = document.getElementById("inventory-tabs");
+    const inventoryModeTitleEl = document.getElementById("inventory-mode-title");
+    const creativeCatalogEl = document.getElementById("inventory");
+    const survivalViewEl = document.getElementById("survival-inventory-view");
+    const mainInvGridEl = document.getElementById("player-main-inventory");
+    const hotbarInvGridEl = document.getElementById("player-hotbar-inventory");
+    const craftingGridEl = document.getElementById("crafting-grid");
+    const craftingOutputEl = document.getElementById("crafting-output-slot");
+    const btnCraftGridToggle = document.getElementById("btn-craft-grid-toggle");
+    const btnRecipeBookToggle = document.getElementById("btn-recipe-book-toggle");
+    const recipeBookPanelEl = document.getElementById("recipe-book-panel");
+    const recipeBookListEl = document.getElementById("recipe-book-list");
+    const cursorItemEl = document.getElementById("inv-cursor-item");
+
+    if (inventoryContainer) inventoryContainer.style.display = "none";
 
     // --- ツールチップ ---
     function updateTooltipPosition(clientX, clientY) {
@@ -480,23 +581,30 @@ export function createInventoryUI(deps) {
         if (!tooltipEl || !isOpen) return;
 
         const targetEl = document.elementFromPoint(lastMouseX, lastMouseY);
-        const itemEl = targetEl?.closest(".inventory-item");
+        const itemEl = targetEl?.closest(".inventory-item, .inv-slot");
 
-        if (itemEl) {
-            const blockId = itemEl.dataset.blocktype;
+        if (itemEl && itemEl.dataset.blocktype) {
+            const blockId = Number(itemEl.dataset.blocktype);
             const cfg = getBlockConfiguration(blockId);
-            tooltipEl.textContent = cfg?.name || "Unknown";
-            tooltipEl.style.display = "block";
-            updateTooltipPosition(lastMouseX, lastMouseY);
-        } else {
-            tooltipEl.style.display = "none";
+            if (cfg) {
+                tooltipEl.textContent = cfg.name || "Unknown";
+                tooltipEl.style.display = "block";
+                updateTooltipPosition(lastMouseX, lastMouseY);
+                return;
+            }
         }
+        tooltipEl.style.display = "none";
     }
 
-    function attachTooltip(element, blockId) {
+    function attachTooltip(element, getBlockIdFn) {
         element.addEventListener("mouseenter", () => {
             if (!tooltipEl) return;
-            const cfg = getBlockConfiguration(blockId);
+            const bid = typeof getBlockIdFn === "function" ? getBlockIdFn() : Number(getBlockIdFn);
+            if (!bid) {
+                tooltipEl.style.display = "none";
+                return;
+            }
+            const cfg = getBlockConfiguration(bid);
             tooltipEl.textContent = cfg?.name || "Unknown";
             tooltipEl.style.display = "block";
         });
@@ -526,15 +634,75 @@ export function createInventoryUI(deps) {
         document.addEventListener("mousemove", (e) => {
             lastMouseX = e.clientX;
             lastMouseY = e.clientY;
+            if (cursorItemEl && cursorItem) {
+                cursorItemEl.style.left = `${e.clientX}px`;
+                cursorItemEl.style.top = `${e.clientY}px`;
+            }
             if (!tooltipEl || tooltipEl.style.display === "none") return;
             updateTooltipPosition(e.clientX, e.clientY);
         });
     }
 
-    // --- ホットバー＆インベントリ DOM 初期化 ---
-    const inventoryContainer = document.getElementById("inventory-container");
-    if (inventoryContainer) inventoryContainer.style.display = "none";
+    // --- 共通スロット描画（非同期プレビュー競合ガード ＋ 個数数値バッジ） ---
+    function shouldShowCountBadge(count, forceShowCount = false) {
+        if (!Number.isFinite(count) || count <= 0) return false;
+        if (forceShowCount) return count >= 1;
+        return isSurvivalMode() ? (count >= 1) : (count > 1);
+    }
 
+    function renderItemIntoSlot(slotEl, item, isHotbarHud = false, forceShowCount = false) {
+        if (!slotEl) return;
+        const key = (item && item.key && item.count > 0) ? item.key : "";
+        const bid = key ? keyToId(key) : 0;
+        const count = key ? (item.count | 0) : 0;
+
+        slotEl.dataset.blocktype = bid > 0 ? String(bid) : "";
+
+        // 同一アイテムなら数値バッジだけ即更新してキャンバス再生成を回避
+        const prevKey = slotEl.dataset.renderedKey || "";
+        if (prevKey === key) {
+            let badge = slotEl.querySelector(".slot-count");
+            if (key && shouldShowCountBadge(count, forceShowCount)) {
+                if (!badge) {
+                    badge = document.createElement("span");
+                    badge.className = "slot-count";
+                    slotEl.appendChild(badge);
+                }
+                badge.textContent = String(count);
+            } else if (badge) {
+                badge.remove();
+            }
+            return;
+        }
+
+        slotEl.dataset.renderedKey = key;
+        const token = String((Number(slotEl.dataset.renderToken || 0) + 1) | 0);
+        slotEl.dataset.renderToken = token;
+        slotEl.innerHTML = "";
+
+        if (!key || bid <= 0) return;
+
+        const cfg = getBlockConfiguration(bid);
+        if (!cfg) return;
+
+        if (shouldShowCountBadge(count, forceShowCount)) {
+            const badge = document.createElement("span");
+            badge.className = "slot-count";
+            badge.textContent = String(count);
+            slotEl.appendChild(badge);
+        }
+
+        const previewPromise = isHotbarHud ? createHotbarItemPreview(cfg) : createInventoryItemPreview(cfg);
+        previewPromise.then((canvas) => {
+            if (slotEl.dataset.renderToken !== token) return;
+            if (isHotbarHud) {
+                canvas.style.width = canvas.style.height = HOTBAR_ICON_SIZE_PX;
+            }
+            slotEl.insertBefore(canvas, slotEl.firstChild);
+        });
+    }
+
+    // --- HUD ホットバー DOM 初期化 ---
     const hotbarEl = document.getElementById("hotbar");
     const hotbarSlotEls = new Array(9);
     if (hotbarEl) {
@@ -559,70 +727,540 @@ export function createInventoryUI(deps) {
         });
     }
 
+    // --- サバイバル36スロット DOM 参照 ---
+    const survivalSlotEls = new Array(36);
+    let craftingSlotEls = [];
+
+    function renderCursorItem() {
+        if (!cursorItemEl) return;
+        if (!cursorItem || !cursorItem.key || cursorItem.count <= 0) {
+            cursorItemEl.style.display = "none";
+            cursorItemEl.innerHTML = "";
+            cursorItemEl.dataset.renderedKey = "";
+            return;
+        }
+        cursorItemEl.style.display = "flex";
+        cursorItemEl.style.left = `${lastMouseX}px`;
+        cursorItemEl.style.top = `${lastMouseY}px`;
+        renderItemIntoSlot(cursorItemEl, cursorItem, false, true);
+    }
+
     function notifyActiveBlockChanged() {
         if (typeof onActiveBlockChanged === "function") {
             onActiveBlockChanged(activeBlockType, selectedHotbarIndex);
         }
     }
 
-    function updateHotbarSelection() {
-        for (let i = 0; i < 9; i++) {
-            const el = hotbarSlotEls[i];
-            if (!el) continue;
-            if (i === selectedHotbarIndex) {
-                el.classList.add("active");
-                activeBlockType = Number(el.dataset.blocktype || 0);
-            } else {
-                el.classList.remove("active");
-            }
-        }
+    function syncActiveBlockFromSelectedSlot() {
+        const item = store.getSlot(selectedHotbarIndex);
+        const bid = item ? keyToId(item.key) : 0;
+        activeBlockType = bid > 0 ? bid : 0;
+        if (store.data) store.data.selectedItemSlot = selectedHotbarIndex;
         notifyActiveBlockChanged();
     }
 
-    function selectSlot(index) {
-        selectedHotbarIndex = Math.max(0, Math.min(8, index | 0));
-        updateHotbarSelection();
-    }
-
-    function stepSlot(delta) {
-        selectedHotbarIndex = (((selectedHotbarIndex + (delta | 0)) % 9) + 9) % 9;
-        updateHotbarSelection();
-    }
-
-    async function setHotbarSlotBlockId(slotIdx, blockId) {
-        const slotEl = hotbarSlotEls[slotIdx];
-        if (!slotEl) return;
-        const cfg = getBlockConfiguration(blockId);
-        if (!cfg) return;
-
-        slotEl.innerHTML = "";
-        slotEl.dataset.blocktype = String(blockId);
-
-        const hotbarPreview = await createHotbarItemPreview(cfg);
-        hotbarPreview.style.width = hotbarPreview.style.height = HOTBAR_ICON_SIZE_PX;
-        slotEl.appendChild(hotbarPreview);
-
-        if (slotIdx === selectedHotbarIndex) {
-            activeBlockType = Number(blockId);
-            notifyActiveBlockChanged();
-        }
-    }
-
-    async function setHotbarSlotKey(slotIdx, key) {
-        if (!key || slotIdx < 0 || slotIdx >= 9) return;
-        const bid = keyToId(key);
-        if (!bid || bid === BLOCK_TYPES.SKY) return;
-        await setHotbarSlotBlockId(slotIdx, bid);
-        updateHotbarSelection();
-    }
-
-    function getHotbarKeys() {
-        const out = new Array(9).fill("");
+    function renderHudHotbar() {
         for (let i = 0; i < 9; i++) {
-            const rawId = Number(hotbarSlotEls[i]?.dataset.blocktype || 0);
-            out[i] = rawId > 0 ? idToKey(rawId & 0xFFF) : "";
+            const el = hotbarSlotEls[i];
+            if (!el) continue;
+            el.classList.toggle("active", i === selectedHotbarIndex);
+            renderItemIntoSlot(el, store.getSlot(i), true, false);
         }
-        return out;
+    }
+
+    function renderSurvivalSlots() {
+        for (let i = 0; i < 36; i++) {
+            const el = survivalSlotEls[i];
+            if (!el) continue;
+            if (i < 9) {
+                el.classList.toggle("active-hotbar", i === selectedHotbarIndex);
+            }
+            renderItemIntoSlot(el, store.getSlot(i), false, false);
+        }
+    }
+
+    function renderCraftingSlotsUI() {
+        const count = craftingGridSize * craftingGridSize;
+        for (let i = 0; i < count; i++) {
+            renderItemIntoSlot(craftingSlotEls[i], craftingSlots[i], false, true);
+        }
+        if (craftingOutputEl) {
+            if (currentCraftMatch) {
+                craftingOutputEl.classList.add("has-result");
+                renderItemIntoSlot(
+                    craftingOutputEl,
+                    { key: currentCraftMatch.key, count: currentCraftMatch.count },
+                    false,
+                    true
+                );
+            } else {
+                craftingOutputEl.classList.remove("has-result");
+                renderItemIntoSlot(craftingOutputEl, null, false, false);
+            }
+        }
+    }
+
+    function refreshCraftingOutput() {
+        if (!recipeEngine) {
+            currentCraftMatch = null;
+            renderCraftingSlotsUI();
+            return;
+        }
+        const total = craftingGridSize * craftingGridSize;
+        const keys = new Array(total);
+        for (let i = 0; i < total; i++) {
+            keys[i] = craftingSlots[i]?.key || null;
+        }
+        currentCraftMatch = recipeEngine.matchGrid(keys, craftingGridSize, craftingGridSize);
+        renderCraftingSlotsUI();
+    }
+
+    function syncAllInventoryViews() {
+        renderHudHotbar();
+        if (isOpen) {
+            renderSurvivalSlots();
+            renderCraftingSlotsUI();
+            if (recipeBookOpen) renderRecipeBookList();
+        }
+        syncActiveBlockFromSelectedSlot();
+    }
+
+    // --- スロット共通クリック操作（左クリック全移動・右クリック分割/1個設置・Shift高速移動） ---
+    function handleSlotClick(getSlotFn, setSlotFn, isRightClick, isShiftClick, slotIndexForShift = -1) {
+        const cur = getSlotFn();
+
+        // Shift + 左クリック: ホットバー(0..8) ⇔ メイン持ち物(9..35) へ高速移動
+        if (isShiftClick && !isRightClick && slotIndexForShift >= 0) {
+            if (!cur) return;
+            const inHotbar = slotIndexForShift < 9;
+            const start = inHotbar ? 9 : 0;
+            const end = inHotbar ? 36 : 9;
+            let remaining = cur.count;
+
+            // 同種スタックへ合体
+            for (let i = start; i < end && remaining > 0; i++) {
+                const dst = store.getSlot(i);
+                if (dst && dst.key === cur.key && dst.count < MAX_STACK_SIZE) {
+                    const put = Math.min(MAX_STACK_SIZE - dst.count, remaining);
+                    dst.count += put;
+                    remaining -= put;
+                }
+            }
+            // 空きスロットへ格納
+            for (let i = start; i < end && remaining > 0; i++) {
+                if (!store.getSlot(i)) {
+                    const put = Math.min(MAX_STACK_SIZE, remaining);
+                    store.setSlot(i, cur.key, put);
+                    remaining -= put;
+                }
+            }
+            setSlotFn(remaining > 0 ? { key: cur.key, count: remaining } : null);
+            syncAllInventoryViews();
+            return;
+        }
+
+        if (!isRightClick) {
+            // 左クリック
+            if (!cursorItem) {
+                if (cur) {
+                    cursorItem = { key: cur.key, count: cur.count };
+                    setSlotFn(null);
+                }
+            } else {
+                if (!cur) {
+                    setSlotFn({ key: cursorItem.key, count: cursorItem.count });
+                    cursorItem = null;
+                } else if (cur.key === cursorItem.key && cur.count < MAX_STACK_SIZE) {
+                    const space = MAX_STACK_SIZE - cur.count;
+                    const put = Math.min(space, cursorItem.count);
+                    setSlotFn({ key: cur.key, count: cur.count + put });
+                    cursorItem.count -= put;
+                    if (cursorItem.count <= 0) cursorItem = null;
+                } else {
+                    const swap = { key: cur.key, count: cur.count };
+                    setSlotFn({ key: cursorItem.key, count: cursorItem.count });
+                    cursorItem = swap;
+                }
+            }
+        } else {
+            // 右クリック
+            if (!cursorItem) {
+                if (cur) {
+                    const half = Math.ceil(cur.count / 2);
+                    const left = cur.count - half;
+                    cursorItem = { key: cur.key, count: half };
+                    setSlotFn(left > 0 ? { key: cur.key, count: left } : null);
+                }
+            } else {
+                if (!cur) {
+                    setSlotFn({ key: cursorItem.key, count: 1 });
+                    cursorItem.count -= 1;
+                    if (cursorItem.count <= 0) cursorItem = null;
+                } else if (cur.key === cursorItem.key && cur.count < MAX_STACK_SIZE) {
+                    setSlotFn({ key: cur.key, count: cur.count + 1 });
+                    cursorItem.count -= 1;
+                    if (cursorItem.count <= 0) cursorItem = null;
+                } else {
+                    const swap = { key: cur.key, count: cur.count };
+                    setSlotFn({ key: cursorItem.key, count: cursorItem.count });
+                    cursorItem = swap;
+                }
+            }
+        }
+
+        renderCursorItem();
+        refreshCraftingOutput();
+        syncAllInventoryViews();
+    }
+
+    function returnItemToInventoryOrDrop(key, count) {
+        if (!key || count <= 0) return;
+        const { remaining } = store.addItem(key, count);
+        if (remaining > 0 && typeof onDropOverflow === "function") {
+            const bid = keyToId(key);
+            if (bid > 0) onDropOverflow(bid, remaining);
+        }
+    }
+
+    function returnCraftingGridToInventory() {
+        for (let i = 0; i < craftingSlots.length; i++) {
+            const item = craftingSlots[i];
+            if (item && item.key && item.count > 0) {
+                returnItemToInventoryOrDrop(item.key, item.count);
+                craftingSlots[i] = null;
+            }
+        }
+        currentCraftMatch = null;
+    }
+
+    function consumeOneCraftingBatch() {
+        const total = craftingGridSize * craftingGridSize;
+        for (let i = 0; i < total; i++) {
+            const item = craftingSlots[i];
+            if (!item) continue;
+            item.count -= 1;
+            if (item.count <= 0) craftingSlots[i] = null;
+        }
+    }
+
+    function handleCraftingOutputClick(isShiftClick) {
+        if (!currentCraftMatch) return;
+        const resKey = currentCraftMatch.key;
+        const resCount = currentCraftMatch.count;
+
+        if (isShiftClick) {
+            let guard = 0;
+            while (currentCraftMatch && currentCraftMatch.key === resKey && guard < 64) {
+                const { remaining } = store.addItem(resKey, resCount);
+                if (remaining > 0) {
+                    if (remaining < resCount) {
+                        consumeOneCraftingBatch();
+                        if (typeof onDropOverflow === "function") {
+                            onDropOverflow(keyToId(resKey), remaining);
+                        }
+                    }
+                    break;
+                }
+                consumeOneCraftingBatch();
+                refreshCraftingOutput();
+                guard++;
+            }
+            syncAllInventoryViews();
+            return;
+        }
+
+        if (!cursorItem) {
+            cursorItem = { key: resKey, count: resCount };
+            consumeOneCraftingBatch();
+        } else if (cursorItem.key === resKey && (cursorItem.count + resCount) <= MAX_STACK_SIZE) {
+            cursorItem.count += resCount;
+            consumeOneCraftingBatch();
+        } else {
+            return;
+        }
+
+        renderCursorItem();
+        refreshCraftingOutput();
+        syncAllInventoryViews();
+    }
+
+    // --- クラフトグリッド構築（2x2 / 3x3 切替） ---
+    function rebuildCraftingGridDOM() {
+        if (!craftingGridEl) return;
+        craftingGridEl.innerHTML = "";
+        craftingGridEl.className = `crafting-grid ${craftingGridSize === 3 ? "grid-3x3" : "grid-2x2"}`;
+        craftingSlotEls = [];
+
+        const total = craftingGridSize * craftingGridSize;
+        for (let i = 0; i < total; i++) {
+            const slotEl = document.createElement("div");
+            slotEl.className = "inv-slot craft-slot";
+            attachTooltip(slotEl, () => Number(slotEl.dataset.blocktype || 0));
+            slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
+            slotEl.addEventListener("mousedown", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                handleSlotClick(
+                    () => craftingSlots[i],
+                    (next) => { craftingSlots[i] = next; },
+                    e.button === 2,
+                    false,
+                    -1
+                );
+            });
+            craftingGridEl.appendChild(slotEl);
+            craftingSlotEls.push(slotEl);
+        }
+
+        if (btnCraftGridToggle) {
+            btnCraftGridToggle.textContent = craftingGridSize === 3 ? "3×3" : "2×2";
+            btnCraftGridToggle.classList.toggle("active", craftingGridSize === 3);
+        }
+        refreshCraftingOutput();
+    }
+
+    function setCraftingGridSize(nextSize) {
+        const size = nextSize === 3 ? 3 : 2;
+        if (craftingGridSize === size && craftingSlotEls.length === size * size) return;
+        returnCraftingGridToInventory();
+        craftingGridSize = size;
+        rebuildCraftingGridDOM();
+        syncAllInventoryViews();
+    }
+
+    // --- レシピ一覧の描画＆ワンクリック自動配置 ---
+    function getRecipeRequiredCounts(recipe) {
+        const needs = new Map();
+        if (recipe.type === "crafting_shaped") {
+            for (let i = 0; i < recipe.cells.length; i++) {
+                const choices = recipe.cells[i];
+                if (!choices || choices.length === 0) continue;
+                const k = choices[0];
+                needs.set(k, (needs.get(k) || 0) + 1);
+            }
+        } else if (recipe.type === "crafting_shapeless") {
+            for (let i = 0; i < recipe.ingredients.length; i++) {
+                const choices = recipe.ingredients[i];
+                if (!choices || choices.length === 0) continue;
+                const k = choices[0];
+                needs.set(k, (needs.get(k) || 0) + 1);
+            }
+        }
+        return needs;
+    }
+
+    function canCraftRecipeNow(recipe) {
+        if (!isSurvivalMode()) return true;
+        const needs = getRecipeRequiredCounts(recipe);
+        for (const [k, req] of needs.entries()) {
+            let have = store.countItem(k);
+            // クラフトグリッドに既に置かれている分も含める
+            for (let i = 0; i < craftingSlots.length; i++) {
+                if (craftingSlots[i]?.key === k) have += craftingSlots[i].count;
+            }
+            if (have < req) return false;
+        }
+        return true;
+    }
+
+    function applyRecipeToGrid(recipe) {
+        if (!recipe) return;
+        const need3x3 = (recipe.width > 2 || recipe.height > 2);
+        if (need3x3 && craftingGridSize < 3) {
+            setCraftingGridSize(3);
+        } else {
+            returnCraftingGridToInventory();
+        }
+
+        if (isSurvivalMode()) {
+            const needs = getRecipeRequiredCounts(recipe);
+            for (const [k, req] of needs.entries()) {
+                if (store.countItem(k) < req) {
+                    syncAllInventoryViews();
+                    return;
+                }
+            }
+        }
+
+        if (recipe.type === "crafting_shaped") {
+            for (let y = 0; y < recipe.height; y++) {
+                for (let x = 0; x < recipe.width; x++) {
+                    const choices = recipe.cells[y * recipe.width + x];
+                    if (!choices || choices.length === 0) continue;
+                    const k = choices[0];
+                    if (isSurvivalMode()) {
+                        store.takeItem(k, 1);
+                    }
+                    craftingSlots[y * craftingGridSize + x] = { key: k, count: 1 };
+                }
+            }
+        } else if (recipe.type === "crafting_shapeless") {
+            for (let i = 0; i < recipe.ingredients.length; i++) {
+                const choices = recipe.ingredients[i];
+                if (!choices || choices.length === 0) continue;
+                const k = choices[0];
+                if (isSurvivalMode()) {
+                    store.takeItem(k, 1);
+                }
+                craftingSlots[i] = { key: k, count: 1 };
+            }
+        }
+
+        refreshCraftingOutput();
+        syncAllInventoryViews();
+    }
+
+    function renderRecipeBookList() {
+        if (!recipeBookListEl || !recipeEngine) return;
+        recipeBookListEl.innerHTML = "";
+        const list = recipeEngine.listRecipes();
+
+        // クラフト可能なレシピを先頭へ並べる
+        const sorted = list.slice().sort((a, b) => {
+            const ca = canCraftRecipeNow(a) ? 1 : 0;
+            const cb = canCraftRecipeNow(b) ? 1 : 0;
+            return cb - ca;
+        });
+
+        for (let i = 0; i < sorted.length; i++) {
+            const r = sorted[i];
+            const craftable = canCraftRecipeNow(r);
+            const row = document.createElement("button");
+            row.type = "button";
+            row.className = "recipe-row" + (craftable ? " craftable" : "");
+
+            const iconBox = document.createElement("div");
+            iconBox.className = "recipe-row-icon";
+            const resCfg = getBlockConfiguration(r.result.blockId);
+            if (resCfg) {
+                createInventoryItemPreview(resCfg).then((c) => {
+                    iconBox.appendChild(c);
+                });
+            }
+
+            const textBox = document.createElement("div");
+            textBox.className = "recipe-row-text";
+
+            const title = document.createElement("div");
+            title.className = "recipe-row-title";
+            title.textContent = `${resCfg?.name || r.result.key} ×${r.result.count}`;
+
+            const ing = document.createElement("div");
+            ing.className = "recipe-row-ing";
+            const needs = getRecipeRequiredCounts(r);
+            const parts = [];
+            for (const [k, qty] of needs.entries()) {
+                const c = getBlockConfiguration(keyToId(k));
+                parts.push(`${c?.name || k}×${qty}`);
+            }
+            ing.textContent = parts.join(" + ");
+
+            textBox.appendChild(title);
+            textBox.appendChild(ing);
+            row.appendChild(iconBox);
+            row.appendChild(textBox);
+
+            row.addEventListener("click", (e) => {
+                e.stopPropagation();
+                applyRecipeToGrid(r);
+            });
+
+            recipeBookListEl.appendChild(row);
+        }
+    }
+
+    // --- サバイバル36スロット DOM 構築（1回のみ） ---
+    function buildSurvivalSlotsDOM() {
+        if (!mainInvGridEl || !hotbarInvGridEl) return;
+        mainInvGridEl.innerHTML = "";
+        hotbarInvGridEl.innerHTML = "";
+
+        const createManagedSlot = (slotIdx) => {
+            const slotEl = document.createElement("div");
+            slotEl.className = "inv-slot";
+            slotEl.dataset.slotIndex = String(slotIdx);
+            attachTooltip(slotEl, () => Number(slotEl.dataset.blocktype || 0));
+            slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
+            slotEl.addEventListener("mousedown", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                handleSlotClick(
+                    () => store.getSlot(slotIdx),
+                    (next) => {
+                        if (next && next.key && next.count > 0) {
+                            store.setSlot(slotIdx, next.key, next.count);
+                        } else {
+                            store.clearSlot(slotIdx);
+                        }
+                    },
+                    e.button === 2,
+                    !!e.shiftKey,
+                    slotIdx
+                );
+            });
+            survivalSlotEls[slotIdx] = slotEl;
+            return slotEl;
+        };
+
+        // メイン持ち物 (スロット 9..35 = 27スロット)
+        for (let i = 9; i < 36; i++) {
+            mainInvGridEl.appendChild(createManagedSlot(i));
+        }
+        // ホットバー (スロット 0..8 = 9スロット)
+        for (let i = 0; i < 9; i++) {
+            hotbarInvGridEl.appendChild(createManagedSlot(i));
+        }
+
+        if (craftingOutputEl) {
+            attachTooltip(craftingOutputEl, () => Number(craftingOutputEl.dataset.blocktype || 0));
+            craftingOutputEl.addEventListener("contextmenu", (e) => e.preventDefault());
+            craftingOutputEl.addEventListener("mousedown", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.button === 0) handleCraftingOutputClick(!!e.shiftKey);
+            });
+        }
+
+        if (btnCraftGridToggle) {
+            btnCraftGridToggle.onclick = (e) => {
+                e.stopPropagation();
+                setCraftingGridSize(craftingGridSize === 2 ? 3 : 2);
+            };
+        }
+
+        if (btnRecipeBookToggle) {
+            btnRecipeBookToggle.onclick = (e) => {
+                e.stopPropagation();
+                recipeBookOpen = !recipeBookOpen;
+                btnRecipeBookToggle.classList.toggle("active", recipeBookOpen);
+                if (recipeBookPanelEl) {
+                    recipeBookPanelEl.style.display = recipeBookOpen ? "flex" : "none";
+                }
+                if (recipeBookOpen) renderRecipeBookList();
+            };
+        }
+
+        rebuildCraftingGridDOM();
+    }
+
+    function updatePanelModeVisibility() {
+        const survival = isSurvivalMode();
+        const lockToSurvivalView = isCraftingTableSession || survival;
+        const showSurvivalView = lockToSurvivalView || activeInventoryTab === "survival";
+
+        if (inventoryTabsEl) inventoryTabsEl.style.display = lockToSurvivalView ? "none" : "flex";
+        if (inventoryModeTitleEl) {
+            inventoryModeTitleEl.style.display = lockToSurvivalView ? "flex" : "none";
+            inventoryModeTitleEl.textContent = isCraftingTableSession ? "作業台 (3×3)" : "持ち物・クラフト";
+        }
+        if (creativeCatalogEl) creativeCatalogEl.style.display = showSurvivalView ? "none" : "grid";
+        if (survivalViewEl) survivalViewEl.style.display = showSurvivalView ? "flex" : "none";
+
+        if (showSurvivalView) {
+            renderSurvivalSlots();
+            refreshCraftingOutput();
+            if (recipeBookOpen) renderRecipeBookList();
+        }
     }
 
     function setActiveInventoryTab(tabId) {
@@ -633,26 +1271,26 @@ export function createInventoryUI(deps) {
             tabBtns[i].classList.toggle("active", tabBtns[i].dataset.tab === tabId);
         }
 
-        for (let i = 0; i < inventoryEntries.length; i++) {
-            const entry = inventoryEntries[i];
-            const visible = (tabId === "all") || entry.tabs.includes(tabId);
-            entry.el.style.display = visible ? "" : "none";
+        if (tabId !== "survival") {
+            for (let i = 0; i < inventoryEntries.length; i++) {
+                const entry = inventoryEntries[i];
+                const visible = (tabId === "all") || entry.tabs.includes(tabId);
+                entry.el.style.display = visible ? "" : "none";
+            }
+            if (creativeCatalogEl) creativeCatalogEl.scrollTop = 0;
         }
 
-        const inventoryEl = document.getElementById("inventory");
-        if (inventoryEl) inventoryEl.scrollTop = 0;
+        updatePanelModeVisibility();
     }
 
     async function buildInventoryGrid() {
-        const inventoryEl = document.getElementById("inventory");
-        const tabsEl = document.getElementById("inventory-tabs");
-        if (!inventoryEl) return;
+        if (!creativeCatalogEl) return;
 
-        inventoryEl.innerHTML = "";
+        creativeCatalogEl.innerHTML = "";
         inventoryEntries.length = 0;
 
-        if (tabsEl) {
-            tabsEl.innerHTML = "";
+        if (inventoryTabsEl) {
+            inventoryTabsEl.innerHTML = "";
             for (let i = 0; i < INVENTORY_TABS.length; i++) {
                 const tab = INVENTORY_TABS[i];
                 const btn = document.createElement("button");
@@ -665,7 +1303,7 @@ export function createInventoryUI(deps) {
                     e.stopPropagation();
                     setActiveInventoryTab(tab.id);
                 });
-                tabsEl.appendChild(btn);
+                inventoryTabsEl.appendChild(btn);
             }
         }
 
@@ -682,13 +1320,17 @@ export function createInventoryUI(deps) {
             preview.style.width = preview.style.height = INVENTORY_ICON_SIZE_PX;
             item.appendChild(preview);
 
-            item.addEventListener("click", async (e) => {
+            item.addEventListener("click", (e) => {
                 e.stopPropagation();
                 for (let j = 0; j < inventoryEntries.length; j++) {
                     inventoryEntries[j].el.classList.remove("active");
                 }
                 item.classList.add("active");
-                await setHotbarSlotBlockId(selectedHotbarIndex, blockId);
+                const key = idToKey(blockId);
+                if (key) {
+                    store.setSlot(selectedHotbarIndex, key, e.shiftKey ? MAX_STACK_SIZE : 1);
+                    syncAllInventoryViews();
+                }
             });
 
             return { el: item, tabs: resolveBlockCreativeTabs(blockConfig) };
@@ -697,21 +1339,39 @@ export function createInventoryUI(deps) {
         const entries = (await Promise.all(promises)).filter(Boolean);
         for (let i = 0; i < entries.length; i++) {
             inventoryEntries.push(entries[i]);
-            inventoryEl.appendChild(entries[i].el);
+            creativeCatalogEl.appendChild(entries[i].el);
         }
 
+        buildSurvivalSlotsDOM();
         setActiveInventoryTab(activeInventoryTab);
     }
 
     async function init() {
         ensureTooltip();
         await buildInventoryGrid();
+        syncAllInventoryViews();
     }
 
     function open() {
         if (isOpen) return;
+        isCraftingTableSession = false;
+        if (isSurvivalMode() && craftingGridSize !== 2) {
+            setCraftingGridSize(2);
+        }
         isOpen = true;
         if (inventoryContainer) inventoryContainer.style.display = "block";
+        updatePanelModeVisibility();
+        if (typeof onOpenChanged === "function") onOpenChanged(true);
+        setTimeout(() => updateTooltipInstant(), 10);
+    }
+
+    function openCraftingTable() {
+        if (isOpen) return;
+        isCraftingTableSession = true;
+        setCraftingGridSize(3);
+        isOpen = true;
+        if (inventoryContainer) inventoryContainer.style.display = "block";
+        updatePanelModeVisibility();
         if (typeof onOpenChanged === "function") onOpenChanged(true);
         setTimeout(() => updateTooltipInstant(), 10);
     }
@@ -719,9 +1379,103 @@ export function createInventoryUI(deps) {
     function close() {
         if (!isOpen) return;
         isOpen = false;
+        isCraftingTableSession = false;
+
+        // カーソル保持中・クラフト枠残置中のアイテムを紛失せず持ち物へ自動返却
+        if (cursorItem && cursorItem.key && cursorItem.count > 0) {
+            returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count);
+            cursorItem = null;
+            renderCursorItem();
+        }
+        returnCraftingGridToInventory();
+        syncAllInventoryViews();
+
         if (inventoryContainer) inventoryContainer.style.display = "none";
         if (tooltipEl) tooltipEl.style.display = "none";
         if (typeof onOpenChanged === "function") onOpenChanged(false);
+    }
+
+    function selectSlot(index) {
+        selectedHotbarIndex = Math.max(0, Math.min(8, index | 0));
+        syncAllInventoryViews();
+    }
+
+    function stepSlot(delta) {
+        selectedHotbarIndex = (((selectedHotbarIndex + (delta | 0)) % 9) + 9) % 9;
+        syncAllInventoryViews();
+    }
+
+    async function setHotbarSlotKey(slotIdx, key, count = null) {
+        if (slotIdx < 0 || slotIdx >= 9) return;
+        if (!key) {
+            store.clearSlot(slotIdx);
+            syncAllInventoryViews();
+            return;
+        }
+        const bid = keyToId(key);
+        if (!bid || bid === BLOCK_TYPES.SKY) return;
+        const c = (count !== null && count !== undefined) ? count : (isSurvivalMode() ? 1 : 1);
+        store.setSlot(slotIdx, key, c);
+        syncAllInventoryViews();
+    }
+
+    function clearHotbarSlot(slotIdx) {
+        if (slotIdx < 0 || slotIdx >= 9) return;
+        store.clearSlot(slotIdx);
+        syncAllInventoryViews();
+    }
+
+    function addPickedBlock(blockId, count = 1) {
+        const bid = blockId | 0;
+        const qty = Math.max(1, count | 0);
+        if (bid <= 0 || bid === BLOCK_TYPES.SKY) return false;
+        const cfg = getBlockConfiguration(bid);
+        if (!cfg || cfg.itemdisplay === false) return false;
+
+        const key = idToKey(bid);
+        if (!key) return false;
+
+        const { added } = store.addItem(key, qty);
+        if (added > 0) {
+            syncAllInventoryViews();
+            return true;
+        }
+        return false;
+    }
+
+    function consumeSelectedSlot(amount = 1) {
+        if (!isSurvivalMode()) return true;
+        const taken = store.consumeSlot(selectedHotbarIndex, amount);
+        if (taken > 0) {
+            syncAllInventoryViews();
+            return true;
+        }
+        return false;
+    }
+
+    function dropFromSelectedSlot(dropAll = false) {
+        const cur = store.getSlot(selectedHotbarIndex);
+        if (!cur) return null;
+        const bid = keyToId(cur.key);
+        if (!bid || bid === BLOCK_TYPES.SKY) return null;
+
+        if (!isSurvivalMode()) {
+            return { blockId: bid, key: cur.key, count: dropAll ? MAX_STACK_SIZE : 1 };
+        }
+
+        const dropCount = dropAll ? cur.count : 1;
+        store.consumeSlot(selectedHotbarIndex, dropCount);
+        syncAllInventoryViews();
+        return { blockId: bid, key: cur.key, count: dropCount };
+    }
+
+    function getHotbarKeys() {
+        const out = new Array(9).fill("");
+        for (let i = 0; i < 9; i++) {
+            const cur = store.getSlot(i);
+            out[i] = cur ? cur.key : "";
+        }
+        return out;
     }
 
     function exportHotbarState() {
@@ -735,36 +1489,39 @@ export function createInventoryUI(deps) {
         const hotbarKeys = Array.isArray(savedPlayerState?.hotbarKeys) ? savedPlayerState.hotbarKeys : [];
 
         for (let i = 0; i < 9; i++) {
-            const slot = hotbarSlotEls[i];
-            if (!slot) continue;
-            slot.innerHTML = "";
-            slot.dataset.blocktype = "";
-            slot.classList.remove("active");
-
             const key = hotbarKeys[i];
-            if (!key || typeof key !== "string") continue;
-
+            if (!key || typeof key !== "string") {
+                if (!store.getSlot(i)) store.clearSlot(i);
+                continue;
+            }
             const blockId = keyToId(key);
             if (!blockId || blockId === BLOCK_TYPES.SKY) continue;
-
             const cfg = getBlockConfiguration(blockId);
             if (!cfg || cfg.itemdisplay === false) continue;
 
-            slot.dataset.blocktype = String(blockId);
-            const preview = await createHotbarItemPreview(cfg);
-            preview.style.width = preview.style.height = HOTBAR_ICON_SIZE_PX;
-            slot.appendChild(preview);
+            // PlayerData.importNBT で個数復元済みならそれを優先、未設定時のみ補完
+            const existing = store.getSlot(i);
+            if (!existing || existing.key !== key) {
+                store.setSlot(i, key, isSurvivalMode() ? 1 : 1);
+            }
         }
 
         const rawSlot = Number(savedPlayerState?.selectedHotbarIndex);
         selectedHotbarIndex = Number.isInteger(rawSlot) ? Math.max(0, Math.min(8, rawSlot)) : 0;
-        updateHotbarSelection();
+        syncAllInventoryViews();
 
-        // インベントリ側の選択ハイライトもホットバーと同期
         for (let i = 0; i < inventoryEntries.length; i++) {
             const el = inventoryEntries[i].el;
             el.classList.toggle("active", activeBlockType > 0 && Number(el.dataset.blocktype) === activeBlockType);
         }
+    }
+
+    function syncFromPlayerData() {
+        if (store.data && Number.isInteger(store.data.selectedItemSlot)) {
+            selectedHotbarIndex = Math.max(0, Math.min(8, store.data.selectedItemSlot));
+        }
+        updatePanelModeVisibility();
+        syncAllInventoryViews();
     }
 
     return {
@@ -773,12 +1530,23 @@ export function createInventoryUI(deps) {
         get selectedHotbarIndex() { return selectedHotbarIndex; },
         init,
         open,
+        openCraftingTable,
         close,
         containsTarget: (target) => !!(inventoryContainer && inventoryContainer.contains(target)),
         selectSlot,
         stepSlot,
         getHotbarKeys,
         setHotbarSlotKey,
+        clearHotbarSlot,
+        addPickedBlock,
+        consumeSelectedSlot,
+        dropFromSelectedSlot,
+        getSelectedSlotItem: () => store.getSlot(selectedHotbarIndex),
+        syncFromPlayerData,
+        setGameMode: () => {
+            updatePanelModeVisibility();
+            syncAllInventoryViews();
+        },
         exportHotbarState,
         restoreHotbarState,
         createInventoryItemPreview,

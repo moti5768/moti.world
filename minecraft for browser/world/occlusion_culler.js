@@ -212,12 +212,12 @@ export function createOcclusionCuller(deps) {
     const _projScreenMatrix = new THREE.Matrix4();
     const _secBox = new THREE.Box3();
 
-    // BFS 用再利用フラットバッファ（1セクション最大1回投入のため爆発ゼロ・完全ゼロGC）
-    const MAX_QUEUE = 32768;
-    const _qCx = new Int32Array(MAX_QUEUE);
-    const _qSy = new Int8Array(MAX_QUEUE);
-    const _qCz = new Int32Array(MAX_QUEUE);
-    const _qNodeIdx = new Int32Array(MAX_QUEUE);
+    // BFS 用再利用フラットバッファ（グリッド規模に合わせて自動拡張し RD=32 でも溢れゼロ・通常時ゼロGC）
+    let _queueCap = 0;
+    let _qCx = new Int32Array(0);
+    let _qSy = new Int8Array(0);
+    let _qCz = new Int32Array(0);
+    let _qNodeIdx = new Int32Array(0);
 
     // 相対チャンクグリッド用キャッシュ（必要時に自動拡張）
     let _gridRadius = 0;
@@ -232,14 +232,62 @@ export function createOcclusionCuller(deps) {
         renderedSections: 0
     };
 
+    // 遠方カスタム詳細メッシュ（草花・松明等）のカリング距離（10チャンク = 160ブロック）
+    const DETAIL_CULL_DIST_SQ = 10 * 10;
+
+    // 差分実行・グリッド再利用・前フレーム表示リスト用キャッシュ（ゼロGC）
+    let _sceneVersion = 0;
+    let _lastSceneVersion = -1;
+    let _lastGridVersion = -1;
+    let _lastGridStartCx = 0x7FFFFFFF;
+    let _lastGridStartCz = 0x7FFFFFFF;
+    let _lastGridSpan = 0;
+    let _lastChunkCount = -1;
+    let _cachedTotalSections = 0;
+
+    let _lastCamX = NaN;
+    let _lastCamY = NaN;
+    let _lastCamZ = NaN;
+    let _lastQX = NaN;
+    let _lastQY = NaN;
+    let _lastQZ = NaN;
+    let _lastQW = NaN;
+    let _lastFov = NaN;
+    let _lastAspect = NaN;
+    let _lastRenderDist = -1;
+
+    const _prevVisibleChunks = [];
+    const _prevVisibleSections = [];
+
+    function invalidate() {
+        _sceneVersion++;
+    }
+
+    function reset() {
+        _sceneVersion++;
+        _lastSceneVersion = -1;
+        _lastGridVersion = -1;
+        _lastChunkCount = -1;
+        _cachedTotalSections = 0;
+        _prevVisibleChunks.length = 0;
+        _prevVisibleSections.length = 0;
+        _chunkRefGrid.fill(null);
+    }
+
     function ensureGridCapacity(radius) {
         if (radius <= _gridRadius) return;
         _gridRadius = radius;
         _gridSpan = radius * 2 + 1;
         const totalChunks = _gridSpan * _gridSpan;
+        const totalNodes = totalChunks * SECTIONS_PER_CHUNK;
         _chunkRefGrid = new Array(totalChunks).fill(null);
-        _nodeStamp = new Uint32Array(totalChunks * SECTIONS_PER_CHUNK);
-        _nodeEnteredFaces = new Uint8Array(totalChunks * SECTIONS_PER_CHUNK);
+        _nodeStamp = new Uint32Array(totalNodes);
+        _nodeEnteredFaces = new Uint8Array(totalNodes);
+        _queueCap = totalNodes;
+        _qCx = new Int32Array(totalNodes);
+        _qSy = new Int8Array(totalNodes);
+        _qCz = new Int32Array(totalNodes);
+        _qNodeIdx = new Int32Array(totalNodes);
         _gridStamp = 1;
     }
 
@@ -274,21 +322,48 @@ export function createOcclusionCuller(deps) {
     }
 
     /**
-     * Java Edition SectionOcclusionGraph 準拠の可視セクション決定
-     * - 1セクション最大1回のみキュー投入し、複数面からの到達は進入面ビットへ合流させる
-     */
+      * Java Edition SectionOcclusionGraph 準拠の可視セクション決定（差分実行＆グリッド再利用版）
+      * - 静止フレームは 0ms でスキップ
+      * - 同一チャンク内の視点回転時は全チャンク走査を省き、前フレーム表示分のみリセット
+      */
     function update(loadedChunks, camera, renderDistance) {
+        const camPos = camera.position;
+        const camQ = camera.quaternion;
+        const chunkCount = loadedChunks.size;
+
+        // 1. カメラ姿勢・描画設定・チャンク構成が一切変わっていなければ即スキップ（静止時 0ms）
+        if (
+            _lastSceneVersion === _sceneVersion &&
+            _lastChunkCount === chunkCount &&
+            _lastRenderDist === renderDistance &&
+            Math.abs(camPos.x - _lastCamX) < 1e-4 &&
+            Math.abs(camPos.y - _lastCamY) < 1e-4 &&
+            Math.abs(camPos.z - _lastCamZ) < 1e-4 &&
+            Math.abs(camQ.x - _lastQX) < 1e-5 &&
+            Math.abs(camQ.y - _lastQY) < 1e-5 &&
+            Math.abs(camQ.z - _lastQZ) < 1e-5 &&
+            Math.abs(camQ.w - _lastQW) < 1e-5 &&
+            camera.fov === _lastFov &&
+            camera.aspect === _lastAspect
+        ) {
+            return stats;
+        }
+
         camera.updateMatrixWorld();
         _projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
         _frustum.setFromProjectionMatrix(_projScreenMatrix);
 
-        const startCx = Math.floor(camera.position.x) >> 4;
-        const startCz = Math.floor(camera.position.z) >> 4;
-        const rawStartSy = Math.floor((camera.position.y - BEDROCK_LEVEL) / SECTION_HEIGHT);
+        const startCx = Math.floor(camPos.x) >> 4;
+        const startCz = Math.floor(camPos.z) >> 4;
+        const rawStartSy = Math.floor((camPos.y - BEDROCK_LEVEL) / SECTION_HEIGHT);
         const startSy = rawStartSy < 0 ? 0 : (rawStartSy >= SECTIONS_PER_CHUNK ? SECTIONS_PER_CHUNK - 1 : rawStartSy);
 
         const startChunk = loadedChunks.get(encodeChunkKey(startCx, startCz));
         if (!startChunk) {
+            _lastSceneVersion = -1;
+            _lastGridVersion = -1;
+            _prevVisibleChunks.length = 0;
+            _prevVisibleSections.length = 0;
             fallbackFrustumOnly(loadedChunks);
             return stats;
         }
@@ -304,28 +379,58 @@ export function createOcclusionCuller(deps) {
         const span = _gridSpan;
         const gridHalf = _gridRadius;
 
-        // 1. 全ロード済みチャンクを非表示初期化しつつ、O(1) 参照グリッドへ登録
-        _chunkRefGrid.fill(null);
+        const needGridRebuild = (
+            _lastGridVersion !== _sceneVersion ||
+            _lastChunkCount !== chunkCount ||
+            _lastGridStartCx !== startCx ||
+            _lastGridStartCz !== startCz ||
+            _lastGridSpan !== span
+        );
+
         let totalSections = 0;
 
-        for (const chunk of loadedChunks.values()) {
-            chunk.visible = false;
-            const sections = chunk.userData.sections;
-            if (sections) {
-                for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
-                    const sec = sections[sy];
-                    if (sec) {
-                        sec.visible = false;
-                        totalSections++;
+        if (needGridRebuild) {
+            // チャンク構成変化・チャンク境界跨ぎ時のみ全チャンク走査＋参照グリッド再構築
+            _prevVisibleChunks.length = 0;
+            _prevVisibleSections.length = 0;
+            _chunkRefGrid.fill(null);
+
+            for (const chunk of loadedChunks.values()) {
+                chunk.visible = false;
+                const sections = chunk.userData.sections;
+                if (sections) {
+                    for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
+                        const sec = sections[sy];
+                        if (sec) {
+                            sec.visible = false;
+                            totalSections++;
+                        }
                     }
+                }
+
+                const gx = chunk.userData.cx - startCx + gridHalf;
+                const gz = chunk.userData.cz - startCz + gridHalf;
+                if (gx >= 0 && gx < span && gz >= 0 && gz < span) {
+                    _chunkRefGrid[gx * span + gz] = chunk;
                 }
             }
 
-            const gx = chunk.userData.cx - startCx + gridHalf;
-            const gz = chunk.userData.cz - startCz + gridHalf;
-            if (gx >= 0 && gx < span && gz >= 0 && gz < span) {
-                _chunkRefGrid[gx * span + gz] = chunk;
+            _cachedTotalSections = totalSections;
+            _lastGridVersion = _sceneVersion;
+            _lastGridStartCx = startCx;
+            _lastGridStartCz = startCz;
+            _lastGridSpan = span;
+        } else {
+            // 同一チャンク内の視点回転・微小移動時は前フレームで見えていた分だけリセット（RD=32で数万回ループを削減）
+            for (let i = 0; i < _prevVisibleChunks.length; i++) {
+                _prevVisibleChunks[i].visible = false;
             }
+            for (let i = 0; i < _prevVisibleSections.length; i++) {
+                _prevVisibleSections[i].visible = false;
+            }
+            _prevVisibleChunks.length = 0;
+            _prevVisibleSections.length = 0;
+            totalSections = _cachedTotalSections;
         }
 
         // 2. カメラ現在セクションを始点として最短距離順 BFS 展開
@@ -346,8 +451,15 @@ export function createOcclusionCuller(deps) {
 
         const startSec = startChunk.userData.sections ? startChunk.userData.sections[startSy] : null;
         if (startSec) {
-            startChunk.visible = true;
+            if (!startChunk.visible) {
+                startChunk.visible = true;
+                _prevVisibleChunks.push(startChunk);
+            }
             startSec.visible = true;
+            if (startSec.userData.customDetailMesh) {
+                startSec.userData.customDetailMesh.visible = true;
+            }
+            _prevVisibleSections.push(startSec);
             renderedSections++;
         }
 
@@ -455,13 +567,23 @@ export function createOcclusionCuller(deps) {
                 if (nSec) {
                     const sbox = nSec.userData.boundingBox;
                     if (nearCamNext || !sbox || _frustum.intersectsBox(sbox)) {
-                        nChunk.visible = true;
+                        if (!nChunk.visible) {
+                            nChunk.visible = true;
+                            _prevVisibleChunks.push(nChunk);
+                        }
                         nSec.visible = true;
+                        const detailMesh = nSec.userData.customDetailMesh;
+                        if (detailMesh) {
+                            const dcx = ncx - startCx;
+                            const dcz = ncz - startCz;
+                            detailMesh.visible = (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
+                        }
+                        _prevVisibleSections.push(nSec);
                         renderedSections++;
                     }
                 }
 
-                if (tail < MAX_QUEUE) {
+                if (tail < _queueCap) {
                     _qCx[tail] = ncx;
                     _qSy[tail] = nsy;
                     _qCz[tail] = ncz;
@@ -471,6 +593,19 @@ export function createOcclusionCuller(deps) {
             }
         }
 
+        _lastSceneVersion = _sceneVersion;
+        _lastChunkCount = chunkCount;
+        _lastRenderDist = renderDistance;
+        _lastCamX = camPos.x;
+        _lastCamY = camPos.y;
+        _lastCamZ = camPos.z;
+        _lastQX = camQ.x;
+        _lastQY = camQ.y;
+        _lastQZ = camQ.z;
+        _lastQW = camQ.w;
+        _lastFov = camera.fov;
+        _lastAspect = camera.aspect;
+
         stats.totalSections = totalSections;
         stats.renderedSections = renderedSections;
         return stats;
@@ -478,6 +613,8 @@ export function createOcclusionCuller(deps) {
 
     return {
         update,
+        invalidate,
+        reset,
         get stats() { return stats; }
     };
 }
