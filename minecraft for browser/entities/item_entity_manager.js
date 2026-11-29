@@ -232,6 +232,7 @@ export function createItemEntityManager(deps) {
         getBlockConfiguration,
         getBlockGeometry,
         getBlockMaterialsFast,
+        getTextureAnimator = null,
         getWorldLightCell,
         lightLevelFactors,
         sharedSkyUniform,
@@ -342,21 +343,32 @@ export function createItemEntityManager(deps) {
             ent.ownedMat = mat;
             ent.tintColor.setHex(resolve2DTintHex(cfg, maskedMeta, false));
 
-            loadDrop2DEntry(tex2D, (entry) => {
-                if (ent.disposed) return;
-                if (entry.failed || !entry.texture) {
-                    spinGroup.remove(mesh);
-                    mat.dispose();
-                    ent.ownedMat = null;
-                    if (cfg.geometryType !== "none") attach3D();
-                    return;
+            const anim = (typeof getTextureAnimator === "function") ? getTextureAnimator() : null;
+            if (anim && cfg.animated) {
+                const animCfg = (cfg.animated === true) ? {} : cfg.animated;
+                const animTex = anim.getOrCreateTexture(animCfg.texture || tex2D, animCfg);
+                if (animTex) {
+                    mat.map = animTex;
+                    mat.needsUpdate = true;
+                    ent.lastLightCell = -1;
                 }
-                mesh.geometry = entry.geometry;
-                mat.map = entry.texture;
-                mat.needsUpdate = true;
-                ent.tintColor.setHex(resolve2DTintHex(cfg, maskedMeta, entry.isGrayscale));
-                ent.lastLightCell = -1;
-            });
+            } else {
+                loadDrop2DEntry(tex2D, (entry) => {
+                    if (ent.disposed) return;
+                    if (entry.failed || !entry.texture) {
+                        spinGroup.remove(mesh);
+                        mat.dispose();
+                        ent.ownedMat = null;
+                        if (cfg.geometryType !== "none") attach3D();
+                        return;
+                    }
+                    mesh.geometry = entry.geometry;
+                    mat.map = entry.texture;
+                    mat.needsUpdate = true;
+                    ent.tintColor.setHex(resolve2DTintHex(cfg, maskedMeta, entry.isGrayscale));
+                    ent.lastLightCell = -1;
+                });
+            }
         } else {
             attach3D();
         }

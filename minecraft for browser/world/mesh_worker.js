@@ -31,12 +31,13 @@ let bedrockLevel = 0;
 let lightLevelFactors = null;
 let grassPalette = null;
 let foliagePalette = null;
+let waterPalette = null;
 let rawToBlockId = null;
 let rawFlags = null;
 let rawToCubeStyle = null;
 let styleFaceMats = null;
 let styleLeafCoreMats = null;
-let matBiomeMode = null; // 0:なし, 1:grass, 2:foliage
+let matBiomeMode = null; // 0:なし, 1:grass, 2:foliage, 3:water
 
 // Worker 内再利用スクラッチバッファ（ゼロGC）
 const _secColMinY = new Int16Array(256);
@@ -616,7 +617,7 @@ function buildChunkInWorker(msg) {
                 let br = 255, bg = 255, bb = 255;
                 if (biomeIdx > 0) {
                     const bm = matBiomeMode[matId];
-                    const palette = (bm === 2) ? foliagePalette : grassPalette;
+                    const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
                     const pi = (biomeIdx - 1) * 3;
                     if (palette && pi + 2 < palette.length) {
                         br = palette[pi];
@@ -1025,6 +1026,7 @@ self.onmessage = function (e) {
         lightLevelFactors = new Float32Array(msg.lightLevelFactors);
         grassPalette = new Uint8Array(msg.grassPalette);
         foliagePalette = new Uint8Array(msg.foliagePalette);
+        waterPalette = msg.waterPalette ? new Uint8Array(msg.waterPalette) : grassPalette;
         rawToBlockId = new Uint16Array(msg.rawToBlockId);
         rawFlags = new Uint8Array(msg.rawFlags);
         rawToCubeStyle = new Uint16Array(msg.rawToCubeStyle);

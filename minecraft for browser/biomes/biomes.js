@@ -35,7 +35,8 @@ export const BIOME_CONFIG = {
         heightVariation: 4,
         noiseScale: 0.008,
         grassColor: 0x91BD59,
-        foliageColor: 0x77AB2F
+        foliageColor: 0x77AB2F,
+        waterColor: 0x3F76E4
     },
     [BIOME_TYPES.TAIGA]: {
         id: 1,
@@ -48,7 +49,8 @@ export const BIOME_CONFIG = {
         heightVariation: 9,
         noiseScale: 0.011,
         grassColor: 0x86B783,
-        foliageColor: 0x68A464
+        foliageColor: 0x68A464,
+        waterColor: 0x3D57D6
     },
     [BIOME_TYPES.FOREST]: {
         id: 2,
@@ -61,7 +63,8 @@ export const BIOME_CONFIG = {
         heightVariation: 8,
         noiseScale: 0.012,
         grassColor: 0x79C05A,
-        foliageColor: 0x59AE30
+        foliageColor: 0x59AE30,
+        waterColor: 0x3F76E4
     },
     [BIOME_TYPES.DESERT]: {
         id: 3,
@@ -74,7 +77,8 @@ export const BIOME_CONFIG = {
         heightVariation: 4,
         noiseScale: 0.008,
         grassColor: 0xBFB755,
-        foliageColor: 0xAEA42A
+        foliageColor: 0xAEA42A,
+        waterColor: 0x3F76E4
     },
     [BIOME_TYPES.EXTREME_HILLS]: {
         id: 4,
@@ -87,7 +91,8 @@ export const BIOME_CONFIG = {
         heightVariation: 30,
         noiseScale: 0.012,
         grassColor: 0x8AB689,
-        foliageColor: 0x6DA36B
+        foliageColor: 0x6DA36B,
+        waterColor: 0x3F76E4
     },
     [BIOME_TYPES.RIVER]: {
         id: 5,
@@ -100,7 +105,8 @@ export const BIOME_CONFIG = {
         heightVariation: 2,
         noiseScale: 0.008,
         grassColor: 0x8EB971,
-        foliageColor: 0x71A74D
+        foliageColor: 0x71A74D,
+        waterColor: 0x3F76E4
     },
     [BIOME_TYPES.OCEAN]: {
         id: 6,
@@ -113,7 +119,8 @@ export const BIOME_CONFIG = {
         heightVariation: 6,
         noiseScale: 0.010,
         grassColor: 0x8EB971,
-        foliageColor: 0x71A74D
+        foliageColor: 0x71A74D,
+        waterColor: 0x3F76E4
     },
     [BIOME_TYPES.SWAMPLAND]: {
         id: 7,
@@ -126,7 +133,8 @@ export const BIOME_CONFIG = {
         heightVariation: 3,
         noiseScale: 0.010,
         grassColor: 0x6A7039,
-        foliageColor: 0x6A7039
+        foliageColor: 0x6A7039,
+        waterColor: 0x617B64
     }
 };
 

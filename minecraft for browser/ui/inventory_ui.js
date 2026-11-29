@@ -28,6 +28,102 @@ const BUILDING_EXTRA_NAMES = new Set(["sandstone", "glowstone"]);
 const HOTBAR_ICON_SIZE_PX = "34px";
 const INVENTORY_ICON_SIZE_PX = "38px";
 const MAX_STACK_SIZE = 64;
+const DEFAULT_GRASS_HEX = 0x91BD59;
+const DEFAULT_FOLIAGE_HEX = 0x77AB2F;
+const DEFAULT_WATER_HEX = 0x3F76E4;
+
+const _grayscaleImgCache = new WeakMap();
+let _grayCheckCanvas = null;
+let _grayCheckCtx = null;
+
+function isImageGrayscale(img) {
+    if (!img) return false;
+    const cached = _grayscaleImgCache.get(img);
+    if (cached !== undefined) return cached;
+
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if (w <= 0 || h <= 0) return false;
+
+    try {
+        if (!_grayCheckCanvas) {
+            _grayCheckCanvas = document.createElement("canvas");
+            _grayCheckCanvas.width = 16;
+            _grayCheckCanvas.height = 16;
+            _grayCheckCtx = _grayCheckCanvas.getContext("2d");
+        }
+        if (!_grayCheckCtx) return false;
+
+        _grayCheckCtx.imageSmoothingEnabled = false;
+        _grayCheckCtx.clearRect(0, 0, 16, 16);
+        const srcH = (h > w && (h % w) === 0) ? w : h;
+        _grayCheckCtx.drawImage(img, 0, 0, w, srcH, 0, 0, 16, 16);
+
+        const data = _grayCheckCtx.getImageData(0, 0, 16, 16).data;
+        let opaquePixels = 0;
+        let maxChroma = 0;
+        for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] < 128) continue;
+            opaquePixels++;
+            const diff = Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
+            if (diff > maxChroma) maxChroma = diff;
+        }
+        const result = (opaquePixels > 0 && maxChroma <= 12);
+        _grayscaleImgCache.set(img, result);
+        return result;
+    } catch (_) {
+        return false;
+    }
+}
+
+function computeRedstoneWireHex(power) {
+    const f = Math.max(0, Math.min(15, power | 0)) / 15.0;
+    const r = Math.min(1.0, f * 0.6 + (f > 0 ? 0.4 : 0.3));
+    const g = Math.max(0.0, Math.min(1.0, f * f * 0.7 - 0.5));
+    const b = Math.max(0.0, Math.min(1.0, f * f * 0.6 - 0.7));
+    return ((Math.round(r * 255) & 255) << 16) | ((Math.round(g * 255) & 255) << 8) | (Math.round(b * 255) & 255);
+}
+
+function resolvePreviewTintHex(cfg, maskedMeta, origMat, img, faceIdx = -1) {
+    if (origMat && origMat.color && origMat.color.getHex() !== 0xffffff) {
+        return origMat.color.getHex();
+    }
+    if (cfg && typeof cfg.resolveStateVisual === "function") {
+        const vis = cfg.resolveStateVisual(maskedMeta);
+        const visHex = vis?.color ?? vis?.defaultColor;
+        if (typeof visHex === "number" && visHex !== 0xffffff) return visHex;
+    }
+    const variant = (cfg && cfg._compiledVariants) ? cfg._compiledVariants[maskedMeta] : null;
+    if (variant && variant.defaultColor !== undefined && variant.defaultColor !== 0xffffff) {
+        return variant.defaultColor;
+    }
+    if (cfg && cfg.defaultColor !== undefined && cfg.defaultColor !== 0xffffff) {
+        return cfg.defaultColor;
+    }
+    if (cfg && cfg.name === "redstone_wire") {
+        return computeRedstoneWireHex(maskedMeta & 15);
+    }
+
+    const shaderBiomeMode = origMat?.userData?.shaderUniforms?.biomeTintMode;
+    if (shaderBiomeMode !== undefined && shaderBiomeMode !== 1) {
+        return 0xffffff;
+    }
+
+    const matBiomeTint = origMat?.userData?.biomeTint || origMat?.userData?.tintType || null;
+    let cfgBiomeTint = cfg?.biomeTint || (cfg?.geometryType === "leaves" ? "foliage" : null);
+    if (!matBiomeTint && (cfg?.sideOverlay || cfg?.name === "grass_block") && faceIdx >= 0 && faceIdx !== 2) {
+        cfgBiomeTint = null;
+    }
+
+    const biomeTint = matBiomeTint || cfgBiomeTint;
+    if (biomeTint) {
+        if (matBiomeTint || (img ? isImageGrayscale(img) : (cfg?.geometryType === "leaves" || biomeTint === "water"))) {
+            if (biomeTint === "water") return DEFAULT_WATER_HEX;
+            return (biomeTint === "foliage") ? DEFAULT_FOLIAGE_HEX : DEFAULT_GRASS_HEX;
+        }
+    }
+    return 0xffffff;
+}
 
 function createCanvas(size) {
     return Object.assign(document.createElement("canvas"), { width: size, height: size });
@@ -177,6 +273,7 @@ export function createInventoryUI(deps) {
         keyToId,
         playerData = null,
         recipeEngine = null,
+        getTextureAnimator = null,
         getGameMode = null,
         onActiveBlockChanged = null,
         onOpenChanged = null,
@@ -264,12 +361,36 @@ export function createInventoryUI(deps) {
     }
 
     function create2DPreview({ id, textures = {}, previewTexture = null, previewOptions = {} }, size) {
+        const cfg = getBlockConfiguration(id);
+        const src = previewTexture || textures.all || textures.side || textures.top;
+        const { x = 0, y = 0 } = previewOptions.offset || {};
+
+        // animated 指定のある 2D アイテム（炎など）は TextureAnimator へ登録して毎 tick アニメーション再生
+        const anim = (typeof getTextureAnimator === "function") ? getTextureAnimator() : null;
+        if (anim && cfg && cfg.animated && src) {
+            const animCfg = (cfg.animated === true) ? {} : cfg.animated;
+            const animTexPath = animCfg.texture || src;
+            const pMeta = (cfg.previewState !== null && cfg.previewState !== undefined)
+                ? cfg.previewState
+                : (cfg.defaultState ?? 0);
+            const maskedMeta = pMeta & (cfg.stateMask ?? 0xFFF);
+            const tintHex = resolvePreviewTintHex(cfg, maskedMeta, null, null, -1);
+
+            const animCanvas = createCanvas(size);
+            animCanvas.style.imageRendering = "pixelated";
+            anim.registerCanvas(animCanvas, animTexPath, animCfg, tintHex, x, y);
+            return animCanvas;
+        }
+
         const hashKey = getPreviewHash(id, size, 0);
 
         if (previewCache.has(hashKey)) {
             const cached = previewCache.get(hashKey);
             const clone = createCanvas(size);
-            clone.getContext("2d").drawImage(cached, 0, 0);
+            clone.style.imageRendering = "pixelated";
+            const cCtx = clone.getContext("2d");
+            cCtx.imageSmoothingEnabled = false;
+            cCtx.drawImage(cached, 0, 0);
             return clone;
         }
 
@@ -288,7 +409,6 @@ export function createInventoryUI(deps) {
             context.fillRect(0, half, half, half);
         };
 
-        const src = previewTexture || textures.all || textures.side || textures.top;
         if (!src) {
             drawErrorPattern(ctx, size);
             const cacheCanvas = createCanvas(size);
@@ -298,7 +418,6 @@ export function createInventoryUI(deps) {
         }
 
         loadImage(src).then((img) => {
-            const { x = 0, y = 0 } = previewOptions.offset || {};
             ctx.clearRect(0, 0, size, size);
             if (img.height > img.width && (img.height % img.width) === 0) {
                 ctx.drawImage(img, 0, 0, img.width, img.width, x, y, size, size);
@@ -306,16 +425,11 @@ export function createInventoryUI(deps) {
                 ctx.drawImage(img, x, y, size, size);
             }
 
-            const cfg = getBlockConfiguration(id);
             const pMeta = (cfg && cfg.previewState !== null && cfg.previewState !== undefined)
                 ? cfg.previewState
                 : (cfg?.defaultState ?? 0);
-            const variant = cfg && cfg._compiledVariants
-                ? cfg._compiledVariants[pMeta & (cfg.stateMask ?? 0xFFF)]
-                : null;
-            const tintHex = (variant && variant.defaultColor !== undefined)
-                ? variant.defaultColor
-                : (cfg?.defaultColor ?? 0xffffff);
+            const maskedMeta = pMeta & (cfg?.stateMask ?? 0xFFF);
+            const tintHex = resolvePreviewTintHex(cfg, maskedMeta, null, img, -1);
 
             if (tintHex !== 0xffffff) {
                 const tr = (tintHex >> 16) & 255;
@@ -410,12 +524,18 @@ export function createInventoryUI(deps) {
             await Promise.all(loadPromises);
 
             for (let i = 0; i < previewMaterials.length; i++) {
-                const map = previewMaterials[i].map;
-                if (map) {
+                const pMat = previewMaterials[i];
+                const origMat = originalMaterials[i];
+                const map = pMat.map;
+                if (map && !map.isCanvasTexture) {
                     map.magFilter = THREE.NearestFilter;
                     map.minFilter = THREE.NearestMipmapNearestFilter;
                     map.generateMipmaps = true;
                     map.needsUpdate = true;
+                }
+                const faceTint = resolvePreviewTintHex(cfg, maskedMeta, origMat, map?.image || null, i);
+                if (faceTint !== 0xffffff && (!origMat?.color || origMat.color.getHex() === 0xffffff)) {
+                    pMat.color.setHex(faceTint);
                 }
             }
 
@@ -500,12 +620,8 @@ export function createInventoryUI(deps) {
                 const pMeta = (config.previewState !== null && config.previewState !== undefined)
                     ? config.previewState
                     : (config.defaultState ?? 0);
-                const variant = config._compiledVariants
-                    ? config._compiledVariants[pMeta & (config.stateMask ?? 0xFFF)]
-                    : null;
-                const tintHex = (variant && variant.defaultColor !== undefined)
-                    ? variant.defaultColor
-                    : (config.defaultColor ?? 0xffffff);
+                const maskedMeta = pMeta & (config.stateMask ?? 0xFFF);
+                const tintHex = resolvePreviewTintHex(config, maskedMeta, null, img, -1);
 
                 if (tintHex !== 0xffffff) {
                     const tr = (tintHex >> 16) & 255;

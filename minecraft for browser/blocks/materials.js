@@ -144,6 +144,7 @@ export const SHARED_GAMMA_UNIFORM = { value: 0.5 };      // Java Edition 明る�
 
 const DEFAULT_GRASS_TINT = new THREE.Color(0x91BD59);
 const DEFAULT_FOLIAGE_TINT = new THREE.Color(0x77AB2F);
+const DEFAULT_WATER_TINT = new THREE.Color(0x3F76E4);
 
 function onBeforeCompileBlock(shader, mat) {
     const u = mat.userData && mat.userData.shaderUniforms;
@@ -311,9 +312,13 @@ export function getOrCreateSharedBlockMaterial(texPath, config, props, override 
         u_gamma: SHARED_GAMMA_UNIFORM,
         u_isLightSource: { value: isLightSource ? 1.0 : 0.0 },
         biomeTintMode,
-        defaultBiomeTint: (biomeTintType === "foliage") ? DEFAULT_FOLIAGE_TINT : DEFAULT_GRASS_TINT,
+        biomeTintType,
+        defaultBiomeTint: (biomeTintType === "water")
+            ? DEFAULT_WATER_TINT
+            : ((biomeTintType === "foliage") ? DEFAULT_FOLIAGE_TINT : DEFAULT_GRASS_TINT),
         overlayEntry
     };
+    mat.userData.biomeTint = (biomeTintMode === 1) ? biomeTintType : null;
     mat.userData.isShared = true;
     mat.customProgramCacheKey = (biomeTintMode === 2) ? _shaderKeyOverlay : ((biomeTintMode === 1) ? _shaderKeyTint : _shaderKeyNone);
     mat.onBeforeCompile = (shader) => onBeforeCompileBlock(shader, mat);

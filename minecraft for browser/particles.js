@@ -1,7 +1,7 @@
 "use strict";
 import * as THREE from './build/three.module.js';
-import { camera, scene, getVoxelAtWorld, ChunkSaveManager, blockCollisionBoxCache } from './script.js';
-import { getBlockMaterials, BLOCK_TYPES, getBlockConfiguration, applyRotationToCollisionBox, usesConnectionMeta, getRawBlockId, getRawLocalState } from './blocks.js';
+import { camera, scene, getVoxelAtWorld, ChunkSaveManager, blockCollisionBoxCache, getBiomeTintColorAt } from './script.js';
+import { getBlockMaterials, getBlockMaterialsForState, BLOCK_TYPES, getBlockConfiguration, applyRotationToCollisionBox, usesConnectionMeta, getRawBlockId, getRawLocalState } from './blocks.js';
 
 /* ======================================================
    【three.js r128 最適化版】InstancedMesh パーティクルシステム（64 Draw Calls -> 1 Draw Call）
@@ -89,6 +89,126 @@ const _pPosTmp = new THREE.Vector3();
 const _pUnitScale = new THREE.Vector3(1, 1, 1);
 const _pMat4 = new THREE.Matrix4();
 const _pZeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+const _pWhiteColor = new THREE.Color(0xffffff);
+const _pTintColor = new THREE.Color(0xffffff);
+
+const _particleGrayCache = new WeakMap();
+let _particleGrayCanvas = null;
+let _particleGrayCtx = null;
+
+function isTextureGrayscale(tex) {
+    const img = tex?.image;
+    if (!img) return false;
+    const cached = _particleGrayCache.get(img);
+    if (cached !== undefined) return cached;
+
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if (w <= 0 || h <= 0) return false;
+
+    try {
+        if (!_particleGrayCanvas) {
+            _particleGrayCanvas = document.createElement("canvas");
+            _particleGrayCanvas.width = 16;
+            _particleGrayCanvas.height = 16;
+            _particleGrayCtx = _particleGrayCanvas.getContext("2d");
+        }
+        if (!_particleGrayCtx) return false;
+
+        _particleGrayCtx.imageSmoothingEnabled = false;
+        _particleGrayCtx.clearRect(0, 0, 16, 16);
+        const srcH = (h > w && (h % w) === 0) ? w : h;
+        _particleGrayCtx.drawImage(img, 0, 0, w, srcH, 0, 0, 16, 16);
+
+        const data = _particleGrayCtx.getImageData(0, 0, 16, 16).data;
+        let opaquePixels = 0;
+        let maxChroma = 0;
+        for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] < 128) continue;
+            opaquePixels++;
+            const diff = Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
+            if (diff > maxChroma) maxChroma = diff;
+        }
+        const result = (opaquePixels > 0 && maxChroma <= 12);
+        _particleGrayCache.set(img, result);
+        return result;
+    } catch (_) {
+        return false;
+    }
+}
+
+function pickPrimaryMaterial(mats) {
+    if (!mats) return null;
+    if (!Array.isArray(mats)) return mats;
+    for (let i = 0; i < mats.length; i++) {
+        if (mats[i]) return mats[i];
+    }
+    return null;
+}
+
+function computeRedstoneWireHex(power) {
+    const f = Math.max(0, Math.min(15, power | 0)) / 15.0;
+    const r = Math.min(1.0, f * 0.6 + (f > 0 ? 0.4 : 0.3));
+    const g = Math.max(0.0, Math.min(1.0, f * f * 0.7 - 0.5));
+    const b = Math.max(0.0, Math.min(1.0, f * f * 0.6 - 0.7));
+    return ((Math.round(r * 255) & 255) << 16) | ((Math.round(g * 255) & 255) << 8) | (Math.round(b * 255) & 255);
+}
+
+function resolveBlockParticleVisual(blockType, worldX, worldY, worldZ, explicitMeta = null) {
+    const id = blockType | 0;
+    const cfg = getBlockConfiguration(id);
+
+    // Java Edition 準拠: 草ブロックの破壊・採掘・足元破片は土テクスチャを使用
+    if (id === BLOCK_TYPES.GRASS) {
+        const dirtMat = pickPrimaryMaterial(getBlockMaterials(BLOCK_TYPES.DIRT));
+        if (dirtMat && dirtMat.map) {
+            return { texture: dirtMat.map, tintHex: 0xffffff };
+        }
+    }
+
+    const bx = Math.floor(worldX);
+    const by = Math.floor(worldY);
+    const bz = Math.floor(worldZ);
+    const meta = (explicitMeta !== null && explicitMeta !== undefined)
+        ? (explicitMeta | 0)
+        : getRawLocalState(getVoxelAtWorld(bx, by, bz, true));
+    const maskedMeta = meta & (cfg?.stateMask ?? 0xFFF);
+
+    const mats = (cfg && cfg.hasStateMaterials)
+        ? getBlockMaterialsForState(id, maskedMeta)
+        : getBlockMaterials(id);
+    const primaryMat = pickPrimaryMaterial(mats);
+    const texture = primaryMat?.map || null;
+
+    let tintHex = 0xffffff;
+    if (primaryMat && primaryMat.color && primaryMat.color.getHex() !== 0xffffff) {
+        tintHex = primaryMat.color.getHex();
+    } else if (cfg && typeof cfg.resolveStateVisual === "function") {
+        const vis = cfg.resolveStateVisual(maskedMeta);
+        const visHex = vis?.color ?? vis?.defaultColor;
+        if (typeof visHex === "number" && visHex !== 0xffffff) tintHex = visHex;
+    } else if (cfg && cfg._compiledVariants && cfg._compiledVariants[maskedMeta]?.defaultColor !== undefined &&
+        cfg._compiledVariants[maskedMeta].defaultColor !== 0xffffff) {
+        tintHex = cfg._compiledVariants[maskedMeta].defaultColor;
+    } else if (cfg && cfg.defaultColor !== undefined && cfg.defaultColor !== 0xffffff) {
+        tintHex = cfg.defaultColor;
+    } else if (id === BLOCK_TYPES.REDSTONE_WIRE) {
+        tintHex = computeRedstoneWireHex(maskedMeta & 15);
+    } else {
+        const matBiomeTint = primaryMat?.userData?.biomeTint || primaryMat?.userData?.tintType || null;
+        const cfgBiomeTint = cfg?.biomeTint
+            || (cfg?.geometryType === "leaves" ? "foliage" : null)
+            || (id === BLOCK_TYPES.TALLGRASS ? "grass" : null);
+        const biomeTint = matBiomeTint || cfgBiomeTint;
+
+        if (biomeTint && (matBiomeTint || cfg?.biomeTint || cfg?.geometryType === "leaves" || isTextureGrayscale(texture))) {
+            const resolvedTint = (biomeTint === "water") ? "water" : ((biomeTint === "foliage") ? "foliage" : "grass");
+            tintHex = getBiomeTintColorAt(worldX, worldZ, resolvedTint);
+        }
+    }
+
+    return { texture, tintHex };
+}
 
 function acquireParticleInstancedMesh(sharedMat) {
     if (particleMeshPool.length > 0) {
@@ -100,6 +220,10 @@ function acquireParticleInstancedMesh(sharedMat) {
 
     const mesh = new THREE.InstancedMesh(PARTICLE_INST_GEO, sharedMat, PARTICLE_COUNT);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+        mesh.setColorAt(i, _pWhiteColor);
+    }
+    if (mesh.instanceColor) mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
     mesh.frustumCulled = false;
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
@@ -131,16 +255,22 @@ function releaseParticleInstancedMesh(mesh) {
 /**
  * マイクラ準拠の破壊パーティクルを 1 InstancedMesh（1 Draw Call）で一括生成
  */
-export const createMinecraftBreakParticles = (pos, blockType, lifetime = 3.0) => {
+export const createMinecraftBreakParticles = (pos, blockType, lifetime = 3.0, metadata = null) => {
     while (activeParticleMeshes.length >= MAX_PARTICLE_BATCHES) {
         const oldest = activeParticleMeshes.shift();
         releaseParticleInstancedMesh(oldest);
     }
 
-    const texture = getBlockMaterials(blockType)?.[0]?.map || null;
+    const { texture, tintHex } = resolveBlockParticleVisual(blockType, pos.x, pos.y, pos.z, metadata);
     const sharedMat = getOrCreateMaterialForTexture(texture);
     const instMesh = acquireParticleInstancedMesh(sharedMat);
     const st = instMesh.userData.state;
+
+    _pTintColor.setHex(tintHex);
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+        instMesh.setColorAt(i, _pTintColor);
+    }
+    if (instMesh.instanceColor) instMesh.instanceColor.needsUpdate = true;
 
     const invGrid = 1 / PARTICLE_GRID;
     const baseOffset = 0.5 * invGrid - 0.5;
@@ -381,8 +511,13 @@ function createCrackBucket(texture) {
     mesh.updateMatrix();
     for (let i = 0; i < CRACK_SLOTS; i++) {
         mesh.setMatrixAt(i, _pZeroMatrix);
+        mesh.setColorAt(i, _pWhiteColor);
     }
     mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) {
+        mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+        mesh.instanceColor.needsUpdate = true;
+    }
     mesh.visible = false;
     scene.add(mesh);
 
@@ -445,16 +580,8 @@ function getOrAcquireCrackBucket(texture) {
     return target;
 }
 
-function resolveShardTexture(blockType) {
-    if ((blockType | 0) === BLOCK_TYPES.GRASS) {
-        const dirtTex = getBlockMaterials(BLOCK_TYPES.DIRT)?.[0]?.map;
-        if (dirtTex) return dirtTex;
-    }
-    return getBlockMaterials(blockType)?.[0]?.map || null;
-}
-
-function pushJavaShard(blockType, x, y, z, rawVx, rawVy, rawVz, power, sizeScale) {
-    const texture = resolveShardTexture(blockType);
+function pushJavaShard(blockType, x, y, z, rawVx, rawVy, rawVz, power, sizeScale, metadata = null, blockX = x, blockY = y, blockZ = z) {
+    const { texture, tintHex } = resolveBlockParticleVisual(blockType, blockX, blockY, blockZ, metadata);
     if (!texture) return;
     const b = getOrAcquireCrackBucket(texture);
 
@@ -492,6 +619,10 @@ function pushJavaShard(blockType, x, y, z, rawVx, rawVy, rawVz, power, sizeScale
     b.uvAttr.setXY(slot, Math.random() * 0.75, Math.random() * 0.75);
     b.uvAttr.needsUpdate = true;
 
+    _pTintColor.setHex(tintHex);
+    b.mesh.setColorAt(slot, _pTintColor);
+    if (b.mesh.instanceColor) b.mesh.instanceColor.needsUpdate = true;
+
     _pPosTmp.set(x, y, z);
     _addScaleTmp.setScalar(fullSize);
     _pMat4.compose(_pPosTmp, camera.quaternion, _addScaleTmp);
@@ -503,7 +634,7 @@ function pushJavaShard(blockType, x, y, z, rawVx, rawVy, rawVz, power, sizeScale
 /**
  * サバイバル採掘中の 1 粒ひび割れ破片（Java Edition ParticleEngine#crack 準拠）
  */
-export function spawnBlockCrackParticle(hitPoint, hitNormal, blockType) {
+export function spawnBlockCrackParticle(hitPoint, hitNormal, blockType, metadata = null) {
     if (!hitPoint || !hitNormal) return;
     const nx = hitNormal.x || 0;
     const ny = hitNormal.y || 0;
@@ -524,7 +655,7 @@ export function spawnBlockCrackParticle(hitPoint, hitNormal, blockType) {
     if (nz < -0.5) pz = bz - 0.1;
     else if (nz > 0.5) pz = bz + 1.1;
 
-    pushJavaShard(blockType, px, py, pz, 0, 0, 0, 0.2, 0.6);
+    pushJavaShard(blockType, px, py, pz, 0, 0, 0, 0.2, 0.6, metadata, bx, by, bz);
 }
 
 /**
@@ -532,11 +663,14 @@ export function spawnBlockCrackParticle(hitPoint, hitNormal, blockType) {
  */
 export function spawnBlockSprintParticle(x, y, z, blockType, count = 1, power = 1.0) {
     const n = Math.max(1, Math.min(12, count | 0));
+    const bx = Math.floor(x);
+    const by = Math.floor(y - 0.15);
+    const bz = Math.floor(z);
     for (let i = 0; i < n; i++) {
         const px = x + (Math.random() - 0.5) * 0.6;
         const py = y + 0.1;
         const pz = z + (Math.random() - 0.5) * 0.6;
-        pushJavaShard(blockType, px, py, pz, 0, 0.15, 0, 0.45 * power, 0.8);
+        pushJavaShard(blockType, px, py, pz, 0, 0.15, 0, 0.45 * power, 0.8, null, bx, by, bz);
     }
 }
 

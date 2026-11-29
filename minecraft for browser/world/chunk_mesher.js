@@ -1043,10 +1043,14 @@ export function createChunkMesher(deps) {
             let br = 255, bg = 255, bb = 255;
             if (biomeIdx > 0 && biomeTintTable) {
                 const su = mat.userData && mat.userData.shaderUniforms;
-                const isFoliage = !!(su && su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F);
-                const palette = isFoliage ? biomeTintTable.foliagePalette : biomeTintTable.grassPalette;
+                const tintType = su && su.biomeTintType;
+                const palette = (tintType === "water" && biomeTintTable.waterPalette)
+                    ? biomeTintTable.waterPalette
+                    : ((tintType === "foliage" || (su && su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F))
+                        ? biomeTintTable.foliagePalette
+                        : biomeTintTable.grassPalette);
                 const pi = (biomeIdx - 1) * 3;
-                if (pi + 2 < palette.length) {
+                if (palette && pi + 2 < palette.length) {
                     br = palette[pi];
                     bg = palette[pi + 1];
                     bb = palette[pi + 2];
@@ -1413,11 +1417,17 @@ export function createChunkMesher(deps) {
                         let br = 255, bg = 255, bb = 255;
                         if (biomeTintTable && cfg.biomeTint) {
                             const ci = ((z << 4) | x) * 3;
-                            const arr = (cfg.biomeTint === "foliage") ? biomeTintTable.foliageCell : biomeTintTable.grassCell;
+                            const arr = (cfg.biomeTint === "water" && biomeTintTable.waterCell)
+                                ? biomeTintTable.waterCell
+                                : ((cfg.biomeTint === "foliage") ? biomeTintTable.foliageCell : biomeTintTable.grassCell);
                             br = arr[ci];
                             bg = arr[ci + 1];
                             bb = arr[ci + 2];
                         }
+
+                        const liqBiomeShift = (biomeTintTable && cfg.biomeTint)
+                            ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 8)
+                            : 0;
 
                         for (let g = 0, gLen = bakedGroups.length; g < gLen; g++) {
                             const grp = bakedGroups[g];
@@ -1431,14 +1441,14 @@ export function createChunkMesher(deps) {
                                 if (grp.dir === 2 && liqFlat.top) {
                                     const lightTop = getLightLevel(x, y + 1, z);
                                     const sid = getLiquidStyleId(targetMat, liqFlat.top.yOff, liqFlat.top.fw255, isWaterBlock);
-                                    _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 8) | lightTop;
+                                    _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | liqBiomeShift | lightTop;
                                     liquidTopLayerMask |= (1 << lySec);
                                     continue;
                                 }
                                 if (grp.dir === 3 && liqFlat.bot) {
                                     const lightBot = getLightLevel(x, y - 1, z);
                                     const sid = getLiquidStyleId(targetMat, liqFlat.bot.yOff, liqFlat.bot.fw255, isWaterBlock);
-                                    _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 8) | lightBot;
+                                    _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | liqBiomeShift | lightBot;
                                     liquidBotLayerMask |= (1 << lySec);
                                     continue;
                                 }
@@ -1605,7 +1615,8 @@ export function createChunkMesher(deps) {
                             }
                         }
 
-                        const style = _liquidStyles[key >>> 8];
+                        const style = _liquidStyles[key >>> 12];
+                        const biomeIdx = (key >>> 8) & 15;
                         if (style) {
                             const batchMap = style.isWaterBatch ? _waterBatchMap : _opaqueBatchMap;
                             const batch = getOrAcquireBatch(batchMap, style.mat);
@@ -1650,10 +1661,19 @@ export function createChunkMesher(deps) {
                             col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = fwByte;
                             col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = fwByte;
 
-                            bCol[p0] = 255; bCol[p0 + 1] = 255; bCol[p0 + 2] = 255;
-                            bCol[p0 + 3] = 255; bCol[p0 + 4] = 255; bCol[p0 + 5] = 255;
-                            bCol[p0 + 6] = 255; bCol[p0 + 7] = 255; bCol[p0 + 8] = 255;
-                            bCol[p0 + 9] = 255; bCol[p0 + 10] = 255; bCol[p0 + 11] = 255;
+                            let br = 255, bg = 255, bb = 255;
+                            if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
+                                const pi = (biomeIdx - 1) * 3;
+                                if (pi + 2 < biomeTintTable.waterPalette.length) {
+                                    br = biomeTintTable.waterPalette[pi];
+                                    bg = biomeTintTable.waterPalette[pi + 1];
+                                    bb = biomeTintTable.waterPalette[pi + 2];
+                                }
+                            }
+                            bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
+                            bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
+                            bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
+                            bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
 
                             uv[u0] = 0; uv[u0 + 1] = 0;
                             uv[u0 + 2] = w; uv[u0 + 3] = 0;
@@ -1763,10 +1783,10 @@ export function createChunkMesher(deps) {
     /**
      * mesh_worker.js 初期化用の不変ルックアップテーブル一式をメインスレッドで構築する
      */
-    function buildWorkerInitData(maxBlockIds, grassPalette, foliagePalette) {
+    function buildWorkerInitData(maxBlockIds, grassPalette, foliagePalette, waterPalette = null) {
         const matToId = new Map();
         const matList = [null];
-        const matBiomeModes = [0]; // 0:なし, 1:grass, 2:foliage
+        const matBiomeModes = [0]; // 0:なし, 1:grass, 2:foliage, 3:water
 
         const registerMat = (mat) => {
             if (!mat) return 0;
@@ -1779,7 +1799,9 @@ export function createChunkMesher(deps) {
             const su = mat.userData && mat.userData.shaderUniforms;
             let bMode = 0;
             if (su && su.biomeTintMode > 0) {
-                bMode = (su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F) ? 2 : 1;
+                if (su.biomeTintType === "water") bMode = 3;
+                else if (su.biomeTintType === "foliage" || (su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F)) bMode = 2;
+                else bMode = 1;
             }
             matBiomeModes.push(bMode);
             return id;
@@ -1840,6 +1862,7 @@ export function createChunkMesher(deps) {
             lightLevelFactors: new Float32Array(LIGHT_LEVEL_FACTORS),
             grassPalette: new Uint8Array(grassPalette),
             foliagePalette: new Uint8Array(foliagePalette),
+            waterPalette: new Uint8Array(waterPalette || grassPalette),
             rawToBlockId,
             rawFlags,
             rawToCubeStyle,
@@ -2173,9 +2196,15 @@ export function createChunkMesher(deps) {
                 let br = 255, bg = 255, bb = 255;
                 if (biomeTintTable && cfg.biomeTint) {
                     const bIdx3 = ((z << 4) | x) * 3;
-                    const arr = (cfg.biomeTint === "foliage") ? biomeTintTable.foliageCell : biomeTintTable.grassCell;
+                    const arr = (cfg.biomeTint === "water" && biomeTintTable.waterCell)
+                        ? biomeTintTable.waterCell
+                        : ((cfg.biomeTint === "foliage") ? biomeTintTable.foliageCell : biomeTintTable.grassCell);
                     br = arr[bIdx3]; bg = arr[bIdx3 + 1]; bb = arr[bIdx3 + 2];
                 }
+
+                const liqBiomeShift = (biomeTintTable && cfg.biomeTint)
+                    ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 8)
+                    : 0;
 
                 for (let g = 0, gLen = bakedGroups.length; g < gLen; g++) {
                     const grp = bakedGroups[g];
@@ -2188,14 +2217,14 @@ export function createChunkMesher(deps) {
                         if (grp.dir === 2 && liqFlat.top) {
                             const lightTop = getLightLevel(x, y + 1, z);
                             const sid = getLiquidStyleId(targetMat, liqFlat.top.yOff, liqFlat.top.fw255, isWaterBlock);
-                            _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 8) | lightTop;
+                            _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | liqBiomeShift | lightTop;
                             liquidTopLayerMask |= (1 << lySec);
                             continue;
                         }
                         if (grp.dir === 3 && liqFlat.bot) {
                             const lightBot = getLightLevel(x, y - 1, z);
                             const sid = getLiquidStyleId(targetMat, liqFlat.bot.yOff, liqFlat.bot.fw255, isWaterBlock);
-                            _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 8) | lightBot;
+                            _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | liqBiomeShift | lightBot;
                             liquidBotLayerMask |= (1 << lySec);
                             continue;
                         }
@@ -2315,7 +2344,8 @@ export function createChunkMesher(deps) {
                             const clrRow = layerOff | ((z + dz) << 4);
                             for (let dx = 0; dx < w; dx++) maskBuf[clrRow | (x + dx)] = 0;
                         }
-                        const style = _liquidStyles[key >>> 8];
+                        const style = _liquidStyles[key >>> 12];
+                        const biomeIdx = (key >>> 8) & 15;
                         if (style) {
                             const batch = getOrAcquireBatch(style.isWaterBatch ? _waterBatchMap : _opaqueBatchMap, style.mat);
                             ensureBatchCapacity(batch, 4, 6);
@@ -2340,9 +2370,18 @@ export function createChunkMesher(deps) {
                                 pos[p0 + 6] = x0 + w; pos[p0 + 7] = yPos; pos[p0 + 8] = z0 + h;
                                 pos[p0 + 9] = x0; pos[p0 + 10] = yPos; pos[p0 + 11] = z0 + h;
                             }
+                            let br = 255, bg = 255, bb = 255;
+                            if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
+                                const pi = (biomeIdx - 1) * 3;
+                                if (pi + 2 < biomeTintTable.waterPalette.length) {
+                                    br = biomeTintTable.waterPalette[pi];
+                                    bg = biomeTintTable.waterPalette[pi + 1];
+                                    bb = biomeTintTable.waterPalette[pi + 2];
+                                }
+                            }
                             for (let k = 0; k < 12; k += 3) {
                                 col[p0 + k] = sByte; col[p0 + k + 1] = bByte; col[p0 + k + 2] = fwByte;
-                                bCol[p0 + k] = 255; bCol[p0 + k + 1] = 255; bCol[p0 + k + 2] = 255;
+                                bCol[p0 + k] = br; bCol[p0 + k + 1] = bg; bCol[p0 + k + 2] = bb;
                             }
                             uv[u0] = 0; uv[u0 + 1] = 0; uv[u0 + 2] = w; uv[u0 + 3] = 0;
                             uv[u0 + 4] = w; uv[u0 + 5] = h; uv[u0 + 6] = 0; uv[u0 + 7] = h;

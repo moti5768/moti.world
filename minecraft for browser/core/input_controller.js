@@ -82,6 +82,7 @@ export function createInputController(deps) {
         setJumpRequest,
         addLookDelta,
         onInteractBlock,
+        onPlaceRelease = null,
         isHoldMiningMode,
         onMiningStateChange,
         onDropHeldItem,
@@ -139,6 +140,9 @@ export function createInputController(deps) {
         }
         if ((key === "left" || key === "touch") && typeof onMiningStateChange === "function") {
             onMiningStateChange(false);
+        }
+        if ((key === "right" || key === "touch") && typeof onPlaceRelease === "function") {
+            onPlaceRelease();
         }
     }
 

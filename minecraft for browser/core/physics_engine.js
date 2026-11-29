@@ -46,6 +46,10 @@ const JAVA_WATER_GRAVITY = 0.005;       // getFluidFallingAdjustedMovement (grav
 const JAVA_WATER_DRAG = 0.8;
 const JAVA_WATER_SPRINT_DRAG = 0.9;
 const JAVA_WATER_EXIT_BOOST = 0.3;      // 水面岸上がりジャンプ
+const JAVA_LAVA_ACCEL = 0.02;           // LivingEntity#travel (溶岩内水平加速)
+const JAVA_LAVA_SWIM_UP = 0.04;         // LivingEntity#jumpInLiquid
+const JAVA_LAVA_GRAVITY = 0.02;         // gravity / 4.0 (水より重く沈降)
+const JAVA_LAVA_DRAG = 0.5;             // 溶岩特有の強い粘性ドラッグ
 const JAVA_LADDER_MAX_XZ = 0.15;
 const JAVA_LADDER_MAX_DOWN = -0.15;     // 降下 3.00 blocks/s
 const JAVA_LADDER_CLIMB_Y = 0.2;        // 重力後 0.1176 -> 登り 2.35 blocks/s
@@ -81,6 +85,7 @@ export function createPhysicsEngine(deps) {
         getDashActive,
         getFlightMode,
         getWasUnderwater,
+        getWasInLava = () => false,
         getJumpRequest,
         setJumpRequest
     } = deps;
@@ -431,6 +436,8 @@ export function createPhysicsEngine(deps) {
         const flightMode = getFlightMode();
         const sneakActive = getSneakActive();
         const wasUnderwater = getWasUnderwater();
+        const wasInLava = getWasInLava();
+        const inFluid = wasUnderwater || wasInLava;
         const allowStep = !flightMode;
         const allowSneakGuard = sneakActive && !flightMode && player.onGround;
 
@@ -470,7 +477,7 @@ export function createPhysicsEngine(deps) {
         let hitZ = Math.abs(dz - resZ) > 1e-6;
 
         let steppedUp = false;
-        if (allowStep && (player.onGround || hitGround || wasUnderwater) && (hitX || hitZ)) {
+        if (allowStep && (player.onGround || hitGround || inFluid) && (hitX || hitZ)) {
             const upY = clipAxisY(oMinX, oMinY, oMinZ, oMaxX, oMaxY, oMaxZ, MAX_STEP_HEIGHT, boxCount);
             if (upY > 1e-4) {
                 const upMinY = oMinY + upY;
@@ -509,8 +516,8 @@ export function createPhysicsEngine(deps) {
         lastHorizontalCollision = hitX || hitZ;
         if (hitX) vel.x = 0;
         if (hitZ) vel.z = 0;
-        if (hitGround || hitCeiling || (steppedUp && !wasUnderwater)) vel.y = 0;
-        else if (steppedUp && wasUnderwater && vel.y < 0) vel.y = 0;
+        if (hitGround || hitCeiling || (steppedUp && !inFluid)) vel.y = 0;
+        else if (steppedUp && inFluid && vel.y < 0) vel.y = 0;
         if (hitGround || steppedUp) player.onGround = true;
     }
 
@@ -551,7 +558,7 @@ export function createPhysicsEngine(deps) {
 
         if (bestDir) {
             player.position.addScaledVector(bestDir, bestDist);
-        } else if (!getWasUnderwater() && !getFlightMode()) {
+        } else if (!getWasUnderwater() && !getWasInLava() && !getFlightMode()) {
             player.position.y += 0.1;
         }
     }
@@ -730,7 +737,8 @@ export function createPhysicsEngine(deps) {
         player.onGround = checkAABBCollision(_groundProbeBox);
     }
 
-    function isPlayerEntireBodyInWater() {
+    function isPlayerInFluid(targetBlockId) {
+        if (!targetBlockId) return false;
         const { min, max } = getPlayerAABB();
         const midY = (min.y + max.y) / 2;
         const topY = max.y - 0.1;
@@ -742,8 +750,8 @@ export function createPhysicsEngine(deps) {
         _waterSamplePoints[4].set((min.x + max.x) / 2, midY, (min.z + max.z) / 2);
         _waterSamplePoints[5].set((min.x + max.x) / 2, topY, (min.z + max.z) / 2);
 
-        let waterCount = 0;
-        let isHeadInWater = false;
+        let fluidCount = 0;
+        let isHeadInFluid = false;
         _waterCellCache.clear();
 
         for (let i = 0; i < 6; i++) {
@@ -765,16 +773,24 @@ export function createPhysicsEngine(deps) {
             }
 
             const blockId = getRawBlockId(blockValue);
-            const isWater = (blockId === BLOCK_TYPES.WATER || blockId === BLOCK_TYPES.LAVA);
+            const matched = (blockId === targetBlockId);
 
             if (i < 5) {
-                if (isWater) waterCount++;
+                if (matched) fluidCount++;
             } else {
-                isHeadInWater = isWater;
+                isHeadInFluid = matched;
             }
         }
 
-        return (waterCount > 0) || isHeadInWater;
+        return (fluidCount > 0) || isHeadInFluid;
+    }
+
+    function isPlayerEntireBodyInWater() {
+        return isPlayerInFluid(BLOCK_TYPES.WATER);
+    }
+
+    function isPlayerInLava() {
+        return isPlayerInFluid(BLOCK_TYPES.LAVA);
     }
 
     function updateUnderwaterPhysics() {
@@ -802,6 +818,25 @@ export function createPhysicsEngine(deps) {
         setJumpRequest(false);
     }
 
+    function updateLavaPhysics() {
+        const sneakActive = getSneakActive();
+
+        pendingPhysicsMode = "lava";
+        pendingOnLadder = false;
+        pendingWaterSprint = false;
+        jumpCooldown = 0;
+
+        // 本家 LivingEntity#travel (溶岩内): 水平加速 0.02、ダッシュ泳ぎなし、浮上/潜水 ±0.04
+        applyJavaMoveRelative(JAVA_LAVA_ACCEL, false);
+
+        if (keys[" "] || getJumpRequest()) {
+            player.velocity.y += JAVA_LAVA_SWIM_UP;
+        } else if (keys["shift"] || sneakActive) {
+            player.velocity.y -= JAVA_LAVA_SWIM_UP;
+        }
+        setJumpRequest(false);
+    }
+
     /**
      * 本家 Java Edition の移動後フェーズ（重力・摩擦・空気抵抗・飛行ドラッグ・ハシゴ登り・岸上がり・ゼロカット）
      */
@@ -824,6 +859,20 @@ export function createPhysicsEngine(deps) {
             }
 
             // 本家 LivingEntity#travel: 水面で岸の壁にぶつかりながら浮上すると岸へ跳び上がる
+            if (lastHorizontalCollision && (keys[" "] || keys["w"] || keys["arrowup"])) {
+                _moveTempVec.set(player.position.x, player.position.y + 0.6, player.position.z);
+                if (!checkAABBCollision(getPlayerAABB(_moveTempVec))) {
+                    vel.y = JAVA_WATER_EXIT_BOOST;
+                }
+            }
+        } else if (pendingPhysicsMode === "lava") {
+            // 本家 LivingEntity#travel (溶岩): 全軸 0.5倍粘性ドラッグ + 重力 0.02
+            vel.x *= JAVA_LAVA_DRAG;
+            vel.y *= JAVA_LAVA_DRAG;
+            vel.z *= JAVA_LAVA_DRAG;
+            vel.y -= JAVA_LAVA_GRAVITY;
+
+            // 溶岩池の縁から岸へ這い上がるジャンプ
             if (lastHorizontalCollision && (keys[" "] || keys["w"] || keys["arrowup"])) {
                 _moveTempVec.set(player.position.x, player.position.y + 0.6, player.position.z);
                 if (!checkAABBCollision(getPlayerAABB(_moveTempVec))) {
@@ -1079,7 +1128,9 @@ export function createPhysicsEngine(deps) {
         updateFlightPhysics,
         updateOnGround,
         isPlayerEntireBodyInWater,
+        isPlayerInLava,
         updateUnderwaterPhysics,
+        updateLavaPhysics,
         applyPostMovePhysics,
         raycastVoxel,
         getTargetBlockByDDA,

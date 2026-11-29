@@ -278,8 +278,10 @@ defineBlocks({
 
     WATER: {
         name: "water",
+        biomeTint: "water",
         properties: { level: { min: 0, max: 7, default: 0 }, falling: false },
-        textures: { all: "textures/blocks/water.png" },
+        textures: { all: "textures/blocks/water_still_grey.png" },
+        animated: { frameTime: 2 },
         collision: false,
         transparent: true,
         opacity: 0.8,
@@ -295,13 +297,15 @@ defineBlocks({
     LAVA: {
         name: "lava",
         properties: { level: { min: 0, max: 7, default: 0 }, falling: false },
-        textures: { all: "textures/blocks/lava.png" },
+        textures: { all: "textures/blocks/lava_still.png" },
+        animated: { frameTime: 10, interpolate: true, pingPong: true },
         collision: false,
         transparent: true,
         opacity: 1,
         targetblock: false,
         overwrite: true,
         cullAdjacentFaces: true,
+        screenFill: { enabled: true, opacity: 0.85 },
         geometryType: "water",
         lightLevel: 15,
         previewType: "3D"
@@ -314,7 +318,7 @@ defineBlocks({
         supportRule: "fire",
         shapeMode: "connect_fire",
         geometryType: "fire",
-        textures: { all: "textures/blocks/flame_atlas.png" },
+        textures: { all: "textures/blocks/fire_0.png" },
         animated: { frameTime: 1, doubleSide: true },
         alphaCutout: true,
         collision: false,

@@ -885,7 +885,7 @@ const GEOMETRY_BUILDERS = {
         return merged;
     },
     fire: (config, meta = 1) => {
-        // Java Edition models/block/fire_floor / fire_side / fire_up 準拠
+        // Minecraft Java Edition blockstates/fire.json + template_fire_side / template_fire_floor / template_fire_up 完全準拠
         // meta bit0:床(1), bit1:+X(2), bit2:-X(4), bit3:+Z(8), bit4:-Z(16), bit5:+Y天井(32)
         const mask = (meta & 63) || 1;
         const pos = [];
@@ -894,7 +894,7 @@ const GEOMETRY_BUILDERS = {
         const idx = [];
         let vCount = 0;
 
-        const addQuad = (c0, c1, c2, c3, nx, ny, nz) => {
+        const addQuad = (c0, c1, c2, c3, nx, ny, nz, flipU = false) => {
             const base = vCount;
             pos.push(
                 c0[0], c0[1], c0[2],
@@ -903,41 +903,51 @@ const GEOMETRY_BUILDERS = {
                 c3[0], c3[1], c3[2]
             );
             for (let k = 0; k < 4; k++) norm.push(nx, ny, nz);
-            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+            if (flipU) {
+                uv.push(1, 1, 0, 1, 0, 0, 1, 0);
+            } else {
+                uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+            }
             idx.push(base, base + 3, base + 2, base, base + 2, base + 1);
             vCount += 4;
         };
 
-        if (mask & 1) {
-            // 床炎 (Minecraft Wiki / Java Edition template_fire_floor.json 準拠)
-            const h = 1.4;
-            const rimOuter = 0.02;
-            const rimInner = 0.05;
-            addQuad([rimOuter, h, 0.0], [rimOuter, h, 1.0], [rimInner, 0.0, 1.0], [rimInner, 0.0, 0.0], 1, 0, 0);
-            addQuad([1.0 - rimOuter, h, 1.0], [1.0 - rimOuter, h, 0.0], [1.0 - rimInner, 0.0, 0.0], [1.0 - rimInner, 0.0, 1.0], -1, 0, 0);
-            addQuad([1.0, h, rimOuter], [0.0, h, rimOuter], [0.0, 0.0, rimInner], [1.0, 0.0, rimInner], 0, 0, 1);
-            addQuad([0.0, h, 1.0 - rimOuter], [1.0, h, 1.0 - rimOuter], [1.0, 0.0, 1.0 - rimInner], [0.0, 0.0, 1.0 - rimInner], 0, 0, -1);
+        const h = 22.4 / 16; // 1.4 ブロック（本家 template_fire_side / floor 共通高さ）
+        const e = 0.01;      // 外周壁オフセット（Zファイティング回避）
 
-            const c0 = 0.08;
-            const c1 = 0.92;
-            addQuad([c0, h * 0.92, c0], [c1, h * 0.92, c1], [c1, 0.0, c1], [c0, 0.0, c0], 0, 1, 0);
-            addQuad([c1, h * 0.92, c0], [c0, h * 0.92, c1], [c0, 0.0, c1], [c1, 0.0, c0], 0, 1, 0);
+        if (mask & 1) {
+            // 1. 外周4面（template_fire_side.json 準拠: ブロック4辺へ完全垂直に配置）
+            addQuad([e, h, 0.0], [e, h, 1.0], [e, 0.0, 1.0], [e, 0.0, 0.0], -1, 0, 0, false);
+            addQuad([1.0 - e, h, 1.0], [1.0 - e, h, 0.0], [1.0 - e, 0.0, 0.0], [1.0 - e, 0.0, 1.0], 1, 0, 0, true);
+            addQuad([1.0, h, e], [0.0, h, e], [0.0, 0.0, e], [1.0, 0.0, e], 0, 0, -1, false);
+            addQuad([0.0, h, 1.0 - e], [1.0, h, 1.0 - e], [1.0, 0.0, 1.0 - e], [0.0, 0.0, 1.0 - e], 0, 0, 1, true);
+
+            // 2. 内側4面（template_fire_floor.json 準拠: 各辺から中央へ 22.5° 内向き傾斜して交差）
+            const rad = 22.5 * Math.PI / 180;
+            const topY = h * Math.cos(rad);
+            const tilt = h * Math.sin(rad);
+            const eIn = 0.02;
+
+            addQuad([eIn + tilt, topY, 0.0], [eIn + tilt, topY, 1.0], [eIn, 0.0, 1.0], [eIn, 0.0, 0.0], 1, 0, 0, true);
+            addQuad([1.0 - eIn - tilt, topY, 1.0], [1.0 - eIn - tilt, topY, 0.0], [1.0 - eIn, 0.0, 0.0], [1.0 - eIn, 0.0, 1.0], -1, 0, 0, false);
+            addQuad([1.0, topY, eIn + tilt], [0.0, topY, eIn + tilt], [0.0, 0.0, eIn], [1.0, 0.0, eIn], 0, 0, 1, true);
+            addQuad([0.0, topY, 1.0 - eIn - tilt], [1.0, topY, 1.0 - eIn - tilt], [1.0, 0.0, 1.0 - eIn], [0.0, 0.0, 1.0 - eIn], 0, 0, -1, false);
         }
-        if (mask & 2) { // +X 壁貼り付き
-            addQuad([0.90, 1.35, 1.0], [0.90, 1.35, 0.0], [0.98, 0.0, 0.0], [0.98, 0.0, 1.0], -1, 0, 0);
+        if (mask & 2) { // +X 壁貼り付き（垂直）
+            addQuad([1.0 - e, h, 1.0], [1.0 - e, h, 0.0], [1.0 - e, 0.0, 0.0], [1.0 - e, 0.0, 1.0], -1, 0, 0, false);
         }
-        if (mask & 4) { // -X 壁貼り付き
-            addQuad([0.10, 1.35, 0.0], [0.10, 1.35, 1.0], [0.02, 0.0, 1.0], [0.02, 0.0, 0.0], 1, 0, 0);
+        if (mask & 4) { // -X 壁貼り付き（垂直）
+            addQuad([e, h, 0.0], [e, h, 1.0], [e, 0.0, 1.0], [e, 0.0, 0.0], 1, 0, 0, false);
         }
-        if (mask & 8) { // +Z 壁貼り付き
-            addQuad([0.0, 1.35, 0.90], [1.0, 1.35, 0.90], [1.0, 0.0, 0.98], [0.0, 0.0, 0.98], 0, 0, -1);
+        if (mask & 8) { // +Z 壁貼り付き（垂直）
+            addQuad([0.0, h, 1.0 - e], [1.0, h, 1.0 - e], [1.0, 0.0, 1.0 - e], [0.0, 0.0, 1.0 - e], 0, 0, -1, false);
         }
-        if (mask & 16) { // -Z 壁貼り付き
-            addQuad([1.0, 1.35, 0.10], [0.0, 1.35, 0.10], [0.0, 0.0, 0.02], [1.0, 0.0, 0.02], 0, 0, 1);
+        if (mask & 16) { // -Z 壁貼り付き（垂直）
+            addQuad([1.0, h, e], [0.0, h, e], [0.0, 0.0, e], [1.0, 0.0, e], 0, 0, 1, false);
         }
-        if (mask & 32) { // +Y 天井貼り付き
-            addQuad([0.0, 0.94, 0.0], [1.0, 0.94, 0.0], [1.0, 0.72, 1.0], [0.0, 0.72, 1.0], 0, -1, 0);
-            addQuad([1.0, 0.94, 1.0], [0.0, 0.94, 1.0], [0.0, 0.72, 0.0], [1.0, 0.72, 0.0], 0, -1, 0);
+        if (mask & 32) { // +Y 天井貼り付き（template_fire_up.json 準拠）
+            addQuad([0.0, 0.99, 0.0], [1.0, 0.99, 0.0], [1.0, 0.75, 1.0], [0.0, 0.75, 1.0], 0, -1, 0, false);
+            addQuad([1.0, 0.99, 1.0], [0.0, 0.99, 1.0], [0.0, 0.75, 0.0], [1.0, 0.75, 0.0], 0, -1, 0, true);
         }
 
         const geom = new THREE.BufferGeometry();

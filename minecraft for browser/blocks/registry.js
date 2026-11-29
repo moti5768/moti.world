@@ -74,15 +74,44 @@ const PLACEMENT_STRATEGIES = {
         if (rawNormal.x < -0.5) return 3;
         return -1;
     },
-    mount_floor_or_wall: (cfg, camDir, rawNormal) => {
-        if (rawNormal.y < -0.5) return -1;
-        const baseFlags = (cfg.defaultState ?? 0) & 8;
-        if (rawNormal.y > 0.5) return baseFlags | 0; // floor
-        if (rawNormal.x > 0.5) return baseFlags | 1; // east
-        if (rawNormal.x < -0.5) return baseFlags | 2; // west
-        if (rawNormal.z > 0.5) return baseFlags | 3; // south
-        if (rawNormal.z < -0.5) return baseFlags | 4; // north
-        return baseFlags | 0;
+    mount_floor_or_wall: (
+        cfg,
+        camDir,
+        rawNormal,
+        intersectPoint,
+        wx = null,
+        wy = null,
+        wz = null,
+        getBlockIdFn = null,
+        getRawFn = null
+    ) => {
+        const baseFlags = (cfg.defaultState ?? 0) & ~7;
+        let preferred = -1;
+        if (rawNormal.y > 0.5) preferred = baseFlags | 0;       // floor
+        else if (rawNormal.x > 0.5) preferred = baseFlags | 1;  // east
+        else if (rawNormal.x < -0.5) preferred = baseFlags | 2; // west
+        else if (rawNormal.z > 0.5) preferred = baseFlags | 3;  // south
+        else if (rawNormal.z < -0.5) preferred = baseFlags | 4; // north
+
+        // Java Edition StandingAndWallBlockItem 準拠: クリック面に置けない場合は床→隣接壁の順でフォールバック
+        if (wx !== null && wy !== null && wz !== null && typeof getBlockIdFn === "function") {
+            if (preferred >= 0 && canPlaceBlockAt(cfg.id, preferred, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                return preferred;
+            }
+            const floorMeta = baseFlags | 0;
+            if (preferred !== floorMeta && canPlaceBlockAt(cfg.id, floorMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                return floorMeta;
+            }
+            for (let m = 1; m <= 4; m++) {
+                const wallMeta = baseFlags | m;
+                if (wallMeta !== preferred && canPlaceBlockAt(cfg.id, wallMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                    return wallMeta;
+                }
+            }
+            return -1;
+        }
+
+        return preferred;
     },
     axis_log: (cfg, camDir, rawNormal) => {
         const ax = Math.abs(rawNormal.x);
@@ -137,15 +166,25 @@ export function registerPlacementRule(name, fn) {
     if (name && typeof fn === "function") PLACEMENT_STRATEGIES[name] = fn;
 }
 
-export function calculatePlacementMeta(blockId, camDir, rawNormal, intersectPoint) {
+export function calculatePlacementMeta(
+    blockId,
+    camDir,
+    rawNormal,
+    intersectPoint,
+    wx = null,
+    wy = null,
+    wz = null,
+    getBlockIdFn = null,
+    getRawFn = null
+) {
     const cfg = blockConfigLookup[blockId & 0xFFF];
     if (!cfg) return 0;
 
     if (typeof cfg.calculatePlacementMeta === "function") {
-        return cfg.calculatePlacementMeta(cfg, camDir, rawNormal, intersectPoint);
+        return cfg.calculatePlacementMeta(cfg, camDir, rawNormal, intersectPoint, wx, wy, wz, getBlockIdFn, getRawFn);
     }
     const strategy = PLACEMENT_STRATEGIES[cfg.placementRule] || PLACEMENT_STRATEGIES.default_state;
-    return strategy(cfg, camDir, rawNormal, intersectPoint);
+    return strategy(cfg, camDir, rawNormal, intersectPoint, wx, wy, wz, getBlockIdFn, getRawFn);
 }
 
 // Java Edition 準拠: 上面支持判定（フル不透明・グロウストーン・上付き/ダブルスラブ・上付き階段）

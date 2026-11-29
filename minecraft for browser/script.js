@@ -370,6 +370,17 @@ const _getBiomeAt = (wx, wz) => {
     return BIOME_CONFIG[bId] || BIOME_CONFIG[0];
 };
 
+export function getBiomeTintColorAt(wx, wz, tintType = "grass") {
+    const b = _getBiomeAt(Math.floor(wx), Math.floor(wz));
+    if (tintType === "water") {
+        return (b && b.waterColor !== undefined) ? b.waterColor : 0x3F76E4;
+    }
+    if (tintType === "foliage") {
+        return (b && b.foliageColor !== undefined) ? b.foliageColor : 0x77AB2F;
+    }
+    return (b && b.grassColor !== undefined) ? b.grassColor : 0x91BD59;
+}
+
 const _getRawHeightAt = (wx, wz) => {
     return Beta18Terrain.getApproxHeightAt(wx, wz, BIOME_CONFIG);
 };
@@ -713,6 +724,7 @@ let CHUNK_VISIBLE_DISTANCE = 6;
 
 let flightMode = false;
 let wasUnderwater = false;
+let wasInLava = false;
 
 let lastFpsTime = performance.now();
 let frameCount = 0;
@@ -800,6 +812,7 @@ const PhysicsEngine = createPhysicsEngine({
     getDashActive: () => dashActive,
     getFlightMode: () => flightMode,
     getWasUnderwater: () => wasUnderwater,
+    getWasInLava: () => wasInLava,
     getJumpRequest: () => jumpRequest,
     setJumpRequest: (v) => { jumpRequest = v; }
 });
@@ -813,7 +826,9 @@ const updateNormalPhysics = PhysicsEngine.updateNormalPhysics;
 const updateFlightPhysics = PhysicsEngine.updateFlightPhysics;
 const updateOnGround = PhysicsEngine.updateOnGround;
 const isPlayerEntireBodyInWater = PhysicsEngine.isPlayerEntireBodyInWater;
+const isPlayerInLava = PhysicsEngine.isPlayerInLava;
 const updateUnderwaterPhysics = PhysicsEngine.updateUnderwaterPhysics;
+const updateLavaPhysics = PhysicsEngine.updateLavaPhysics;
 const applyPostMovePhysics = PhysicsEngine.applyPostMovePhysics;
 const raycastVoxel = PhysicsEngine.raycastVoxel;
 const getTargetBlockByDDA = PhysicsEngine.getTargetBlockByDDA;
@@ -1119,8 +1134,24 @@ function updateScreenOverlay() {
         el._lastOpacity = finalOpacity;
     }
 
-    // 2. 背景画像（パスが変わったときだけ結合してセット）
-    if (el._lastPath !== texturePath) {
+    // 2. 背景画像／水中・溶岩フィルター
+    if (voxelID === BLOCK_TYPES.WATER || config?.biomeTint === "water") {
+        const wHex = getBiomeTintColorAt(player.position.x, player.position.z, "water");
+        const bgColor = `#${wHex.toString(16).padStart(6, "0")}`;
+        if (el._lastPath !== bgColor) {
+            el.style.backgroundImage = "none";
+            el.style.backgroundColor = bgColor;
+            el._lastPath = bgColor;
+        }
+    } else if (voxelID === BLOCK_TYPES.LAVA) {
+        const lavaFogColor = "#c83808";
+        if (el._lastPath !== lavaFogColor) {
+            el.style.backgroundImage = "none";
+            el.style.backgroundColor = lavaFogColor;
+            el._lastPath = lavaFogColor;
+        }
+    } else if (el._lastPath !== texturePath) {
+        el.style.backgroundColor = "";
         el.style.backgroundImage = `url(${texturePath})`;
         el._lastPath = texturePath;
     }
@@ -1830,11 +1861,12 @@ const MeshWorkerPool = (() => {
 
     function postInitToWorkers() {
         if (!available) return;
-        const initData = ChunkMesher.buildWorkerInitData(MAX_BLOCK_IDS, _biomeGrassPalette, _biomeFoliagePalette);
+        const initData = ChunkMesher.buildWorkerInitData(MAX_BLOCK_IDS, _biomeGrassPalette, _biomeFoliagePalette, _biomeWaterPalette);
         for (let i = 0; i < workers.length; i++) {
             const cLight = new Float32Array(initData.lightLevelFactors);
             const cGrass = new Uint8Array(initData.grassPalette);
             const cFol = new Uint8Array(initData.foliagePalette);
+            const cWater = new Uint8Array(initData.waterPalette);
             const cRawId = new Uint16Array(initData.rawToBlockId);
             const cRawFl = new Uint8Array(initData.rawFlags);
             const cStyle = new Uint16Array(initData.rawToCubeStyle);
@@ -1849,6 +1881,7 @@ const MeshWorkerPool = (() => {
                     lightLevelFactors: cLight.buffer,
                     grassPalette: cGrass.buffer,
                     foliagePalette: cFol.buffer,
+                    waterPalette: cWater.buffer,
                     rawToBlockId: cRawId.buffer,
                     rawFlags: cRawFl.buffer,
                     rawToCubeStyle: cStyle.buffer,
@@ -1857,7 +1890,7 @@ const MeshWorkerPool = (() => {
                     matBiomeMode: cBiome.buffer
                 },
                 [
-                    cLight.buffer, cGrass.buffer, cFol.buffer,
+                    cLight.buffer, cGrass.buffer, cFol.buffer, cWater.buffer,
                     cRawId.buffer, cRawFl.buffer, cStyle.buffer,
                     cFace.buffer, cLeaf.buffer, cBiome.buffer
                 ]
@@ -2461,24 +2494,31 @@ function getBlockMaterialsFast(type, meta = 0) {
 // バイオーム別 RGB パレット事前計算（0..7）
 const _biomeGrassPalette = new Uint8Array(BIOME_COUNT * 3);
 const _biomeFoliagePalette = new Uint8Array(BIOME_COUNT * 3);
+const _biomeWaterPalette = new Uint8Array(BIOME_COUNT * 3);
 for (let i = 0; i < BIOME_COUNT; i++) {
     const b = BIOME_CONFIG[i] || BIOME_CONFIG[0];
     const gc = b.grassColor ?? 0x91BD59;
     const fc = b.foliageColor ?? 0x77AB2F;
+    const wc = b.waterColor ?? 0x3F76E4;
     _biomeGrassPalette[i * 3] = (gc >> 16) & 255;
     _biomeGrassPalette[i * 3 + 1] = (gc >> 8) & 255;
     _biomeGrassPalette[i * 3 + 2] = gc & 255;
     _biomeFoliagePalette[i * 3] = (fc >> 16) & 255;
     _biomeFoliagePalette[i * 3 + 1] = (fc >> 8) & 255;
     _biomeFoliagePalette[i * 3 + 2] = fc & 255;
+    _biomeWaterPalette[i * 3] = (wc >> 16) & 255;
+    _biomeWaterPalette[i * 3 + 1] = (wc >> 8) & 255;
+    _biomeWaterPalette[i * 3 + 2] = wc & 255;
 }
 
 const _chunkBiomeColorBuf = {
     ids: new Uint8Array(256),
     grassCell: new Uint8Array(256 * 3),
     foliageCell: new Uint8Array(256 * 3),
+    waterCell: new Uint8Array(256 * 3),
     grassPalette: _biomeGrassPalette,
-    foliagePalette: _biomeFoliagePalette
+    foliagePalette: _biomeFoliagePalette,
+    waterPalette: _biomeWaterPalette
 };
 
 function getChunkBiomeColors(cx, cz) {
@@ -2489,8 +2529,8 @@ function getChunkBiomeColors(cx, cz) {
             const idx = (z << 4) | x;
             _chunkBiomeColorBuf.ids[idx] = cId;
 
-            // 3x3 平均ブレンドで境界の草花色を滑らかにグラデーション
-            let gr = 0, gg = 0, gb = 0, fr = 0, fg = 0, fb = 0;
+            // 3x3 平均ブレンドで境界の草花・水色を滑らかにグラデーション
+            let gr = 0, gg = 0, gb = 0, fr = 0, fg = 0, fb = 0, wr = 0, wg = 0, wb = 0;
             for (let dz = 0; dz < 3; dz++) {
                 const row = (z + dz) * 18 + x;
                 for (let dx = 0; dx < 3; dx++) {
@@ -2501,6 +2541,9 @@ function getChunkBiomeColors(cx, cz) {
                     fr += _biomeFoliagePalette[nb];
                     fg += _biomeFoliagePalette[nb + 1];
                     fb += _biomeFoliagePalette[nb + 2];
+                    wr += _biomeWaterPalette[nb];
+                    wg += _biomeWaterPalette[nb + 1];
+                    wb += _biomeWaterPalette[nb + 2];
                 }
             }
             const c3 = idx * 3;
@@ -2510,6 +2553,9 @@ function getChunkBiomeColors(cx, cz) {
             _chunkBiomeColorBuf.foliageCell[c3] = (fr / 9) | 0;
             _chunkBiomeColorBuf.foliageCell[c3 + 1] = (fg / 9) | 0;
             _chunkBiomeColorBuf.foliageCell[c3 + 2] = (fb / 9) | 0;
+            _chunkBiomeColorBuf.waterCell[c3] = (wr / 9) | 0;
+            _chunkBiomeColorBuf.waterCell[c3 + 1] = (wg / 9) | 0;
+            _chunkBiomeColorBuf.waterCell[c3 + 2] = (wb / 9) | 0;
         }
     }
     return _chunkBiomeColorBuf;
@@ -3213,7 +3259,7 @@ function updateNeighborBlockStates(originX, originY, originZ, outLightDirty = _l
             const cx = wx >> 4;
             const cz = wz >> 4;
             _particleCenterTmp.set(wx + 0.5, wy + 0.5, wz + 0.5);
-            createMinecraftBreakParticles(_particleCenterTmp, id, 0.8);
+            createMinecraftBreakParticles(_particleCenterTmp, id, 0.8, meta);
             if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
                 const drops = LootTableEngine.resolveBlockDrops(id, meta);
                 for (let d = 0; d < drops.length; d++) {
@@ -3351,7 +3397,7 @@ function canHarvestBlockWithTool(bCfg, heldCfg) {
 /**
  * 指定座標のブロックを破壊する共通処理（クリエイティブ即時破壊＆サバイバル採掘完了の共通入口）
  */
-function breakBlockAt(bx, by, bz, includeWater = false) {
+function breakBlockAt(bx, by, bz) {
     if (by < 0 || by >= CHUNK_HEIGHT) return false;
     const cx = bx >> 4, cz = bz >> 4, lx = bx & 15, lz = bz & 15;
     const voxel = ChunkSaveManager.getBlock(cx, cz, lx, by, lz) ?? getVoxelAtWorld(bx, by, bz, true);
@@ -3360,8 +3406,7 @@ function breakBlockAt(bx, by, bz, includeWater = false) {
     if (voxelIdOnly === BLOCK_TYPES.SKY) return false;
 
     const cfg = getBlockConfiguration(voxelIdOnly);
-    const canBreakWater = includeWater && cfg?.geometryType === "water";
-    if (cfg?.targetblock === false && !canBreakWater) return false;
+    if (cfg?.targetblock === false) return false;
 
     // サバイバル時は岩盤など hardness < 0 を破壊不可
     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && cfg && typeof cfg.hardness === "number" && cfg.hardness < 0) {
@@ -3369,7 +3414,7 @@ function breakBlockAt(bx, by, bz, includeWater = false) {
     }
 
     _workVec3_Center.set(bx + 0.5, by + 0.5, bz + 0.5);
-    createMinecraftBreakParticles(_workVec3_Center, voxelIdOnly, 1.0);
+    createMinecraftBreakParticles(_workVec3_Center, voxelIdOnly, 1.0, voxelMeta);
     FirstPersonHand.triggerSwing();
 
     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
@@ -3507,7 +3552,7 @@ function updateSurvivalMining(delta) {
 
     // 即時破壊ブロック (hardness === 0: 花・草・松明・レッドストーン等)
     if (hardness === 0) {
-        breakBlockAt(hit.x, hit.y, hit.z, false);
+        breakBlockAt(hit.x, hit.y, hit.z);
         resetMiningState();
         miningCooldown = 0.15;
         return;
@@ -3544,12 +3589,12 @@ function updateSurvivalMining(delta) {
 
     miningState.particleTimer -= delta;
     if (miningState.particleTimer <= 0) {
-        spawnBlockCrackParticle(hit.point, hit.normal, hit.blockId);
+        spawnBlockCrackParticle(hit.point, hit.normal, hit.blockId, hit.metadata);
         miningState.particleTimer = 0.05;
     }
 
     if (miningState.progress >= 1.0) {
-        breakBlockAt(hit.x, hit.y, hit.z, false);
+        breakBlockAt(hit.x, hit.y, hit.z);
         resetMiningState();
         miningCooldown = 0.25; // Java Edition 準拠の 5 ticks クールダウン
         return;
@@ -3568,8 +3613,7 @@ function interactWithBlock(action) {
 
     // --- 1. 統一ボクセルレイキャスト（黒枠・HUD・操作で100%同一アルゴリズムを使用） ---
     camera.getWorldDirection(_workVec3_CamDir);
-    const includeWater = (action === "destroy" && (activeBlockType === BLOCK_TYPES.WATER || activeBlockType === BLOCK_TYPES.LAVA));
-    const hit = raycastVoxel(camera.position, _workVec3_CamDir, BLOCK_INTERACT_RANGE, includeWater);
+    const hit = raycastVoxel(camera.position, _workVec3_CamDir, BLOCK_INTERACT_RANGE, false);
     if (!hit) return;
 
     // --- 2. ヒット座標および配置先（置換含む）の解決 ---
@@ -3645,7 +3689,7 @@ function interactWithBlock(action) {
     // 破壊ロジック
     // ====================
     if (action === "destroy") {
-        breakBlockAt(bx, by, bz, includeWater);
+        breakBlockAt(bx, by, bz);
         return;
     }
     // ====================
@@ -3738,7 +3782,17 @@ function interactWithBlock(action) {
         // 1) 配置メタデータ（向き・反転・接続マスク・onPlace 初期ステート）を事前確定
         let meta = isSlabMerge
             ? setBlockStateProp(placeBlockId, 0, "type", "double")
-            : calculatePlacementMeta(placeBlockId, _workVec3_CamDir, effectiveNormal, hit.point);
+            : calculatePlacementMeta(
+                placeBlockId,
+                _workVec3_CamDir,
+                effectiveNormal,
+                hit.point,
+                bx,
+                by,
+                bz,
+                _getBlockIdForPlacement,
+                _getRawForPlacement
+            );
         if (meta < 0) return;
 
         if (newBlockCfg.autoSyncConnection) {
@@ -3765,8 +3819,8 @@ function interactWithBlock(action) {
             if (blockIntersectsPlayer({ x: bx, y: by, z: bz }, playerBox, 0.001, placeBlockId, meta)) return;
         }
 
-        // 4) スニーク時の足元設置制限
-        if (playerBox && sneakActive && !isReplacingBase) {
+        // 4) スニーク時の足元設置制限（飛行中の下降Shiftは除外）
+        if (playerBox && sneakActive && !flightMode && !isReplacingBase) {
             const isTopAttempt = (effectiveNormal.y > TOP_FACE_THRESHOLD) || (rawNormal.y > 0);
             if (isTopAttempt) {
                 _workBox3.min.set(bx + EPS, by - 1 + EPS, bz + EPS);
@@ -3847,7 +3901,7 @@ function interactWithBlock(action) {
 // 地面に着いたら連続設置ガードをリセット
 // ----------------------------------------
 function resetLastPlacedIfOnGround() {
-    if (player && player.onGround) {
+    if (player && (player.onGround || flightMode)) {
         lastPlacedKey = null;
     }
 }
@@ -3897,6 +3951,7 @@ const InventoryUI = createInventoryUI({
     keyToId,
     playerData: PlayerData,
     recipeEngine: RecipeEngine,
+    getTextureAnimator: () => TextureAnimator,
     getGameMode: () => PlayerData.data.gameMode,
     onActiveBlockChanged: (blockId, slotIdx) => {
         activeBlockType = blockId;
@@ -4242,6 +4297,7 @@ let simulationDistance = 4; // ランダムTick対象距離（設定から変更
 let physicsAccumulator = 0;
 let physicsStepCounter = 0;
 let envHurtInvulnTicks = 0;
+let isEyeInWater = false;
 let worldTickAccumulator = 0;
 let worldTickCount = 0;
 let isInsideWorldTick = false;
@@ -4584,6 +4640,7 @@ const ItemEntityManager = createItemEntityManager({
     getBlockConfiguration,
     getBlockGeometry,
     getBlockMaterialsFast,
+    getTextureAnimator: () => TextureAnimator,
     getWorldLightCell: _getWorldLightCell,
     lightLevelFactors: LIGHT_LEVEL_FACTORS,
     sharedSkyUniform: SHARED_SKY_UNIFORM,
@@ -4762,7 +4819,7 @@ const FluidEngine = createFluidEngine({
     onFluidReplacedBlock: (wx, wy, wz, oldRaw) => {
         const oldId = getRawBlockId(oldRaw);
         _fluidParticleVec.set(wx + 0.5, wy + 0.5, wz + 0.5);
-        createMinecraftBreakParticles(_fluidParticleVec, oldId, 0.7);
+        createMinecraftBreakParticles(_fluidParticleVec, oldId, 0.7, getRawLocalState(oldRaw));
         RedstoneEngine.onBlockChanged(wx, wy, wz);
     }
 });
@@ -4942,6 +4999,7 @@ function runPhysicsStep() {
     if (isSpectator) {
         flightMode = true;
         wasUnderwater = false;
+        wasInLava = false;
         physicsStepCounter++;
         updateFlightPhysics();
         player.position.add(player.velocity);
@@ -4952,10 +5010,12 @@ function runPhysicsStep() {
     }
 
     const prevUnderwater = wasUnderwater;
+    const prevInLava = wasInLava;
     wasUnderwater = isPlayerEntireBodyInWater();
+    wasInLava = isPlayerInLava();
     physicsStepCounter++;
 
-    // 着水時の水しぶき（Java Edition Entity#doWaterSplashEffect 準拠）
+    // 着水時の水しぶき（Java Edition Entity#doWaterSplashEffect 準拠: 水のみ）
     if (wasUnderwater && !prevUnderwater) {
         for (let i = 0; i < 8; i++) {
             spawnEffectParticle(
@@ -4970,7 +5030,29 @@ function runPhysicsStep() {
         }
     }
 
-    if (!flightMode && keys[" "] && player.onGround && !wasUnderwater) {
+    // 溶岩突入時の煙＆火花パーティクル（水しぶきは出さない）
+    if (wasInLava && !prevInLava) {
+        for (let i = 0; i < 6; i++) {
+            spawnEffectParticle(
+                "smoke",
+                player.position.x + (Math.random() - 0.5) * 0.6,
+                player.position.y + 0.5 + Math.random() * 0.4,
+                player.position.z + (Math.random() - 0.5) * 0.6,
+                0, 0.06, 0, 1.1
+            );
+            if ((i & 1) === 0) {
+                spawnEffectParticle(
+                    "lava",
+                    player.position.x + (Math.random() - 0.5) * 0.5,
+                    player.position.y + 0.6 + Math.random() * 0.2,
+                    player.position.z + (Math.random() - 0.5) * 0.5,
+                    0, 0, 0, 1.0
+                );
+            }
+        }
+    }
+
+    if (!flightMode && keys[" "] && player.onGround && !wasUnderwater && !wasInLava) {
         jumpRequest = true;
     }
 
@@ -4978,6 +5060,8 @@ function runPhysicsStep() {
         updateFlightPhysics();
     } else if (wasUnderwater) {
         updateUnderwaterPhysics();
+    } else if (wasInLava) {
+        updateLavaPhysics();
     } else {
         updateNormalPhysics();
     }
@@ -4987,8 +5071,11 @@ function runPhysicsStep() {
     updateOnGround();
     applyPostMovePhysics();
 
-    // サバイバルモード時の落下ダメージ計算（Java Edition 準拠: 3マス超の落下で1ダメージ/マス）
+    // サバイバルモード時の落下ダメージ計算（Java Edition 準拠: 3マス超で1ダメージ/マス、溶岩は落下距離半減）
     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && !flightMode && !wasUnderwater) {
+        if (wasInLava) {
+            PlayerData.data.fallDistance *= 0.5;
+        }
         if (!player.onGround && player.velocity.y < 0) {
             const dy = player.prevPosition.y - player.position.y;
             if (dy > 0) PlayerData.data.fallDistance += dy;
@@ -5014,7 +5101,7 @@ function runPhysicsStep() {
         PlayerData.data.fallDistance = 0;
     }
 
-    // 移動パーティクル（ダッシュ足元破片・水中泡・高所着地破片）
+    // 移動パーティクル（ダッシュ足元破片・水中泡・溶岩煙＆火花・高所着地破片）
     if (!flightMode) {
         const horizSpd = Math.hypot(player.position.x - player.prevPosition.x, player.position.z - player.prevPosition.z);
         if (wasUnderwater) {
@@ -5026,6 +5113,25 @@ function runPhysicsStep() {
                     player.position.z + (Math.random() - 0.5) * 0.5,
                     0, 0.04, 0
                 );
+            }
+        } else if (wasInLava) {
+            if ((physicsStepCounter % 5) === 0) {
+                spawnEffectParticle(
+                    "smoke",
+                    player.position.x + (Math.random() - 0.5) * 0.5,
+                    player.position.y + 0.5 + Math.random() * 0.6,
+                    player.position.z + (Math.random() - 0.5) * 0.5,
+                    0, 0.04, 0, 1.0
+                );
+                if (horizSpd > 0.02 && Math.random() < 0.45) {
+                    spawnEffectParticle(
+                        "lava",
+                        player.position.x + (Math.random() - 0.5) * 0.5,
+                        player.position.y + 0.4 + Math.random() * 0.4,
+                        player.position.z + (Math.random() - 0.5) * 0.5,
+                        0, 0, 0, 0.9
+                    );
+                }
             }
         } else if (player.onGround) {
             const belowId = _getWorldBlockIdLoaded(
@@ -5163,6 +5269,7 @@ function runPhysicsStep() {
         }
 
         // 7. 水中窒息（溺死）ダメージ (Java Edition: 酸素300 ticks -> 0で20 ticksごとに2 dmg)
+        isEyeInWater = eyeInWater;
         if (eyeInWater) {
             PlayerData.data.air -= 1;
             if (PlayerData.data.air <= -20) {
@@ -5173,6 +5280,7 @@ function runPhysicsStep() {
             PlayerData.data.air = PlayerData.data.maxAir;
         }
     } else {
+        isEyeInWater = false;
         PlayerData.data.fireTicks = 0;
         PlayerData.data.air = PlayerData.data.maxAir;
     }
@@ -5365,7 +5473,7 @@ function runWorldTick(pCx, pCz) {
         processRandomTicks(pCx, pCz);
         spawnAmbientBlockParticles();
         ContainerUI.refreshIfOpen();
-        ContainerUI.updateSurvivalHUD(PlayerData.data);
+        ContainerUI.updateSurvivalHUD(PlayerData.data, isEyeInWater);
     } finally {
         isInsideWorldTick = false;
     }
@@ -5487,7 +5595,7 @@ function animate() {
         const triangles = renderer.info.render.triangles;
 
         const targetText = (typeof currentTargetBlockText !== 'undefined') ? currentTargetBlockText : "None";
-        const moveMode = flightMode ? "Flight" : (wasUnderwater ? "Swimming" : "Walking");
+        const moveMode = flightMode ? "Flight" : (wasUnderwater ? "Swimming" : (wasInLava ? "In Lava" : "Walking"));
 
         const pxInt = Math.floor(player.position.x);
         const py = player.position.y;
@@ -6213,6 +6321,7 @@ async function startGame(
     FluidEngine.resetActivatedChunks();
     FlameEngine.reset();
     envHurtInvulnTicks = 0;
+    isEyeInWater = false;
     BlockEntityManager.clear();
     PistonEngine.clear();
     PistonAnimator.clear();
@@ -6226,6 +6335,8 @@ async function startGame(
     miningCooldown = 0;
     PlayerData.reset();
     PhysicsEngine.reset();
+    wasUnderwater = false;
+    wasInLava = false;
 
     const initialGameMode = (worldOptions && Number.isInteger(worldOptions.gameMode))
         ? worldOptions.gameMode
@@ -6571,6 +6682,7 @@ const InputController = createInputController({
         pitch = Math.min(Math.max(pitch + dpitch, -Math.PI / 2), Math.PI / 2);
     },
     onInteractBlock: (action) => interactWithBlock(action),
+    onPlaceRelease: () => { lastPlacedKey = null; },
     isHoldMiningMode: () => PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
     onMiningStateChange: (active) => {
         isMiningHeld = !!active;
