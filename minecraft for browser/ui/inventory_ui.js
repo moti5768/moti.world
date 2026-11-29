@@ -16,9 +16,9 @@ const INVENTORY_TABS = [
     { id: "tools", label: "道具・素材" },
     { id: "redstone", label: "レッドストーン" },
     { id: "functional", label: "機能" },
+    { id: "mobs", label: "モブ" },
     { id: "survival", label: "持ち物・クラフト" }
 ];
-
 const NATURAL_FALLBACK_NAMES = new Set([
     "grass_block", "dirt", "sand", "sandstone", "snow", "gravel"
 ]);
@@ -590,6 +590,34 @@ export function createInventoryUI(deps) {
         }
     }
 
+    function tintLayerToNativeCanvas(img, tintHex) {
+        const w = img.naturalWidth || img.width || 16;
+        const h = img.naturalHeight || img.height || 16;
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+        const cCtx = c.getContext("2d");
+        cCtx.imageSmoothingEnabled = false;
+        cCtx.clearRect(0, 0, w, h);
+        cCtx.drawImage(img, 0, 0, w, h);
+
+        if (typeof tintHex === "number" && tintHex !== 0xffffff) {
+            const tr = (tintHex >> 16) & 255;
+            const tg = (tintHex >> 8) & 255;
+            const tb = tintHex & 255;
+            const imgData = cCtx.getImageData(0, 0, w, h);
+            const d = imgData.data;
+            for (let p = 0; p < d.length; p += 4) {
+                if (d[p + 3] === 0) continue;
+                d[p] = (d[p] * tr) / 255;
+                d[p + 1] = (d[p + 1] * tg) / 255;
+                d[p + 2] = (d[p + 2] * tb) / 255;
+            }
+            cCtx.putImageData(imgData, 0, 0);
+        }
+        return c;
+    }
+
     async function createItemIconPreview(config, size) {
         const rawIcon = config.itemIcon;
         if (!rawIcon) return null;
@@ -601,12 +629,39 @@ export function createInventoryUI(deps) {
         if (previewCache.has(hashKey)) {
             const cached = previewCache.get(hashKey);
             const clone = createCanvas(size);
-            clone.getContext("2d").drawImage(cached, 0, 0);
+            clone.style.imageRendering = "pixelated";
+            const cCtx = clone.getContext("2d");
+            cCtx.imageSmoothingEnabled = false;
+            cCtx.drawImage(cached, 0, 0);
             return clone;
         }
 
         try {
-            const img = await loadImage(iconCfg.texture);
+            const [img, overlayImg] = await Promise.all([
+                loadImage(iconCfg.texture),
+                iconCfg.overlay ? loadImage(iconCfg.overlay).catch(() => null) : Promise.resolve(null)
+            ]);
+
+            let baseTintHex = 0xffffff;
+            if (typeof iconCfg.color === "number") {
+                baseTintHex = iconCfg.color;
+            } else if (iconCfg.tint === true) {
+                const pMeta = (config.previewState !== null && config.previewState !== undefined)
+                    ? config.previewState
+                    : (config.defaultState ?? 0);
+                const maskedMeta = pMeta & (config.stateMask ?? 0xFFF);
+                baseTintHex = resolvePreviewTintHex(config, maskedMeta, null, img, -1);
+            }
+
+            const composed = tintLayerToNativeCanvas(img, baseTintHex);
+            if (overlayImg) {
+                const overTintHex = (typeof iconCfg.overlayColor === "number") ? iconCfg.overlayColor : 0xffffff;
+                const overLayer = tintLayerToNativeCanvas(overlayImg, overTintHex);
+                const bCtx = composed.getContext("2d");
+                bCtx.imageSmoothingEnabled = false;
+                bCtx.drawImage(overLayer, 0, 0, composed.width, composed.height);
+            }
+
             const canvas = createCanvas(size);
             canvas.style.imageRendering = "pixelated";
             const ctx = canvas.getContext("2d");
@@ -614,30 +669,7 @@ export function createInventoryUI(deps) {
 
             const { x = 0, y = 0 } = iconCfg.offset || {};
             ctx.clearRect(0, 0, size, size);
-            ctx.drawImage(img, x, y, size, size);
-
-            if (iconCfg.tint === true) {
-                const pMeta = (config.previewState !== null && config.previewState !== undefined)
-                    ? config.previewState
-                    : (config.defaultState ?? 0);
-                const maskedMeta = pMeta & (config.stateMask ?? 0xFFF);
-                const tintHex = resolvePreviewTintHex(config, maskedMeta, null, img, -1);
-
-                if (tintHex !== 0xffffff) {
-                    const tr = (tintHex >> 16) & 255;
-                    const tg = (tintHex >> 8) & 255;
-                    const tb = tintHex & 255;
-                    const imgData = ctx.getImageData(0, 0, size, size);
-                    const d = imgData.data;
-                    for (let p = 0; p < d.length; p += 4) {
-                        if (d[p + 3] === 0) continue;
-                        d[p] = (d[p] * tr) / 255;
-                        d[p + 1] = (d[p + 1] * tg) / 255;
-                        d[p + 2] = (d[p + 2] * tb) / 255;
-                    }
-                    ctx.putImageData(imgData, 0, 0);
-                }
-            }
+            ctx.drawImage(composed, x, y, size, size);
 
             const cacheCanvas = createCanvas(size);
             cacheCanvas.getContext("2d").drawImage(canvas, 0, 0);

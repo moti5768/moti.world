@@ -335,7 +335,7 @@ export function createMaterialsFromBlockConfig(config, stateOverride = null) {
     const isWater = (gType === "water") || !!config.isWater;
     const effOpacity = (stateOverride && stateOverride.opacity !== undefined) ? stateOverride.opacity : (config.opacity ?? 1.0);
     const isBlendTransparent = isWater && (effOpacity < 1.0);
-    const isDoubleSide = (gType === "cross" || gType === "leaves" || gType === "ladder" || gType === "wire");
+    const isDoubleSide = (gType === "cross" || gType === "leaves" || gType === "ladder" || gType === "wire" || gType === "vine");
 
     const isAlphaCutout = !isWater && (
         config.alphaCutout === true ||
@@ -343,6 +343,7 @@ export function createMaterialsFromBlockConfig(config, stateOverride = null) {
         gType === "leaves" ||
         gType === "ladder" ||
         gType === "pane" ||
+        gType === "vine" ||
         (gType === "cube" && config.transparent === true)
     );
 

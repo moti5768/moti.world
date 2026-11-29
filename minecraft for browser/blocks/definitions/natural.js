@@ -1,7 +1,7 @@
 "use strict";
-import { getBlockStateProp, setBlockStateProp, packRawBlock } from '../../blockstate.js';
+import { getBlockStateProp, setBlockStateProp, packRawBlock, getRawBlockId, getRawLocalState } from '../../blockstate.js';
 import { createBox, getCustomCollision } from '../collision.js';
-import { BLOCK_TYPES, defineBlocks, getBlockConfiguration } from '../registry.js';
+import { BLOCK_TYPES, defineBlocks, getBlockConfiguration, getValidVineFaceMask } from '../registry.js';
 
 const CACTUS_COLLISION = Object.freeze([
     createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)
@@ -171,11 +171,36 @@ defineBlocks({
         }
     },
 
+    LOG_BIRCH: {
+        name: "log_birch",
+        creativeTab: "natural",
+        hardness: 2.0,
+        isLog: true,
+        textures: {
+            top: "textures/blocks/log_birch_top.png",
+            bottom: "textures/blocks/log_birch_top.png",
+            side: "textures/blocks/log_birch.png"
+        }
+    },
+
     LEAVES_OAK: {
         name: "leaves_oak",
         hardness: 0.2,
         biomeTint: "foliage",
         textures: { all: "textures/blocks/leaves_oak.png" },
+        geometryType: "leaves",
+        transparent: true,
+        cullAdjacentFaces: false,
+        lightOpacity: 1,
+        screenFill: false
+    },
+
+    LEAVES_BIRCH: {
+        name: "leaves_birch",
+        creativeTab: "natural",
+        hardness: 0.2,
+        biomeTint: "foliage",
+        textures: { all: "textures/blocks/leaves_birch.png" },
         geometryType: "leaves",
         transparent: true,
         cullAdjacentFaces: false,
@@ -222,6 +247,7 @@ defineBlocks({
     MUSHROOM_RED: plant("mushroom_red", "textures/blocks/mushroom_red.png", 0.5, 0.25, true),
     MUSHROOM_BROWN: plant("mushroom_brown", "textures/blocks/mushroom_brown.png", 0.5, 0.25, true),
     SAPLING_OAK: plant("sapling_oak", "textures/blocks/sapling_oak.png", 0.8, 0.4, false),
+    SAPLING_BIRCH: { ...plant("sapling_birch", "textures/blocks/sapling_birch.png", 0.8, 0.4, false), creativeTab: "natural" },
     DEADBUSH: plant("deadbush", "textures/blocks/deadbush.png", 0.8, 0.4, false),
 
     CACTUS: {
@@ -273,6 +299,91 @@ defineBlocks({
                 return;
             }
             setBlock(x, ny, z, BLOCK_TYPES.CACTUS);
+        }
+    },
+
+    SUGAR_CANE: {
+        ...plant("sugar_cane", "textures/blocks/reeds.png", 0.75, 0.5, false),
+        creativeTab: "natural",
+        biomeTint: "grass",
+        supportRule: "none",
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
+            if (wy <= 0 || wy >= 255) return false;
+            const belowId = getBlockIdFn(wx, wy - 1, wz);
+            if (belowId === BLOCK_TYPES.SUGAR_CANE) return true;
+            if (belowId !== BLOCK_TYPES.GRASS && belowId !== BLOCK_TYPES.DIRT && belowId !== BLOCK_TYPES.SAND) {
+                return false;
+            }
+            const by = wy - 1;
+            return (
+                getBlockIdFn(wx + 1, by, wz) === BLOCK_TYPES.WATER ||
+                getBlockIdFn(wx - 1, by, wz) === BLOCK_TYPES.WATER ||
+                getBlockIdFn(wx, by, wz + 1) === BLOCK_TYPES.WATER ||
+                getBlockIdFn(wx, by, wz - 1) === BLOCK_TYPES.WATER
+            );
+        },
+        onRandomTick: ({ x, y, z, getBlockId, setBlock, nextRng, chunkHeight }) => {
+            if (y + 1 >= chunkHeight) return;
+            if (getBlockId(x, y + 1, z) !== BLOCK_TYPES.SKY) return;
+            let height = 1;
+            while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === BLOCK_TYPES.SUGAR_CANE) {
+                height++;
+            }
+            if (height >= 3) return;
+            if ((nextRng() & 15) !== 0) return;
+            setBlock(x, y + 1, z, BLOCK_TYPES.SUGAR_CANE);
+        }
+    },
+
+    VINE: {
+        name: "vine",
+        creativeTab: "natural",
+        biomeTint: "foliage",
+        properties: {
+            north: { bool: true, shift: 0 },
+            south: { bool: true, shift: 1 },
+            east: { bool: true, shift: 2 },
+            west: { bool: true, shift: 3 },
+            up: { bool: true, shift: 4 }
+        },
+        defaultState: { north: true },
+        previewState: { north: true },
+        placementRule: "vine",
+        supportRule: "vine",
+        shapeMode: "raw",
+        selectionPreset: "vine",
+        geometryType: "vine",
+        textures: { all: "textures/blocks/vine.png" },
+        alphaCutout: true,
+        collision: false,
+        transparent: true,
+        overwrite: true,
+        lightOpacity: 0,
+        hardness: 0.2,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        previewType: "2D",
+        onPlace: ({ x, y, z, state, getRaw }) => {
+            const existingRaw = getRaw(x, y, z);
+            if (getRawBlockId(existingRaw) === BLOCK_TYPES.VINE) {
+                return (getRawLocalState(existingRaw) | state) & 31;
+            }
+            return state & 31;
+        },
+        onNeighborChange: ({ x, y, z, state, getBlockId, getRaw }) => {
+            const nextMask = getValidVineFaceMask(x, y, z, state, getBlockId, getRaw);
+            if (nextMask > 0 && nextMask !== (state & 31)) {
+                return nextMask;
+            }
+            return null;
+        },
+        onRandomTick: ({ x, y, z, state, getBlockId, setBlock, nextRng }) => {
+            if (y <= 1) return;
+            if ((nextRng() & 3) !== 0) return;
+            const horizMask = state & 15;
+            if (horizMask === 0) return;
+            if (getBlockId(x, y - 1, z) !== BLOCK_TYPES.SKY) return;
+            setBlock(x, y - 1, z, packRawBlock(BLOCK_TYPES.VINE, horizMask));
         }
     },
 

@@ -66,13 +66,91 @@ function _calcUpperHalfBit(rawNormal, intersectPoint) {
 
 const PLACEMENT_STRATEGIES = {
     default_state: (cfg) => (cfg.defaultState ?? 0) & (cfg.stateMask ?? 0xFFF),
-    wall_ladder: (cfg, camDir, rawNormal) => {
-        if (Math.abs(rawNormal.y) > 0.5) return -1;
-        if (rawNormal.z > 0.5) return 0;
-        if (rawNormal.z < -0.5) return 2;
-        if (rawNormal.x > 0.5) return 1;
-        if (rawNormal.x < -0.5) return 3;
-        return -1;
+    wall_ladder: (
+        cfg,
+        camDir,
+        rawNormal,
+        intersectPoint,
+        wx = null,
+        wy = null,
+        wz = null,
+        getBlockIdFn = null,
+        getRawFn = null
+    ) => {
+        let preferred = -1;
+        if (Math.abs(rawNormal.y) <= 0.5) {
+            if (rawNormal.z > 0.5) preferred = 0;       // 北壁 (-Z)
+            else if (rawNormal.z < -0.5) preferred = 2; // 南壁 (+Z)
+            else if (rawNormal.x > 0.5) preferred = 1;  // 西壁 (-X)
+            else if (rawNormal.x < -0.5) preferred = 3; // 東壁 (+X)
+        }
+
+        // Java Edition LadderBlock#getStateForPlacement 準拠:
+        // クリック面に貼れない場合は視線方向に近い壁の順で隣接壁へフォールバック
+        if (wx !== null && wy !== null && wz !== null && typeof getBlockIdFn === "function") {
+            if (preferred >= 0 && canPlaceBlockAt(cfg.id, preferred, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                return preferred;
+            }
+            const xPrimary = camDir.x >= 0 ? 3 : 1;
+            const xOpposite = xPrimary === 3 ? 1 : 3;
+            const zPrimary = camDir.z >= 0 ? 2 : 0;
+            const zOpposite = zPrimary === 2 ? 0 : 2;
+            const order = (Math.abs(camDir.x) >= Math.abs(camDir.z))
+                ? [xPrimary, zPrimary, zOpposite, xOpposite]
+                : [zPrimary, xPrimary, xOpposite, zOpposite];
+
+            for (let i = 0; i < 4; i++) {
+                const dir = order[i];
+                if (dir !== preferred && canPlaceBlockAt(cfg.id, dir, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                    return dir;
+                }
+            }
+            return -1;
+        }
+
+        return preferred;
+    },
+    vine: (
+        cfg,
+        camDir,
+        rawNormal,
+        intersectPoint,
+        wx = null,
+        wy = null,
+        wz = null,
+        getBlockIdFn = null,
+        getRawFn = null
+    ) => {
+        // bit0:north(-Z壁), bit1:south(+Z壁), bit2:east(+X壁), bit3:west(-X壁), bit4:up(+Y天井)
+        let preferred = 0;
+        if (rawNormal.z > 0.5) preferred = 1;
+        else if (rawNormal.z < -0.5) preferred = 2;
+        else if (rawNormal.x < -0.5) preferred = 4;
+        else if (rawNormal.x > 0.5) preferred = 8;
+        else if (rawNormal.y < -0.5) preferred = 16;
+
+        if (wx !== null && wy !== null && wz !== null && typeof getBlockIdFn === "function") {
+            if (preferred !== 0 && canPlaceBlockAt(cfg.id, preferred, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                return preferred;
+            }
+            const xPrimary = camDir.x >= 0 ? 4 : 8;
+            const xOpposite = xPrimary === 4 ? 8 : 4;
+            const zPrimary = camDir.z >= 0 ? 2 : 1;
+            const zOpposite = zPrimary === 2 ? 1 : 2;
+            const order = (Math.abs(camDir.x) >= Math.abs(camDir.z))
+                ? [xPrimary, zPrimary, zOpposite, xOpposite, 16]
+                : [zPrimary, xPrimary, xOpposite, zOpposite, 16];
+
+            for (let i = 0; i < order.length; i++) {
+                const bit = order[i];
+                if (bit !== preferred && canPlaceBlockAt(cfg.id, bit, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                    return bit;
+                }
+            }
+            return -1;
+        }
+
+        return preferred > 0 ? preferred : 1;
     },
     mount_floor_or_wall: (
         cfg,
@@ -307,6 +385,47 @@ function hasFullBottomSupport(wx, wy, wz, getBlockIdFn, getRawFn) {
     return !!(supportCfg && supportCfg.isOpaqueCube === true);
 }
 
+function hasVineSupport(wx, wy, wz, isCeiling, getBlockIdFn, getRawFn) {
+    if (isCeiling ? hasFullBottomSupport(wx, wy, wz, getBlockIdFn, getRawFn) : hasFullSideSupport(wx, wy, wz, getBlockIdFn, getRawFn)) {
+        return true;
+    }
+    if (wy < 0 || wy >= 256) return false;
+    const id = (typeof getRawFn === "function")
+        ? getRawBlockId(getRawFn(wx, wy, wz))
+        : (getBlockIdFn(wx, wy, wz) & 0xFFF);
+    const cfg = blockConfigLookup[id];
+    return !!(cfg && cfg.geometryType === "leaves");
+}
+
+// Java Edition VineBlock 準拠: 各面の壁/葉/天井支持または真上ツタからの垂れ下がり継承を判定
+export function getValidVineFaceMask(wx, wy, wz, meta, getBlockIdFn, getRawFn) {
+    let validMask = 0;
+    let aboveVineMask = 0;
+    if (wy + 1 < 256 && BLOCK_TYPES.VINE && typeof getRawFn === "function") {
+        const aboveRaw = getRawFn(wx, wy + 1, wz);
+        if (getRawBlockId(aboveRaw) === BLOCK_TYPES.VINE) {
+            aboveVineMask = getRawLocalState(aboveRaw) & 15;
+        }
+    }
+
+    if ((meta & 1) !== 0 && (hasVineSupport(wx, wy, wz - 1, false, getBlockIdFn, getRawFn) || (aboveVineMask & 1) !== 0)) {
+        validMask |= 1;
+    }
+    if ((meta & 2) !== 0 && (hasVineSupport(wx, wy, wz + 1, false, getBlockIdFn, getRawFn) || (aboveVineMask & 2) !== 0)) {
+        validMask |= 2;
+    }
+    if ((meta & 4) !== 0 && (hasVineSupport(wx + 1, wy, wz, false, getBlockIdFn, getRawFn) || (aboveVineMask & 4) !== 0)) {
+        validMask |= 4;
+    }
+    if ((meta & 8) !== 0 && (hasVineSupport(wx - 1, wy, wz, false, getBlockIdFn, getRawFn) || (aboveVineMask & 8) !== 0)) {
+        validMask |= 8;
+    }
+    if ((meta & 16) !== 0 && hasVineSupport(wx, wy + 1, wz, true, getBlockIdFn, getRawFn)) {
+        validMask |= 16;
+    }
+    return validMask;
+}
+
 // --- データ駆動・支持条件バリデータレジストリ ---
 const SUPPORT_VALIDATORS = {
     none: () => true,
@@ -354,6 +473,10 @@ const SUPPORT_VALIDATORS = {
         if (wy <= 0) return false;
         const belowId = getBlockIdFn(wx, wy - 1, wz) & 0xFFF;
         return belowId === BLOCK_TYPES.SAND || belowId === BLOCK_TYPES.DIRT;
+    },
+    vine: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+        if (meta <= 0) return false;
+        return getValidVineFaceMask(wx, wy, wz, meta, getBlockIdFn, getRawFn) !== 0;
     }
 };
 

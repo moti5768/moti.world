@@ -172,6 +172,20 @@ const LEVER_SELECTION_BOXES = Object.freeze([
     Object.freeze([createBox(0.25, 0.375, 0.25, 0.75, 1.0, 0.75)])       // 5: ceiling (天井付き)
 ]);
 
+const VINE_SELECTION_BOXES = Object.freeze(
+    Array.from({ length: 32 }, (_, meta) => {
+        const boxes = [];
+        const t = 1 / 16;
+        if (meta & 1) boxes.push(createBox(0, 0, 0, 1, 1, t));         // north
+        if (meta & 2) boxes.push(createBox(0, 0, 1 - t, 1, 1, 1));     // south
+        if (meta & 4) boxes.push(createBox(1 - t, 0, 0, 1, 1, 1));     // east
+        if (meta & 8) boxes.push(createBox(0, 0, 0, t, 1, 1));         // west
+        if (meta & 16) boxes.push(createBox(0, 1 - t, 0, 1, 1, 1));    // up
+        if (boxes.length === 0) boxes.push(createBox(0, 0, 0, 1, 1, t));
+        return Object.freeze(boxes);
+    })
+);
+
 export function getCollisionBoxesReadOnly(type, meta = 0) {
     if (type === "fence") return FENCE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "pane") return PANE_BOXES_PRECOMPUTED[meta & 15];
@@ -197,6 +211,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "stairs") return CUSTOM_COLLISION_CACHE.stairs;
     if (preset === "chest") return CUSTOM_COLLISION_CACHE.chest;
     if (preset === "cactus") return CACTUS_SELECTION_BOXES;
+    if (preset === "vine") return VINE_SELECTION_BOXES[meta & 31];
     if (preset === "water") return WATER_SELECTION_BOXES_BY_LEVEL[meta & 15];
 
     const customPreset = CUSTOM_SELECTION_PRESETS[preset];

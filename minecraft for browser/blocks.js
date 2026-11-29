@@ -40,6 +40,7 @@ import {
 
 // 全カテゴリ定義をロード（SKY=0 を先頭にして全ブロックを自動登録）
 import './blocks/definitions/index.js';
+import './blocks/definitions/spawn_eggs.js';
 
 export {
     MOUNT_SUPPORT_DX, MOUNT_SUPPORT_DY, MOUNT_SUPPORT_DZ,

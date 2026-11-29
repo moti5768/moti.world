@@ -161,6 +161,7 @@ defineBlocks({
     LAPIS_ORE: cube("lapis_ore", "textures/blocks/lapis_ore.png", { hardness: 3.0 }),
     EMERALD_ORE: cube("emerald_ore", "textures/blocks/emerald_ore.png", { hardness: 3.0 }),
     PLANKS_OAK: cube("planks_oak", "textures/blocks/planks_oak.png", { hardness: 2.0 }),
+    PLANKS_BIRCH: cube("planks_birch", "textures/blocks/planks_birch.png", { hardness: 2.0 }),
     BRICK: cube("brick", "textures/blocks/brick.png", { hardness: 2.0 }),
     BEDROCK: cube("bedrock", "textures/blocks/bedrock.png", { hardness: -1 }),
     WHITE_WOOL: cube("white_wool", "textures/blocks/wool_colored_white.png", { hardness: 0.8 }),
@@ -180,6 +181,7 @@ defineBlocks({
     STONE_STAIRS: stairs("stone_stairs", "textures/blocks/stone.png"),
     COBBLESTONE_STAIRS: stairs("cobblestone_stairs", "textures/blocks/cobblestone.png"),
     PLANKS_OAK_STAIRS: stairs("planks_oak_stairs", "textures/blocks/planks_oak.png"),
+    PLANKS_BIRCH_STAIRS: stairs("planks_birch_stairs", "textures/blocks/planks_birch.png"),
 
     STONE_SLAB: slab("stone_slab", "textures/blocks/stone.png"),
     COBBLESTONE_SLAB: slab("cobblestone_slab", "textures/blocks/cobblestone.png"),
@@ -190,6 +192,7 @@ defineBlocks({
     }),
     BRICK_SLAB: slab("brick_slab", "textures/blocks/brick.png"),
     PLANKS_OAK_SLAB: slab("planks_oak_slab", "textures/blocks/planks_oak.png"),
+    PLANKS_BIRCH_SLAB: slab("planks_birch_slab", "textures/blocks/planks_birch.png"),
 
     WHITE_WOOL_CARPET: {
         name: "white_wool_carpet",
@@ -226,6 +229,18 @@ defineBlocks({
     PLANKS_OAK_FENCE: {
         name: "planks_oak_fence",
         textures: { all: "textures/blocks/planks_oak.png" },
+        geometryType: "fence",
+        transparent: true,
+        lightOpacity: 0,
+        customCollision: (meta) => getFenceCollisionBoxes(meta),
+        cullAdjacentFaces: false,
+        screenFill: false,
+        hardness: 2.0
+    },
+
+    PLANKS_BIRCH_FENCE: {
+        name: "planks_birch_fence",
+        textures: { all: "textures/blocks/planks_birch.png" },
         geometryType: "fence",
         transparent: true,
         lightOpacity: 0,

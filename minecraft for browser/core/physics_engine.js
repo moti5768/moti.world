@@ -623,6 +623,7 @@ export function createPhysicsEngine(deps) {
         const maxZ = Math.floor(pMaxZ) | 0;
 
         const ladderId = BLOCK_TYPES.LADDER;
+        const vineId = BLOCK_TYPES.VINE;
         const ladderBoxes = getCollisionBoxesReadOnly("ladder", 0);
 
         for (let y = minY; y <= maxY; y = (y + 1) | 0) {
@@ -630,7 +631,9 @@ export function createPhysicsEngine(deps) {
             for (let x = minX; x <= maxX; x = (x + 1) | 0) {
                 for (let z = minZ; z <= maxZ; z = (z + 1) | 0) {
                     const voxel = getVoxelAtWorld(x, y, z, true) | 0;
-                    if (getRawBlockId(voxel) !== ladderId) continue;
+                    const blockId = getRawBlockId(voxel);
+                    if (vineId && blockId === vineId) return true;
+                    if (blockId !== ladderId) continue;
 
                     const meta = getRawLocalState(voxel);
                     const tMeta = getTransformMeta(ladderId, meta);

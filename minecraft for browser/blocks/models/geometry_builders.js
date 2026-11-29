@@ -961,6 +961,55 @@ const GEOMETRY_BUILDERS = {
         geom.clearGroups();
         geom.addGroup(0, idx.length, 0);
         return geom;
+    },
+    vine: (config, meta = 1) => {
+        // bit0:north(-Z壁), bit1:south(+Z壁), bit2:east(+X壁), bit3:west(-X壁), bit4:up(+Y天井)
+        const mask = (meta & 31) || 1;
+        const pos = [];
+        const norm = [];
+        const uv = [];
+        const idx = [];
+        let vCount = 0;
+
+        const addQuad = (c0, c1, c2, c3, nx, ny, nz) => {
+            const base = vCount;
+            pos.push(
+                c0[0], c0[1], c0[2],
+                c1[0], c1[1], c1[2],
+                c2[0], c2[1], c2[2],
+                c3[0], c3[1], c3[2]
+            );
+            for (let k = 0; k < 4; k++) norm.push(nx, ny, nz);
+            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+            idx.push(base, base + 3, base + 2, base, base + 2, base + 1);
+            vCount += 4;
+        };
+
+        const e = 0.02;
+        if (mask & 1) { // north (-Z 壁)
+            addQuad([0, 1, e], [1, 1, e], [1, 0, e], [0, 0, e], 0, 0, 1);
+        }
+        if (mask & 2) { // south (+Z 壁)
+            addQuad([1, 1, 1 - e], [0, 1, 1 - e], [0, 0, 1 - e], [1, 0, 1 - e], 0, 0, -1);
+        }
+        if (mask & 4) { // east (+X 壁)
+            addQuad([1 - e, 1, 0], [1 - e, 1, 1], [1 - e, 0, 1], [1 - e, 0, 0], -1, 0, 0);
+        }
+        if (mask & 8) { // west (-X 壁)
+            addQuad([e, 1, 1], [e, 1, 0], [e, 0, 0], [e, 0, 1], 1, 0, 0);
+        }
+        if (mask & 16) { // up (+Y 天井)
+            addQuad([0, 1 - e, 0], [1, 1 - e, 0], [1, 1 - e, 1], [0, 1 - e, 1], 0, -1, 0);
+        }
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+        geom.setIndex(idx);
+        geom.clearGroups();
+        geom.addGroup(0, idx.length, 0);
+        return geom;
     }
 };
 

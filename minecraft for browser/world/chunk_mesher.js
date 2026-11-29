@@ -426,7 +426,8 @@ export function createChunkMesher(deps) {
         const isCross = (cfg.geometryType === "cross");
         const isFire = (cfg.geometryType === "fire");
         const isFence = (cfg.geometryType === "fence");
-        const useSelfLight = isCross || isFire || isFence || (cfg.isLadder === true);
+        const isVine = (cfg.geometryType === "vine");
+        const useSelfLight = isCross || isFire || isFence || isVine || (cfg.isLadder === true);
         const bakedGroups = [];
 
         for (let g = 0; g < groups.length; g++) {
@@ -471,7 +472,7 @@ export function createChunkMesher(deps) {
             const wdz = Math.round(_v1.z);
 
             let fw = 1.0;
-            if (!isCross && !isFire) {
+            if (!isCross && !isFire && !isVine) {
                 if (wdy > 0.5) fw = 1.0;
                 else if (wdy < -0.5) fw = 0.5;
                 else if (Math.abs(wdz) > 0.5) fw = 0.65;

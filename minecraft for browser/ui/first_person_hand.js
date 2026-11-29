@@ -177,9 +177,42 @@ function buildExtruded2DGeometry(img) {
     return { geometry: geom, isGrayscale };
 }
 
-function loadExtruded2DEntry(texPath, onReady) {
-    if (!texPath) return null;
-    const cached = _extruded2DCache.get(texPath);
+function tintImageLayerCanvas(img, tintHex) {
+    const w = img.naturalWidth || img.width || 16;
+    const h = (img.height > img.width && (img.height % img.width) === 0) ? w : (img.naturalHeight || img.height || 16);
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h, 0, 0, w, h);
+
+    if (typeof tintHex === 'number' && tintHex !== 0xffffff) {
+        const tr = (tintHex >> 16) & 255;
+        const tg = (tintHex >> 8) & 255;
+        const tb = tintHex & 255;
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const d = imgData.data;
+        for (let p = 0; p < d.length; p += 4) {
+            if (d[p + 3] === 0) continue;
+            d[p] = (d[p] * tr) / 255;
+            d[p + 1] = (d[p + 1] * tg) / 255;
+            d[p + 2] = (d[p + 2] * tb) / 255;
+        }
+        ctx.putImageData(imgData, 0, 0);
+    }
+    return c;
+}
+
+function loadExtruded2DEntry(iconSpec, onReady) {
+    if (!iconSpec) return null;
+    const spec = (typeof iconSpec === 'string')
+        ? { cacheKey: iconSpec, texture: iconSpec, color: null, overlay: null, overlayColor: null }
+        : iconSpec;
+    if (!spec.texture) return null;
+
+    const cached = _extruded2DCache.get(spec.cacheKey);
     if (cached) {
         if (cached.ready && onReady) onReady(cached);
         else if (!cached.ready && onReady) cached.callbacks.push(onReady);
@@ -194,22 +227,9 @@ function loadExtruded2DEntry(texPath, onReady) {
         isGrayscale: false,
         callbacks: onReady ? [onReady] : []
     };
-    _extruded2DCache.set(texPath, entry);
+    _extruded2DCache.set(spec.cacheKey, entry);
 
-    const img = new Image();
-    img.onload = () => {
-        let srcDrawable = img;
-        if (img.height > img.width && (img.height % img.width) === 0) {
-            const frameCanvas = document.createElement('canvas');
-            frameCanvas.width = img.width;
-            frameCanvas.height = img.width;
-            const fCtx = frameCanvas.getContext('2d');
-            if (fCtx) {
-                fCtx.imageSmoothingEnabled = false;
-                fCtx.drawImage(img, 0, 0, img.width, img.width, 0, 0, img.width, img.width);
-                srcDrawable = frameCanvas;
-            }
-        }
+    const finalize = (srcDrawable, isComposite) => {
         const tex = new THREE.Texture(srcDrawable);
         tex.magFilter = THREE.NearestFilter;
         tex.minFilter = THREE.NearestFilter;
@@ -219,21 +239,53 @@ function loadExtruded2DEntry(texPath, onReady) {
         const built = buildExtruded2DGeometry(srcDrawable);
         entry.texture = tex;
         entry.geometry = built.geometry;
-        entry.isGrayscale = built.isGrayscale;
+        entry.isGrayscale = isComposite ? false : built.isGrayscale;
         entry.ready = true;
 
         const cbs = entry.callbacks;
         entry.callbacks = [];
         for (let i = 0; i < cbs.length; i++) cbs[i](entry);
     };
-    img.onerror = () => {
+
+    const fail = () => {
         entry.failed = true;
         entry.ready = true;
         const cbs = entry.callbacks;
         entry.callbacks = [];
         for (let i = 0; i < cbs.length; i++) cbs[i](entry);
     };
-    img.src = texPath;
+
+    const img = new Image();
+    img.onload = () => {
+        const needsTintOrOverlay = (typeof spec.color === 'number') || !!spec.overlay;
+        if (!needsTintOrOverlay) {
+            let srcDrawable = img;
+            if (img.height > img.width && (img.height % img.width) === 0) {
+                srcDrawable = tintImageLayerCanvas(img, 0xffffff);
+            }
+            finalize(srcDrawable, false);
+            return;
+        }
+
+        const baseCanvas = tintImageLayerCanvas(img, typeof spec.color === 'number' ? spec.color : 0xffffff);
+        if (!spec.overlay) {
+            finalize(baseCanvas, true);
+            return;
+        }
+
+        const ovImg = new Image();
+        ovImg.onload = () => {
+            const ovCanvas = tintImageLayerCanvas(ovImg, typeof spec.overlayColor === 'number' ? spec.overlayColor : 0xffffff);
+            const bCtx = baseCanvas.getContext('2d');
+            bCtx.imageSmoothingEnabled = false;
+            bCtx.drawImage(ovCanvas, 0, 0, baseCanvas.width, baseCanvas.height);
+            finalize(baseCanvas, true);
+        };
+        ovImg.onerror = () => finalize(baseCanvas, true);
+        ovImg.src = spec.overlay;
+    };
+    img.onerror = fail;
+    img.src = spec.texture;
     return entry;
 }
 
@@ -437,12 +489,24 @@ export function createFirstPersonHand(deps) {
         return rawMeta & (cfg.stateMask ?? 0xFFF);
     }
 
-    function resolve2DTexturePath(cfg) {
+    function resolve2DIconSpec(cfg) {
         if (cfg.itemIcon) {
-            return (typeof cfg.itemIcon === "string") ? cfg.itemIcon : (cfg.itemIcon.texture || null);
+            if (typeof cfg.itemIcon === "string") {
+                return { cacheKey: cfg.itemIcon, texture: cfg.itemIcon, color: null, overlay: null, overlayColor: null };
+            }
+            const tex = cfg.itemIcon.texture || null;
+            if (!tex) return null;
+            const color = (typeof cfg.itemIcon.color === "number") ? cfg.itemIcon.color : null;
+            const overlay = cfg.itemIcon.overlay || null;
+            const overlayColor = (typeof cfg.itemIcon.overlayColor === "number") ? cfg.itemIcon.overlayColor : null;
+            const cacheKey = (color === null && !overlay)
+                ? tex
+                : `${tex}|${color ?? ""}|${overlay ?? ""}|${overlayColor ?? ""}`;
+            return { cacheKey, texture: tex, color, overlay, overlayColor };
         }
         if (cfg.previewType === "2D") {
-            return cfg.previewTexture || cfg.textures?.all || cfg.textures?.side || cfg.textures?.top || null;
+            const tex = cfg.previewTexture || cfg.textures?.all || cfg.textures?.side || cfg.textures?.top || null;
+            return tex ? { cacheKey: tex, texture: tex, color: null, overlay: null, overlayColor: null } : null;
         }
         return null;
     }
@@ -502,7 +566,7 @@ export function createFirstPersonHand(deps) {
         lastLightCell = -1;
     }
 
-    function attach2DItemModel(blockId, cfg, texPath, token) {
+    function attach2DItemModel(blockId, cfg, iconSpec, token) {
         const maskedMeta = resolvePreviewMeta(cfg);
         const mat = new THREE.MeshBasicMaterial({
             color: 0xffffff,
@@ -528,7 +592,7 @@ export function createFirstPersonHand(deps) {
         activeIsLightSource = !!(cfg.lightLevel > 0 || cfg.isLightSource);
         lastLightCell = -1;
 
-        loadExtruded2DEntry(texPath, (entry) => {
+        loadExtruded2DEntry(iconSpec, (entry) => {
             if (token !== buildToken) return;
             if (entry.failed || !entry.texture) {
                 clearCurrentHeldModel();
@@ -570,9 +634,9 @@ export function createFirstPersonHand(deps) {
             return;
         }
 
-        const tex2D = resolve2DTexturePath(cfg);
-        if (tex2D) {
-            attach2DItemModel(displayedBlockId, cfg, tex2D, token);
+        const iconSpec = resolve2DIconSpec(cfg);
+        if (iconSpec) {
+            attach2DItemModel(displayedBlockId, cfg, iconSpec, token);
             return;
         }
         if (cfg.geometryType === "none") {

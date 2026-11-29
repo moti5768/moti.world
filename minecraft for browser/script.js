@@ -26,7 +26,7 @@ import { createPlayerData, GAME_MODES } from './entities/player_data.js';
 import { createEntityManager } from './entities/entity_manager.js';
 import { createFallingBlockManager } from './entities/falling_block_manager.js';
 import { createItemEntityManager } from './entities/item_entity_manager.js';
-import { MOB_TYPES } from './entities/mob_registry.js';
+import { MOB_TYPES, getMobDefinition } from './entities/mob_registry.js';
 
 import { createBlockEntityManager } from './blocks/block_entity.js';
 import { createPistonAnimator } from './blocks/piston_animator.js';
@@ -588,9 +588,10 @@ export const ChunkSaveManager = {
         const setBlockPlant = (wx, wy, wz, bid, ow) => this.setBlockWorldDecoration(wx, wy, wz, bid, ow, false);
 
         const {
-            SKY, WATER, LAVA, LEAVES_OAK, LOG_OAK,
+            SKY, WATER, LAVA, LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH,
             MUSHROOM_BLOCK_RED, MUSHROOM_BLOCK_BROWN, MUSHROOM_STEM,
-            TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN, DEADBUSH, CACTUS
+            TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN, DEADBUSH, CACTUS,
+            SUGAR_CANE, VINE
         } = BLOCK_TYPES;
 
         for (let i = 0; i < attempts; i = (i + 1) | 0) {
@@ -618,6 +619,8 @@ export const ChunkSaveManager = {
                 if (
                     block !== LEAVES_OAK &&
                     block !== LOG_OAK &&
+                    block !== LEAVES_BIRCH &&
+                    block !== LOG_BIRCH &&
                     block !== MUSHROOM_BLOCK_RED &&
                     block !== MUSHROOM_BLOCK_BROWN &&
                     block !== MUSHROOM_STEM &&
@@ -627,7 +630,9 @@ export const ChunkSaveManager = {
                     block !== MUSHROOM_RED &&
                     block !== MUSHROOM_BROWN &&
                     block !== DEADBUSH &&
-                    block !== CACTUS
+                    block !== CACTUS &&
+                    block !== SUGAR_CANE &&
+                    block !== VINE
                 ) {
                     surfaceY = y + 1;
                     break;
@@ -3373,8 +3378,8 @@ function getBlockHarvestRule(bCfg) {
         return { tool: "pickaxe", requiresTool: false, minTier: 0 };
     }
     if (
-        bCfg.isLog || n.includes("plank") || n.includes("oak") ||
-        n === "chest" || n === "crafting_table" || n === "ladder" || n.includes("mushroom_block")
+        bCfg.isLog || n.includes("plank") || n.includes("oak") || n.includes("birch") ||
+        n === "vine" || n === "chest" || n === "crafting_table" || n === "ladder" || n.includes("mushroom_block")
     ) {
         return { tool: "axe", requiresTool: false, minTier: 0 };
     }
@@ -3604,9 +3609,81 @@ function updateSurvivalMining(delta) {
     MiningOverlay.update(hit, stage);
 }
 
+const ENTITY_ATTACK_RANGE = 4.5;
+
+/**
+ * Beta 1.8 / Java Edition 準拠の手持ち攻撃力算出
+ */
+function getHeldAttackDamage() {
+    const heldCfg = _blockConfigFastArray[activeBlockType];
+    if (!heldCfg || heldCfg.isTool !== true) return 1.0;
+    const tier = heldCfg.toolTier ?? 0; // 0:木, 1:石, 2:鉄, 3:ダイヤ
+    if (heldCfg.toolType === "sword") {
+        return [4.0, 5.0, 6.0, 7.0][tier] ?? 4.0;
+    }
+    if (heldCfg.toolType === "axe") {
+        return [3.0, 4.0, 5.0, 6.0][tier] ?? 3.0;
+    }
+    if (heldCfg.toolType === "pickaxe") {
+        return [2.0, 3.0, 4.0, 5.0][tier] ?? 2.0;
+    }
+    return 1.5;
+}
+
+/**
+ * 視線上のモブへの近接攻撃（手前のブロックに遮られている場合は無効）
+ * @returns {boolean} モブに命中した場合は true
+ */
+function tryAttackEntity() {
+    if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return false;
+    camera.getWorldDirection(_workVec3_CamDir);
+
+    const blockHit = raycastVoxel(camera.position, _workVec3_CamDir, ENTITY_ATTACK_RANGE, false);
+    const maxDist = blockHit ? blockHit.distance : ENTITY_ATTACK_RANGE;
+    const entHit = EntityManager.raycastEntity(camera.position, _workVec3_CamDir, maxDist);
+    if (!entHit || !entHit.entity) return false;
+
+    const ent = entHit.entity;
+    let damage = getHeldAttackDamage();
+
+    // Beta 1.8 準拠: 落下中のクリティカルヒット（1.5倍ダメージ）
+    const isCritical = !player.onGround && !flightMode && !wasUnderwater && !wasInLava && player.velocity.y < -0.05;
+    if (isCritical) {
+        damage = Math.floor(damage * 1.5) + 1;
+    }
+
+    const kbMult = dashActive ? 0.65 : 0.42;
+    const hitApplied = EntityManager.damageEntity(ent, damage, {
+        knockbackX: _workVec3_CamDir.x,
+        knockbackZ: _workVec3_CamDir.z,
+        knockback: kbMult
+    });
+
+    FirstPersonHand.triggerSwing();
+
+    if (hitApplied && PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        const heldCfg = _blockConfigFastArray[activeBlockType];
+        if (heldCfg && heldCfg.isTool === true) {
+            const wearCost = (heldCfg.toolType === "sword") ? 1 : 2;
+            const wearRes = InventoryUI.damageSelectedTool(wearCost);
+            if (wearRes && wearRes.broken) {
+                addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
+            }
+        }
+    }
+
+    return true;
+}
+
 function interactWithBlock(action) {
     if (action !== "place" && action !== "destroy") return;
     if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return;
+
+    if (action === "destroy" && tryAttackEntity()) {
+        stopInteraction("left");
+        stopInteraction("touch");
+        return;
+    }
 
     const EPS = 1e-6;
     const TOP_FACE_THRESHOLD = 0.9;
@@ -3763,7 +3840,56 @@ function interactWithBlock(action) {
 
         const placeBlockId = activeBlockType;
         const newBlockCfg = getBlockConfiguration(placeBlockId);
-        if (!newBlockCfg || newBlockCfg.isItemOnly === true || placeBlockId === BLOCK_TYPES.SKY || by < 0 || by >= CHUNK_HEIGHT) return;
+        if (!newBlockCfg || placeBlockId === BLOCK_TYPES.SKY) return;
+
+        // Java Edition SpawnEggItem#useOn 準拠: 右クリックで指定モブを召喚
+        if (newBlockCfg.isSpawnEgg === true && newBlockCfg.spawnMobType) {
+            if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                const heldSlot = InventoryUI.getSelectedSlotItem();
+                if (!heldSlot || heldSlot.count <= 0) return;
+            }
+
+            const mobDef = getMobDefinition(newBlockCfg.spawnMobType);
+            const mobH = mobDef ? mobDef.height : 1.0;
+
+            let sx, sy, sz;
+            if (hitCfg && hitCfg.collision === false) {
+                // 草・花など当たり判定のないブロック上は同座標へ召喚
+                sx = hit.x + 0.5;
+                sy = hit.y;
+                sz = hit.z + 0.5;
+            } else if (rawNormal.y > 0.5) {
+                // 上面クリック（ハーフブロック上面の高さにも自動追従）
+                sx = hit.x + 0.5;
+                sy = hit.point.y;
+                sz = hit.z + 0.5;
+            } else if (rawNormal.y < -0.5) {
+                // 下面（天井）クリック時はモブの背丈ぶん下げてめり込みを防止
+                sx = hit.x + 0.5;
+                sy = hit.y - mobH;
+                sz = hit.z + 0.5;
+            } else {
+                // 側面クリック時は隣接マスの底面へ召喚
+                sx = hit.x + rawNormal.x + 0.5;
+                sy = hit.y;
+                sz = hit.z + rawNormal.z + 0.5;
+            }
+
+            if (sy < 0 || sy >= CHUNK_HEIGHT) return;
+
+            const spawned = EntityManager.spawn(newBlockCfg.spawnMobType, sx, sy, sz);
+            if (spawned) {
+                if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                    InventoryUI.consumeSelectedSlot(1);
+                }
+                FirstPersonHand.triggerSwing();
+            }
+            stopInteraction("right");
+            stopInteraction("touch");
+            return;
+        }
+
+        if (newBlockCfg.isItemOnly === true || by < 0 || by >= CHUNK_HEIGHT) return;
 
         // サバイバル時は選択中スロットに1個以上在庫があることを事前確認
         if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
@@ -4594,12 +4720,48 @@ const TickScheduler = (() => {
  * プレイヤーの AABB が指定ブロック上の感圧板検出領域 (x+0.125..x+0.875, y..y+0.25, z+0.125..z+0.875) に
  * 重なっているか判定する（Minecraft Java Edition BasePressurePlateBlock.TOUCH_AABB 準拠・ゼロGC）
  */
+function damagePlayerFromMob(amount, knockbackX, knockbackZ, sourceName) {
+    if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL) return;
+    if (envHurtInvulnTicks > 0 || amount <= 0) return;
+
+    envHurtInvulnTicks = 10; // Java Edition 無敵時間 10 ticks
+    PlayerData.data.health = Math.max(0, PlayerData.data.health - amount);
+    addChatMessage(`${sourceName} に攻撃された -${amount} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
+
+    const len = Math.hypot(knockbackX, knockbackZ);
+    if (len > 1e-5) {
+        player.velocity.x = player.velocity.x * 0.5 + (knockbackX / len) * 0.38;
+        player.velocity.z = player.velocity.z * 0.5 + (knockbackZ / len) * 0.38;
+        if (player.onGround) {
+            player.velocity.y = 0.36;
+            player.onGround = false;
+        }
+    }
+
+    if (PlayerData.data.health <= 0) {
+        PlayerData.data.health = PlayerData.data.maxHealth;
+        PlayerData.data.foodLevel = 20;
+        PlayerData.data.fireTicks = 0;
+        PlayerData.data.air = PlayerData.data.maxAir;
+        PlayerData.data.fallDistance = 0;
+        envHurtInvulnTicks = 20;
+        player.position.set(spawnX, Math.max(getTerrainHeight(spawnX, spawnZ), SEA_LEVEL + 2) + 2, spawnZ);
+        player.prevPosition.copy(player.position);
+        player.velocity.set(0, 0, 0);
+        addChatMessage("リスポーンしました", "#ffff55");
+    }
+}
+
 const EntityManager = createEntityManager({
     scene,
     chunkHeight: CHUNK_HEIGHT,
+    blockTypes: BLOCK_TYPES,
     isChunkLoaded: (cx, cz) => loadedChunks.has(encodeChunkKey(cx, cz)),
     getWorldBlockIdLoaded: _getWorldBlockIdLoaded,
+    getWorldRawLoaded: _getWorldRawLoaded,
     blockConfigFastArray: _blockConfigFastArray,
+    getWorldLightCell: _getWorldLightCell,
+    getSkyLightFactor: () => SHARED_SKY_UNIFORM.value,
     getLightBrightnessAt: (wx, wy, wz) => {
         const cell = _getWorldLightCell(wx, wy, wz);
         if (cell < 0) return 1.0;
@@ -4607,7 +4769,16 @@ const EntityManager = createEntityManager({
         const blk = LIGHT_LEVEL_FACTORS[cell & 15];
         return applyJavaGamma(Math.max(sky, blk), SHARED_GAMMA_UNIFORM.value);
     },
-    getPlayerPosition: () => (player ? player.position : null)
+    getPlayerPosition: () => (player ? player.position : null),
+    isPlayerTargetable: () => PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
+    onDamagePlayer: damagePlayerFromMob,
+    onMobDrop: (dropKey, wx, wy, wz, count) => {
+        const bid = keyToId(dropKey);
+        if (bid > 0) {
+            ItemEntityManager.spawnBlockDrop(bid, wx, wy, wz, count);
+        }
+    },
+    spawnEffectParticle
 });
 
 const FallingBlockManager = createFallingBlockManager({
@@ -6685,6 +6856,11 @@ const InputController = createInputController({
     onPlaceRelease: () => { lastPlacedKey = null; },
     isHoldMiningMode: () => PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
     onMiningStateChange: (active) => {
+        if (active && tryAttackEntity()) {
+            isMiningHeld = false;
+            resetMiningState();
+            return;
+        }
         isMiningHeld = !!active;
         if (!isMiningHeld) {
             resetMiningState();

@@ -17,26 +17,29 @@ export const FeatureRules = {
         rules: []
     },
 
-    // 平原 (Plains): 木はほぼ無く、広大な背の高い草の群生と花畑（Beta 1.8: trees=-999, grass=10, flowers=4）
+    // 平原 (Plains): 木はほぼ無く、広大な背の高い草の群生と花畑＋水辺サトウキビ
     [BIOME_TYPES.PLAINS]: {
-        attempts: 18,
+        attempts: 20,
         rules: [
-            { feature: 'GRASS_PATCH', chance: 0.62, isStructure: false },
+            { feature: 'GRASS_PATCH', chance: 0.58, isStructure: false },
             { feature: 'FLOWER_PATCH', chance: 0.16, isStructure: false },
-            { feature: 'ROSE_PATCH', chance: 0.08, isStructure: false }
+            { feature: 'ROSE_PATCH', chance: 0.08, isStructure: false },
+            { feature: 'SUGAR_CANE_PATCH', chance: 0.10, isStructure: false }
         ]
     },
 
-    // 森林 (Forest): 高密度のオーク林 ＋ ほどよい下草と花・キノコ（Beta 1.8: trees=10, grass=2）
+    // 森林 (Forest): オーク＋白樺の混交林 ＋ 下草と花・キノコ・水辺サトウキビ
     [BIOME_TYPES.FOREST]: {
-        attempts: 36,
+        attempts: 38,
         rules: [
-            { feature: 'OAK_TREE', chance: 0.42, isStructure: true },
+            { feature: 'OAK_TREE', chance: 0.34, isStructure: true },
+            { feature: 'BIRCH_TREE', chance: 0.10, isStructure: true },
             { feature: 'GRASS_PATCH', chance: 0.22, isStructure: false },
             { feature: 'FLOWER_PATCH', chance: 0.06, isStructure: false },
             { feature: 'ROSE_PATCH', chance: 0.04, isStructure: false },
             { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.03, isStructure: false },
-            { feature: 'MUSHROOM_RED_PATCH', chance: 0.02, isStructure: false }
+            { feature: 'MUSHROOM_RED_PATCH', chance: 0.02, isStructure: false },
+            { feature: 'SUGAR_CANE_PATCH', chance: 0.06, isStructure: false }
         ]
     },
 
@@ -51,17 +54,18 @@ export const FeatureRules = {
         ]
     },
 
-    // 湿地 (Swampland): 沼地の木 ＋ 巨大キノコ(茶/赤) ＋ 豊富な小キノコ ＋ 下草 ＋ 枯れ木
+    // 湿地 (Swampland): ツタ付き沼地の木 ＋ 巨大キノコ(茶/赤) ＋ 小キノコ ＋ 下草 ＋ サトウキビ
     [BIOME_TYPES.SWAMPLAND]: {
-        attempts: 24,
+        attempts: 26,
         rules: [
             { feature: 'SWAMP_TREE', chance: 0.14, isStructure: true },
             { feature: 'HUGE_BROWN_MUSHROOM', chance: 0.06, isStructure: true },
             { feature: 'HUGE_RED_MUSHROOM', chance: 0.05, isStructure: true },
-            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.20, isStructure: false },
+            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.18, isStructure: false },
             { feature: 'MUSHROOM_RED_PATCH', chance: 0.12, isStructure: false },
-            { feature: 'GRASS_PATCH', chance: 0.18, isStructure: false },
-            { feature: 'DEADBUSH', chance: 0.08, isStructure: false }
+            { feature: 'GRASS_PATCH', chance: 0.16, isStructure: false },
+            { feature: 'DEADBUSH', chance: 0.06, isStructure: false },
+            { feature: 'SUGAR_CANE_PATCH', chance: 0.14, isStructure: false }
         ]
     },
 
@@ -76,12 +80,13 @@ export const FeatureRules = {
         ]
     },
 
-    // 砂漠 (Desert): サボテン ＋ 枯れ木（Beta 1.8: cactus=10, deadBush=2）
+    // 砂漠 (Desert): サボテン ＋ 枯れ木 ＋ 水辺サトウキビ
     [BIOME_TYPES.DESERT]: {
-        attempts: 14,
+        attempts: 16,
         rules: [
             { feature: 'CACTUS_PATCH', chance: 0.24, isStructure: true },
-            { feature: 'DEADBUSH_PATCH', chance: 0.18, isStructure: false }
+            { feature: 'DEADBUSH_PATCH', chance: 0.18, isStructure: false },
+            { feature: 'SUGAR_CANE_PATCH', chance: 0.12, isStructure: false }
         ]
     },
 

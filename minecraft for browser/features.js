@@ -1,4 +1,5 @@
 import { BLOCK_TYPES } from './blocks.js';
+import { packRawBlock } from './blockstate.js';
 
 const ID_SKY = BLOCK_TYPES.SKY;
 const ID_GRASS = BLOCK_TYPES.GRASS;
@@ -9,6 +10,8 @@ const ID_SNOW = BLOCK_TYPES.SNOW;
 const ID_WATER = BLOCK_TYPES.WATER;
 const ID_LEAVES = BLOCK_TYPES.LEAVES_OAK;
 const ID_LOG = BLOCK_TYPES.LOG_OAK;
+const ID_LEAVES_BIRCH = BLOCK_TYPES.LEAVES_BIRCH;
+const ID_LOG_BIRCH = BLOCK_TYPES.LOG_BIRCH;
 const ID_MUSHROOM_BLOCK_RED = BLOCK_TYPES.MUSHROOM_BLOCK_RED;
 const ID_MUSHROOM_BLOCK_BROWN = BLOCK_TYPES.MUSHROOM_BLOCK_BROWN;
 const ID_MUSHROOM_STEM = BLOCK_TYPES.MUSHROOM_STEM;
@@ -19,6 +22,8 @@ const ID_MUSHROOM_RED = BLOCK_TYPES.MUSHROOM_RED;
 const ID_MUSHROOM_BROWN = BLOCK_TYPES.MUSHROOM_BROWN;
 const ID_DEADBUSH = BLOCK_TYPES.DEADBUSH;
 const ID_CACTUS = BLOCK_TYPES.CACTUS;
+const ID_SUGAR_CANE = BLOCK_TYPES.SUGAR_CANE;
+const ID_VINE = BLOCK_TYPES.VINE;
 
 const TREE_OFFSETS = [
     [-1, -1], [0, -1], [1, -1],
@@ -61,6 +66,8 @@ function isStructureBlock(id) {
     return (
         id === ID_LOG ||
         id === ID_LEAVES ||
+        (ID_LOG_BIRCH && id === ID_LOG_BIRCH) ||
+        (ID_LEAVES_BIRCH && id === ID_LEAVES_BIRCH) ||
         id === ID_MUSHROOM_STEM ||
         id === ID_MUSHROOM_BLOCK_RED ||
         id === ID_MUSHROOM_BLOCK_BROWN
@@ -166,6 +173,47 @@ export const Features = {
         }
     },
 
+    // 🌳 白樺の木（本家 Java Edition WorldGenForest 準拠: 高さ 5〜7）
+    BIRCH_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0) => {
+        if (!ID_LOG_BIRCH || !ID_LEAVES_BIRCH) return;
+        const baseX = lx | 0;
+        const baseY = ly | 0;
+        const baseZ = lz | 0;
+
+        if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return;
+
+        const next = makeCoordRng(worldX, baseY, worldZ, 0xB18C4);
+        const height = 5 + (next() % 3); // 5..7
+        if (!hasStructureClearance(baseX, baseY, baseZ, 2, height, getBlock)) return;
+
+        if (getBlock) {
+            const below = getBlock(baseX, baseY - 1, baseZ) & 0xFFF;
+            if (below === ID_GRASS || below === ID_SNOW) {
+                setBlock(baseX, baseY - 1, baseZ, ID_DIRT, true);
+            }
+        }
+
+        for (let y = height - 3; y <= height; y++) {
+            const dy = y - (height - 1);
+            const radius = (dy >= 0) ? 1 : 2;
+
+            for (let x = -radius; x <= radius; x++) {
+                const absX = Math.abs(x);
+                for (let z = -radius; z <= radius; z++) {
+                    const absZ = Math.abs(z);
+                    if (absX === radius && absZ === radius) {
+                        if (dy === 1 || (next() & 1) === 0) continue;
+                    }
+                    setBlock(baseX + x, baseY + y, baseZ + z, ID_LEAVES_BIRCH, false);
+                }
+            }
+        }
+
+        for (let y = 0; y < height; y++) {
+            setBlock(baseX, baseY + y, baseZ, ID_LOG_BIRCH, true);
+        }
+    },
+
     // 🌲 タイガ針葉樹（本家 Beta 1.8 WorldGenTaiga2 準拠: 高さ 6〜9、段々円錐の葉冠）
     TAIGA_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0) => {
         const baseX = lx | 0;
@@ -252,6 +300,37 @@ export const Features = {
 
         for (let y = 0; y < height; y++) {
             setBlock(baseX, baseY + y, baseZ, ID_LOG, true);
+        }
+
+        // Java Edition WorldGenSwamp 準拠: 葉の外周からツタを最大4ブロック垂らす
+        if (ID_VINE && getBlock) {
+            const hangVine = (vx, vy, vz, faceMask) => {
+                const packed = packRawBlock(ID_VINE, faceMask);
+                for (let step = 0; step < 4; step++) {
+                    const cy = vy - step;
+                    if (cy <= 62 || (getBlock(vx, cy, vz) & 0xFFF) !== ID_SKY) break;
+                    setBlock(vx, cy, vz, packed, false);
+                }
+            };
+
+            for (let y = height - 3; y <= height; y++) {
+                const dy = y - height;
+                const radius = 2 - Math.trunc(dy / 2);
+                const wy = baseY + y;
+
+                for (let x = -radius; x <= radius; x++) {
+                    for (let z = -radius; z <= radius; z++) {
+                        const wx = baseX + x;
+                        const wz = baseZ + z;
+                        if ((getBlock(wx, wy, wz) & 0xFFF) !== ID_LEAVES) continue;
+
+                        if ((next() & 3) === 0 && (getBlock(wx - 1, wy, wz) & 0xFFF) === ID_SKY) hangVine(wx - 1, wy, wz, 4); // east(+X)葉へ付着
+                        if ((next() & 3) === 0 && (getBlock(wx + 1, wy, wz) & 0xFFF) === ID_SKY) hangVine(wx + 1, wy, wz, 8); // west(-X)葉へ付着
+                        if ((next() & 3) === 0 && (getBlock(wx, wy, wz - 1) & 0xFFF) === ID_SKY) hangVine(wx, wy, wz - 1, 2); // south(+Z)葉へ付着
+                        if ((next() & 3) === 0 && (getBlock(wx, wy, wz + 1) & 0xFFF) === ID_SKY) hangVine(wx, wy, wz + 1, 1); // north(-Z)葉へ付着
+                    }
+                }
+            }
         }
     },
 
@@ -407,6 +486,43 @@ export const Features = {
                     }
                 }
                 setBlock(wx, cy, wz, ID_CACTUS, false);
+            }
+        }
+    },
+
+    // 🎋 サトウキビ群生パッチ（Java Edition WorldGenReed 準拠: 水辺の草/土/砂に高さ 1〜3 ブロック）
+    SUGAR_CANE_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        if (!ID_SUGAR_CANE || !getBlock) return;
+        const bx = lx | 0;
+        const by = ly | 0;
+        const bz = lz | 0;
+        const next = makeCoordRng(bx, by, bz, 0x506A8C);
+
+        for (let i = 0; i < 20; i++) {
+            const wx = bx + ((next() % 9) | 0) - 4;
+            const wz = bz + ((next() % 9) | 0) - 4;
+            const wy = 63; // 海面(Y=62)直上の水辺を優先チェック
+            const targetY = ((getBlock(wx, wy, wz) & 0xFFF) === ID_SKY) ? wy : (by + ((next() % 3) | 0) - 1);
+            if (targetY <= 62 || targetY >= 251) continue;
+            if ((getBlock(wx, targetY, wz) & 0xFFF) !== ID_SKY) continue;
+
+            const groundY = targetY - 1;
+            const below = getBlock(wx, groundY, wz) & 0xFFF;
+            if (below !== ID_GRASS && below !== ID_DIRT && below !== ID_SAND) continue;
+
+            const nearWater = (
+                (getBlock(wx + 1, groundY, wz) & 0xFFF) === ID_WATER ||
+                (getBlock(wx - 1, groundY, wz) & 0xFFF) === ID_WATER ||
+                (getBlock(wx, groundY, wz + 1) & 0xFFF) === ID_WATER ||
+                (getBlock(wx, groundY, wz - 1) & 0xFFF) === ID_WATER
+            );
+            if (!nearWater) continue;
+
+            const h = 1 + (next() % ((next() % 3) + 1)); // Java Edition 準拠の重み付き高さ 1..3
+            for (let dy = 0; dy < h; dy++) {
+                const cy = targetY + dy;
+                if ((getBlock(wx, cy, wz) & 0xFFF) !== ID_SKY) break;
+                setBlock(wx, cy, wz, ID_SUGAR_CANE, false);
             }
         }
     },
