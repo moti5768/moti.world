@@ -45,6 +45,14 @@
       "model": "minecraft:block/buttons/oak_button_pressed",
       "x": 90,
       "y": 0
+    },
+    "mount=ceiling,powered=false": {
+      "model": "minecraft:block/buttons/oak_button",
+      "x": 180
+    },
+    "mount=ceiling,powered=true": {
+      "model": "minecraft:block/buttons/oak_button_pressed",
+      "x": 180
     }
   }
 }
