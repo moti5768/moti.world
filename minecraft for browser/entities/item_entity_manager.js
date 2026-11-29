@@ -94,16 +94,16 @@ function buildExtruded2DGeometry(img) {
 
     pushQuad(
         -0.5, -0.5, HALF_DEPTH, 0, 0,
-         0.5, -0.5, HALF_DEPTH, 1, 0,
-         0.5,  0.5, HALF_DEPTH, 1, 1,
-        -0.5,  0.5, HALF_DEPTH, 0, 1,
+        0.5, -0.5, HALF_DEPTH, 1, 0,
+        0.5, 0.5, HALF_DEPTH, 1, 1,
+        -0.5, 0.5, HALF_DEPTH, 0, 1,
         1.0
     );
     pushQuad(
-         0.5, -0.5, -HALF_DEPTH, 1, 0,
+        0.5, -0.5, -HALF_DEPTH, 1, 0,
         -0.5, -0.5, -HALF_DEPTH, 0, 0,
-        -0.5,  0.5, -HALF_DEPTH, 0, 1,
-         0.5,  0.5, -HALF_DEPTH, 1, 1,
+        -0.5, 0.5, -HALF_DEPTH, 0, 1,
+        0.5, 0.5, -HALF_DEPTH, 1, 1,
         0.9
     );
 
@@ -348,7 +348,7 @@ export function createItemEntityManager(deps) {
                     spinGroup.remove(mesh);
                     mat.dispose();
                     ent.ownedMat = null;
-                    attach3D();
+                    if (cfg.geometryType !== "none") attach3D();
                     return;
                 }
                 mesh.geometry = entry.geometry;
@@ -478,16 +478,18 @@ export function createItemEntityManager(deps) {
         if (bid <= 0 || bid === blockTypes.SKY) return null;
 
         const cfg = getBlockConfiguration(bid);
-        if (!cfg || cfg.geometryType === "none" || cfg.geometryType === "water") return null;
+        if (!cfg || cfg.geometryType === "water") return null;
+        if (cfg.geometryType === "none" && !resolve2DTexturePath(cfg)) return null;
 
         if (items.length >= MAX_ITEM_ENTITIES) {
             removeAtIndex(0);
         }
 
+        const maxStack = (Number.isInteger(cfg.maxStackSize) && cfg.maxStackSize > 0) ? cfg.maxStackSize : MAX_STACK_SIZE;
         const vx = (options && Number.isFinite(options.vx)) ? options.vx : ((Math.random() - 0.5) * 0.16);
         const vy = (options && Number.isFinite(options.vy)) ? options.vy : 0.2;
         const vz = (options && Number.isFinite(options.vz)) ? options.vz : ((Math.random() - 0.5) * 0.16);
-        const count = Math.max(1, Math.min(MAX_STACK_SIZE, (options && Number.isInteger(options.count)) ? options.count : 1));
+        const count = Math.max(1, Math.min(maxStack, (options && Number.isInteger(options.count)) ? options.count : 1));
         const pickupDelay = (options && Number.isInteger(options.pickupDelay)) ? Math.max(0, options.pickupDelay) : 10;
         const age = (options && Number.isInteger(options.age)) ? Math.max(0, options.age) : 0;
 
@@ -602,11 +604,14 @@ export function createItemEntityManager(deps) {
     function tryMergeNearbyItems() {
         for (let i = items.length - 1; i >= 0; i--) {
             const a = items[i];
-            if (!a || a.count >= MAX_STACK_SIZE) continue;
+            if (!a) continue;
+            const cfgA = blockConfigFastArray[a.blockId];
+            const maxStack = (cfgA && Number.isInteger(cfgA.maxStackSize) && cfgA.maxStackSize > 0) ? cfgA.maxStackSize : MAX_STACK_SIZE;
+            if (a.count >= maxStack) continue;
 
             for (let j = i - 1; j >= 0; j--) {
                 const b = items[j];
-                if (!b || b.blockId !== a.blockId || b.count >= MAX_STACK_SIZE) continue;
+                if (!b || b.blockId !== a.blockId || b.count >= maxStack) continue;
 
                 const dx = a.x - b.x;
                 const dy = a.y - b.y;
@@ -618,7 +623,7 @@ export function createItemEntityManager(deps) {
                 const sourceIdx = (target === b) ? i : j;
                 const source = items[sourceIdx];
 
-                const space = MAX_STACK_SIZE - target.count;
+                const space = maxStack - target.count;
                 const moved = Math.min(space, source.count);
                 if (moved <= 0) continue;
 

@@ -232,8 +232,8 @@ export function createOcclusionCuller(deps) {
         renderedSections: 0
     };
 
-    // 遠方カスタム詳細メッシュ（草花・松明等）のカリング距離（10チャンク = 160ブロック）
-    const DETAIL_CULL_DIST_SQ = 10 * 10;
+    // 遠方カスタム詳細メッシュ（草花・松明等）のカリング距離（8チャンク = 128ブロック超で自動非表示）
+    const DETAIL_CULL_DIST_SQ = 8 * 8;
 
     // 差分実行・グリッド再利用・前フレーム表示リスト用キャッシュ（ゼロGC）
     let _sceneVersion = 0;
@@ -563,23 +563,45 @@ export function createOcclusionCuller(deps) {
                 _nodeStamp[nNodeIdx] = stamp;
                 _nodeEnteredFaces[nNodeIdx] = enterBit;
 
-                const nSec = nChunk.userData.sections ? nChunk.userData.sections[nsy] : null;
-                if (nSec) {
-                    const sbox = nSec.userData.boundingBox;
-                    if (nearCamNext || !sbox || _frustum.intersectsBox(sbox)) {
-                        if (!nChunk.visible) {
-                            nChunk.visible = true;
-                            _prevVisibleChunks.push(nChunk);
+                if (nChunk.userData.mergedFar) {
+                    const mSec = nChunk.userData.sections ? nChunk.userData.sections[0] : null;
+                    if (mSec && !mSec.visible) {
+                        const sbox = mSec.userData.boundingBox;
+                        if (nearCamNext || !sbox || _frustum.intersectsBox(sbox)) {
+                            if (!nChunk.visible) {
+                                nChunk.visible = true;
+                                _prevVisibleChunks.push(nChunk);
+                            }
+                            mSec.visible = true;
+                            const detailMesh = mSec.userData.customDetailMesh;
+                            if (detailMesh) {
+                                const dcx = ncx - startCx;
+                                const dcz = ncz - startCz;
+                                detailMesh.visible = (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
+                            }
+                            _prevVisibleSections.push(mSec);
+                            renderedSections++;
                         }
-                        nSec.visible = true;
-                        const detailMesh = nSec.userData.customDetailMesh;
-                        if (detailMesh) {
-                            const dcx = ncx - startCx;
-                            const dcz = ncz - startCz;
-                            detailMesh.visible = (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
+                    }
+                } else {
+                    const nSec = nChunk.userData.sections ? nChunk.userData.sections[nsy] : null;
+                    if (nSec) {
+                        const sbox = nSec.userData.boundingBox;
+                        if (nearCamNext || !sbox || _frustum.intersectsBox(sbox)) {
+                            if (!nChunk.visible) {
+                                nChunk.visible = true;
+                                _prevVisibleChunks.push(nChunk);
+                            }
+                            nSec.visible = true;
+                            const detailMesh = nSec.userData.customDetailMesh;
+                            if (detailMesh) {
+                                const dcx = ncx - startCx;
+                                const dcz = ncz - startCz;
+                                detailMesh.visible = (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
+                            }
+                            _prevVisibleSections.push(nSec);
+                            renderedSections++;
                         }
-                        _prevVisibleSections.push(nSec);
-                        renderedSections++;
                     }
                 }
 

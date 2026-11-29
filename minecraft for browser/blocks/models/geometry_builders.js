@@ -248,74 +248,150 @@ const GEOMETRY_BUILDERS = {
     },
     pane: (config, meta) => {
         const { n, s, e, w } = getSideConnections(meta);
-        const geometries = [];
         const thick = 0.125;
         const halfThick = thick / 2;
+        const cMin = 0.5 - halfThick; // 7/16
+        const cMax = 0.5 + halfThick; // 9/16
         const MAT_GLASS = 0; // side -> glass.png
         const MAT_FRAME = 2; // top  -> glass_pane_top.png
 
-        const addFlatPart = (x, y, z, w_size, h_size, d_size, axis) => {
-            const g = new THREE.BoxGeometry(w_size, h_size, d_size);
-            g.translate(x + w_size / 2, y + h_size / 2, z + d_size / 2);
-            g.clearGroups();
-
-            const pos = g.getAttribute('position');
-            const norm = g.getAttribute('normal');
-            const uv = g.getAttribute('uv');
-
-            for (let i = 0; i < 6; i++) {
-                let idx = MAT_FRAME;
-                if (axis === 'z' && (i === 0 || i === 1)) idx = MAT_GLASS;
-                if (axis === 'x' && (i === 4 || i === 5)) idx = MAT_GLASS;
-                g.addGroup(i * 6, 6, idx);
-            }
-
-            for (let i = 0; i < pos.count; i++) {
-                const wx = pos.getX(i);
-                const wy = pos.getY(i);
-                const wz = pos.getZ(i);
-                const ny = Math.abs(norm.getY(i));
-                const nx = Math.abs(norm.getX(i));
-
-                let u, v;
-                if (ny > 0.5) {
-                    u = (axis === 'z') ? wx : wz;
-                    v = (axis === 'z') ? wz : wx;
-                } else if (axis === 'z') {
-                    u = (nx > 0.5) ? wz : wx;
-                    v = wy;
-                } else {
-                    u = (nx > 0.5) ? wz : wx;
-                    v = wy;
-                }
-                uv.setXY(i, u, v);
-            }
-            uv.needsUpdate = true;
-            geometries.push(g);
-        };
-
         const hasNS = (n || s);
         const hasEW = (e || w);
-        const hasAnyConn = (hasNS || hasEW);
 
-        if (hasNS || !hasAnyConn) {
-            const zStart = n ? 0 : 0.5 - halfThick;
-            const zEnd = s ? 1 : 0.5 + halfThick;
-            addFlatPart(0.5 - halfThick, 0, zStart, thick, 1, zEnd - zStart, 'z');
-        }
-
-        if (hasEW) {
-            if (hasNS) {
-                if (w) addFlatPart(0, 0, 0.5 - halfThick, 0.5 - halfThick, 1, thick, 'x');
-                if (e) addFlatPart(0.5 + halfThick, 0, 0.5 - halfThick, 0.5 - halfThick, 1, thick, 'x');
-            } else {
-                const xStart = w ? 0 : 0.5 - halfThick;
-                const xEnd = e ? 1 : 0.5 + halfThick;
-                addFlatPart(xStart, 0, 0.5 - halfThick, xEnd - xStart, 1, thick, 'x');
+        // (dir << 8) | matIdx 単位でグループ化（getBakedCustomTemplate の面別シェーディング＆カリングへ完全適合）
+        const buckets = new Map();
+        const pushQuad = (dir, matIdx, x1, y1, z1, x2, y2, z2, uvRotateTop = false) => {
+            const bKey = (dir << 8) | matIdx;
+            let b = buckets.get(bKey);
+            if (!b) {
+                b = { matIdx, pos: [], norm: [], uv: [], idx: [], vCount: 0 };
+                buckets.set(bKey, b);
             }
+
+            let corners, nx = 0, ny = 0, nz = 0;
+            if (dir === 0) { // +X (east)
+                nx = 1;
+                corners = [[x2, y2, z2], [x2, y2, z1], [x2, y1, z1], [x2, y1, z2]];
+            } else if (dir === 1) { // -X (west)
+                nx = -1;
+                corners = [[x1, y2, z1], [x1, y2, z2], [x1, y1, z2], [x1, y1, z1]];
+            } else if (dir === 2) { // +Y (up)
+                ny = 1;
+                corners = [[x1, y2, z1], [x2, y2, z1], [x2, y2, z2], [x1, y2, z2]];
+            } else if (dir === 3) { // -Y (down)
+                ny = -1;
+                corners = [[x1, y1, z2], [x2, y1, z2], [x2, y1, z1], [x1, y1, z1]];
+            } else if (dir === 4) { // +Z (south)
+                nz = 1;
+                corners = [[x1, y2, z2], [x2, y2, z2], [x2, y1, z2], [x1, y1, z2]];
+            } else { // -Z (north)
+                nz = -1;
+                corners = [[x2, y2, z1], [x1, y2, z1], [x1, y1, z1], [x2, y1, z1]];
+            }
+
+            const vBase = b.vCount;
+            for (let k = 0; k < 4; k++) {
+                const wx = corners[k][0];
+                const wy = corners[k][1];
+                const wz = corners[k][2];
+                b.pos.push(wx, wy, wz);
+                b.norm.push(nx, ny, nz);
+
+                let u, v;
+                if (dir === 2 || dir === 3) {
+                    u = uvRotateTop ? wz : wx;
+                    v = uvRotateTop ? wx : wz;
+                } else if (dir === 0 || dir === 1) {
+                    u = wz;
+                    v = wy;
+                } else {
+                    u = wx;
+                    v = wy;
+                }
+                b.uv.push(u, v);
+            }
+            b.idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
+            b.vCount += 4;
+        };
+
+        // 1. 中央コア柱 (7/16..9/16): 接続方向の面は出力せず、直交壁と面一になる面は MAT_GLASS で継ぎ目を消去
+        const centerTopRot = (hasEW && !hasNS);
+        pushQuad(2, MAT_FRAME, cMin, 0, cMin, cMax, 1, cMax, centerTopRot);
+        pushQuad(3, MAT_FRAME, cMin, 0, cMin, cMax, 1, cMax, centerTopRot);
+        if (!n) pushQuad(5, hasEW ? MAT_GLASS : MAT_FRAME, cMin, 0, cMin, cMax, 1, cMax);
+        if (!s) pushQuad(4, hasEW ? MAT_GLASS : MAT_FRAME, cMin, 0, cMin, cMax, 1, cMax);
+        if (!e) pushQuad(0, hasNS ? MAT_GLASS : MAT_FRAME, cMin, 0, cMin, cMax, 1, cMax);
+        if (!w) pushQuad(1, hasNS ? MAT_GLASS : MAT_FRAME, cMin, 0, cMin, cMax, 1, cMax);
+
+        // 2. 北アーム (-Z: 0..7/16) ※中央と接する +Z 内側面は省略
+        if (n) {
+            pushQuad(0, MAT_GLASS, cMin, 0, 0, cMax, 1, cMin);
+            pushQuad(1, MAT_GLASS, cMin, 0, 0, cMax, 1, cMin);
+            pushQuad(2, MAT_FRAME, cMin, 0, 0, cMax, 1, cMin, false);
+            pushQuad(3, MAT_FRAME, cMin, 0, 0, cMax, 1, cMin, false);
+            pushQuad(5, MAT_FRAME, cMin, 0, 0, cMax, 1, cMin);
         }
 
-        return mergeGeometriesPreservingGroups(geometries);
+        // 3. 南アーム (+Z: 9/16..1) ※中央と接する -Z 内側面は省略
+        if (s) {
+            pushQuad(0, MAT_GLASS, cMin, 0, cMax, cMax, 1, 1);
+            pushQuad(1, MAT_GLASS, cMin, 0, cMax, cMax, 1, 1);
+            pushQuad(2, MAT_FRAME, cMin, 0, cMax, cMax, 1, 1, false);
+            pushQuad(3, MAT_FRAME, cMin, 0, cMax, cMax, 1, 1, false);
+            pushQuad(4, MAT_FRAME, cMin, 0, cMax, cMax, 1, 1);
+        }
+
+        // 4. 西アーム (-X: 0..7/16) ※中央と接する +X 内側面は省略
+        if (w) {
+            pushQuad(4, MAT_GLASS, 0, 0, cMin, cMin, 1, cMax);
+            pushQuad(5, MAT_GLASS, 0, 0, cMin, cMin, 1, cMax);
+            pushQuad(2, MAT_FRAME, 0, 0, cMin, cMin, 1, cMax, true);
+            pushQuad(3, MAT_FRAME, 0, 0, cMin, cMin, 1, cMax, true);
+            pushQuad(1, MAT_FRAME, 0, 0, cMin, cMin, 1, cMax);
+        }
+
+        // 5. 東アーム (+X: 9/16..1) ※中央と接する -X 内側面は省略
+        if (e) {
+            pushQuad(4, MAT_GLASS, cMax, 0, cMin, 1, 1, cMax);
+            pushQuad(5, MAT_GLASS, cMax, 0, cMin, 1, 1, cMax);
+            pushQuad(2, MAT_FRAME, cMax, 0, cMin, 1, 1, cMax, true);
+            pushQuad(3, MAT_FRAME, cMax, 0, cMin, 1, 1, cMax, true);
+            pushQuad(0, MAT_FRAME, cMax, 0, cMin, 1, 1, cMax);
+        }
+
+        let totalVerts = 0;
+        let totalIndices = 0;
+        for (const b of buckets.values()) {
+            totalVerts += b.vCount;
+            totalIndices += b.idx.length;
+        }
+
+        const posArr = new Float32Array(totalVerts * 3);
+        const normArr = new Float32Array(totalVerts * 3);
+        const uvArr = new Float32Array(totalVerts * 2);
+        const idxArr = new Uint16Array(totalIndices);
+        const geom = new THREE.BufferGeometry();
+
+        let vOff = 0;
+        let iOff = 0;
+        for (const b of buckets.values()) {
+            posArr.set(b.pos, vOff * 3);
+            normArr.set(b.norm, vOff * 3);
+            uvArr.set(b.uv, vOff * 2);
+            const ic = b.idx.length;
+            for (let k = 0; k < ic; k++) {
+                idxArr[iOff + k] = b.idx[k] + vOff;
+            }
+            geom.addGroup(iOff, ic, b.matIdx);
+            vOff += b.vCount;
+            iOff += ic;
+        }
+
+        geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+        geom.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+        geom.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+        geom.setIndex(new THREE.BufferAttribute(idxArr, 1));
+        return geom;
     },
     water: (config, meta = 0) => {
         const isFalling = ((meta >> 3) & 1) !== 0;
@@ -334,6 +410,60 @@ const GEOMETRY_BUILDERS = {
     leaves: () => {
         const geom = new THREE.BoxGeometry(1, 1, 1);
         geom.translate(0.5, 0.5, 0.5);
+        return geom;
+    },
+    cactus: () => {
+        // 本体幅 14/16 (1/16..15/16) × 高さ 16/16 の厳密 14x16x14 柱形状（1:1 テクセルマッピング）
+        const inset = 1 / 16;
+        const max = 15 / 16;
+        const sideUvs = [[inset, 1], [max, 1], [max, 0], [inset, 0]];
+        const capUvs = [[inset, max], [max, max], [max, inset], [inset, inset]];
+
+        const faces = [
+            { dir: 0, matIdx: 0, n: [1, 0, 0], uvs: sideUvs, c: [[max, 1, max], [max, 1, inset], [max, 0, inset], [max, 0, max]] },
+            { dir: 1, matIdx: 1, n: [-1, 0, 0], uvs: sideUvs, c: [[inset, 1, inset], [inset, 1, max], [inset, 0, max], [inset, 0, inset]] },
+            { dir: 2, matIdx: 2, n: [0, 1, 0], uvs: capUvs, c: [[inset, 1, inset], [max, 1, inset], [max, 1, max], [inset, 1, max]] },
+            { dir: 3, matIdx: 3, n: [0, -1, 0], uvs: capUvs, c: [[inset, 0, max], [max, 0, max], [max, 0, inset], [inset, 0, inset]] },
+            { dir: 4, matIdx: 4, n: [0, 0, 1], uvs: sideUvs, c: [[inset, 1, max], [max, 1, max], [max, 0, max], [inset, 0, max]] },
+            { dir: 5, matIdx: 5, n: [0, 0, -1], uvs: sideUvs, c: [[max, 1, inset], [inset, 1, inset], [inset, 0, inset], [max, 0, inset]] }
+        ];
+
+        const pos = new Float32Array(24 * 3);
+        const norm = new Float32Array(24 * 3);
+        const uv = new Float32Array(24 * 2);
+        const idx = new Uint16Array(36);
+        const geom = new THREE.BufferGeometry();
+
+        for (let f = 0; f < 6; f++) {
+            const fd = faces[f];
+            const vBase = f * 4;
+            for (let k = 0; k < 4; k++) {
+                const vi = vBase + k;
+                const p3 = vi * 3;
+                const u2 = vi * 2;
+                pos[p3] = fd.c[k][0];
+                pos[p3 + 1] = fd.c[k][1];
+                pos[p3 + 2] = fd.c[k][2];
+                norm[p3] = fd.n[0];
+                norm[p3 + 1] = fd.n[1];
+                norm[p3 + 2] = fd.n[2];
+                uv[u2] = fd.uvs[k][0];
+                uv[u2 + 1] = fd.uvs[k][1];
+            }
+            const iBase = f * 6;
+            idx[iBase] = vBase;
+            idx[iBase + 1] = vBase + 3;
+            idx[iBase + 2] = vBase + 2;
+            idx[iBase + 3] = vBase;
+            idx[iBase + 4] = vBase + 2;
+            idx[iBase + 5] = vBase + 1;
+            geom.addGroup(iBase, 6, fd.matIdx);
+        }
+
+        geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+        geom.setIndex(new THREE.BufferAttribute(idx, 1));
         return geom;
     },
     carpet: () => {
@@ -753,6 +883,71 @@ const GEOMETRY_BUILDERS = {
         lid.dispose();
         lock.dispose();
         return merged;
+    },
+    fire: (config, meta = 1) => {
+        // Java Edition models/block/fire_floor / fire_side / fire_up 準拠
+        // meta bit0:床(1), bit1:+X(2), bit2:-X(4), bit3:+Z(8), bit4:-Z(16), bit5:+Y天井(32)
+        const mask = (meta & 63) || 1;
+        const pos = [];
+        const norm = [];
+        const uv = [];
+        const idx = [];
+        let vCount = 0;
+
+        const addQuad = (c0, c1, c2, c3, nx, ny, nz) => {
+            const base = vCount;
+            pos.push(
+                c0[0], c0[1], c0[2],
+                c1[0], c1[1], c1[2],
+                c2[0], c2[1], c2[2],
+                c3[0], c3[1], c3[2]
+            );
+            for (let k = 0; k < 4; k++) norm.push(nx, ny, nz);
+            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+            idx.push(base, base + 3, base + 2, base, base + 2, base + 1);
+            vCount += 4;
+        };
+
+        if (mask & 1) {
+            // 床炎 (Minecraft Wiki / Java Edition template_fire_floor.json 準拠)
+            const h = 1.4;
+            const rimOuter = 0.02;
+            const rimInner = 0.05;
+            addQuad([rimOuter, h, 0.0], [rimOuter, h, 1.0], [rimInner, 0.0, 1.0], [rimInner, 0.0, 0.0], 1, 0, 0);
+            addQuad([1.0 - rimOuter, h, 1.0], [1.0 - rimOuter, h, 0.0], [1.0 - rimInner, 0.0, 0.0], [1.0 - rimInner, 0.0, 1.0], -1, 0, 0);
+            addQuad([1.0, h, rimOuter], [0.0, h, rimOuter], [0.0, 0.0, rimInner], [1.0, 0.0, rimInner], 0, 0, 1);
+            addQuad([0.0, h, 1.0 - rimOuter], [1.0, h, 1.0 - rimOuter], [1.0, 0.0, 1.0 - rimInner], [0.0, 0.0, 1.0 - rimInner], 0, 0, -1);
+
+            const c0 = 0.08;
+            const c1 = 0.92;
+            addQuad([c0, h * 0.92, c0], [c1, h * 0.92, c1], [c1, 0.0, c1], [c0, 0.0, c0], 0, 1, 0);
+            addQuad([c1, h * 0.92, c0], [c0, h * 0.92, c1], [c0, 0.0, c1], [c1, 0.0, c0], 0, 1, 0);
+        }
+        if (mask & 2) { // +X 壁貼り付き
+            addQuad([0.90, 1.35, 1.0], [0.90, 1.35, 0.0], [0.98, 0.0, 0.0], [0.98, 0.0, 1.0], -1, 0, 0);
+        }
+        if (mask & 4) { // -X 壁貼り付き
+            addQuad([0.10, 1.35, 0.0], [0.10, 1.35, 1.0], [0.02, 0.0, 1.0], [0.02, 0.0, 0.0], 1, 0, 0);
+        }
+        if (mask & 8) { // +Z 壁貼り付き
+            addQuad([0.0, 1.35, 0.90], [1.0, 1.35, 0.90], [1.0, 0.0, 0.98], [0.0, 0.0, 0.98], 0, 0, -1);
+        }
+        if (mask & 16) { // -Z 壁貼り付き
+            addQuad([1.0, 1.35, 0.10], [0.0, 1.35, 0.10], [0.0, 0.0, 0.02], [1.0, 0.0, 0.02], 0, 0, 1);
+        }
+        if (mask & 32) { // +Y 天井貼り付き
+            addQuad([0.0, 0.94, 0.0], [1.0, 0.94, 0.0], [1.0, 0.72, 1.0], [0.0, 0.72, 1.0], 0, -1, 0);
+            addQuad([1.0, 0.94, 1.0], [0.0, 0.94, 1.0], [0.0, 0.72, 0.0], [1.0, 0.72, 0.0], 0, -1, 0);
+        }
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+        geom.setIndex(idx);
+        geom.clearGroups();
+        geom.addGroup(0, idx.length, 0);
+        return geom;
     }
 };
 

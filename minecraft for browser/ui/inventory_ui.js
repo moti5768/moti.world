@@ -13,6 +13,7 @@ const INVENTORY_TABS = [
     { id: "all", label: "すべて" },
     { id: "building", label: "建築" },
     { id: "natural", label: "自然" },
+    { id: "tools", label: "道具・素材" },
     { id: "redstone", label: "レッドストーン" },
     { id: "functional", label: "機能" },
     { id: "survival", label: "持ち物・クラフト" }
@@ -299,7 +300,11 @@ export function createInventoryUI(deps) {
         loadImage(src).then((img) => {
             const { x = 0, y = 0 } = previewOptions.offset || {};
             ctx.clearRect(0, 0, size, size);
-            ctx.drawImage(img, x, y, size, size);
+            if (img.height > img.width && (img.height % img.width) === 0) {
+                ctx.drawImage(img, 0, 0, img.width, img.width, x, y, size, size);
+            } else {
+                ctx.drawImage(img, x, y, size, size);
+            }
 
             const cfg = getBlockConfiguration(id);
             const pMeta = (cfg && cfg.previewState !== null && cfg.previewState !== undefined)
@@ -553,7 +558,7 @@ export function createInventoryUI(deps) {
     const hotbarInvGridEl = document.getElementById("player-hotbar-inventory");
     const craftingGridEl = document.getElementById("crafting-grid");
     const craftingOutputEl = document.getElementById("crafting-output-slot");
-    const btnCraftGridToggle = document.getElementById("btn-craft-grid-toggle");
+    const craftGridBadgeEl = document.getElementById("craft-grid-badge");
     const btnRecipeBookToggle = document.getElementById("btn-recipe-book-toggle");
     const recipeBookPanelEl = document.getElementById("recipe-book-panel");
     const recipeBookListEl = document.getElementById("recipe-book-list");
@@ -643,9 +648,84 @@ export function createInventoryUI(deps) {
         });
     }
 
-    // --- 共通スロット描画（非同期プレビュー競合ガード ＋ 個数数値バッジ） ---
-    function shouldShowCountBadge(count, forceShowCount = false) {
+    function getMaxStackForKey(key) {
+        if (!key) return MAX_STACK_SIZE;
+        const bid = keyToId(key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        return (cfg && Number.isInteger(cfg.maxStackSize) && cfg.maxStackSize > 0)
+            ? cfg.maxStackSize
+            : MAX_STACK_SIZE;
+    }
+
+    function getMaxDurabilityForKey(key) {
+        if (!key) return 0;
+        const bid = keyToId(key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        return (cfg && Number.isInteger(cfg.maxDurability) && cfg.maxDurability > 0)
+            ? cfg.maxDurability
+            : 0;
+    }
+
+    // Java Edition Item#getBarColor 準拠: HSV(ratio / 3, 1, 1) で緑(100%)→黄(50%)→赤(0%)
+    function getDurabilityBarColor(ratio) {
+        const clamped = Math.max(0, Math.min(1, ratio));
+        const h = clamped * 2.0; // 0..2 (0:赤, 1:黄, 2:緑)
+        const r = h <= 1.0 ? 255 : Math.round((2.0 - h) * 255);
+        const g = h >= 1.0 ? 255 : Math.round(h * 255);
+        return `rgb(${r},${g},0)`;
+    }
+
+    function updateSlotDurabilityBar(slotEl, key, durability) {
+        const maxDur = getMaxDurabilityForKey(key);
+        const showBar = maxDur > 0 && Number.isInteger(durability) && durability < maxDur;
+        let bar = slotEl.querySelector(".slot-durability-bar");
+
+        if (!showBar) {
+            if (bar) bar.remove();
+            return;
+        }
+
+        const ratio = Math.max(0, Math.min(1, durability / maxDur));
+        if (!bar) {
+            bar = document.createElement("div");
+            bar.className = "slot-durability-bar";
+            const fill = document.createElement("div");
+            fill.className = "slot-durability-fill";
+            bar.appendChild(fill);
+            slotEl.appendChild(bar);
+        }
+        const fill = bar.firstElementChild;
+        if (fill) {
+            fill.style.width = `${Math.max(4, Math.round(ratio * 100))}%`;
+            fill.style.background = getDurabilityBarColor(ratio);
+        }
+    }
+
+    function cloneItemWithDurability(src, count) {
+        if (!src || !src.key || count <= 0) return null;
+        const out = { key: src.key, count };
+        if (Number.isInteger(src.durability) && src.durability >= 0) {
+            out.durability = src.durability;
+        }
+        return out;
+    }
+
+    function writeStoreSlot(slotIdx, item) {
+        if (!item || !item.key || item.count <= 0) {
+            store.clearSlot(slotIdx);
+            return;
+        }
+        store.setSlot(slotIdx, item.key, item.count);
+        const stored = store.getSlot(slotIdx);
+        if (stored && Number.isInteger(item.durability) && item.durability >= 0) {
+            stored.durability = item.durability;
+        }
+    }
+
+    // --- 共通スロット描画（非同期プレビュー競合ガード ＋ 個数数値バッジ ＋ 耐久値バー） ---
+    function shouldShowCountBadge(count, forceShowCount = false, maxStack = MAX_STACK_SIZE) {
         if (!Number.isFinite(count) || count <= 0) return false;
+        if (maxStack <= 1 && count <= 1) return false;
         if (forceShowCount) return count >= 1;
         return isSurvivalMode() ? (count >= 1) : (count > 1);
     }
@@ -655,14 +735,16 @@ export function createInventoryUI(deps) {
         const key = (item && item.key && item.count > 0) ? item.key : "";
         const bid = key ? keyToId(key) : 0;
         const count = key ? (item.count | 0) : 0;
+        const maxStack = getMaxStackForKey(key);
+        const durability = (item && Number.isInteger(item.durability)) ? item.durability : null;
 
         slotEl.dataset.blocktype = bid > 0 ? String(bid) : "";
 
-        // 同一アイテムなら数値バッジだけ即更新してキャンバス再生成を回避
+        // 同一アイテムなら数値バッジと耐久値バーだけ即更新してキャンバス再生成を回避
         const prevKey = slotEl.dataset.renderedKey || "";
         if (prevKey === key) {
             let badge = slotEl.querySelector(".slot-count");
-            if (key && shouldShowCountBadge(count, forceShowCount)) {
+            if (key && shouldShowCountBadge(count, forceShowCount, maxStack)) {
                 if (!badge) {
                     badge = document.createElement("span");
                     badge.className = "slot-count";
@@ -672,6 +754,7 @@ export function createInventoryUI(deps) {
             } else if (badge) {
                 badge.remove();
             }
+            updateSlotDurabilityBar(slotEl, key, durability);
             return;
         }
 
@@ -685,12 +768,13 @@ export function createInventoryUI(deps) {
         const cfg = getBlockConfiguration(bid);
         if (!cfg) return;
 
-        if (shouldShowCountBadge(count, forceShowCount)) {
+        if (shouldShowCountBadge(count, forceShowCount, maxStack)) {
             const badge = document.createElement("span");
             badge.className = "slot-count";
             badge.textContent = String(count);
             slotEl.appendChild(badge);
         }
+        updateSlotDurabilityBar(slotEl, key, durability);
 
         const previewPromise = isHotbarHud ? createHotbarItemPreview(cfg) : createInventoryItemPreview(cfg);
         previewPromise.then((canvas) => {
@@ -835,13 +919,14 @@ export function createInventoryUI(deps) {
             const inHotbar = slotIndexForShift < 9;
             const start = inHotbar ? 9 : 0;
             const end = inHotbar ? 36 : 9;
+            const maxStack = getMaxStackForKey(cur.key);
             let remaining = cur.count;
 
             // 同種スタックへ合体
             for (let i = start; i < end && remaining > 0; i++) {
                 const dst = store.getSlot(i);
-                if (dst && dst.key === cur.key && dst.count < MAX_STACK_SIZE) {
-                    const put = Math.min(MAX_STACK_SIZE - dst.count, remaining);
+                if (dst && dst.key === cur.key && dst.count < maxStack) {
+                    const put = Math.min(maxStack - dst.count, remaining);
                     dst.count += put;
                     remaining -= put;
                 }
@@ -849,12 +934,12 @@ export function createInventoryUI(deps) {
             // 空きスロットへ格納
             for (let i = start; i < end && remaining > 0; i++) {
                 if (!store.getSlot(i)) {
-                    const put = Math.min(MAX_STACK_SIZE, remaining);
-                    store.setSlot(i, cur.key, put);
+                    const put = Math.min(maxStack, remaining);
+                    writeStoreSlot(i, cloneItemWithDurability(cur, put));
                     remaining -= put;
                 }
             }
-            setSlotFn(remaining > 0 ? { key: cur.key, count: remaining } : null);
+            setSlotFn(remaining > 0 ? cloneItemWithDurability(cur, remaining) : null);
             syncAllInventoryViews();
             return;
         }
@@ -863,22 +948,23 @@ export function createInventoryUI(deps) {
             // 左クリック
             if (!cursorItem) {
                 if (cur) {
-                    cursorItem = { key: cur.key, count: cur.count };
+                    cursorItem = cloneItemWithDurability(cur, cur.count);
                     setSlotFn(null);
                 }
             } else {
+                const maxStack = getMaxStackForKey(cursorItem.key);
                 if (!cur) {
-                    setSlotFn({ key: cursorItem.key, count: cursorItem.count });
+                    setSlotFn(cloneItemWithDurability(cursorItem, cursorItem.count));
                     cursorItem = null;
-                } else if (cur.key === cursorItem.key && cur.count < MAX_STACK_SIZE) {
-                    const space = MAX_STACK_SIZE - cur.count;
+                } else if (cur.key === cursorItem.key && cur.count < maxStack) {
+                    const space = maxStack - cur.count;
                     const put = Math.min(space, cursorItem.count);
                     setSlotFn({ key: cur.key, count: cur.count + put });
                     cursorItem.count -= put;
                     if (cursorItem.count <= 0) cursorItem = null;
                 } else {
-                    const swap = { key: cur.key, count: cur.count };
-                    setSlotFn({ key: cursorItem.key, count: cursorItem.count });
+                    const swap = cloneItemWithDurability(cur, cur.count);
+                    setSlotFn(cloneItemWithDurability(cursorItem, cursorItem.count));
                     cursorItem = swap;
                 }
             }
@@ -888,21 +974,22 @@ export function createInventoryUI(deps) {
                 if (cur) {
                     const half = Math.ceil(cur.count / 2);
                     const left = cur.count - half;
-                    cursorItem = { key: cur.key, count: half };
-                    setSlotFn(left > 0 ? { key: cur.key, count: left } : null);
+                    cursorItem = cloneItemWithDurability(cur, half);
+                    setSlotFn(left > 0 ? cloneItemWithDurability(cur, left) : null);
                 }
             } else {
+                const maxStack = getMaxStackForKey(cursorItem.key);
                 if (!cur) {
-                    setSlotFn({ key: cursorItem.key, count: 1 });
+                    setSlotFn(cloneItemWithDurability(cursorItem, 1));
                     cursorItem.count -= 1;
                     if (cursorItem.count <= 0) cursorItem = null;
-                } else if (cur.key === cursorItem.key && cur.count < MAX_STACK_SIZE) {
+                } else if (cur.key === cursorItem.key && cur.count < maxStack) {
                     setSlotFn({ key: cur.key, count: cur.count + 1 });
                     cursorItem.count -= 1;
                     if (cursorItem.count <= 0) cursorItem = null;
                 } else {
-                    const swap = { key: cur.key, count: cur.count };
-                    setSlotFn({ key: cursorItem.key, count: cursorItem.count });
+                    const swap = cloneItemWithDurability(cur, cur.count);
+                    setSlotFn(cloneItemWithDurability(cursorItem, cursorItem.count));
                     cursorItem = swap;
                 }
             }
@@ -969,10 +1056,11 @@ export function createInventoryUI(deps) {
             return;
         }
 
+        const resMaxStack = getMaxStackForKey(resKey);
         if (!cursorItem) {
             cursorItem = { key: resKey, count: resCount };
             consumeOneCraftingBatch();
-        } else if (cursorItem.key === resKey && (cursorItem.count + resCount) <= MAX_STACK_SIZE) {
+        } else if (cursorItem.key === resKey && (cursorItem.count + resCount) <= resMaxStack) {
             cursorItem.count += resCount;
             consumeOneCraftingBatch();
         } else {
@@ -1012,9 +1100,8 @@ export function createInventoryUI(deps) {
             craftingSlotEls.push(slotEl);
         }
 
-        if (btnCraftGridToggle) {
-            btnCraftGridToggle.textContent = craftingGridSize === 3 ? "3×3" : "2×2";
-            btnCraftGridToggle.classList.toggle("active", craftingGridSize === 3);
+        if (craftGridBadgeEl) {
+            craftGridBadgeEl.textContent = craftingGridSize === 3 ? "3×3" : "2×2";
         }
         refreshCraftingOutput();
     }
@@ -1063,14 +1150,17 @@ export function createInventoryUI(deps) {
         return true;
     }
 
-    function applyRecipeToGrid(recipe) {
-        if (!recipe) return;
-        const need3x3 = (recipe.width > 2 || recipe.height > 2);
-        if (need3x3 && craftingGridSize < 3) {
-            setCraftingGridSize(3);
-        } else {
-            returnCraftingGridToInventory();
+    function fitsCurrentCraftingGrid(recipe) {
+        if (!recipe) return false;
+        if (recipe.type === "crafting_shapeless") {
+            return recipe.ingredients.length <= (craftingGridSize * craftingGridSize);
         }
+        return recipe.width <= craftingGridSize && recipe.height <= craftingGridSize;
+    }
+
+    function applyRecipeToGrid(recipe) {
+        if (!recipe || !fitsCurrentCraftingGrid(recipe)) return;
+        returnCraftingGridToInventory();
 
         if (isSurvivalMode()) {
             const needs = getRecipeRequiredCounts(recipe);
@@ -1113,7 +1203,8 @@ export function createInventoryUI(deps) {
     function renderRecipeBookList() {
         if (!recipeBookListEl || !recipeEngine) return;
         recipeBookListEl.innerHTML = "";
-        const list = recipeEngine.listRecipes();
+        // Java Edition 準拠: プレイヤー持ち物(2x2)では 2x2 レシピのみ、作業台(3x3)では全レシピを表示
+        const list = recipeEngine.listRecipes().filter(fitsCurrentCraftingGrid);
 
         // クラフト可能なレシピを先頭へ並べる
         const sorted = list.slice().sort((a, b) => {
@@ -1187,11 +1278,7 @@ export function createInventoryUI(deps) {
                 handleSlotClick(
                     () => store.getSlot(slotIdx),
                     (next) => {
-                        if (next && next.key && next.count > 0) {
-                            store.setSlot(slotIdx, next.key, next.count);
-                        } else {
-                            store.clearSlot(slotIdx);
-                        }
+                        writeStoreSlot(slotIdx, next);
                     },
                     e.button === 2,
                     !!e.shiftKey,
@@ -1219,13 +1306,6 @@ export function createInventoryUI(deps) {
                 e.stopPropagation();
                 if (e.button === 0) handleCraftingOutputClick(!!e.shiftKey);
             });
-        }
-
-        if (btnCraftGridToggle) {
-            btnCraftGridToggle.onclick = (e) => {
-                e.stopPropagation();
-                setCraftingGridSize(craftingGridSize === 2 ? 3 : 2);
-            };
         }
 
         if (btnRecipeBookToggle) {
@@ -1280,6 +1360,9 @@ export function createInventoryUI(deps) {
             if (creativeCatalogEl) creativeCatalogEl.scrollTop = 0;
         }
 
+        if (tabId === "survival" && !isCraftingTableSession) {
+            setCraftingGridSize(2);
+        }
         updatePanelModeVisibility();
     }
 
@@ -1328,7 +1411,8 @@ export function createInventoryUI(deps) {
                 item.classList.add("active");
                 const key = idToKey(blockId);
                 if (key) {
-                    store.setSlot(selectedHotbarIndex, key, e.shiftKey ? MAX_STACK_SIZE : 1);
+                    const maxStack = getMaxStackForKey(key);
+                    store.setSlot(selectedHotbarIndex, key, e.shiftKey ? maxStack : 1);
                     syncAllInventoryViews();
                 }
             });
@@ -1355,9 +1439,7 @@ export function createInventoryUI(deps) {
     function open() {
         if (isOpen) return;
         isCraftingTableSession = false;
-        if (isSurvivalMode() && craftingGridSize !== 2) {
-            setCraftingGridSize(2);
-        }
+        setCraftingGridSize(2);
         isOpen = true;
         if (inventoryContainer) inventoryContainer.style.display = "block";
         updatePanelModeVisibility();
@@ -1453,6 +1535,35 @@ export function createInventoryUI(deps) {
         return false;
     }
 
+    /**
+     * サバイバル時: 選択中ツールの耐久値を指定量消費する（0以下で破損・消去）
+     */
+    function damageSelectedTool(amount = 1) {
+        if (!isSurvivalMode()) return { damaged: false, broken: false };
+        const dmg = Math.max(0, amount | 0);
+        if (dmg <= 0) return { damaged: false, broken: false };
+
+        const cur = store.getSlot(selectedHotbarIndex);
+        if (!cur || !cur.key) return { damaged: false, broken: false };
+
+        const maxDur = getMaxDurabilityForKey(cur.key);
+        if (maxDur <= 0) return { damaged: false, broken: false };
+
+        const curDur = Number.isInteger(cur.durability) ? cur.durability : maxDur;
+        const nextDur = curDur - dmg;
+
+        if (nextDur <= 0) {
+            const brokenKey = cur.key;
+            store.clearSlot(selectedHotbarIndex);
+            syncAllInventoryViews();
+            return { damaged: true, broken: true, key: brokenKey, durability: 0, maxDurability: maxDur };
+        }
+
+        cur.durability = nextDur;
+        syncAllInventoryViews();
+        return { damaged: true, broken: false, key: cur.key, durability: nextDur, maxDurability: maxDur };
+    }
+
     function dropFromSelectedSlot(dropAll = false) {
         const cur = store.getSlot(selectedHotbarIndex);
         if (!cur) return null;
@@ -1540,6 +1651,7 @@ export function createInventoryUI(deps) {
         clearHotbarSlot,
         addPickedBlock,
         consumeSelectedSlot,
+        damageSelectedTool,
         dropFromSelectedSlot,
         getSelectedSlotItem: () => store.getSlot(selectedHotbarIndex),
         syncFromPlayerData,

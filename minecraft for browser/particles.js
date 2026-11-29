@@ -820,22 +820,6 @@ const EffectPool = (() => {
             side: THREE.DoubleSide
         });
 
-        const loader = new THREE.TextureLoader();
-        loader.load(
-            "textures/particle/particles.png",
-            (tex) => {
-                tex.magFilter = THREE.NearestFilter;
-                tex.minFilter = THREE.NearestFilter;
-                tex.generateMipmaps = false;
-                tex.needsUpdate = true;
-                mat.map = tex;
-                mat.needsUpdate = true;
-                if (proceduralSheet) proceduralSheet.dispose();
-            },
-            undefined,
-            () => { }
-        );
-
         mat.customProgramCacheKey = () => 'mc_java_effect_sheet_v2';
         mat.onBeforeCompile = (shader) => {
             shader.vertexShader = `

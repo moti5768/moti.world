@@ -76,11 +76,12 @@ export const FeatureRules = {
         ]
     },
 
-    // 砂漠 (Desert): 枯れ木のみ（Beta 1.8: trees=-999, deadBush=2）
+    // 砂漠 (Desert): サボテン ＋ 枯れ木（Beta 1.8: cactus=10, deadBush=2）
     [BIOME_TYPES.DESERT]: {
-        attempts: 10,
+        attempts: 14,
         rules: [
-            { feature: 'DEADBUSH_PATCH', chance: 0.22, isStructure: false }
+            { feature: 'CACTUS_PATCH', chance: 0.24, isStructure: true },
+            { feature: 'DEADBUSH_PATCH', chance: 0.18, isStructure: false }
         ]
     },
 

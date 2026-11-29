@@ -2,8 +2,11 @@
 
 /* ======================================================
    【コンテナGUI（チェスト／かまど）＆ プレイヤーHUD】(ui/container_ui.js)
-   - Minecraft Java Edition 準拠のチェスト(27スロット)・かまど(原料/燃料/炎/進行/完成品)画面
-   - index.html 変更不要（初回起動時にスタイルとDOMを自動生成）
+   - Minecraft Java Edition 準拠:
+     * かまど（原料 / 実燃料スロット / 炎ゲージ / 精錬矢印 / 完成品）＋ 持ち物36スロット
+     * チェスト（27スロット）＋ 持ち物36スロット
+     * 左クリック全移動・右クリック分割/1個設置・Shift+左クリック高速移動
+     * 燃料スロットフィルタ（燃料のみ投入可）・完成品スロット取り出し専用
    - サバイバルモード時の体力(HP)＆満腹度バー表示
    ====================================================== */
 
@@ -21,7 +24,7 @@ function injectContainerStyles() {
             display: none;
             align-items: center;
             justify-content: center;
-            z-index: 3000;
+            z-index: 5050;
             user-select: none;
             font-family: monospace, sans-serif;
         }
@@ -29,17 +32,20 @@ function injectContainerStyles() {
             background: #c6c6c6;
             border: 3px solid #373737;
             box-shadow: inset 3px 3px 0 #ffffff, inset -3px -3px 0 #555555, 0 12px 32px rgba(0,0,0,0.6);
-            padding: 14px 16px 16px;
+            padding: 12px 14px 14px;
             color: #222;
-            min-width: 440px;
+            width: min(94vw, 464px);
+            max-height: calc(100vh - 32px);
+            overflow-y: auto;
+            box-sizing: border-box;
         }
         .mc-ui-header {
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 10px;
+            margin-bottom: 8px;
             font-weight: bold;
-            font-size: 15px;
+            font-size: 14px;
         }
         .mc-ui-close {
             background: #8b8b8b;
@@ -52,13 +58,14 @@ function injectContainerStyles() {
         .mc-ui-close:hover { background: #a85555; }
         .mc-slot-grid {
             display: grid;
-            grid-template-columns: repeat(9, 44px);
-            gap: 4px;
-            margin-bottom: 12px;
+            grid-template-columns: repeat(9, 1fr);
+            gap: 3px;
+            margin-bottom: 8px;
         }
         .mc-slot {
-            width: 44px;
-            height: 44px;
+            width: 100%;
+            aspect-ratio: 1 / 1;
+            min-width: 36px;
             background: #8b8b8b;
             border-top: 2px solid #373737;
             border-left: 2px solid #373737;
@@ -71,35 +78,67 @@ function injectContainerStyles() {
             cursor: pointer;
             box-sizing: border-box;
         }
+        .mc-slot.fixed-slot {
+            width: 44px;
+            height: 44px;
+        }
+        .mc-slot.output-slot {
+            width: 50px;
+            height: 50px;
+        }
         .mc-slot:hover { background: #a4a4a4; }
-        .mc-slot canvas { width: 34px !important; height: 34px !important; image-rendering: pixelated; pointer-events: none; }
+        .mc-slot canvas {
+            width: 80% !important;
+            height: 80% !important;
+            image-rendering: pixelated;
+            pointer-events: none;
+        }
         .mc-slot-count {
             position: absolute;
             right: 2px;
-            bottom: 1px;
+            bottom: 0px;
             color: #fff;
             font-size: 12px;
             font-weight: bold;
-            text-shadow: 1px 1px 0 #000;
+            text-shadow: 1.5px 1.5px 0 #000, -1px 0 0 #000, 0 -1px 0 #000;
             pointer-events: none;
+        }
+        .mc-durability-bar {
+            position: absolute;
+            left: 4px;
+            right: 4px;
+            bottom: 3px;
+            height: 4px;
+            background: #000;
+            pointer-events: none;
+        }
+        .mc-durability-fill {
+            height: 2px;
+            margin-top: 1px;
+            width: 100%;
+            background: #00ff00;
         }
         .mc-slot-label {
             font-size: 11px;
-            color: #444;
-            margin-bottom: 4px;
+            color: #333;
+            font-weight: bold;
+            margin: 4px 0 3px;
         }
         .mc-furnace-layout {
             display: flex;
             align-items: center;
             justify-content: center;
             gap: 24px;
-            margin: 14px 0 18px;
+            margin: 8px 0 12px;
+            padding: 8px;
+            background: rgba(0, 0, 0, 0.08);
+            border: 2px solid #8b8b8b;
         }
         .mc-furnace-col {
             display: flex;
             flex-direction: column;
             align-items: center;
-            gap: 8px;
+            gap: 6px;
         }
         .mc-flame-bar {
             width: 26px;
@@ -136,7 +175,24 @@ function injectContainerStyles() {
         .mc-ui-hint {
             font-size: 11px;
             color: #444;
-            margin-top: 6px;
+            margin-top: 4px;
+        }
+        #mc-container-cursor {
+            position: fixed;
+            width: 40px;
+            height: 40px;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            z-index: 9999;
+            display: none;
+            align-items: center;
+            justify-content: center;
+        }
+        #mc-container-cursor canvas {
+            width: 36px !important;
+            height: 36px !important;
+            image-rendering: pixelated;
+            display: block;
         }
         #mc-survival-hud {
             position: fixed;
@@ -159,6 +215,27 @@ function injectContainerStyles() {
             font-weight: bold;
             letter-spacing: 1px;
         }
+        #mc-hud-extra {
+            position: fixed;
+            left: 50%;
+            bottom: 112px;
+            transform: translateX(-50%);
+            width: 460px;
+            display: none;
+            justify-content: flex-end;
+            pointer-events: none;
+            z-index: 1500;
+            font-family: monospace, sans-serif;
+            text-shadow: 1px 1px 0 #000;
+        }
+        #mc-fire-vignette {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 1400;
+            display: none;
+            box-shadow: inset 0 -64px 72px rgba(255, 100, 0, 0.65), inset 0 0 36px rgba(255, 60, 0, 0.45);
+        }
     `;
     document.head.appendChild(style);
 }
@@ -169,23 +246,26 @@ export function createContainerUI(deps) {
         keyToId,
         idToKey,
         createPreview,
-        getHotbarKeys,
-        setHotbarSlotKey,
+        playerData = null,
+        recipeEngine = null,
+        onSyncInventoryUI = null,
+        onDropOverflow = null,
         onOpenChanged = null,
-        onContainerModified = null,
-        addChatMessage = null
+        onContainerModified = null
     } = deps;
 
     injectContainerStyles();
 
-    // コンテナ用モーダル DOM
     const backdrop = document.createElement("div");
     backdrop.id = "mc-container-backdrop";
     backdrop.innerHTML = `<div id="mc-container-panel"></div>`;
     document.body.appendChild(backdrop);
     const panel = backdrop.querySelector("#mc-container-panel");
 
-    // サバイバル用 体力・満腹度 HUD DOM
+    const cursorEl = document.createElement("div");
+    cursorEl.id = "mc-container-cursor";
+    document.body.appendChild(cursorEl);
+
     const survivalHud = document.createElement("div");
     survivalHud.id = "mc-survival-hud";
     survivalHud.innerHTML = `
@@ -196,34 +276,202 @@ export function createContainerUI(deps) {
     const hudHpEl = survivalHud.querySelector("#mc-hud-hp");
     const hudFoodEl = survivalHud.querySelector("#mc-hud-food");
 
+    const survivalExtraHud = document.createElement("div");
+    survivalExtraHud.id = "mc-hud-extra";
+    survivalExtraHud.innerHTML = `
+        <div id="mc-hud-air" class="mc-hud-bar" style="color:#55ccff;"></div>
+    `;
+    document.body.appendChild(survivalExtraHud);
+    const hudAirEl = survivalExtraHud.querySelector("#mc-hud-air");
+
+    const fireVignetteEl = document.createElement("div");
+    fireVignetteEl.id = "mc-fire-vignette";
+    document.body.appendChild(fireVignetteEl);
+
     let activeBE = null;
     let isOpen = false;
+    let cursorItem = null; // { key, count } | null
+    let lastMouseX = 0;
+    let lastMouseY = 0;
     let lastItemsHash = "";
     let lastProgressHash = "";
+    let lastPlayerInvHash = "";
     let chestRefs = null;
     let furnaceRefs = null;
-    let hotbarSlotEls = [];
-    let lastHotbarSig = "";
+    let playerSlotEls = [];
 
-    // モーダル外側クリックで閉じる
+    document.addEventListener("mousemove", (e) => {
+        lastMouseX = e.clientX;
+        lastMouseY = e.clientY;
+        if (isOpen && cursorItem) {
+            cursorEl.style.left = `${lastMouseX}px`;
+            cursorEl.style.top = `${lastMouseY}px`;
+        }
+    });
+
     backdrop.addEventListener("mousedown", (e) => {
         if (e.target === backdrop) close();
     });
+    backdrop.addEventListener("contextmenu", (e) => e.preventDefault());
 
-    // コンテナを開いた直後の右クリック解放・モーダル上でのブラウザ標準メニュー表示を防止
-    backdrop.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-    });
+    function getMaxStackForKey(key) {
+        if (!key) return 64;
+        const bid = keyToId(key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        return (cfg && Number.isInteger(cfg.maxStackSize) && cfg.maxStackSize > 0)
+            ? cfg.maxStackSize
+            : 64;
+    }
 
-    async function renderSlotIcon(slotEl, blockKey, count) {
-        const sig = (blockKey && count > 0) ? `${blockKey}:${count}` : "";
+    function isFuelKey(key) {
+        if (!key || !recipeEngine || typeof recipeEngine.getFuelBurnTicks !== "function") return false;
+        return recipeEngine.getFuelBurnTicks(key) > 0;
+    }
+
+    function isSmeltableKey(key) {
+        if (!key || !recipeEngine || typeof recipeEngine.matchSmelting !== "function") return false;
+        return !!recipeEngine.matchSmelting(key);
+    }
+
+    function getMaxDurabilityForKey(key) {
+        if (!key) return 0;
+        const bid = keyToId(key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        return (cfg && Number.isInteger(cfg.maxDurability) && cfg.maxDurability > 0)
+            ? cfg.maxDurability
+            : 0;
+    }
+
+    function getDurabilityBarColor(ratio) {
+        const clamped = Math.max(0, Math.min(1, ratio));
+        const h = clamped * 2.0;
+        const r = h <= 1.0 ? 255 : Math.round((2.0 - h) * 255);
+        const g = h >= 1.0 ? 255 : Math.round(h * 255);
+        return `rgb(${r},${g},0)`;
+    }
+
+    function cloneItemWithDurability(src, count) {
+        if (!src || !src.key || count <= 0) return null;
+        const out = { key: src.key, count };
+        if (Number.isInteger(src.durability) && src.durability >= 0) {
+            out.durability = src.durability;
+        }
+        return out;
+    }
+
+    function getPlayerSlot(i) {
+        if (!playerData) return null;
+        const cur = playerData.getSlot(i);
+        return (cur && cur.key && cur.count > 0) ? cloneItemWithDurability(cur, cur.count) : null;
+    }
+
+    function setPlayerSlot(i, item) {
+        if (!playerData) return;
+        if (item && item.key && item.count > 0) {
+            playerData.setSlot(i, item.key, Math.min(getMaxStackForKey(item.key), item.count | 0));
+            const stored = playerData.getSlot(i);
+            if (stored && Number.isInteger(item.durability) && item.durability >= 0) {
+                stored.durability = item.durability;
+            }
+        } else {
+            playerData.clearSlot(i);
+        }
+    }
+
+    /**
+     * プレイヤー36スロット（優先順: ホットバー0..8 → メイン9..35、または逆順）へ maxStackSize を守って格納
+     * @returns {number} 入りきらなかった残数
+     */
+    function insertIntoPlayerInventory(key, count, hotbarFirst = true, durability = null) {
+        if (!playerData || !key || count <= 0) return count;
+        const maxStack = getMaxStackForKey(key);
+        let rem = count | 0;
+        const ranges = hotbarFirst ? [[0, 9], [9, 36]] : [[9, 36], [0, 9]];
+
+        // Pass 1: 既存の同種スタックへ合体
+        for (let r = 0; r < ranges.length && rem > 0; r++) {
+            const [s, e] = ranges[r];
+            for (let i = s; i < e && rem > 0; i++) {
+                const dst = getPlayerSlot(i);
+                if (dst && dst.key === key && dst.count < maxStack) {
+                    const put = Math.min(maxStack - dst.count, rem);
+                    setPlayerSlot(i, { key, count: dst.count + put });
+                    rem -= put;
+                }
+            }
+        }
+        // Pass 2: 空きスロットへ配置
+        for (let r = 0; r < ranges.length && rem > 0; r++) {
+            const [s, e] = ranges[r];
+            for (let i = s; i < e && rem > 0; i++) {
+                if (!getPlayerSlot(i)) {
+                    const put = Math.min(maxStack, rem);
+                    const next = { key, count: put };
+                    if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
+                    setPlayerSlot(i, next);
+                    rem -= put;
+                }
+            }
+        }
+        return rem;
+    }
+
+    function insertIntoSlotArray(slots, key, count, durability = null) {
+        const maxStack = getMaxStackForKey(key);
+        let rem = count | 0;
+        for (let i = 0; i < slots.length && rem > 0; i++) {
+            const dst = slots[i];
+            if (dst && dst.key === key && dst.count < maxStack) {
+                const put = Math.min(maxStack - dst.count, rem);
+                dst.count += put;
+                rem -= put;
+            }
+        }
+        for (let i = 0; i < slots.length && rem > 0; i++) {
+            if (!slots[i]) {
+                const put = Math.min(maxStack, rem);
+                const next = { key, count: put };
+                if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
+                slots[i] = next;
+                rem -= put;
+            }
+        }
+        return rem;
+    }
+
+    function insertIntoSingleSlot(getFn, setFn, key, count, durability = null) {
+        const maxStack = getMaxStackForKey(key);
+        let rem = count | 0;
+        const cur = getFn();
+        if (!cur) {
+            const put = Math.min(maxStack, rem);
+            const next = { key, count: put };
+            if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
+            setFn(next);
+            rem -= put;
+        } else if (cur.key === key && cur.count < maxStack) {
+            const put = Math.min(maxStack - cur.count, rem);
+            setFn({ key, count: cur.count + put });
+            rem -= put;
+        }
+        return rem;
+    }
+
+    async function renderSlotIcon(slotEl, blockKey, count, forceHideSingle = true, durability = null) {
+        const maxStack = getMaxStackForKey(blockKey);
+        const maxDur = getMaxDurabilityForKey(blockKey);
+        const hasDurBar = maxDur > 0 && Number.isInteger(durability) && durability < maxDur;
+        const showCount = count > 1 || (!forceHideSingle && maxStack > 1 && count === 1);
+        const sig = (blockKey && count > 0)
+            ? `${blockKey}:${count}:${showCount ? 1 : 0}:${hasDurBar ? durability : -1}`
+            : "";
         if (slotEl.dataset.renderSig === sig) return;
         slotEl.dataset.renderSig = sig;
 
         const token = ((Number(slotEl.dataset.renderTok) || 0) + 1);
         slotEl.dataset.renderTok = String(token);
 
-        if (!sig) {
+        if (!blockKey || count <= 0) {
             slotEl.innerHTML = "";
             slotEl.title = "";
             return;
@@ -235,44 +483,185 @@ export function createContainerUI(deps) {
         if (cfg && typeof createPreview === "function") {
             try {
                 canvas = await createPreview(cfg);
-            } catch (e) { }
+            } catch (_) { }
         }
-        // 非同期完了時にすでに別の内容へ更新されていれば破棄（点滅・逆転防止）
         if (Number(slotEl.dataset.renderTok) !== token) return;
 
-        slotEl.title = cfg ? `${cfg.name} x${count}` : `${blockKey} x${count}`;
+        const baseName = cfg ? cfg.name : blockKey;
+        slotEl.title = maxDur > 0
+            ? `${baseName} (${Number.isInteger(durability) ? durability : maxDur}/${maxDur})`
+            : `${baseName} ×${count}`;
         slotEl.innerHTML = "";
         if (canvas) slotEl.appendChild(canvas);
-        if (count > 1) {
+        if (showCount) {
             const badge = document.createElement("span");
             badge.className = "mc-slot-count";
             badge.textContent = String(count);
             slotEl.appendChild(badge);
         }
-    }
-
-    function addKeyToHotbarIfMissing(blockKey) {
-        if (!blockKey) return;
-        const keys = getHotbarKeys();
-        if (keys.includes(blockKey)) return;
-        for (let i = 0; i < 9; i++) {
-            if (!keys[i]) {
-                setHotbarSlotKey(i, blockKey);
-                return;
-            }
+        if (hasDurBar) {
+            const ratio = Math.max(0, Math.min(1, durability / maxDur));
+            const bar = document.createElement("div");
+            bar.className = "mc-durability-bar";
+            const fill = document.createElement("div");
+            fill.className = "mc-durability-fill";
+            fill.style.width = `${Math.max(4, Math.round(ratio * 100))}%`;
+            fill.style.background = getDurabilityBarColor(ratio);
+            bar.appendChild(fill);
+            slotEl.appendChild(bar);
         }
     }
 
-    function syncHotbarSlotsDOM() {
-        if (hotbarSlotEls.length !== 9) return;
-        const hotbarKeys = getHotbarKeys();
-        const sig = hotbarKeys.join(",");
-        if (sig === lastHotbarSig) return;
-        lastHotbarSig = sig;
-        for (let i = 0; i < 9; i++) {
-            const key = hotbarKeys[i];
-            hotbarSlotEls[i].dataset.hotbarKey = key || "";
-            renderSlotIcon(hotbarSlotEls[i], key || "", key ? 1 : 0);
+    function renderCursor() {
+        if (!isOpen || !cursorItem || !cursorItem.key || cursorItem.count <= 0) {
+            cursorEl.style.display = "none";
+            cursorEl.innerHTML = "";
+            cursorEl.dataset.renderSig = "";
+            return;
+        }
+        cursorEl.style.display = "flex";
+        cursorEl.style.left = `${lastMouseX}px`;
+        cursorEl.style.top = `${lastMouseY}px`;
+        renderSlotIcon(cursorEl, cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null);
+    }
+
+    /**
+     * 共通スロットクリックハンドラ（左クリック全移動・右クリック分割/1個設置）
+     * options: { canPlace(key), outputOnly, onShiftClick(cur) }
+     */
+    function handleSlotMouseDown(e, getFn, setFn, options = null) {
+        e.preventDefault();
+        e.stopPropagation();
+
+        const isRight = (e.button === 2);
+        const isShift = !!e.shiftKey;
+        const cur = getFn();
+
+        if (isShift && !isRight) {
+            if (cur && options && typeof options.onShiftClick === "function") {
+                options.onShiftClick(cur);
+                afterInteraction();
+            }
+            return;
+        }
+
+        // 完成品専用スロット（取り出しのみ可・投入不可）
+        if (options && options.outputOnly) {
+            if (!cur) return;
+            const maxStack = getMaxStackForKey(cur.key);
+            if (!cursorItem) {
+                cursorItem = cloneItemWithDurability(cur, cur.count);
+                setFn(null);
+                afterInteraction();
+            } else if (cursorItem.key === cur.key && cursorItem.count + cur.count <= maxStack) {
+                cursorItem.count += cur.count;
+                setFn(null);
+                afterInteraction();
+            }
+            return;
+        }
+
+        const canPlace = (key) => (!options || typeof options.canPlace !== "function" || options.canPlace(key));
+
+        if (!isRight) {
+            // 左クリック
+            if (!cursorItem) {
+                if (cur) {
+                    cursorItem = cloneItemWithDurability(cur, cur.count);
+                    setFn(null);
+                }
+            } else {
+                if (!canPlace(cursorItem.key)) return;
+                const maxStack = getMaxStackForKey(cursorItem.key);
+                if (!cur) {
+                    setFn(cloneItemWithDurability(cursorItem, cursorItem.count));
+                    cursorItem = null;
+                } else if (cur.key === cursorItem.key && cur.count < maxStack) {
+                    const put = Math.min(maxStack - cur.count, cursorItem.count);
+                    setFn({ key: cur.key, count: cur.count + put });
+                    cursorItem.count -= put;
+                    if (cursorItem.count <= 0) cursorItem = null;
+                } else {
+                    const swap = cloneItemWithDurability(cur, cur.count);
+                    setFn(cloneItemWithDurability(cursorItem, cursorItem.count));
+                    cursorItem = swap;
+                }
+            }
+        } else {
+            // 右クリック
+            if (!cursorItem) {
+                if (cur) {
+                    const half = Math.ceil(cur.count / 2);
+                    const left = cur.count - half;
+                    cursorItem = cloneItemWithDurability(cur, half);
+                    setFn(left > 0 ? cloneItemWithDurability(cur, left) : null);
+                }
+            } else {
+                if (!canPlace(cursorItem.key)) return;
+                const maxStack = getMaxStackForKey(cursorItem.key);
+                if (!cur) {
+                    setFn(cloneItemWithDurability(cursorItem, 1));
+                    cursorItem.count -= 1;
+                    if (cursorItem.count <= 0) cursorItem = null;
+                } else if (cur.key === cursorItem.key && cur.count < maxStack) {
+                    setFn({ key: cur.key, count: cur.count + 1 });
+                    cursorItem.count -= 1;
+                    if (cursorItem.count <= 0) cursorItem = null;
+                } else {
+                    const swap = cloneItemWithDurability(cur, cur.count);
+                    setFn(cloneItemWithDurability(cursorItem, cursorItem.count));
+                    cursorItem = swap;
+                }
+            }
+        }
+
+        afterInteraction();
+    }
+
+    function buildPlayerInventorySection(onShiftFromPlayerSlot) {
+        const mainGrid = panel.querySelector("#mc-player-main-grid");
+        const hotbarGrid = panel.querySelector("#mc-player-hotbar-grid");
+        playerSlotEls = new Array(36);
+
+        const makePlayerSlot = (idx) => {
+            const slotEl = document.createElement("div");
+            slotEl.className = "mc-slot";
+            slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
+            slotEl.addEventListener("mousedown", (e) => {
+                handleSlotMouseDown(
+                    e,
+                    () => getPlayerSlot(idx),
+                    (next) => setPlayerSlot(idx, next),
+                    { onShiftClick: (cur) => onShiftFromPlayerSlot(idx, cur) }
+                );
+            });
+            playerSlotEls[idx] = slotEl;
+            return slotEl;
+        };
+
+        for (let i = 9; i < 36; i++) mainGrid.appendChild(makePlayerSlot(i));
+        for (let i = 0; i < 9; i++) hotbarGrid.appendChild(makePlayerSlot(i));
+    }
+
+    function computePlayerInvHash() {
+        if (!playerData) return "";
+        let s = "";
+        for (let i = 0; i < 36; i++) {
+            const it = playerData.getSlot(i);
+            s += it ? `${it.key}:${it.count}:${it.durability ?? -1},` : ",";
+        }
+        return s;
+    }
+
+    function syncPlayerSlotsDOM() {
+        if (playerSlotEls.length !== 36) return;
+        const sig = computePlayerInvHash();
+        if (sig === lastPlayerInvHash) return;
+        lastPlayerInvHash = sig;
+        for (let i = 0; i < 36; i++) {
+            const it = getPlayerSlot(i);
+            if (it) renderSlotIcon(playerSlotEls[i], it.key, it.count, true, it.durability ?? null);
+            else renderSlotIcon(playerSlotEls[i], "", 0, true, null);
         }
     }
 
@@ -281,27 +670,25 @@ export function createContainerUI(deps) {
         const slots = be.data.slots;
         for (let i = 0; i < 27; i++) {
             const item = slots[i];
-            if (item && item.key && item.count > 0) {
-                renderSlotIcon(chestRefs.slotEls[i], item.key, item.count);
-            } else {
-                renderSlotIcon(chestRefs.slotEls[i], "", 0);
-            }
+            if (item && item.key && item.count > 0) renderSlotIcon(chestRefs.slotEls[i], item.key, item.count, true, item.durability ?? null);
+            else renderSlotIcon(chestRefs.slotEls[i], "", 0, true, null);
         }
-        syncHotbarSlotsDOM();
+        syncPlayerSlotsDOM();
     }
 
     function buildChestUI(be) {
         furnaceRefs = null;
-        lastHotbarSig = "";
+        lastPlayerInvHash = "";
         panel.innerHTML = `
             <div class="mc-ui-header">
-                <span>チェスト [${be.x}, ${be.y}, ${be.z}]</span>
+                <span>チェスト</span>
                 <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
             </div>
-            <div class="mc-slot-label">チェスト (27スロット) — クリックで取り出し / 右クリックで1個削除</div>
             <div class="mc-slot-grid" id="mc-chest-grid"></div>
-            <div class="mc-slot-label">ホットバー — クリックでチェストへ格納 (Shift+クリックで16個)</div>
-            <div class="mc-slot-grid" id="mc-hotbar-grid"></div>
+            <div class="mc-slot-label">持ち物</div>
+            <div class="mc-slot-grid" id="mc-player-main-grid"></div>
+            <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
+            <div class="mc-ui-hint">左クリック: 全移動 / 右クリック: 半分・1個 / Shift+左: 一括移動</div>
         `;
         panel.querySelector("#mc-ui-close-btn").onclick = close;
 
@@ -312,55 +699,28 @@ export function createContainerUI(deps) {
         for (let i = 0; i < 27; i++) {
             const slotEl = document.createElement("div");
             slotEl.className = "mc-slot";
-            slotEl.addEventListener("click", () => {
-                const cur = slots[i];
-                if (!cur) return;
-                addKeyToHotbarIfMissing(cur.key);
-                cur.count--;
-                if (cur.count <= 0) slots[i] = null;
-                onUserEdited();
-            });
-            slotEl.addEventListener("contextmenu", (e) => {
-                e.preventDefault();
-                if (!slots[i]) return;
-                slots[i].count--;
-                if (slots[i].count <= 0) slots[i] = null;
-                onUserEdited();
+            slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
+            slotEl.addEventListener("mousedown", (e) => {
+                handleSlotMouseDown(
+                    e,
+                    () => slots[i],
+                    (next) => { slots[i] = next; },
+                    {
+                        onShiftClick: (cur) => {
+                            const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
+                            slots[i] = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
+                        }
+                    }
+                );
             });
             chestGrid.appendChild(slotEl);
             slotEls[i] = slotEl;
         }
 
-        const hotbarGrid = panel.querySelector("#mc-hotbar-grid");
-        hotbarSlotEls = new Array(9);
-        for (let i = 0; i < 9; i++) {
-            const slotEl = document.createElement("div");
-            slotEl.className = "mc-slot";
-            slotEl.addEventListener("click", (e) => {
-                const key = slotEl.dataset.hotbarKey;
-                if (!key) return;
-                const addAmount = e.shiftKey ? 16 : 1;
-                let remaining = addAmount;
-
-                for (let s = 0; s < 27 && remaining > 0; s++) {
-                    if (slots[s] && slots[s].key === key && slots[s].count < 64) {
-                        const add = Math.min(remaining, 64 - slots[s].count);
-                        slots[s].count += add;
-                        remaining -= add;
-                    }
-                }
-                for (let s = 0; s < 27 && remaining > 0; s++) {
-                    if (!slots[s]) {
-                        const add = Math.min(remaining, 64);
-                        slots[s] = { key, count: add };
-                        remaining -= add;
-                    }
-                }
-                onUserEdited();
-            });
-            hotbarGrid.appendChild(slotEl);
-            hotbarSlotEls[i] = slotEl;
-        }
+        buildPlayerInventorySection((idx, cur) => {
+            const rem = insertIntoSlotArray(slots, cur.key, cur.count, cur.durability ?? null);
+            setPlayerSlot(idx, rem > 0 ? cloneItemWithDurability(cur, rem) : null);
+        });
 
         chestRefs = { slotEls };
         syncChestDOM(be);
@@ -373,7 +733,7 @@ export function createContainerUI(deps) {
         const cookPct = d.cookTimeTotal > 0 ? Math.min(100, Math.round((d.cookTime / d.cookTimeTotal) * 100)) : 0;
 
         furnaceRefs.flameFill.style.height = `${burnPct}%`;
-        furnaceRefs.flameBar.title = `残り燃焼: ${d.burnTime}t`;
+        furnaceRefs.flameBar.title = d.burnTime > 0 ? `燃焼中 (残り ${(d.burnTime / 20).toFixed(1)}秒)` : "未燃焼";
         furnaceRefs.arrowFill.style.width = `${cookPct}%`;
         furnaceRefs.arrowBar.title = `精錬進行: ${cookPct}%`;
         furnaceRefs.cookLabel.textContent = `${cookPct}%`;
@@ -382,49 +742,49 @@ export function createContainerUI(deps) {
     function syncFurnaceSlotsDOM(be) {
         if (!furnaceRefs) return;
         const d = be.data;
-        if (d.input && d.input.count > 0) renderSlotIcon(furnaceRefs.inSlot, d.input.key, d.input.count);
-        else renderSlotIcon(furnaceRefs.inSlot, "", 0);
+        if (d.input && d.input.count > 0) renderSlotIcon(furnaceRefs.inSlot, d.input.key, d.input.count, true, d.input.durability ?? null);
+        else renderSlotIcon(furnaceRefs.inSlot, "", 0, true, null);
 
-        if (d.fuelCount > 0) renderSlotIcon(furnaceRefs.fuelSlot, "COAL_ORE", d.fuelCount);
-        else renderSlotIcon(furnaceRefs.fuelSlot, "", 0);
+        if (d.fuel && d.fuel.count > 0) renderSlotIcon(furnaceRefs.fuelSlot, d.fuel.key, d.fuel.count, true, d.fuel.durability ?? null);
+        else renderSlotIcon(furnaceRefs.fuelSlot, "", 0, true, null);
 
-        if (d.output && d.output.count > 0) renderSlotIcon(furnaceRefs.outSlot, d.output.key, d.output.count);
-        else renderSlotIcon(furnaceRefs.outSlot, "", 0);
+        if (d.output && d.output.count > 0) renderSlotIcon(furnaceRefs.outSlot, d.output.key, d.output.count, true, d.output.durability ?? null);
+        else renderSlotIcon(furnaceRefs.outSlot, "", 0, true, null);
 
-        furnaceRefs.fuelLabel.textContent = `燃料 (${d.fuelCount})`;
-        syncHotbarSlotsDOM();
+        syncPlayerSlotsDOM();
     }
 
     function buildFurnaceUI(be) {
         chestRefs = null;
-        lastHotbarSig = "";
+        lastPlayerInvHash = "";
         const d = be.data;
 
         panel.innerHTML = `
             <div class="mc-ui-header">
-                <span>かまど [${be.x}, ${be.y}, ${be.z}]</span>
+                <span>かまど</span>
                 <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
             </div>
             <div class="mc-furnace-layout">
                 <div class="mc-furnace-col">
                     <div class="mc-slot-label">原料</div>
-                    <div class="mc-slot" id="mc-furnace-input"></div>
+                    <div class="mc-slot fixed-slot" id="mc-furnace-input"></div>
                     <div class="mc-flame-bar" id="mc-furnace-flame-bar"><div class="mc-flame-fill" id="mc-furnace-flame-fill"></div></div>
-                    <div class="mc-slot" id="mc-furnace-fuel" title="クリックで燃料追加"></div>
-                    <div class="mc-slot-label" id="mc-furnace-fuel-label"></div>
+                    <div class="mc-slot fixed-slot" id="mc-furnace-fuel"></div>
+                    <div class="mc-slot-label">燃料</div>
                 </div>
                 <div class="mc-furnace-col">
                     <div class="mc-arrow-bar" id="mc-furnace-arrow-bar"><div class="mc-arrow-fill" id="mc-furnace-arrow-fill"></div></div>
-                    <div class="mc-slot-label" id="mc-furnace-cook-label"></div>
+                    <div class="mc-slot-label" id="mc-furnace-cook-label">0%</div>
                 </div>
                 <div class="mc-furnace-col">
                     <div class="mc-slot-label">完成品</div>
-                    <div class="mc-slot" id="mc-furnace-output"></div>
+                    <div class="mc-slot output-slot" id="mc-furnace-output"></div>
                 </div>
             </div>
-            <div class="mc-slot-label">ホットバー — 左クリックで原料へ投入 / 右クリックで燃料(+1)</div>
-            <div class="mc-slot-grid" id="mc-hotbar-grid"></div>
-            <div class="mc-ui-hint">レシピ例: 丸石→石 / 砂→ガラス / 原木・板材→燃料</div>
+            <div class="mc-slot-label">持ち物</div>
+            <div class="mc-slot-grid" id="mc-player-main-grid"></div>
+            <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
+            <div class="mc-ui-hint">精錬: 丸石→石 / 砂→ガラス / 鉄鉱石→鉄インゴット / 金鉱石→金インゴット / 原木→木炭</div>
         `;
         panel.querySelector("#mc-ui-close-btn").onclick = close;
 
@@ -432,52 +792,84 @@ export function createContainerUI(deps) {
         const fuelSlot = panel.querySelector("#mc-furnace-fuel");
         const outSlot = panel.querySelector("#mc-furnace-output");
 
-        inSlot.addEventListener("click", () => {
-            if (!d.input) return;
-            addKeyToHotbarIfMissing(d.input.key);
-            d.input.count--;
-            if (d.input.count <= 0) d.input = null;
-            onUserEdited();
+        inSlot.addEventListener("contextmenu", (e) => e.preventDefault());
+        inSlot.addEventListener("mousedown", (e) => {
+            handleSlotMouseDown(
+                e,
+                () => d.input,
+                (next) => { d.input = next; },
+                {
+                    onShiftClick: (cur) => {
+                        const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
+                        d.input = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
+                    }
+                }
+            );
         });
 
-        fuelSlot.addEventListener("click", () => {
-            d.fuelCount = Math.min(64, d.fuelCount + 1);
-            onUserEdited();
+        fuelSlot.addEventListener("contextmenu", (e) => e.preventDefault());
+        fuelSlot.addEventListener("mousedown", (e) => {
+            handleSlotMouseDown(
+                e,
+                () => d.fuel,
+                (next) => { d.fuel = next; },
+                {
+                    canPlace: (key) => isFuelKey(key),
+                    onShiftClick: (cur) => {
+                        const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
+                        d.fuel = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
+                    }
+                }
+            );
         });
 
-        outSlot.addEventListener("click", () => {
-            if (!d.output) return;
-            addKeyToHotbarIfMissing(d.output.key);
-            if (typeof addChatMessage === "function") {
-                addChatMessage(`かまどから ${d.output.key} x${d.output.count} を取り出しました`, "#55ff55");
+        outSlot.addEventListener("contextmenu", (e) => e.preventDefault());
+        outSlot.addEventListener("mousedown", (e) => {
+            handleSlotMouseDown(
+                e,
+                () => d.output,
+                (next) => { d.output = next; },
+                {
+                    outputOnly: true,
+                    onShiftClick: (cur) => {
+                        const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
+                        d.output = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
+                    }
+                }
+            );
+        });
+
+        // Java Edition AbstractFurnaceMenu#quickMoveStack 準拠の Shift+クリック自動振り分け
+        buildPlayerInventorySection((idx, cur) => {
+            let rem = cur.count;
+            if (isSmeltableKey(cur.key)) {
+                rem = insertIntoSingleSlot(() => d.input, (n) => { d.input = n; }, cur.key, rem, cur.durability ?? null);
+            } else if (isFuelKey(cur.key)) {
+                rem = insertIntoSingleSlot(() => d.fuel, (n) => { d.fuel = n; }, cur.key, rem, cur.durability ?? null);
+            } else {
+                // 持ち物(9..35) ⇔ ホットバー(0..8) 間移動
+                const inHotbar = idx < 9;
+                const s = inHotbar ? 9 : 0;
+                const e = inHotbar ? 36 : 9;
+                const maxStack = getMaxStackForKey(cur.key);
+                for (let i = s; i < e && rem > 0; i++) {
+                    const dst = getPlayerSlot(i);
+                    if (dst && dst.key === cur.key && dst.count < maxStack) {
+                        const put = Math.min(maxStack - dst.count, rem);
+                        setPlayerSlot(i, { key: cur.key, count: dst.count + put });
+                        rem -= put;
+                    }
+                }
+                for (let i = s; i < e && rem > 0; i++) {
+                    if (!getPlayerSlot(i)) {
+                        const put = Math.min(maxStack, rem);
+                        setPlayerSlot(i, cloneItemWithDurability(cur, put));
+                        rem -= put;
+                    }
+                }
             }
-            d.output = null;
-            onUserEdited();
+            setPlayerSlot(idx, rem > 0 ? cloneItemWithDurability(cur, rem) : null);
         });
-
-        const hotbarGrid = panel.querySelector("#mc-hotbar-grid");
-        hotbarSlotEls = new Array(9);
-        for (let i = 0; i < 9; i++) {
-            const slotEl = document.createElement("div");
-            slotEl.className = "mc-slot";
-            slotEl.addEventListener("click", () => {
-                const key = slotEl.dataset.hotbarKey;
-                if (!key) return;
-                if (!d.input) d.input = { key, count: 1 };
-                else if (d.input.key === key && d.input.count < 64) d.input.count++;
-                else d.input = { key, count: 1 };
-                onUserEdited();
-            });
-            slotEl.addEventListener("contextmenu", (e) => {
-                e.preventDefault();
-                const key = slotEl.dataset.hotbarKey;
-                if (!key) return;
-                d.fuelCount = Math.min(64, d.fuelCount + 1);
-                onUserEdited();
-            });
-            hotbarGrid.appendChild(slotEl);
-            hotbarSlotEls[i] = slotEl;
-        }
 
         furnaceRefs = {
             inSlot,
@@ -487,8 +879,7 @@ export function createContainerUI(deps) {
             flameFill: panel.querySelector("#mc-furnace-flame-fill"),
             arrowBar: panel.querySelector("#mc-furnace-arrow-bar"),
             arrowFill: panel.querySelector("#mc-furnace-arrow-fill"),
-            cookLabel: panel.querySelector("#mc-furnace-cook-label"),
-            fuelLabel: panel.querySelector("#mc-furnace-fuel-label")
+            cookLabel: panel.querySelector("#mc-furnace-cook-label")
         };
 
         syncFurnaceSlotsDOM(be);
@@ -499,7 +890,7 @@ export function createContainerUI(deps) {
         if (!be) return "";
         if (be.type === "minecraft:furnace") {
             const d = be.data;
-            return `f|${d.fuelCount}|${d.input?.key}:${d.input?.count}|${d.output?.key}:${d.output?.count}`;
+            return `f|${d.input?.key}:${d.input?.count}|${d.fuel?.key}:${d.fuel?.count}|${d.output?.key}:${d.output?.count}`;
         }
         return `c|${be.key}|${be.data.slots.map(s => s ? `${s.key}:${s.count}` : "").join(",")}`;
     }
@@ -507,25 +898,25 @@ export function createContainerUI(deps) {
     function computeProgressHash(be) {
         if (!be || be.type !== "minecraft:furnace") return "";
         const d = be.data;
-        return `${d.burnTime}|${d.burnDuration}|${d.cookTime}`;
+        return `${d.burnTime}|${d.burnDuration}|${d.cookTime}|${d.cookTimeTotal}`;
     }
 
-    function onUserEdited() {
+    function afterInteraction() {
         if (!isOpen || !activeBE) return;
         const nextItemsHash = computeItemsHash(activeBE);
         const changed = nextItemsHash !== lastItemsHash;
         lastItemsHash = nextItemsHash;
         lastProgressHash = computeProgressHash(activeBE);
 
-        if (activeBE.type === "minecraft:chest") {
-            syncChestDOM(activeBE);
-        } else if (activeBE.type === "minecraft:furnace") {
+        if (activeBE.type === "minecraft:chest") syncChestDOM(activeBE);
+        else if (activeBE.type === "minecraft:furnace") {
             syncFurnaceSlotsDOM(activeBE);
             syncFurnaceProgressDOM(activeBE);
         }
-        if (changed && typeof onContainerModified === "function") {
-            onContainerModified(activeBE);
-        }
+        renderCursor();
+
+        if (typeof onSyncInventoryUI === "function") onSyncInventoryUI();
+        if (changed && typeof onContainerModified === "function") onContainerModified(activeBE);
     }
 
     function open(be) {
@@ -540,21 +931,35 @@ export function createContainerUI(deps) {
         lastProgressHash = computeProgressHash(be);
         if (be.type === "minecraft:chest") buildChestUI(be);
         else if (be.type === "minecraft:furnace") buildFurnaceUI(be);
+        renderCursor();
         if (typeof onOpenChanged === "function") onOpenChanged(true, activeBE);
     }
 
     function close() {
         if (!isOpen) return;
+        // カーソルにアイテムを持ったまま閉じたら紛失せず持ち物へ返却（溢れたらドロップ）
+        if (cursorItem && cursorItem.key && cursorItem.count > 0) {
+            const rem = insertIntoPlayerInventory(cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null);
+            if (rem > 0 && typeof onDropOverflow === "function") {
+                const bid = keyToId(cursorItem.key);
+                if (bid > 0) onDropOverflow(bid, rem);
+            }
+            cursorItem = null;
+        }
+        renderCursor();
+
         const closedBE = activeBE;
         isOpen = false;
         activeBE = null;
         chestRefs = null;
         furnaceRefs = null;
-        hotbarSlotEls = [];
-        lastHotbarSig = "";
+        playerSlotEls = [];
+        lastPlayerInvHash = "";
         lastItemsHash = "";
         lastProgressHash = "";
         backdrop.style.display = "none";
+
+        if (typeof onSyncInventoryUI === "function") onSyncInventoryUI();
         if (typeof onOpenChanged === "function") onOpenChanged(false, closedBE);
     }
 
@@ -572,6 +977,7 @@ export function createContainerUI(deps) {
                 lastItemsHash = iHash;
                 syncFurnaceSlotsDOM(activeBE);
             }
+            syncPlayerSlotsDOM();
             return;
         }
 
@@ -580,11 +986,14 @@ export function createContainerUI(deps) {
             lastItemsHash = iHash;
             syncChestDOM(activeBE);
         }
+        syncPlayerSlotsDOM();
     }
 
-    function updateSurvivalHUD(playerDataObj) {
+    function updateSurvivalHUD(playerDataObj, isUnderwater = false) {
         if (!playerDataObj || playerDataObj.gameMode !== GAME_MODES.SURVIVAL) {
             if (survivalHud.style.display !== "none") survivalHud.style.display = "none";
+            if (survivalExtraHud.style.display !== "none") survivalExtraHud.style.display = "none";
+            if (fireVignetteEl.style.display !== "none") fireVignetteEl.style.display = "none";
             return;
         }
         if (survivalHud.style.display !== "flex") survivalHud.style.display = "flex";
@@ -595,6 +1004,19 @@ export function createContainerUI(deps) {
         const fdStr = "◆".repeat(foods) + "◇".repeat(10 - foods) + ` ${playerDataObj.foodLevel}/20`;
         if (hudHpEl.textContent !== hpStr) hudHpEl.textContent = hpStr;
         if (hudFoodEl.textContent !== fdStr) hudFoodEl.textContent = fdStr;
+
+        const fireTicks = playerDataObj.fireTicks | 0;
+        fireVignetteEl.style.display = fireTicks > 0 ? "block" : "none";
+
+        const showAir = !!isUnderwater;
+        survivalExtraHud.style.display = showAir ? "flex" : "none";
+        if (showAir) {
+            const maxAir = playerDataObj.maxAir || 300;
+            const curAir = Number.isFinite(playerDataObj.air) ? playerDataObj.air : maxAir;
+            const bubbles = Math.max(0, Math.min(10, Math.ceil((Math.max(0, curAir) / maxAir) * 10)));
+            const airStr = "●".repeat(bubbles) + "○".repeat(10 - bubbles);
+            if (hudAirEl.textContent !== airStr) hudAirEl.textContent = airStr;
+        }
     }
 
     return {

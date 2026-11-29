@@ -28,8 +28,15 @@ const CUSTOM_COLLISION_CACHE = {
     lever: Object.freeze([createBox(0.25, 0, 0.25, 0.75, 0.5, 0.75)]),
     repeater: Object.freeze([createBox(0, 0, 0, 1, 0.125, 1)]),
     comparator: Object.freeze([createBox(0, 0, 0, 1, 0.125, 1)]),
-    chest: Object.freeze([createBox(0.0625, 0, 0.0625, 0.9375, 0.875, 0.9375)])
+    chest: Object.freeze([createBox(0.0625, 0, 0.0625, 0.9375, 0.875, 0.9375)]),
+    // Java Edition CactusBlock.COLLISION_SHAPE: Block.box(1, 0, 1, 15, 15, 15)
+    cactus: Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)])
 };
+
+// Java Edition CactusBlock.OUTLINE_SHAPE: Block.box(1, 0, 1, 15, 16, 15)
+const CACTUS_SELECTION_BOXES = Object.freeze([
+    createBox(1 / 16, 0, 1 / 16, 15 / 16, 1, 15 / 16)
+]);
 
 // meta別(長さ16配列)衝突判定キャッシュ（Java JSONモデル自動導出・ボタン/ドア等用）
 const CUSTOM_COLLISION_BY_META = {};
@@ -188,6 +195,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "lever") return LEVER_SELECTION_BOXES[Math.min(meta & 7, 4)];
     if (preset === "stairs") return CUSTOM_COLLISION_CACHE.stairs;
     if (preset === "chest") return CUSTOM_COLLISION_CACHE.chest;
+    if (preset === "cactus") return CACTUS_SELECTION_BOXES;
     if (preset === "water") return WATER_SELECTION_BOXES_BY_LEVEL[meta & 15];
 
     const customPreset = CUSTOM_SELECTION_PRESETS[preset];

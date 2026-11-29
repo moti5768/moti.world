@@ -19,6 +19,8 @@ import {
 } from './blocks.js';
 import { createRedstoneEngine } from './redstone_engine.js';
 import { createFluidEngine } from './fluid_engine.js';
+import { createFlameEngine } from './flame_engine.js';
+import { createTextureAnimator } from './blocks/texture_animator.js';
 
 import { createPlayerData, GAME_MODES } from './entities/player_data.js';
 import { createEntityManager } from './entities/entity_manager.js';
@@ -577,7 +579,7 @@ export const ChunkSaveManager = {
         const {
             SKY, WATER, LAVA, LEAVES_OAK, LOG_OAK,
             MUSHROOM_BLOCK_RED, MUSHROOM_BLOCK_BROWN, MUSHROOM_STEM,
-            TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN, DEADBUSH
+            TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN, DEADBUSH, CACTUS
         } = BLOCK_TYPES;
 
         for (let i = 0; i < attempts; i = (i + 1) | 0) {
@@ -613,7 +615,8 @@ export const ChunkSaveManager = {
                     block !== FLOWER_ROSE &&
                     block !== MUSHROOM_RED &&
                     block !== MUSHROOM_BROWN &&
-                    block !== DEADBUSH
+                    block !== DEADBUSH &&
+                    block !== CACTUS
                 ) {
                     surfaceY = y + 1;
                     break;
@@ -681,8 +684,13 @@ function getConnectionMask(x, y, z, targetGeometryType) {
         if (cfg) {
             const isTarget = cfg.geometryType === targetGeometryType;
             const isOpaque = _isOpaqueBlock[neighborId] === 1;
+            const isDoubleSlab = (
+                cfg.isSlab === true &&
+                hasBlockStateProp(neighborId, "type") &&
+                getBlockStateProp(neighborId, getRawLocalState(neighborRaw), "type") === "double"
+            );
 
-            if (isTarget || isOpaque) {
+            if (isTarget || isOpaque || isDoubleSlab) {
                 mask |= (1 << bit);
             }
         }
@@ -847,6 +855,12 @@ function initCanvas() {
     });
 
     renderer.domElement.addEventListener("contextmenu", (e) => e.preventDefault(), false);
+    // 作業台・インベントリ・チェスト等のUIメニュー上で右クリックした際にブラウザ標準メニューが出るのを防止
+    window.addEventListener("contextmenu", (e) => {
+        const tag = e.target && e.target.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA") return;
+        e.preventDefault();
+    }, false);
 
     // --- C. ズーム・ピンチ防止 ---
     renderer.domElement.addEventListener('wheel', e => {
@@ -1225,7 +1239,7 @@ function refreshChunkSections(cx, cz, syMask) {
         return;
     }
 
-    if (!container || !container.userData.sections) {
+    if (!container || !container.userData.sections || container.userData.mergedFar) {
         refreshChunkAt(cx, cz);
         return;
     }
@@ -2011,7 +2025,10 @@ function processChunkQueue(isInitialBoost = false) {
         const lMap = chunkLightCache.get(key);
         if (!vData || !lMap) continue;
 
-        const assembled = ChunkMesher.assembleChunkFromWorkerResult(cx, cz, vData, lMap, res, useFade);
+        const dcx = cx - pCx;
+        const dcz = cz - pCz;
+        const mergeFar = (dcx * dcx + dcz * dcz) > (12 * 12);
+        const assembled = ChunkMesher.assembleChunkFromWorkerResult(cx, cz, vData, lMap, res, useFade, mergeFar);
         if (assembled && assembled.container) {
             const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
             const needsSync = assembled.needsBorderSync || !!(dirtyInfo && dirtyInfo.needsRebuild);
@@ -2523,6 +2540,7 @@ const ChunkMesher = createChunkMesher({
     getLightMap: (key) => chunkLightCache.get(key) || null,
     generateChunkLightMap,
     getWireConnectionMask: (x, y, z, getRawFn) => RedstoneEngine.getWireConnectionMask(x, y, z, getRawFn),
+    getFireConnectionMask: (x, y, z, getRawFn) => FlameEngine.getFireConnectionMask(x, y, z, getRawFn),
     hasActiveBlockAnimations: () => PistonAnimator.hasActiveAnimations() || ChestAnimator.hasActiveAnimations(),
     isCoordHiddenByAnimation: (wx, wy, wz) => PistonAnimator.isCoordHidden(wx, wy, wz) || ChestAnimator.isCoordHidden(wx, wy, wz),
     onSectionBuilt: () => { chunkUpdatesInSecond++; }
@@ -2826,6 +2844,8 @@ registerSupportRule("floor_redstone_wire", (cfg, meta, wx, wy, wz) => {
     return false;
 });
 
+registerSupportRule("fire", (cfg, meta, wx, wy, wz) => FlameEngine.canSurviveAt(wx, wy, wz));
+
 // ブロック挙動フック用再利用コンテキスト（ゼロGC）
 const _neighborHookCtx = {
     x: 0,
@@ -3056,6 +3076,7 @@ function setWorldBlock(wx, wy, wz, newRaw, options = null) {
 
             if (notifyRedstone) RedstoneEngine.onBlockChanged(bx, by, bz, oldRaw);
             if (notifyFluid) FluidEngine.onBlockChanged(bx, by, bz);
+            FlameEngine.onBlockChanged(bx, by, bz);
             checkFallingBlocksNear(bx, by, bz);
 
             for (let i = 0; i < extraCoords.length; i++) {
@@ -3064,6 +3085,7 @@ function setWorldBlock(wx, wy, wz, newRaw, options = null) {
                 notifyNeighborsNC(pos.x, pos.y, pos.z);
                 if (notifyRedstone) RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
                 if (notifyFluid) FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
+                FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
                 requestBlockSectionUpdate(pos.x, pos.y, pos.z);
             }
         } finally {
@@ -3099,6 +3121,7 @@ function notifyWorldBlockChanged(wx, wy, wz, oldRaw = 0, newRaw = null) {
             notifyNeighborsNC(bx, by, bz);
             RedstoneEngine.onBlockChanged(bx, by, bz, oldRaw);
             FluidEngine.onBlockChanged(bx, by, bz);
+            FlameEngine.onBlockChanged(bx, by, bz);
             checkFallingBlocksNear(bx, by, bz);
 
             for (let i = 0; i < extraCoords.length; i++) {
@@ -3107,6 +3130,7 @@ function notifyWorldBlockChanged(wx, wy, wz, oldRaw = 0, newRaw = null) {
                 notifyNeighborsNC(pos.x, pos.y, pos.z);
                 RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
                 FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
+                FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
                 requestBlockSectionUpdate(pos.x, pos.y, pos.z);
             }
         } finally {
@@ -3277,6 +3301,54 @@ function resetMiningState() {
 }
 
 /**
+ * Java Edition BlockBehaviour / BlockTags 準拠の適正ツール・必要ティア判定
+ * requiresTool=true のブロックは必要ティアの適正ツールが無いと時間 5.0倍 ＆ ドロップ無し
+ */
+function getBlockHarvestRule(bCfg) {
+    if (!bCfg) return { tool: null, requiresTool: false, minTier: 0 };
+    const n = bCfg.name || "";
+
+    if (n === "gold_ore" || n === "redstone_ore" || n === "emerald_ore" || n === "diamond_ore") {
+        return { tool: "pickaxe", requiresTool: true, minTier: 2 }; // 鉄ピッケル以上
+    }
+    if (n === "iron_ore" || n === "lapis_ore") {
+        return { tool: "pickaxe", requiresTool: true, minTier: 1 }; // 石ピッケル以上
+    }
+    if (
+        n === "stone" || n === "cobblestone" || n === "cobblestone_mossy" ||
+        n === "coal_ore" || n === "sandstone" || n === "brick" || n === "furnace" ||
+        n === "redstone_block" || n.includes("stone_stairs") || n.includes("stone_slab") ||
+        n.includes("brick_slab") || n.includes("piston") || n.includes("observer") ||
+        n === "stone_pressure_plate" || n === "stone_button"
+    ) {
+        return { tool: "pickaxe", requiresTool: true, minTier: 0 }; // 木ピッケル以上
+    }
+    if (n === "glowstone") {
+        return { tool: "pickaxe", requiresTool: false, minTier: 0 };
+    }
+    if (
+        bCfg.isLog || n.includes("plank") || n.includes("oak") ||
+        n === "chest" || n === "crafting_table" || n === "ladder" || n.includes("mushroom_block")
+    ) {
+        return { tool: "axe", requiresTool: false, minTier: 0 };
+    }
+    if (n === "dirt" || n === "grass_block" || n === "sand" || n === "gravel" || n === "snow") {
+        return { tool: "shovel", requiresTool: false, minTier: 0 };
+    }
+    if (n.includes("leaves") || n === "white_wool" || n === "white_wool_carpet") {
+        return { tool: "hoe", requiresTool: false, minTier: 0 };
+    }
+    return { tool: null, requiresTool: false, minTier: 0 };
+}
+
+function canHarvestBlockWithTool(bCfg, heldCfg) {
+    const rule = getBlockHarvestRule(bCfg);
+    if (!rule.requiresTool) return true;
+    if (!heldCfg || heldCfg.toolType !== rule.tool) return false;
+    return (heldCfg.toolTier ?? 0) >= rule.minTier;
+}
+
+/**
  * 指定座標のブロックを破壊する共通処理（クリエイティブ即時破壊＆サバイバル採掘完了の共通入口）
  */
 function breakBlockAt(bx, by, bz, includeWater = false) {
@@ -3301,9 +3373,21 @@ function breakBlockAt(bx, by, bz, includeWater = false) {
     FirstPersonHand.triggerSwing();
 
     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-        const drops = LootTableEngine.resolveBlockDrops(voxelIdOnly, voxelMeta);
-        for (let i = 0; i < drops.length; i++) {
-            ItemEntityManager.spawnBlockDrop(drops[i].blockId, bx, by, bz, drops[i].count);
+        const heldCfg = _blockConfigFastArray[activeBlockType];
+        if (canHarvestBlockWithTool(cfg, heldCfg)) {
+            const drops = LootTableEngine.resolveBlockDrops(voxelIdOnly, voxelMeta);
+            for (let i = 0; i < drops.length; i++) {
+                ItemEntityManager.spawnBlockDrop(drops[i].blockId, bx, by, bz, drops[i].count);
+            }
+        }
+        // Java Edition 準拠: hardness > 0 のブロック破壊でツール耐久値を消費（剣は2、他ツールは1）
+        const blockHardness = (cfg && typeof cfg.hardness === "number") ? cfg.hardness : 1.0;
+        if (blockHardness > 0 && heldCfg && heldCfg.isTool === true) {
+            const wearCost = (heldCfg.toolType === "sword") ? 2 : 1;
+            const wearRes = InventoryUI.damageSelectedTool(wearCost);
+            if (wearRes && wearRes.broken) {
+                addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
+            }
         }
     }
 
@@ -3333,6 +3417,7 @@ function breakBlockAt(bx, by, bz, includeWater = false) {
     notifyNeighborsNC(bx, by, bz);
     RedstoneEngine.onBlockChanged(bx, by, bz, voxel);
     FluidEngine.onBlockChanged(bx, by, bz);
+    FlameEngine.onBlockChanged(bx, by, bz);
     checkFallingBlocksNear(bx, by, bz);
 
     updateAffectedChunks({ x: bx, y: by, z: bz }, false, _lightDirtySet);
@@ -3343,6 +3428,7 @@ function breakBlockAt(bx, by, bz, includeWater = false) {
         notifyNeighborsNC(pos.x, pos.y, pos.z);
         RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
         FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
+        FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
         updateAffectedChunks(pos, false, null);
     }
 
@@ -3427,11 +3513,26 @@ function updateSurvivalMining(delta) {
         return;
     }
 
-    // Java Edition 準拠の素手採掘時間（hardness * 1.5 秒、空中・水中では2.5倍）
-    let breakSeconds = Math.max(0.15, hardness * 1.5);
-    if (!player.onGround || wasUnderwater) {
-        breakSeconds *= 2.5;
+    // Java Edition BlockBehaviour#getDestroyProgress 完全準拠:
+    //   harvest可能 -> hardness * 1.5 / speedMult
+    //   harvest不可 -> hardness * 5.0 / speedMult
+    //   空中または水中 -> speed /= 5
+    const heldCfg = _blockConfigFastArray[activeBlockType];
+    const rule = getBlockHarvestRule(cfg);
+    const canHarvest = canHarvestBlockWithTool(cfg, heldCfg);
+
+    let speedMult = 1.0;
+    if (rule.tool && heldCfg && heldCfg.toolType === rule.tool) {
+        speedMult = heldCfg.miningSpeed || 1.0;
+    } else if (heldCfg && heldCfg.toolType === "sword" && cfg.geometryType === "leaves") {
+        speedMult = 1.5;
     }
+
+    if (!player.onGround) speedMult *= 0.2;
+    if (wasUnderwater) speedMult *= 0.2;
+
+    const baseFactor = canHarvest ? 1.5 : 5.0;
+    const breakSeconds = Math.max(0.05, (hardness * baseFactor) / speedMult);
 
     miningState.progress += delta / breakSeconds;
 
@@ -3618,7 +3719,7 @@ function interactWithBlock(action) {
 
         const placeBlockId = activeBlockType;
         const newBlockCfg = getBlockConfiguration(placeBlockId);
-        if (!newBlockCfg || placeBlockId === BLOCK_TYPES.SKY || by < 0 || by >= CHUNK_HEIGHT) return;
+        if (!newBlockCfg || newBlockCfg.isItemOnly === true || placeBlockId === BLOCK_TYPES.SKY || by < 0 || by >= CHUNK_HEIGHT) return;
 
         // サバイバル時は選択中スロットに1個以上在庫があることを事前確認
         if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
@@ -3723,6 +3824,7 @@ function interactWithBlock(action) {
     notifyNeighborsNC(bx, by, bz);
     RedstoneEngine.onBlockChanged(bx, by, bz, voxel);
     FluidEngine.onBlockChanged(bx, by, bz);
+    FlameEngine.onBlockChanged(bx, by, bz);
     checkFallingBlocksNear(bx, by, bz);
 
     // --- 6. チャンク・UI更新（光が変わった全チャンクを含め重複なしで再構築） ---
@@ -3734,6 +3836,7 @@ function interactWithBlock(action) {
         notifyNeighborsNC(pos.x, pos.y, pos.z);
         RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
         FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
+        FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
         updateAffectedChunks(pos, false, null);
     }
 
@@ -4138,6 +4241,7 @@ let simulationDistance = 4; // ランダムTick対象距離（設定から変更
 
 let physicsAccumulator = 0;
 let physicsStepCounter = 0;
+let envHurtInvulnTicks = 0;
 let worldTickAccumulator = 0;
 let worldTickCount = 0;
 let isInsideWorldTick = false;
@@ -4498,8 +4602,22 @@ const ContainerUI = createContainerUI({
     keyToId,
     idToKey,
     createPreview: (cfg) => InventoryUI.createInventoryItemPreview(cfg),
-    getHotbarKeys: () => InventoryUI.getHotbarKeys(),
-    setHotbarSlotKey: (slotIdx, key) => InventoryUI.setHotbarSlotKey(slotIdx, key),
+    playerData: PlayerData,
+    recipeEngine: RecipeEngine,
+    onSyncInventoryUI: () => InventoryUI.syncFromPlayerData(),
+    onDropOverflow: (blockId, count) => {
+        camera.getWorldDirection(_workVec3_CamDir);
+        ItemEntityManager.spawnPlayerThrow(
+            blockId,
+            camera.position.x,
+            camera.position.y,
+            camera.position.z,
+            _workVec3_CamDir.x,
+            _workVec3_CamDir.y,
+            _workVec3_CamDir.z,
+            count
+        );
+    },
     onOpenChanged: (opened, be) => {
         isContainerOpen = opened;
         if (be && be.type === "minecraft:chest") {
@@ -4516,8 +4634,7 @@ const ContainerUI = createContainerUI({
     },
     onContainerModified: (be) => {
         if (be) RedstoneEngine.onBlockChanged(be.x, be.y, be.z);
-    },
-    addChatMessage
+    }
 });
 
 const BlockEntityManager = createBlockEntityManager({
@@ -4525,6 +4642,17 @@ const BlockEntityManager = createBlockEntityManager({
     getWorldRawLoaded: _getWorldRawLoaded,
     setBlockFromWorldTick,
     setBlockStateProp,
+    recipeEngine: RecipeEngine,
+    getMaxStackSize: (key) => {
+        const bid = keyToId(key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        return (cfg && Number.isInteger(cfg.maxStackSize) && cfg.maxStackSize > 0) ? cfg.maxStackSize : 64;
+    },
+    onDropItem: (key, wx, wy, wz, count) => {
+        if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL) return;
+        const bid = keyToId(key);
+        if (bid > 0) ItemEntityManager.spawnBlockDrop(bid, wx, wy, wz, count);
+    },
     onMessage: (text, color) => {
         if (typeof addChatMessage === "function") addChatMessage(text, color);
     },
@@ -4639,6 +4767,30 @@ const FluidEngine = createFluidEngine({
     }
 });
 
+const TextureAnimator = createTextureAnimator();
+
+const FlameEngine = createFlameEngine({
+    chunkHeight: CHUNK_HEIGHT,
+    blockTypes: BLOCK_TYPES,
+    isOpaqueBlock: _isOpaqueBlock,
+    blockConfigFastArray: _blockConfigFastArray,
+    getWorldRawLoaded: _getWorldRawLoaded,
+    setWorldBlock,
+    setBlockSilent: (wx, wy, wz, newRaw) => {
+        if (wy < 0 || wy >= CHUNK_HEIGHT) return false;
+        const key = encodeChunkKey(wx >> 4, wz >> 4);
+        const dataArray = ChunkSaveManager.modifiedChunks.get(key);
+        if (!dataArray) return false;
+        dataArray[wy | ((wz & 15) << 8) | ((wx & 15) << 12)] = newRaw & 0xFFFF;
+        if (ChunkSaveManager.playerModifiedKeys.has(key)) {
+            ChunkSaveManager.dirtySaveKeys.add(key);
+        }
+        return true;
+    },
+    tickScheduler: TickScheduler,
+    difficulty: 2
+});
+
 function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP = true) {
     if (wy < 0 || wy >= CHUNK_HEIGHT) return false;
     const cx = wx >> 4;
@@ -4702,6 +4854,12 @@ export function registerRandomTickHandler(blockId, fn) {
     if (id >= 0 && id < RANDOM_TICK_HANDLERS.length && typeof fn === "function") {
         RANDOM_TICK_HANDLERS[id] = fn;
     }
+}
+
+if (BLOCK_TYPES.LAVA) {
+    registerRandomTickHandler(BLOCK_TYPES.LAVA, (wx, wy, wz) => {
+        FlameEngine.onLavaRandomTick(wx, wy, wz);
+    });
 }
 
 // ランダムTickフック用再利用コンテキスト（ゼロGC）
@@ -4886,6 +5044,139 @@ function runPhysicsStep() {
         }
     }
 
+    // サバイバル時: Java Edition 準拠 環境ダメージ統合（溶岩・炎・延焼・窒息・溺死・サボテン）
+    if (envHurtInvulnTicks > 0) envHurtInvulnTicks--;
+
+    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        const applyEnvDamage = (amount, message, ignoreCooldown = false) => {
+            if (!ignoreCooldown && envHurtInvulnTicks > 0) return false;
+            envHurtInvulnTicks = 10; // Java Edition 無敵時間 10 ticks (0.5秒)
+            PlayerData.data.health = Math.max(0, PlayerData.data.health - amount);
+            addChatMessage(`${message} -${amount} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
+            if (PlayerData.data.health <= 0) {
+                PlayerData.data.health = PlayerData.data.maxHealth;
+                PlayerData.data.foodLevel = 20;
+                PlayerData.data.fireTicks = 0;
+                PlayerData.data.air = PlayerData.data.maxAir;
+                PlayerData.data.fallDistance = 0;
+                envHurtInvulnTicks = 20;
+                player.position.set(spawnX, Math.max(getTerrainHeight(spawnX, spawnZ), SEA_LEVEL + 2) + 2, spawnZ);
+                player.prevPosition.copy(player.position);
+                player.velocity.set(0, 0, 0);
+                addChatMessage("リスポーンしました", "#ffff55");
+            }
+            return true;
+        };
+
+        const aabb = getPlayerAABB(player.position);
+        const eps = 0.001;
+        const ix0 = Math.floor(aabb.min.x + eps) | 0;
+        const ix1 = Math.floor(aabb.max.x - eps) | 0;
+        const iy0 = Math.floor(aabb.min.y + eps) | 0;
+        const iy1 = Math.floor(aabb.max.y - eps) | 0;
+        const iz0 = Math.floor(aabb.min.z + eps) | 0;
+        const iz1 = Math.floor(aabb.max.z - eps) | 0;
+
+        let touchedWater = false;
+        let touchedLava = false;
+        let touchedFire = false;
+        let touchedCactus = false;
+
+        for (let y = iy0; y <= iy1; y++) {
+            for (let x = ix0; x <= ix1; x++) {
+                for (let z = iz0; z <= iz1; z++) {
+                    const bid = _getWorldBlockIdLoaded(x, y, z);
+                    if (bid === BLOCK_TYPES.WATER) touchedWater = true;
+                    else if (bid === BLOCK_TYPES.LAVA) touchedLava = true;
+                    else if (BLOCK_TYPES.FIRE && bid === BLOCK_TYPES.FIRE) touchedFire = true;
+                    else if (BLOCK_TYPES.CACTUS && bid === BLOCK_TYPES.CACTUS) touchedCactus = true;
+                }
+            }
+        }
+
+        // 1. 水に触れたら即消火（Java Edition 準拠）
+        if (touchedWater || wasUnderwater) {
+            PlayerData.data.fireTicks = 0;
+        }
+
+        // 2. 溶岩ダメージ (4 dmg / 10 ticks + 15秒延焼)
+        if (touchedLava) {
+            if (PlayerData.data.fireTicks < 300) PlayerData.data.fireTicks = 300;
+            applyEnvDamage(4, "溶岩で泳ごうとした");
+        }
+        // 3. 炎ブロック接触ダメージ (1 dmg / 10 ticks + 8秒延焼)
+        else if (touchedFire) {
+            if (PlayerData.data.fireTicks < 160) PlayerData.data.fireTicks = 160;
+            applyEnvDamage(1, "炎に焼かれた");
+        }
+
+        // 4. 延焼継続ダメージ (1 dmg / 20 ticks)
+        if (PlayerData.data.fireTicks > 0) {
+            PlayerData.data.fireTicks--;
+            if (!touchedLava && !touchedFire && (PlayerData.data.fireTicks % 20) === 0 && PlayerData.data.fireTicks > 0) {
+                applyEnvDamage(1, "火傷でダメージ", true);
+            }
+        }
+
+        // 5. サボテン接触ダメージ (1 dmg / 10 ticks)
+        if (touchedCactus) {
+            applyEnvDamage(1, "サボテンに刺さった");
+        }
+
+        // 6. 窒息ダメージ (Java Edition Entity#isInWall 準拠: 目線周囲が固体フルブロックに埋没)
+        const eyeY = player.position.y + getCurrentPlayerHeight() - 0.08;
+        const sx0 = Math.floor(player.position.x - 0.22) | 0;
+        const sx1 = Math.floor(player.position.x + 0.22) | 0;
+        const sy0 = Math.floor(eyeY - 0.04) | 0;
+        const sy1 = Math.floor(eyeY + 0.04) | 0;
+        const sz0 = Math.floor(player.position.z - 0.22) | 0;
+        const sz1 = Math.floor(player.position.z + 0.22) | 0;
+        let isSuffocating = false;
+        let eyeInWater = false;
+
+        wallScan: for (let y = sy0; y <= sy1; y++) {
+            for (let x = sx0; x <= sx1; x++) {
+                for (let z = sz0; z <= sz1; z++) {
+                    const raw = _getWorldRawLoaded(x, y, z);
+                    if (raw <= 0) continue;
+                    const bid = getRawBlockId(raw);
+                    if (bid === BLOCK_TYPES.WATER) {
+                        eyeInWater = true;
+                        continue;
+                    }
+                    if (_isOpaqueBlock[bid] === 1) {
+                        isSuffocating = true;
+                        break wallScan;
+                    }
+                    const bCfg = _blockConfigFastArray[bid];
+                    if (bCfg && bCfg.isSlab === true && hasBlockStateProp(bid, "type") &&
+                        getBlockStateProp(bid, getRawLocalState(raw), "type") === "double") {
+                        isSuffocating = true;
+                        break wallScan;
+                    }
+                }
+            }
+        }
+
+        if (isSuffocating) {
+            applyEnvDamage(1, "壁の中で窒息した");
+        }
+
+        // 7. 水中窒息（溺死）ダメージ (Java Edition: 酸素300 ticks -> 0で20 ticksごとに2 dmg)
+        if (eyeInWater) {
+            PlayerData.data.air -= 1;
+            if (PlayerData.data.air <= -20) {
+                PlayerData.data.air = 0;
+                applyEnvDamage(2, "溺れた", true);
+            }
+        } else if (PlayerData.data.air < PlayerData.data.maxAir) {
+            PlayerData.data.air = PlayerData.data.maxAir;
+        }
+    } else {
+        PlayerData.data.fireTicks = 0;
+        PlayerData.data.air = PlayerData.data.maxAir;
+    }
+
     resetLastPlacedIfOnGround();
 }
 
@@ -4963,7 +5254,7 @@ function spawnAmbientBlockParticles() {
     const pz = Math.floor(player.position.z) | 0;
 
     const {
-        TORCH, FURNACE, LAVA, SKY,
+        TORCH, FURNACE, LAVA, FIRE, SKY,
         REDSTONE_TORCH, REDSTONE_WIRE, REDSTONE_REPEATER_ON, REDSTONE_BLOCK
     } = BLOCK_TYPES;
 
@@ -5037,6 +5328,16 @@ function spawnAmbientBlockParticles() {
                 const lz = wz + Math.random();
                 spawnEffectParticle("lava", lx, ly, lz, 0, 0, 0, 1.0);
             }
+        } else if (FIRE && id === FIRE) {
+            if (Math.random() < 0.5) {
+                spawnEffectParticle(
+                    "smoke",
+                    wx + Math.random(),
+                    wy + 0.5 + Math.random() * 0.5,
+                    wz + Math.random(),
+                    0, 0.03, 0, 1.2
+                );
+            }
         }
     }
 }
@@ -5047,6 +5348,7 @@ function runWorldTick(pCx, pCz) {
     isInsideWorldTick = true;
     try {
         gameTime = (gameTime + TIME_SPEED) % TICKS_PER_DAY;
+        TextureAnimator.tick();
         EntityManager.tick();
         FallingBlockManager.tick();
         ItemEntityManager.tick();
@@ -5851,6 +6153,7 @@ async function startGame(
             _syncBlockFastEntry(uCfg.id, uCfg);
         }
     }
+    TextureAnimator.bindAllFromConfig(BLOCK_CONFIG, getBlockMaterials);
 
     gameTime = Number.isFinite(savedTime) ? savedTime : 0;
 
@@ -5908,6 +6211,8 @@ async function startGame(
     TickScheduler.clear();
     RedstoneEngine.clearAllBurnouts();
     FluidEngine.resetActivatedChunks();
+    FlameEngine.reset();
+    envHurtInvulnTicks = 0;
     BlockEntityManager.clear();
     PistonEngine.clear();
     PistonAnimator.clear();
@@ -5993,10 +6298,7 @@ async function startGame(
     }
     InventoryUI.syncFromPlayerData();
     ContainerUI.updateSurvivalHUD(PlayerData.data);
-    await Promise.all([
-        LootTableEngine.preloadManifest(),
-        RecipeEngine.loadExternalRecipes()
-    ]);
+    await RecipeEngine.loadExternalRecipes();
 
     // --- 4.5. スポーン周囲チャンク事前生成（開始直後の空中浮遊・地面ポップイン防止） ---
     await prewarmSpawnChunks(updateProgress, 70, 95);
@@ -6373,6 +6675,8 @@ window.MinecraftEngine = Object.freeze({
     TickScheduler,
     RedstoneEngine,
     FluidEngine,
+    FlameEngine,
+    TextureAnimator,
     ChunkSaveManager,
     setWorldBlock,
     notifyNeighborsNC,

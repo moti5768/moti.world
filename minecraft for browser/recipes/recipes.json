@@ -1,0 +1,658 @@
+{
+    "toolSets": [
+        {
+            "id": "wooden",
+            "prefix": "WOODEN",
+            "material": "PLANKS_OAK"
+        },
+        {
+            "id": "stone",
+            "prefix": "STONE",
+            "material": "COBBLE_STONE"
+        },
+        {
+            "id": "iron",
+            "prefix": "IRON",
+            "material": "IRON_INGOT"
+        },
+        {
+            "id": "golden",
+            "prefix": "GOLDEN",
+            "material": "GOLD_INGOT"
+        },
+        {
+            "id": "diamond",
+            "prefix": "DIAMOND",
+            "material": "DIAMOND"
+        }
+    ],
+    "crafting": [
+        {
+            "id": "oak_planks",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "LOG_OAK"
+            ],
+            "result": {
+                "key": "PLANKS_OAK",
+                "count": 4
+            }
+        },
+        {
+            "id": "stick",
+            "type": "crafting_shaped",
+            "pattern": [
+                "P",
+                "P"
+            ],
+            "key": {
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "STICK",
+                "count": 4
+            }
+        },
+        {
+            "id": "crafting_table",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PP",
+                "PP"
+            ],
+            "key": {
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "CRAFTING_TABLE",
+                "count": 1
+            }
+        },
+        {
+            "id": "torch",
+            "type": "crafting_shaped",
+            "pattern": [
+                "C",
+                "S"
+            ],
+            "key": {
+                "C": [
+                    "COAL",
+                    "CHARCOAL"
+                ],
+                "S": "STICK"
+            },
+            "result": {
+                "key": "TORCH",
+                "count": 4
+            }
+        },
+        {
+            "id": "redstone_torch",
+            "type": "crafting_shaped",
+            "pattern": [
+                "R",
+                "S"
+            ],
+            "key": {
+                "R": "REDSTONE_WIRE",
+                "S": "STICK"
+            },
+            "result": {
+                "key": "REDSTONE_TORCH",
+                "count": 1
+            }
+        },
+        {
+            "id": "lever",
+            "type": "crafting_shaped",
+            "pattern": [
+                "S",
+                "C"
+            ],
+            "key": {
+                "S": "STICK",
+                "C": "COBBLE_STONE"
+            },
+            "result": {
+                "key": "LEVER",
+                "count": 1
+            }
+        },
+        {
+            "id": "oak_button",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "PLANKS_OAK"
+            ],
+            "result": {
+                "key": "OAK_BUTTON",
+                "count": 1
+            }
+        },
+        {
+            "id": "stone_button",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "STONE"
+            ],
+            "result": {
+                "key": "STONE_BUTTON",
+                "count": 1
+            }
+        },
+        {
+            "id": "oak_pressure_plate",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PP"
+            ],
+            "key": {
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "OAK_PRESSURE_PLATE",
+                "count": 1
+            }
+        },
+        {
+            "id": "stone_pressure_plate",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SS"
+            ],
+            "key": {
+                "S": "STONE"
+            },
+            "result": {
+                "key": "STONE_PRESSURE_PLATE",
+                "count": 1
+            }
+        },
+        {
+            "id": "sandstone",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SS",
+                "SS"
+            ],
+            "key": {
+                "S": "SAND"
+            },
+            "result": {
+                "key": "SANDSTONE",
+                "count": 1
+            }
+        },
+        {
+            "id": "white_wool_carpet",
+            "type": "crafting_shaped",
+            "pattern": [
+                "WW"
+            ],
+            "key": {
+                "W": "WHITE_WOOL"
+            },
+            "result": {
+                "key": "WHITE_WOOL_CARPET",
+                "count": 3
+            }
+        },
+        {
+            "id": "redstone_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "REDSTONE_BLOCK"
+            ],
+            "result": {
+                "key": "REDSTONE_WIRE",
+                "count": 9
+            }
+        },
+        {
+            "id": "mossy_cobblestone",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "COBBLE_STONE",
+                "TALLGRASS"
+            ],
+            "result": {
+                "key": "COBBLE_STONE_MOSSY",
+                "count": 1
+            }
+        },
+        {
+            "id": "chest",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PPP",
+                "P P",
+                "PPP"
+            ],
+            "key": {
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "CHEST",
+                "count": 1
+            }
+        },
+        {
+            "id": "furnace",
+            "type": "crafting_shaped",
+            "pattern": [
+                "CCC",
+                "C C",
+                "CCC"
+            ],
+            "key": {
+                "C": "COBBLE_STONE"
+            },
+            "result": {
+                "key": "FURNACE",
+                "count": 1
+            }
+        },
+        {
+            "id": "oak_door",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PP",
+                "PP",
+                "PP"
+            ],
+            "key": {
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "OAK_DOOR",
+                "count": 3
+            }
+        },
+        {
+            "id": "oak_trapdoor",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PPP",
+                "PPP"
+            ],
+            "key": {
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "OAK_TRAPDOOR",
+                "count": 2
+            }
+        },
+        {
+            "id": "ladder",
+            "type": "crafting_shaped",
+            "pattern": [
+                "S S",
+                "SSS",
+                "S S"
+            ],
+            "key": {
+                "S": "STICK"
+            },
+            "result": {
+                "key": "LADDER",
+                "count": 3
+            }
+        },
+        {
+            "id": "planks_oak_fence",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PSP",
+                "PSP"
+            ],
+            "key": {
+                "P": "PLANKS_OAK",
+                "S": "STICK"
+            },
+            "result": {
+                "key": "PLANKS_OAK_FENCE",
+                "count": 3
+            }
+        },
+        {
+            "id": "glass_pane",
+            "type": "crafting_shaped",
+            "pattern": [
+                "GGG",
+                "GGG"
+            ],
+            "key": {
+                "G": "GLASS"
+            },
+            "result": {
+                "key": "GLASS_PANE",
+                "count": 16
+            }
+        },
+        {
+            "id": "planks_oak_slab",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PPP"
+            ],
+            "key": {
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "PLANKS_OAK_SLAB",
+                "count": 6
+            }
+        },
+        {
+            "id": "stone_slab",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SSS"
+            ],
+            "key": {
+                "S": "STONE"
+            },
+            "result": {
+                "key": "STONE_SLAB",
+                "count": 6
+            }
+        },
+        {
+            "id": "cobblestone_slab",
+            "type": "crafting_shaped",
+            "pattern": [
+                "CCC"
+            ],
+            "key": {
+                "C": "COBBLE_STONE"
+            },
+            "result": {
+                "key": "COBBLESTONE_SLAB",
+                "count": 6
+            }
+        },
+        {
+            "id": "brick_slab",
+            "type": "crafting_shaped",
+            "pattern": [
+                "BBB"
+            ],
+            "key": {
+                "B": "BRICK"
+            },
+            "result": {
+                "key": "BRICK_SLAB",
+                "count": 6
+            }
+        },
+        {
+            "id": "smoothstone_slab",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SSS"
+            ],
+            "key": {
+                "S": "STONE_SLAB"
+            },
+            "result": {
+                "key": "SMOOTHSTONE_SLAB",
+                "count": 6
+            }
+        },
+        {
+            "id": "planks_oak_stairs",
+            "type": "crafting_shaped",
+            "pattern": [
+                "P  ",
+                "PP ",
+                "PPP"
+            ],
+            "key": {
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "PLANKS_OAK_STAIRS",
+                "count": 4
+            }
+        },
+        {
+            "id": "stone_stairs",
+            "type": "crafting_shaped",
+            "pattern": [
+                "S  ",
+                "SS ",
+                "SSS"
+            ],
+            "key": {
+                "S": "STONE"
+            },
+            "result": {
+                "key": "STONE_STAIRS",
+                "count": 4
+            }
+        },
+        {
+            "id": "cobblestone_stairs",
+            "type": "crafting_shaped",
+            "pattern": [
+                "C  ",
+                "CC ",
+                "CCC"
+            ],
+            "key": {
+                "C": "COBBLE_STONE"
+            },
+            "result": {
+                "key": "COBBLESTONE_STAIRS",
+                "count": 4
+            }
+        },
+        {
+            "id": "redstone_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "RRR",
+                "RRR",
+                "RRR"
+            ],
+            "key": {
+                "R": "REDSTONE_WIRE"
+            },
+            "result": {
+                "key": "REDSTONE_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "redstone_lamp",
+            "type": "crafting_shaped",
+            "pattern": [
+                " R ",
+                "RGR",
+                " R "
+            ],
+            "key": {
+                "R": "REDSTONE_WIRE",
+                "G": "GLOWSTONE"
+            },
+            "result": {
+                "key": "REDSTONE_LAMP",
+                "count": 1
+            }
+        },
+        {
+            "id": "redstone_repeater",
+            "type": "crafting_shaped",
+            "pattern": [
+                "TRT",
+                "SSS"
+            ],
+            "key": {
+                "T": "REDSTONE_TORCH",
+                "R": "REDSTONE_WIRE",
+                "S": "STONE"
+            },
+            "result": {
+                "key": "REDSTONE_REPEATER",
+                "count": 1
+            }
+        },
+        {
+            "id": "redstone_comparator",
+            "type": "crafting_shaped",
+            "pattern": [
+                " T ",
+                "TQT",
+                "SSS"
+            ],
+            "key": {
+                "T": "REDSTONE_TORCH",
+                "Q": "GLASS",
+                "S": "STONE"
+            },
+            "result": {
+                "key": "REDSTONE_COMPARATOR",
+                "count": 1
+            }
+        },
+        {
+            "id": "piston",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PPP",
+                "CIC",
+                "CRC"
+            ],
+            "key": {
+                "P": "PLANKS_OAK",
+                "C": "COBBLE_STONE",
+                "I": "IRON_INGOT",
+                "R": "REDSTONE_WIRE"
+            },
+            "result": {
+                "key": "PISTON",
+                "count": 1
+            }
+        },
+        {
+            "id": "sticky_piston",
+            "type": "crafting_shaped",
+            "pattern": [
+                "C",
+                "P"
+            ],
+            "key": {
+                "C": "CACTUS",
+                "P": "PISTON"
+            },
+            "result": {
+                "key": "STICKY_PISTON",
+                "count": 1
+            }
+        },
+        {
+            "id": "observer",
+            "type": "crafting_shaped",
+            "pattern": [
+                "CCC",
+                "RRG",
+                "CCC"
+            ],
+            "key": {
+                "C": "COBBLE_STONE",
+                "R": "REDSTONE_WIRE",
+                "G": "GLASS"
+            },
+            "result": {
+                "key": "OBSERVER",
+                "count": 1
+            }
+        }
+    ],
+    "smelting": [
+        {
+            "id": "stone_from_cobblestone",
+            "ingredient": "COBBLE_STONE",
+            "result": "STONE",
+            "experience": 0.1,
+            "cookingtime": 200
+        },
+        {
+            "id": "glass_from_sand",
+            "ingredient": "SAND",
+            "result": "GLASS",
+            "experience": 0.1,
+            "cookingtime": 200
+        },
+        {
+            "id": "iron_ingot_from_ore",
+            "ingredient": "IRON_ORE",
+            "result": "IRON_INGOT",
+            "experience": 0.7,
+            "cookingtime": 200
+        },
+        {
+            "id": "gold_ingot_from_ore",
+            "ingredient": "GOLD_ORE",
+            "result": "GOLD_INGOT",
+            "experience": 1.0,
+            "cookingtime": 200
+        },
+        {
+            "id": "coal_from_ore",
+            "ingredient": "COAL_ORE",
+            "result": "COAL",
+            "experience": 0.1,
+            "cookingtime": 200
+        },
+        {
+            "id": "charcoal_from_log",
+            "ingredient": "LOG_OAK",
+            "result": "CHARCOAL",
+            "experience": 0.15,
+            "cookingtime": 200
+        },
+        {
+            "id": "redstone_from_ore",
+            "ingredient": "REDSTONE_ORE",
+            "result": "REDSTONE_WIRE",
+            "experience": 0.7,
+            "cookingtime": 200
+        },
+        {
+            "id": "smoothstone_slab_smelt",
+            "ingredient": "STONE_SLAB",
+            "result": "SMOOTHSTONE_SLAB",
+            "experience": 0.1,
+            "cookingtime": 200
+        }
+    ],
+    "fuels": {
+        "COAL": 1600,
+        "CHARCOAL": 1600,
+        "LOG_OAK": 300,
+        "PLANKS_OAK": 300,
+        "CRAFTING_TABLE": 300,
+        "CHEST": 300,
+        "PLANKS_OAK_FENCE": 300,
+        "PLANKS_OAK_STAIRS": 300,
+        "OAK_TRAPDOOR": 300,
+        "OAK_PRESSURE_PLATE": 300,
+        "LADDER": 300,
+        "OAK_DOOR": 200,
+        "WOODEN_PICKAXE": 200,
+        "WOODEN_AXE": 200,
+        "WOODEN_SHOVEL": 200,
+        "WOODEN_SWORD": 200,
+        "WOODEN_HOE": 200,
+        "PLANKS_OAK_SLAB": 150,
+        "STICK": 100,
+        "OAK_BUTTON": 100,
+        "SAPLING_OAK": 100,
+        "DEADBUSH": 100,
+        "WHITE_WOOL": 100,
+        "WHITE_WOOL_CARPET": 67
+    }
+}

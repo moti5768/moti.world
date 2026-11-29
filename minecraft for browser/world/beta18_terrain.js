@@ -29,6 +29,100 @@ const D_SX = 5;
 const D_SY = 17; // 0..16 -> Y=0..128 (8ブロック間隔)
 const D_SZ = 5;
 
+// Minecraft Java Edition (BiomeDecorator / WorldGenMinable) 準拠の鉱脈・地下ポケット設定
+const ORE_VEIN_SPECS = [
+    { key: "DIRT", size: 33, count: 10, minY: 0, maxY: 128, triangular: false, salt: 0x10101 },
+    { key: "GRAVEL", size: 33, count: 8, minY: 0, maxY: 128, triangular: false, salt: 0x20203 },
+    { key: "COAL_ORE", size: 17, count: 20, minY: 0, maxY: 128, triangular: false, salt: 0x30305 },
+    { key: "IRON_ORE", size: 9, count: 20, minY: 0, maxY: 64, triangular: false, salt: 0x40407 },
+    { key: "GOLD_ORE", size: 9, count: 2, minY: 0, maxY: 32, triangular: false, salt: 0x5050B },
+    { key: "REDSTONE_ORE", size: 8, count: 8, minY: 0, maxY: 16, triangular: false, salt: 0x6060D },
+    { key: "LAPIS_ORE", size: 7, count: 1, minY: 0, maxY: 32, triangular: true, salt: 0x70711 }
+];
+
+const INV_2_32 = 1.0 / 4294967296.0;
+
+function makeVeinRng(cx, cz, seedMix, salt) {
+    let s = (Math.imul(cx | 0, 374761393) ^ Math.imul(cz | 0, 668265263) ^ (seedMix | 0) ^ (salt | 0)) | 0;
+    return () => {
+        s = (s + 0x6D2B79F5) | 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0);
+    };
+}
+
+/**
+ * Java Edition WorldGenMinable#generate 準拠の楕円体スイープ鉱脈を outData（自チャンク範囲）へ書き込む
+ */
+function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size, oreId, stoneId, rng) {
+    // 自チャンク(16x16)と交差しない隣接チャンクの鉱脈を事前スキップ
+    const margin = (size >> 2) + 3;
+    if (
+        startX + margin < baseX ||
+        startX - margin > baseX + 15 ||
+        startZ + margin < baseZ ||
+        startZ - margin > baseZ + 15
+    ) {
+        return;
+    }
+
+    const angle = (rng() * INV_2_32) * Math.PI;
+    const dxSpan = Math.sin(angle) * size * 0.125;
+    const dzSpan = Math.cos(angle) * size * 0.125;
+    const x1 = startX + 0.5 + dxSpan;
+    const x2 = startX + 0.5 - dxSpan;
+    const z1 = startZ + 0.5 + dzSpan;
+    const z2 = startZ + 0.5 - dzSpan;
+    const y1 = startY + ((rng() % 3) | 0) - 2;
+    const y2 = startY + ((rng() % 3) | 0) - 2;
+
+    for (let l = 0; l <= size; l++) {
+        const t = l / size;
+        const vx = x1 + (x2 - x1) * t;
+        const vy = y1 + (y2 - y1) * t;
+        const vz = z1 + (z2 - z1) * t;
+        const scale = (rng() * INV_2_32) * size * 0.0625;
+        const rad = ((Math.sin(t * Math.PI) + 1.0) * scale + 1.0) * 0.5;
+        if (rad <= 0) continue;
+
+        const minBx = Math.max(baseX, Math.floor(vx - rad));
+        const maxBx = Math.min(baseX + 15, Math.floor(vx + rad));
+        if (minBx > maxBx) continue;
+
+        const minBz = Math.max(baseZ, Math.floor(vz - rad));
+        const maxBz = Math.min(baseZ + 15, Math.floor(vz + rad));
+        if (minBz > maxBz) continue;
+
+        const minBy = Math.max(1, Math.floor(vy - rad));
+        const maxBy = Math.min(126, Math.floor(vy + rad));
+        const invRad = 1.0 / rad;
+
+        for (let bx = minBx; bx <= maxBx; bx++) {
+            const ndx = (bx + 0.5 - vx) * invRad;
+            const ndx2 = ndx * ndx;
+            if (ndx2 >= 1.0) continue;
+            const xOff = (bx - baseX) << 12;
+
+            for (let by = minBy; by <= maxBy; by++) {
+                const ndy = (by + 0.5 - vy) * invRad;
+                const nxy2 = ndx2 + ndy * ndy;
+                if (nxy2 >= 1.0) continue;
+
+                for (let bz = minBz; bz <= maxBz; bz++) {
+                    const ndz = (bz + 0.5 - vz) * invRad;
+                    if (nxy2 + ndz * ndz >= 1.0) continue;
+
+                    const idx = xOff | ((bz - baseZ) << 8) | by;
+                    if (outData[idx] === stoneId) {
+                        outData[idx] = oreId;
+                    }
+                }
+            }
+        }
+    }
+}
+
 function fade(t) {
     const t3 = t * t * t;
     return t3 * (t * (t * 6 - 15) + 10);
@@ -431,7 +525,7 @@ export function createBeta18TerrainEngine() {
 
                 colTopYMap[xMap | z] = topSolidY;
 
-                // 5. 岩盤層 (Y=0..4)・洞窟カービング・7種鉱石＆砂利ポケット
+                // 5. 岩盤層 (Y=0..4) ＆ 洞窟カービング
                 outData[xzOff] = BEDROCK;
                 const caveMaxY = (topSolidY <= seaLevel) ? (topSolidY - 3) : topSolidY;
 
@@ -445,30 +539,52 @@ export function createBeta18TerrainEngine() {
 
                     if (y >= 5 && y < caveMaxY && isCave(y, topSolidY, nx, y * scaleY, nz)) {
                         outData[idx] = (y <= 11) ? LAVA : SKY;
-                        continue;
                     }
+                }
+            }
+        }
 
-                    if (outData[idx] !== STONE) continue;
+        // 6. Java Edition WorldGenMinable 準拠の鉱脈＆地下ポケット生成（3x3チャンク参照で境界をシームレス接続）
+        for (let ox = -1; ox <= 1; ox++) {
+            const ncx = cx + ox;
+            const nBaseX = ncx << 4;
+            for (let oz = -1; oz <= 1; oz++) {
+                const ncz = cz + oz;
+                const nBaseZ = ncz << 4;
 
-                    let h3 = (colHash ^ Math.imul(y, 2246822519)) | 0;
-                    h3 = (Math.imul(h3 ^ (h3 >>> 16), 3266489917)) >>> 0;
-                    const roll = h3 & 1023;
+                for (let sIdx = 0; sIdx < ORE_VEIN_SPECS.length; sIdx++) {
+                    const spec = ORE_VEIN_SPECS[sIdx];
+                    const oreId = blockIds[spec.key];
+                    if (!oreId) continue;
 
-                    if (y <= 16 && roll < 10) {
-                        outData[idx] = REDSTONE_ORE;
-                    } else if (y <= 32 && roll >= 10 && roll < 16) {
-                        outData[idx] = GOLD_ORE;
-                    } else if (y >= 10 && y <= 32 && roll >= 16 && roll < 21) {
-                        outData[idx] = LAPIS_ORE;
-                    } else if (isMountain && y <= 32 && roll >= 21 && roll < 25) {
-                        outData[idx] = EMERALD_ORE;
-                    } else if (y <= 64 && roll >= 25 && roll < 43) {
-                        outData[idx] = IRON_ORE;
-                    } else if (y <= 128 && roll >= 43 && roll < 67) {
-                        outData[idx] = COAL_ORE;
-                    } else if (y <= 60 && roll >= 67 && roll < 83) {
-                        outData[idx] = GRAVEL;
+                    const spanY = spec.maxY - spec.minY;
+                    for (let v = 0; v < spec.count; v++) {
+                        // 鉱脈ごとに独立シードを使うため、他チャンクのスキップ有無に関わらず境界で100%一致
+                        const rng = makeVeinRng(ncx, ncz, seedMix, spec.salt + Math.imul(v, 977));
+                        const startX = nBaseX + (rng() & 15);
+                        const startZ = nBaseZ + (rng() & 15);
+                        const startY = spec.triangular
+                            ? (spec.minY + ((rng() % 16) | 0) + ((rng() % 16) | 0))
+                            : (spec.minY + ((rng() % spanY) | 0));
+
+                        carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, spec.size, oreId, STONE, rng);
                     }
+                }
+            }
+        }
+
+        // 7. 山岳 (Extreme Hills) 専用: エメラルド鉱石の単発生成（Java Edition 準拠: 3〜8回 / Y=4..31）
+        if (EMERALD_ORE) {
+            const emRng = makeVeinRng(cx, cz, seedMix, 0x80817);
+            const emCount = 3 + ((emRng() % 6) | 0);
+            for (let i = 0; i < emCount; i++) {
+                const lx = emRng() & 15;
+                const lz = emRng() & 15;
+                const ly = 4 + ((emRng() % 28) | 0);
+                if (areaBiomes[(lz + 8) * 33 + (lx + 8)] !== BETA18_IDS.EXTREME_HILLS) continue;
+                const idx = (lx << 12) | (lz << 8) | ly;
+                if (outData[idx] === STONE) {
+                    outData[idx] = EMERALD_ORE;
                 }
             }
         }

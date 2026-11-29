@@ -125,7 +125,11 @@ export function createPlayerData() {
         for (let slot = 0; slot < data.inventory.length; slot++) {
             const item = data.inventory[slot];
             if (item && item.key && item.count > 0) {
-                compactInv.push({ Slot: slot, id: item.id, key: item.key, Count: item.count });
+                const entry = { Slot: slot, id: item.id, key: item.key, Count: item.count };
+                if (Number.isInteger(item.durability) && item.durability >= 0) {
+                    entry.durability = item.durability;
+                }
+                compactInv.push(entry);
             }
         }
         return {
@@ -187,11 +191,15 @@ export function createPlayerData() {
                 const it = nbt.Inventory[i];
                 if (!it || !Number.isInteger(it.Slot)) continue;
                 if (it.Slot >= 0 && it.Slot < data.inventory.length && it.key) {
-                    data.inventory[it.Slot] = {
+                    const rec = {
                         id: it.id || `minecraft:${String(it.key).toLowerCase()}`,
                         key: String(it.key),
                         count: it.Count | 0
                     };
+                    if (Number.isInteger(it.durability) && it.durability >= 0) {
+                        rec.durability = it.durability;
+                    }
+                    data.inventory[it.Slot] = rec;
                 }
             }
         }
@@ -205,7 +213,7 @@ export function createPlayerData() {
         return (item && item.key && item.count > 0) ? item : null;
     }
 
-    function setSlot(slotIdx, key, count = 1) {
+    function setSlot(slotIdx, key, count = 1, durability = null) {
         if (slotIdx < 0 || slotIdx >= data.inventory.length) return null;
         const n = count | 0;
         if (!key || n <= 0) {
@@ -214,6 +222,9 @@ export function createPlayerData() {
         }
         const clamped = Math.max(1, Math.min(MAX_STACK_SIZE, n));
         const rec = { id: `minecraft:${String(key).toLowerCase()}`, key: String(key), count: clamped };
+        if (Number.isInteger(durability) && durability >= 0) {
+            rec.durability = durability;
+        }
         data.inventory[slotIdx] = rec;
         return rec;
     }

@@ -1,7 +1,19 @@
 "use strict";
 import { getBlockStateProp, setBlockStateProp, packRawBlock } from '../../blockstate.js';
-import { getCustomCollision } from '../collision.js';
-import { BLOCK_TYPES, defineBlocks } from '../registry.js';
+import { createBox, getCustomCollision } from '../collision.js';
+import { BLOCK_TYPES, defineBlocks, getBlockConfiguration } from '../registry.js';
+
+const CACTUS_COLLISION = Object.freeze([
+    createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)
+]);
+
+function isCactusBlockedByNeighbor(blockId) {
+    if (blockId === BLOCK_TYPES.SKY || blockId === BLOCK_TYPES.WATER) return false;
+    if (blockId === BLOCK_TYPES.LAVA) return true;
+    const cfg = getBlockConfiguration(blockId);
+    if (!cfg) return false;
+    return cfg.collision !== false || cfg.isOpaqueCube === true;
+}
 
 // クロス植物の1行量産ヘルパー
 function plant(name, texture, size, offsetY, overwrite = false) {
@@ -212,6 +224,58 @@ defineBlocks({
     SAPLING_OAK: plant("sapling_oak", "textures/blocks/sapling_oak.png", 0.8, 0.4, false),
     DEADBUSH: plant("deadbush", "textures/blocks/deadbush.png", 0.8, 0.4, false),
 
+    CACTUS: {
+        name: "cactus",
+        creativeTab: "natural",
+        hardness: 0.4,
+        geometryType: "cactus",
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        collision: true,
+        customCollision: () => CACTUS_COLLISION,
+        selectionSize: { x: 14 / 16, y: 1, z: 14 / 16 },
+        selectionOffset: { x: 0.5, y: 0.5, z: 0.5 },
+        textures: {
+            top: "textures/blocks/cactus_top.png",
+            side: "textures/blocks/cactus_side.png",
+            bottom: "textures/blocks/cactus_bottom.png"
+        },
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
+            if (wy <= 0 || wy >= 255) return false;
+            const belowId = getBlockIdFn(wx, wy - 1, wz);
+            if (belowId !== BLOCK_TYPES.SAND && belowId !== BLOCK_TYPES.CACTUS) return false;
+            if (isCactusBlockedByNeighbor(getBlockIdFn(wx + 1, wy, wz))) return false;
+            if (isCactusBlockedByNeighbor(getBlockIdFn(wx - 1, wy, wz))) return false;
+            if (isCactusBlockedByNeighbor(getBlockIdFn(wx, wy, wz + 1))) return false;
+            if (isCactusBlockedByNeighbor(getBlockIdFn(wx, wy, wz - 1))) return false;
+            return true;
+        },
+        onRandomTick: ({ x, y, z, getBlockId, setBlock, nextRng, chunkHeight }) => {
+            if (y + 1 >= chunkHeight) return;
+            if (getBlockId(x, y + 1, z) !== BLOCK_TYPES.SKY) return;
+            // 下方向に連続するサボテンの高さを数え、最大3段まで成長
+            let height = 1;
+            while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === BLOCK_TYPES.CACTUS) {
+                height++;
+            }
+            if (height >= 3) return;
+            if ((nextRng() & 15) !== 0) return;
+
+            const ny = y + 1;
+            if (
+                isCactusBlockedByNeighbor(getBlockId(x + 1, ny, z)) ||
+                isCactusBlockedByNeighbor(getBlockId(x - 1, ny, z)) ||
+                isCactusBlockedByNeighbor(getBlockId(x, ny, z + 1)) ||
+                isCactusBlockedByNeighbor(getBlockId(x, ny, z - 1))
+            ) {
+                return;
+            }
+            setBlock(x, ny, z, BLOCK_TYPES.CACTUS);
+        }
+    },
+
     WATER: {
         name: "water",
         properties: { level: { min: 0, max: 7, default: 0 }, falling: false },
@@ -241,5 +305,28 @@ defineBlocks({
         geometryType: "water",
         lightLevel: 15,
         previewType: "3D"
+    },
+
+    FIRE: {
+        name: "fire",
+        creativeTab: "functional",
+        properties: { age: { min: 0, max: 15, default: 0 } },
+        supportRule: "fire",
+        shapeMode: "connect_fire",
+        geometryType: "fire",
+        textures: { all: "textures/blocks/flame_atlas.png" },
+        animated: { frameTime: 1, doubleSide: true },
+        alphaCutout: true,
+        collision: false,
+        transparent: true,
+        overwrite: true,
+        lightOpacity: 0,
+        lightLevel: 15,
+        hardness: 0.0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        previewType: "2D",
+        selectionSize: { x: 1, y: 0.0625, z: 1 },
+        selectionOffset: { x: 0.5, y: 0.03125, z: 0.5 }
     }
 });

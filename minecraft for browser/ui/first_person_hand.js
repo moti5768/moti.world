@@ -198,13 +198,25 @@ function loadExtruded2DEntry(texPath, onReady) {
 
     const img = new Image();
     img.onload = () => {
-        const tex = new THREE.Texture(img);
+        let srcDrawable = img;
+        if (img.height > img.width && (img.height % img.width) === 0) {
+            const frameCanvas = document.createElement('canvas');
+            frameCanvas.width = img.width;
+            frameCanvas.height = img.width;
+            const fCtx = frameCanvas.getContext('2d');
+            if (fCtx) {
+                fCtx.imageSmoothingEnabled = false;
+                fCtx.drawImage(img, 0, 0, img.width, img.width, 0, 0, img.width, img.width);
+                srcDrawable = frameCanvas;
+            }
+        }
+        const tex = new THREE.Texture(srcDrawable);
         tex.magFilter = THREE.NearestFilter;
         tex.minFilter = THREE.NearestFilter;
         tex.generateMipmaps = false;
         tex.needsUpdate = true;
 
-        const built = buildExtruded2DGeometry(img);
+        const built = buildExtruded2DGeometry(srcDrawable);
         entry.texture = tex;
         entry.geometry = built.geometry;
         entry.isGrayscale = built.isGrayscale;
@@ -520,7 +532,8 @@ export function createFirstPersonHand(deps) {
             if (token !== buildToken) return;
             if (entry.failed || !entry.texture) {
                 clearCurrentHeldModel();
-                attach3DBlockModel(blockId, cfg);
+                if (cfg.geometryType !== "none") attach3DBlockModel(blockId, cfg);
+                else attachBareArm();
                 return;
             }
             mesh.geometry = entry.geometry;
@@ -552,7 +565,7 @@ export function createFirstPersonHand(deps) {
         }
 
         const cfg = getBlockConfiguration(displayedBlockId);
-        if (!cfg || cfg.geometryType === "none") {
+        if (!cfg) {
             attachBareArm();
             return;
         }
@@ -560,9 +573,13 @@ export function createFirstPersonHand(deps) {
         const tex2D = resolve2DTexturePath(cfg);
         if (tex2D) {
             attach2DItemModel(displayedBlockId, cfg, tex2D, token);
-        } else {
-            attach3DBlockModel(displayedBlockId, cfg);
+            return;
         }
+        if (cfg.geometryType === "none") {
+            attachBareArm();
+            return;
+        }
+        attach3DBlockModel(displayedBlockId, cfg);
     }
 
     function setHeldBlock(blockId, playEquipAnim = true) {

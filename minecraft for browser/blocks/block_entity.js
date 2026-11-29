@@ -3,9 +3,9 @@ import { getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js'
 
 /* ======================================================
    【BlockEntity (旧 TileEntity) 管理エンジン】(blocks/block_entity.js)
-   - Minecraft Java Edition BlockEntity / BlockEntityType 準拠
-   - 座標 (x, y, z) に紐づく任意データ（チェスト中身・かまど燃焼時間・看板文字等）を管理
-   - 20TPS のサーバーTick実行・ブロック破壊時の自動削除・IndexedDB 永続化を提供
+   - Minecraft Java Edition BlockEntity / AbstractFurnaceBlockEntity 完全準拠
+   - かまど: 実燃料スロット・RecipeEngine 連携・200 ticks 精錬・進行度巻き戻し・lit 自動同期
+   - ブロック破壊時の格納アイテムドロップ・コンパレーターアナログ信号・IndexedDB 永続化
    ====================================================== */
 
 function encodeBlockKey(wx, wy, wz) {
@@ -17,11 +17,6 @@ function encodeBlockKey(wx, wy, wz) {
 
 const _blockEntityTypes = new Map();
 
-/**
- * 新しい BlockEntityType を登録する
- * @param {string} typeId 例: "minecraft:chest", "minecraft:furnace"
- * @param {object} spec   { createData, tick, serialize, deserialize, onRemoved }
- */
 export function registerBlockEntityType(typeId, spec) {
     if (!typeId || !spec || typeof spec !== "object") return null;
     const entry = Object.freeze({
@@ -44,30 +39,63 @@ function structuredCloneSafe(obj) {
     return obj ? JSON.parse(JSON.stringify(obj)) : {};
 }
 
-// ======================================================
-// 標準 BlockEntityType 登録（チェスト & かまど）
-// ======================================================
-registerBlockEntityType("minecraft:chest", {
-    createData: () => ({
-        customName: "",
-        slots: new Array(27).fill(null) // 各スロット: { key: "STONE", count: 1 } | null
-    })
-});
+function sanitizeSlotItem(raw) {
+    if (!raw || typeof raw.key !== "string" || !raw.key) return null;
+    const count = raw.count | 0;
+    if (count <= 0) return null;
+    const item = { key: raw.key, count: Math.min(64, count) };
+    if (Number.isInteger(raw.durability) && raw.durability >= 0) {
+        item.durability = raw.durability;
+    }
+    return item;
+}
 
-// かまど精錬レシピテーブル（registerSmeltingRecipe で後から自由に拡張可能）
+// 後方互換フォールバック用（RecipeEngine 未注入時のみ参照）
 export const SMELTING_RECIPES = {
     COBBLE_STONE: "STONE",
-    COBBLE_STONE_MOSSY: "STONE",
     SAND: "GLASS",
-    SANDSTONE: "SMOOTHSTONE_SLAB",
-    IRON_ORE: "STONE",
-    GOLD_ORE: "STONE",
-    LOG_OAK: "COAL_ORE"
+    IRON_ORE: "IRON_INGOT",
+    GOLD_ORE: "GOLD_INGOT",
+    COAL_ORE: "COAL",
+    LOG_OAK: "CHARCOAL",
+    REDSTONE_ORE: "REDSTONE_WIRE",
+    STONE_SLAB: "SMOOTHSTONE_SLAB"
 };
 
 export function registerSmeltingRecipe(inputKey, outputKey) {
     if (inputKey && outputKey) SMELTING_RECIPES[inputKey] = outputKey;
 }
+
+// ======================================================
+// 標準 BlockEntityType 登録（チェスト・コンパレーター・かまど）
+// ======================================================
+registerBlockEntityType("minecraft:chest", {
+    createData: () => ({
+        customName: "",
+        slots: new Array(27).fill(null)
+    }),
+    deserialize: (saved) => {
+        const slots = new Array(27).fill(null);
+        if (saved && Array.isArray(saved.slots)) {
+            for (let i = 0; i < 27; i++) {
+                slots[i] = sanitizeSlotItem(saved.slots[i]);
+            }
+        }
+        return {
+            customName: (saved && typeof saved.customName === "string") ? saved.customName : "",
+            slots
+        };
+    },
+    onRemoved: (be, ctx) => {
+        if (!be.data || !Array.isArray(be.data.slots) || typeof ctx.dropSlotItem !== "function") return;
+        for (let i = 0; i < be.data.slots.length; i++) {
+            const item = be.data.slots[i];
+            if (item && item.key && item.count > 0) {
+                ctx.dropSlotItem(item.key, be.x, be.y, be.z, item.count);
+            }
+        }
+    }
+});
 
 registerBlockEntityType("minecraft:comparator", {
     createData: () => ({
@@ -80,34 +108,72 @@ registerBlockEntityType("minecraft:furnace", {
         burnTime: 0,
         burnDuration: 0,
         cookTime: 0,
-        cookTimeTotal: 100, // 5秒 (100 ticks) で1個精錬
-        input: null,        // { key: "IRON_ORE", count: 1 }
-        fuelCount: 0,
-        output: null        // { key: "STONE", count: 1 }
+        cookTimeTotal: 200, // Java Edition 標準: 200 ticks (10秒)
+        input: null,        // { key, count } | null
+        fuel: null,         // { key, count } | null
+        output: null        // { key, count } | null
     }),
+    deserialize: (saved) => {
+        const s = saved || {};
+        // 旧バージョンセーブデータの fuelCount を石炭スロットへ自動移行
+        let fuel = sanitizeSlotItem(s.fuel);
+        if (!fuel && (s.fuelCount | 0) > 0) {
+            fuel = { key: "COAL", count: Math.min(64, s.fuelCount | 0) };
+        }
+        return {
+            burnTime: Math.max(0, s.burnTime | 0),
+            burnDuration: Math.max(0, s.burnDuration | 0),
+            cookTime: Math.max(0, s.cookTime | 0),
+            cookTimeTotal: Math.max(20, (s.cookTimeTotal | 0) || 200),
+            input: sanitizeSlotItem(s.input),
+            fuel,
+            output: sanitizeSlotItem(s.output)
+        };
+    },
+    onRemoved: (be, ctx) => {
+        const d = be.data;
+        if (!d || typeof ctx.dropSlotItem !== "function") return;
+        if (d.input && d.input.key && d.input.count > 0) ctx.dropSlotItem(d.input.key, be.x, be.y, be.z, d.input.count);
+        if (d.fuel && d.fuel.key && d.fuel.count > 0) ctx.dropSlotItem(d.fuel.key, be.x, be.y, be.z, d.fuel.count);
+        if (d.output && d.output.key && d.output.count > 0) ctx.dropSlotItem(d.output.key, be.x, be.y, be.z, d.output.count);
+    },
     tick: (be, ctx) => {
         const d = be.data;
         const wasLit = d.burnTime > 0;
         let invChanged = false;
 
+        // 1. 燃焼中の残り時間を毎 tick 1 減少（原料が無くても燃え続ける＝Java版準拠）
         if (d.burnTime > 0) {
             d.burnTime--;
         }
 
-        const resultKey = (d.input && d.input.count > 0)
-            ? (SMELTING_RECIPES[d.input.key] || "STONE")
-            : null;
-        const canSmelt = !!(resultKey && (!d.output || (d.output.key === resultKey && d.output.count < 64)));
+        // 2. 現在の原料に対する精錬レシピ解決
+        const hasInput = !!(d.input && d.input.key && d.input.count > 0);
+        const recipe = hasInput ? ctx.matchSmelting(d.input.key) : null;
+        const maxOutStack = recipe ? ctx.getMaxStack(recipe.resultKey) : 64;
+        const canBurn = !!(
+            recipe &&
+            (!d.output || (d.output.key === recipe.resultKey && d.output.count < maxOutStack))
+        );
 
-        // 燃焼切れ時に精錬可能＆燃料ありなら次の燃料を消費して着火
-        if (d.burnTime <= 0 && canSmelt && d.fuelCount > 0) {
-            d.fuelCount--;
-            d.burnTime = 200; // 10秒燃焼
-            d.burnDuration = 200;
-            invChanged = true;
+        // 3. 燃焼中でなく精錬可能なら、燃料スロットから1個消費して着火
+        if (d.burnTime <= 0 && canBurn && d.fuel && d.fuel.key && d.fuel.count > 0) {
+            const fuelTicks = ctx.getFuelBurnTicks(d.fuel.key);
+            if (fuelTicks > 0) {
+                d.burnTime = fuelTicks;
+                d.burnDuration = fuelTicks;
+                d.fuel.count--;
+                if (d.fuel.count <= 0) d.fuel = null;
+                invChanged = true;
+            }
         }
 
-        if (d.burnTime > 0 && canSmelt) {
+        // 4. 精錬進行・完了・ロールバック（Java Edition AbstractFurnaceBlockEntity#serverTick 完全一致）
+        if (d.burnTime > 0 && canBurn) {
+            const targetTotal = Math.max(20, (recipe.cookingTime | 0) || 200);
+            if (d.cookTimeTotal !== targetTotal) {
+                d.cookTimeTotal = targetTotal;
+            }
             d.cookTime++;
             if (d.cookTime >= d.cookTimeTotal) {
                 d.cookTime = 0;
@@ -115,16 +181,17 @@ registerBlockEntityType("minecraft:furnace", {
                 if (d.input.count <= 0) d.input = null;
 
                 if (!d.output) {
-                    d.output = { key: resultKey, count: 1 };
+                    d.output = { key: recipe.resultKey, count: 1 };
                 } else {
                     d.output.count++;
                 }
                 invChanged = true;
-                if (typeof ctx.onMessage === "function") {
-                    ctx.onMessage(`かまど [${be.x}, ${be.y}, ${be.z}] の精錬完了: ${resultKey} (計 ${d.output.count}個)`, "#55ff55");
-                }
             }
+        } else if (!canBurn) {
+            // 原料が無い・精錬不可・完成品満杯時は即時 0 リセット
+            if (d.cookTime !== 0) d.cookTime = 0;
         } else if (d.cookTime > 0) {
+            // 原料はあるが燃料切れになった場合は 2 ticks/tick の速度で巻き戻し
             d.cookTime = Math.max(0, d.cookTime - 2);
         }
 
@@ -144,12 +211,20 @@ export function createBlockEntityManager(deps) {
         getWorldRawLoaded,
         setBlockFromWorldTick,
         setBlockStateProp,
+        recipeEngine = null,
+        getMaxStackSize = null,
+        onDropItem = null,
         onMessage = null,
         onInventoryChanged = null
     } = deps;
 
-    const entitiesByKey = new Map(); // Map<coordKey, BlockEntity>
-    const tickingSet = new Set();    // Tick関数を持つ BlockEntity のみ高速巡回
+    const entitiesByKey = new Map();
+    const tickingSet = new Set();
+
+    const getMaxStack = (key) => {
+        if (typeof getMaxStackSize === "function") return getMaxStackSize(key);
+        return 64;
+    };
 
     const tickCtx = {
         getRaw: getWorldRawLoaded,
@@ -161,6 +236,25 @@ export function createBlockEntityManager(deps) {
             const nextMeta = setBlockStateProp(id, meta, propName, value);
             if (nextMeta === meta) return false;
             return setBlockFromWorldTick(wx, wy, wz, packRawBlock(id, nextMeta), true);
+        },
+        matchSmelting: (inputKey) => {
+            if (recipeEngine && typeof recipeEngine.matchSmelting === "function") {
+                return recipeEngine.matchSmelting(inputKey);
+            }
+            const res = SMELTING_RECIPES[inputKey];
+            return res ? { inputKey, resultKey: res, cookingTime: 200, experience: 0.1 } : null;
+        },
+        getFuelBurnTicks: (fuelKey) => {
+            if (recipeEngine && typeof recipeEngine.getFuelBurnTicks === "function") {
+                return recipeEngine.getFuelBurnTicks(fuelKey);
+            }
+            return (fuelKey === "COAL" || fuelKey === "CHARCOAL")
+                ? 1600
+                : (fuelKey === "PLANKS_OAK" || fuelKey === "LOG_OAK" ? 300 : 0);
+        },
+        getMaxStack,
+        dropSlotItem: (key, wx, wy, wz, count) => {
+            if (typeof onDropItem === "function") onDropItem(key, wx, wy, wz, count);
         },
         onMessage,
         onInventoryChanged
@@ -183,7 +277,7 @@ export function createBlockEntityManager(deps) {
                 const s = slots[i];
                 if (s && s.count > 0) {
                     nonEmpty++;
-                    fillSum += Math.min(1.0, s.count / 64);
+                    fillSum += Math.min(1.0, s.count / getMaxStack(s.key));
                 }
             }
             return nonEmpty === 0 ? 0 : (Math.floor((fillSum / slots.length) * 14) + 1);
@@ -193,9 +287,9 @@ export function createBlockEntityManager(deps) {
             const d = be.data;
             let nonEmpty = 0;
             let fillSum = 0;
-            if (d.input && d.input.count > 0) { nonEmpty++; fillSum += Math.min(1.0, d.input.count / 64); }
-            if (d.fuelCount > 0) { nonEmpty++; fillSum += Math.min(1.0, d.fuelCount / 64); }
-            if (d.output && d.output.count > 0) { nonEmpty++; fillSum += Math.min(1.0, d.output.count / 64); }
+            if (d.input && d.input.count > 0) { nonEmpty++; fillSum += Math.min(1.0, d.input.count / getMaxStack(d.input.key)); }
+            if (d.fuel && d.fuel.count > 0) { nonEmpty++; fillSum += Math.min(1.0, d.fuel.count / getMaxStack(d.fuel.key)); }
+            if (d.output && d.output.count > 0) { nonEmpty++; fillSum += Math.min(1.0, d.output.count / getMaxStack(d.output.key)); }
             return nonEmpty === 0 ? 0 : (Math.floor((fillSum / 3) * 14) + 1);
         }
 

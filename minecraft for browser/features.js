@@ -18,6 +18,7 @@ const ID_ROSE = BLOCK_TYPES.FLOWER_ROSE;
 const ID_MUSHROOM_RED = BLOCK_TYPES.MUSHROOM_RED;
 const ID_MUSHROOM_BROWN = BLOCK_TYPES.MUSHROOM_BROWN;
 const ID_DEADBUSH = BLOCK_TYPES.DEADBUSH;
+const ID_CACTUS = BLOCK_TYPES.CACTUS;
 
 const TREE_OFFSETS = [
     [-1, -1], [0, -1], [1, -1],
@@ -362,6 +363,52 @@ export const Features = {
     // 🥀 枯れ木パッチ（砂漠・沼地用）
     DEADBUSH_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
         placePlantPatch(lx, ly, lz, setBlock, getBlock, ID_DEADBUSH, 5, 4, true);
+    },
+
+    // 🌵 サボテン群生パッチ（砂漠用: 高さ 1〜3 ブロック・水平4隣接クリア確認付き）
+    CACTUS_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        if (!ID_CACTUS) return;
+        const bx = lx | 0;
+        const by = ly | 0;
+        const bz = lz | 0;
+        const next = makeCoordRng(bx, by, bz, 0xCAC705);
+
+        for (let i = 0; i < 6; i++) {
+            const wx = bx + ((next() % 9) | 0) - 4;
+            const wz = bz + ((next() % 9) | 0) - 4;
+            const wy = by + ((next() % 5) | 0) - 2;
+            if (wy <= 62 || wy >= 251) continue;
+
+            if (getBlock) {
+                if ((getBlock(wx, wy, wz) & 0xFFF) !== ID_SKY) continue;
+                if ((getBlock(wx, wy - 1, wz) & 0xFFF) !== ID_SAND) continue;
+                if (
+                    (getBlock(wx + 1, wy, wz) & 0xFFF) !== ID_SKY ||
+                    (getBlock(wx - 1, wy, wz) & 0xFFF) !== ID_SKY ||
+                    (getBlock(wx, wy, wz + 1) & 0xFFF) !== ID_SKY ||
+                    (getBlock(wx, wy, wz - 1) & 0xFFF) !== ID_SKY
+                ) {
+                    continue;
+                }
+            }
+
+            const h = 1 + (next() % 3); // 高さ 1..3
+            for (let dy = 0; dy < h; dy++) {
+                const cy = wy + dy;
+                if (getBlock) {
+                    if ((getBlock(wx, cy, wz) & 0xFFF) !== ID_SKY) break;
+                    if (
+                        (getBlock(wx + 1, cy, wz) & 0xFFF) !== ID_SKY ||
+                        (getBlock(wx - 1, cy, wz) & 0xFFF) !== ID_SKY ||
+                        (getBlock(wx, cy, wz + 1) & 0xFFF) !== ID_SKY ||
+                        (getBlock(wx, cy, wz - 1) & 0xFFF) !== ID_SKY
+                    ) {
+                        break;
+                    }
+                }
+                setBlock(wx, cy, wz, ID_CACTUS, false);
+            }
+        }
     },
 
     // --- 単体配置（後方互換維持） ---

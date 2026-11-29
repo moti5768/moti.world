@@ -4,7 +4,9 @@ import {
     getRawBlockId,
     getRawLocalState,
     getTransformMeta,
-    getBlockStateRawProp
+    getBlockStateProp,
+    getBlockStateRawProp,
+    hasBlockStateProp
 } from '../blockstate.js';
 import {
     getBlockGeometry,
@@ -184,6 +186,7 @@ export function createChunkMesher(deps) {
         getLightMap,
         generateChunkLightMap,
         getWireConnectionMask,
+        getFireConnectionMask = null,
         hasActiveBlockAnimations,
         isCoordHiddenByAnimation,
         onSectionBuilt
@@ -330,10 +333,11 @@ export function createChunkMesher(deps) {
         return id;
     }
 
-    function getConnectionMaskLocal(lx, ly, lz, targetGeometryType, getFn) {
+    function getConnectionMaskLocal(lx, ly, lz, targetGeometryType, getRawFn) {
         let mask = 0;
         for (let i = 0; i < 4; i++) {
-            const neighborId = getFn(lx + _CONN_OFFSETS_DX[i], ly, lz + _CONN_OFFSETS_DZ[i]);
+            const neighborRaw = getRawFn(lx + _CONN_OFFSETS_DX[i], ly, lz + _CONN_OFFSETS_DZ[i]);
+            const neighborId = getRawBlockId(neighborRaw);
             if (neighborId === 0) continue;
 
             if (isOpaqueBlock[neighborId] === 1) {
@@ -341,7 +345,16 @@ export function createChunkMesher(deps) {
                 continue;
             }
             const cfg = blockConfigFastArray[neighborId];
-            if (cfg && cfg.geometryType === targetGeometryType) {
+            if (!cfg) continue;
+            if (cfg.geometryType === targetGeometryType) {
+                mask |= (1 << _CONN_BITS[i]);
+                continue;
+            }
+            if (
+                cfg.isSlab === true &&
+                hasBlockStateProp(neighborId, "type") &&
+                getBlockStateProp(neighborId, getRawLocalState(neighborRaw), "type") === "double"
+            ) {
                 mask |= (1 << _CONN_BITS[i]);
             }
         }
@@ -352,9 +365,10 @@ export function createChunkMesher(deps) {
         const mode = cfg.shapeMode;
         if (!mode || mode === "static") return 0;
         if (mode === "raw") return meta;
-        if (mode === "connect_fence") return getConnectionMaskLocal(x, y, z, "fence", getFn);
-        if (mode === "connect_pane") return getConnectionMaskLocal(x, y, z, "pane", getFn);
+        if (mode === "connect_fence") return getConnectionMaskLocal(x, y, z, "fence", getRawFn);
+        if (mode === "connect_pane") return getConnectionMaskLocal(x, y, z, "pane", getRawFn);
         if (mode === "connect_wire") return getWireConnectionMask(x, y, z, getRawFn);
+        if (mode === "connect_fire") return typeof getFireConnectionMask === "function" ? getFireConnectionMask(x, y, z, getRawFn) : 1;
         if (mode === "liquid") return (aboveType === type) ? 8 : (meta & 0xF);
         if (mode.startsWith("propRaw:")) {
             return getBlockStateRawProp(type, meta, mode.slice(8));
@@ -388,7 +402,8 @@ export function createChunkMesher(deps) {
 
         const isUpsideDown = ((transformMeta >> 2) & 1) !== 0;
         const isCross = (cfg.geometryType === "cross");
-        const useSelfLight = isCross || (cfg.isLadder === true);
+        const isFire = (cfg.geometryType === "fire");
+        const useSelfLight = isCross || isFire || (cfg.isLadder === true);
         const bakedGroups = [];
 
         for (let g = 0; g < groups.length; g++) {
@@ -433,7 +448,7 @@ export function createChunkMesher(deps) {
             const wdz = Math.round(_v1.z);
 
             let fw = 1.0;
-            if (!isCross) {
+            if (!isCross && !isFire) {
                 if (wdy > 0.5) fw = 1.0;
                 else if (wdy < -0.5) fw = 0.5;
                 else if (Math.abs(wdz) > 0.5) fw = 0.65;
@@ -2358,9 +2373,10 @@ export function createChunkMesher(deps) {
     }
 
     /**
-     * mesh_worker.js の出力からチャンク Object3D を組み立てる（メインスレッド負荷を最小化）
-     */
-    function assembleChunkFromWorkerResult(cx, cz, voxelData, lightMap, workerResult, useFadeIn = false) {
+       * mesh_worker.js の出力からチャンク Object3D を組み立てる（メインスレッド負荷を最小化）
+       * @param {boolean} mergeFarSections - true の場合、16セクションを統合しつつ遠方カスタム詳細を分離管理
+       */
+    function assembleChunkFromWorkerResult(cx, cz, voxelData, lightMap, workerResult, useFadeIn = false, mergeFarSections = false) {
         const baseX = cx * CH_S;
         const baseZ = cz * CH_S;
         const container = new THREE.Object3D();
@@ -2380,6 +2396,10 @@ export function createChunkMesher(deps) {
 
         let chunkBiomeColors = null;
         const workerSecs = workerResult.sections;
+        let mergedGroup = null;
+        let mergedDetailGroup = null;
+        let mergedMinY = CH_H;
+        let mergedMaxY = -1;
 
         for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
             if (!hasWorkerVis) {
@@ -2408,28 +2428,68 @@ export function createChunkMesher(deps) {
 
             if (!cubeMesh && !customOpaqueMesh && !waterMesh) continue;
 
-            const secGroup = new THREE.Object3D();
-            secGroup.userData.sy = sy;
-            if (cubeMesh) secGroup.add(cubeMesh);
-            if (customOpaqueMesh) {
-                secGroup.add(customOpaqueMesh);
-                secGroup.userData.customDetailMesh = customOpaqueMesh;
-            }
-            if (waterMesh) secGroup.add(waterMesh);
-
             const boxMinY = BEDROCK_LEVEL + ws.minY;
             const boxMaxY = BEDROCK_LEVEL + ((ws.maxY + 1) < CH_H ? (ws.maxY + 1) : CH_H);
-            secGroup.userData.boundingBox = new THREE.Box3(
-                new THREE.Vector3(baseX, boxMinY, baseZ),
-                new THREE.Vector3(baseX + CH_S, boxMaxY, baseZ + CH_S)
-            );
-            secGroup.matrixAutoUpdate = false;
-            secGroup.updateMatrix();
-            secGroup.updateMatrixWorld(true);
 
-            container.add(secGroup);
-            sections[sy] = secGroup;
-            if (typeof onSectionBuilt === "function") onSectionBuilt();
+            if (mergeFarSections) {
+                if (!mergedGroup) {
+                    mergedGroup = new THREE.Object3D();
+                    mergedGroup.userData.sy = 0;
+                    mergedGroup.userData.isMergedChunk = true;
+                    mergedGroup.matrixAutoUpdate = false;
+                }
+                if (cubeMesh) mergedGroup.add(cubeMesh);
+                if (customOpaqueMesh) {
+                    if (!mergedDetailGroup) {
+                        mergedDetailGroup = new THREE.Object3D();
+                        mergedDetailGroup.matrixAutoUpdate = false;
+                        mergedDetailGroup.updateMatrix();
+                        mergedDetailGroup.visible = false; // 遠方生成時は初期非表示（8チャンク以内に近づくと自動復帰）
+                        mergedGroup.add(mergedDetailGroup);
+                        mergedGroup.userData.customDetailMesh = mergedDetailGroup;
+                    }
+                    mergedDetailGroup.add(customOpaqueMesh);
+                }
+                if (waterMesh) mergedGroup.add(waterMesh);
+                if (ws.minY < mergedMinY) mergedMinY = ws.minY;
+                if (ws.maxY > mergedMaxY) mergedMaxY = ws.maxY;
+                if (typeof onSectionBuilt === "function") onSectionBuilt();
+            } else {
+                const secGroup = new THREE.Object3D();
+                secGroup.userData.sy = sy;
+                if (cubeMesh) secGroup.add(cubeMesh);
+                if (customOpaqueMesh) {
+                    secGroup.add(customOpaqueMesh);
+                    secGroup.userData.customDetailMesh = customOpaqueMesh;
+                }
+                if (waterMesh) secGroup.add(waterMesh);
+
+                secGroup.userData.boundingBox = new THREE.Box3(
+                    new THREE.Vector3(baseX, boxMinY, baseZ),
+                    new THREE.Vector3(baseX + CH_S, boxMaxY, baseZ + CH_S)
+                );
+                secGroup.matrixAutoUpdate = false;
+                secGroup.updateMatrix();
+                secGroup.updateMatrixWorld(true);
+
+                container.add(secGroup);
+                sections[sy] = secGroup;
+                if (typeof onSectionBuilt === "function") onSectionBuilt();
+            }
+        }
+
+        if (mergeFarSections && mergedGroup && mergedMaxY >= 0) {
+            const mMinY = BEDROCK_LEVEL + mergedMinY;
+            const mMaxY = BEDROCK_LEVEL + ((mergedMaxY + 1) < CH_H ? (mergedMaxY + 1) : CH_H);
+            mergedGroup.userData.boundingBox = new THREE.Box3(
+                new THREE.Vector3(baseX, mMinY, baseZ),
+                new THREE.Vector3(baseX + CH_S, mMaxY, baseZ + CH_S)
+            );
+            mergedGroup.updateMatrix();
+            mergedGroup.updateMatrixWorld(true);
+            container.add(mergedGroup);
+            sections[0] = mergedGroup;
+            container.userData.mergedFar = true;
         }
 
         recomputeChunkBoundingBox(container);

@@ -91,11 +91,16 @@ const ITEM_NAME_ALIASES = Object.freeze({
     brown_mushroom_block: "MUSHROOM_BLOCK_BROWN",
     mushroom_stem: "MUSHROOM_STEM",
     coal_ore: "COAL_ORE",
-    coal: "COAL_ORE",
+    coal: "COAL",
+    charcoal: "CHARCOAL",
+    stick: "STICK",
     iron_ore: "IRON_ORE",
     raw_iron: "IRON_ORE",
+    iron_ingot: "IRON_INGOT",
     gold_ore: "GOLD_ORE",
     raw_gold: "GOLD_ORE",
+    gold_ingot: "GOLD_INGOT",
+    diamond: "DIAMOND",
     redstone_ore: "REDSTONE_ORE",
     lapis_ore: "LAPIS_ORE",
     lapis_lazuli: "LAPIS_ORE",
@@ -170,6 +175,7 @@ export function createLootTableEngine(deps) {
     // 読込済み JSON キャッシュ: Map<blockName, object | null>
     const tableCache = new Map();
     const inflightFetches = new Set();
+    const manifestFiles = new Set(); // loot_tables/index.json に登録済みのファイルのみ fetch 許可
 
     function resolveItemNameToBlockId(rawName) {
         const clean = stripNamespace(rawName);
@@ -303,12 +309,14 @@ export function createLootTableEngine(deps) {
     }
 
     /**
-     * loot_tables/blocks/<name>.json を非同期先読みしてキャッシュする（同一ブロックは1回のみ通信）
-     */
+       * loot_tables/blocks/<name>.json を非同期先読みしてキャッシュする
+       * ※ loot_tables/index.json に登録されたファイルのみ通信し、未配置ブロックの 404 を防止
+       */
     function prefetchBlockLoot(blockId) {
         const cfg = getBlockConfiguration(blockId);
         if (!cfg || !cfg.name) return;
         const blockName = cfg.name.toLowerCase();
+        if (!manifestFiles.has(blockName)) return;
         if (tableCache.has(blockName) || inflightFetches.has(blockName)) return;
 
         inflightFetches.add(blockName);
@@ -338,7 +346,9 @@ export function createLootTableEngine(deps) {
             let loaded = 0;
             await Promise.all(list.map(async (entry) => {
                 const name = String(entry || "").replace(/\.json$/i, "").toLowerCase();
-                if (!name || tableCache.has(name)) return;
+                if (!name) return;
+                manifestFiles.add(name);
+                if (tableCache.has(name)) return;
                 try {
                     const r = await fetch(`${basePath}/${name}.json`, { cache: "no-cache" });
                     if (r.ok) {
@@ -367,6 +377,7 @@ export function createLootTableEngine(deps) {
             bid === BLOCK_TYPES.BEDROCK ||
             bid === BLOCK_TYPES.WATER ||
             bid === BLOCK_TYPES.LAVA ||
+            bid === BLOCK_TYPES.FIRE ||
             bid === BLOCK_TYPES.PISTON_HEAD ||
             bid === BLOCK_TYPES.GLASS ||
             bid === BLOCK_TYPES.GLASS_PANE ||
@@ -422,6 +433,10 @@ export function createLootTableEngine(deps) {
         if (bid === BLOCK_TYPES.REDSTONE_REPEATER_ON) {
             const rep = BLOCK_TYPES.REDSTONE_REPEATER;
             return [{ blockId: rep, key: idToKey(rep), count: 1 }];
+        }
+        if (bid === BLOCK_TYPES.COAL_ORE && BLOCK_TYPES.COAL) {
+            const coal = BLOCK_TYPES.COAL;
+            return [{ blockId: coal, key: idToKey(coal), count: 1 }];
         }
         if (bid === BLOCK_TYPES.REDSTONE_ORE) {
             const dust = BLOCK_TYPES.REDSTONE_WIRE;
