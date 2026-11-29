@@ -630,7 +630,7 @@ const GEOMETRY_BUILDERS = {
         return geom;
     },
     lever: (config, meta = 0) => {
-        const mount = Math.min(meta & 7, 4);
+        const mount = Math.min(meta & 7, 5);
         const isOn = ((meta >> 3) & 1) !== 0;
 
         const base = new THREE.BoxGeometry(0.375, 0.1875, 0.50);
@@ -686,6 +686,9 @@ const GEOMETRY_BUILDERS = {
             merged.rotateX(Math.PI / 2);
             merged.rotateY(Math.PI);
             merged.translate(0.5, 0.5, 1.0);
+        } else if (mount === 5) {
+            merged.rotateX(Math.PI);
+            merged.translate(0.5, 1.0, 0.5);
         }
 
         return merged;

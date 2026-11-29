@@ -164,11 +164,12 @@ const TORCH_SELECTION_BOXES = Object.freeze([
 ]);
 
 const LEVER_SELECTION_BOXES = Object.freeze([
-    Object.freeze([createBox(0.25, 0.0, 0.25, 0.75, 0.625, 0.75)]),    // 0: floor
+    Object.freeze([createBox(0.25, 0.0, 0.25, 0.75, 0.625, 0.75)]),      // 0: floor
     Object.freeze([createBox(0.0, 0.1875, 0.25, 0.4375, 0.8125, 0.75)]), // 1: east (西壁付き)
     Object.freeze([createBox(0.5625, 0.1875, 0.25, 1.0, 0.8125, 0.75)]), // 2: west (東壁付き)
     Object.freeze([createBox(0.25, 0.1875, 0.0, 0.75, 0.8125, 0.4375)]), // 3: south (北壁付き)
-    Object.freeze([createBox(0.25, 0.1875, 0.5625, 0.75, 0.8125, 1.0)])  // 4: north (南壁付き)
+    Object.freeze([createBox(0.25, 0.1875, 0.5625, 0.75, 0.8125, 1.0)]), // 4: north (南壁付き)
+    Object.freeze([createBox(0.25, 0.375, 0.25, 0.75, 1.0, 0.75)])       // 5: ceiling (天井付き)
 ]);
 
 export function getCollisionBoxesReadOnly(type, meta = 0) {
@@ -192,7 +193,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "fence") return FENCE_SELECTION_BOXES_PRECOMPUTED[meta & 15];
     if (preset === "pane") return PANE_BOXES_PRECOMPUTED[meta & 15];
     if (preset === "torch" || preset === "redstone_torch") return TORCH_SELECTION_BOXES[Math.min(meta & 7, 4)];
-    if (preset === "lever") return LEVER_SELECTION_BOXES[Math.min(meta & 7, 4)];
+    if (preset === "lever") return LEVER_SELECTION_BOXES[Math.min(meta & 7, 5)];
     if (preset === "stairs") return CUSTOM_COLLISION_CACHE.stairs;
     if (preset === "chest") return CUSTOM_COLLISION_CACHE.chest;
     if (preset === "cactus") return CACTUS_SELECTION_BOXES;

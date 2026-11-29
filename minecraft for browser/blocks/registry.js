@@ -113,6 +113,50 @@ const PLACEMENT_STRATEGIES = {
 
         return preferred;
     },
+    mount_floor_wall_or_ceiling: (
+        cfg,
+        camDir,
+        rawNormal,
+        intersectPoint,
+        wx = null,
+        wy = null,
+        wz = null,
+        getBlockIdFn = null,
+        getRawFn = null
+    ) => {
+        const baseFlags = (cfg.defaultState ?? 0) & ~7;
+        let preferred = -1;
+        if (rawNormal.y > 0.5) preferred = baseFlags | 0;       // floor
+        else if (rawNormal.y < -0.5) preferred = baseFlags | 5; // ceiling
+        else if (rawNormal.x > 0.5) preferred = baseFlags | 1;  // east
+        else if (rawNormal.x < -0.5) preferred = baseFlags | 2; // west
+        else if (rawNormal.z > 0.5) preferred = baseFlags | 3;  // south
+        else if (rawNormal.z < -0.5) preferred = baseFlags | 4; // north
+
+        // クリック面に置けない場合は 床 → 天井 → 隣接4壁面 の順でフォールバック
+        if (wx !== null && wy !== null && wz !== null && typeof getBlockIdFn === "function") {
+            if (preferred >= 0 && canPlaceBlockAt(cfg.id, preferred, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                return preferred;
+            }
+            const floorMeta = baseFlags | 0;
+            if (preferred !== floorMeta && canPlaceBlockAt(cfg.id, floorMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                return floorMeta;
+            }
+            const ceilingMeta = baseFlags | 5;
+            if (preferred !== ceilingMeta && canPlaceBlockAt(cfg.id, ceilingMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                return ceilingMeta;
+            }
+            for (let m = 1; m <= 4; m++) {
+                const wallMeta = baseFlags | m;
+                if (wallMeta !== preferred && canPlaceBlockAt(cfg.id, wallMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
+                    return wallMeta;
+                }
+            }
+            return -1;
+        }
+
+        return preferred;
+    },
     axis_log: (cfg, camDir, rawNormal) => {
         const ax = Math.abs(rawNormal.x);
         const ay = Math.abs(rawNormal.y);
@@ -235,6 +279,34 @@ function hasFullSideSupport(wx, wy, wz, getBlockIdFn, getRawFn) {
     return !!(supportCfg && supportCfg.isOpaqueCube === true);
 }
 
+// Java Edition 準拠: 下面支持判定（フル不透明・グロウストーン・下付き/ダブルスラブ・下付き階段）
+function hasFullBottomSupport(wx, wy, wz, getBlockIdFn, getRawFn) {
+    if (wy < 0 || wy >= 256) return false;
+    if (typeof getRawFn === "function") {
+        const raw = getRawFn(wx, wy, wz);
+        const id = getRawBlockId(raw);
+        if (id === BLOCK_TYPES.SKY) return false;
+        if (BLOCK_TYPES.GLOWSTONE && id === BLOCK_TYPES.GLOWSTONE) return true;
+        const cfg = blockConfigLookup[id];
+        if (!cfg) return false;
+        if (cfg.isOpaqueCube === true) return true;
+        const state = getRawLocalState(raw);
+        if (cfg.isSlab === true) {
+            if (hasBlockStateProp(id, "type")) {
+                return getBlockStateProp(id, state, "type") !== "top";
+            }
+            return ((state >> 2) & 1) === 0;
+        }
+        if (cfg.isStairs === true && hasBlockStateProp(id, "half")) {
+            return getBlockStateProp(id, state, "half") === "bottom";
+        }
+        return false;
+    }
+    const supportId = getBlockIdFn(wx, wy, wz) & 0xFFF;
+    const supportCfg = blockConfigLookup[supportId];
+    return !!(supportCfg && supportCfg.isOpaqueCube === true);
+}
+
 // --- データ駆動・支持条件バリデータレジストリ ---
 const SUPPORT_VALIDATORS = {
     none: () => true,
@@ -248,13 +320,17 @@ const SUPPORT_VALIDATORS = {
     },
     mount_opaque: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         const mount = meta & 7;
-        if (meta < 0 || mount > 4) return false;
+        const maxMount = cfg.stateSchema?.mount?.values ? (cfg.stateSchema.mount.values.length - 1) : 4;
+        if (meta < 0 || mount > maxMount || mount > 5) return false;
         const sx = wx + MOUNT_SUPPORT_DX[mount];
         const sy = wy + MOUNT_SUPPORT_DY[mount];
         const sz = wz + MOUNT_SUPPORT_DZ[mount];
         if (sy < 0 || sy >= 256) return false;
         if (mount === 0) {
             return hasFullTopSupport(sx, sy, sz, getBlockIdFn, getRawFn);
+        }
+        if (mount === 5) {
+            return hasFullBottomSupport(sx, sy, sz, getBlockIdFn, getRawFn);
         }
         return hasFullSideSupport(sx, sy, sz, getBlockIdFn, getRawFn);
     },

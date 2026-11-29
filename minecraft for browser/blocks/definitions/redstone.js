@@ -20,10 +20,10 @@ function buttonBlock(name, pressTicks, options = {}) {
         redstoneDevice: true,
         buttonPressTicks: pressTicks,
         properties: {
-            mount: ['floor', 'east', 'west', 'south', 'north'],
+            mount: ['floor', 'east', 'west', 'south', 'north', 'ceiling'],
             powered: false
         },
-        placementRule: "mount_floor_or_wall",
+        placementRule: "mount_floor_wall_or_ceiling",
         supportRule: "mount_opaque",
         collision: false,
         transparent: true,
@@ -151,11 +151,11 @@ defineBlocks({
         redstoneConductive: false,
         redstoneConnectsWire: "all",
         properties: {
-            mount: ['floor', 'east', 'west', 'south', 'north'],
+            mount: ['floor', 'east', 'west', 'south', 'north', 'ceiling'],
             powered: false
         },
         interactCycle: "powered",
-        placementRule: "mount_floor_or_wall",
+        placementRule: "mount_floor_wall_or_ceiling",
         supportRule: "mount_opaque",
         shapeMode: "raw",
         selectionPreset: "lever",

@@ -298,7 +298,7 @@ export function createRedstoneEngine(deps) {
         const role = cfg.redstoneRole;
         if (role === "lever" || role === "button") {
             if (!getBlockStateProp(id, meta, "powered")) return 0;
-            const mount = Math.min(getBlockStateRawProp(id, meta, "mount"), 4);
+            const mount = Math.min(getBlockStateRawProp(id, meta, "mount"), 5);
             if (targetIsConductor) {
                 return (
                     tx === sx + MOUNT_SUPPORT_DX[mount] &&
@@ -889,7 +889,7 @@ export function createRedstoneEngine(deps) {
             if (role === "torch" || role === "wire") {
                 evalPistonsDist2(bx, by, bz);
             } else if (role === "lever" || role === "button") {
-                const mount = Math.min(getBlockStateRawProp(rId, rMeta, "mount"), 4);
+                const mount = Math.min(getBlockStateRawProp(rId, rMeta, "mount"), 5);
                 evalPistonsAround(
                     bx + MOUNT_SUPPORT_DX[mount],
                     by + MOUNT_SUPPORT_DY[mount],

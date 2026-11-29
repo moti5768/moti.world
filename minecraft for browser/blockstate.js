@@ -7,10 +7,10 @@
    - 16通りのバリアント・発光量・F3文字列を登録時に事前コンパイル（ランタイムゼロGC）
    ====================================================== */
 
-// 床(0)＋壁4方向(1:east/+X向き, 2:west/-X向き, 3:south/+Z向き, 4:north/-Z向き)に対応する支持ブロック相対オフセット
-export const MOUNT_SUPPORT_DX = Object.freeze([0, -1, 1, 0, 0]);
-export const MOUNT_SUPPORT_DY = Object.freeze([-1, 0, 0, 0, 0]);
-export const MOUNT_SUPPORT_DZ = Object.freeze([0, 0, 0, -1, 1]);
+// 床(0)＋壁4方向(1:east/+X向き, 2:west/-X向き, 3:south/+Z向き, 4:north/-Z向き)＋天井(5)に対応する支持ブロック相対オフセット
+export const MOUNT_SUPPORT_DX = Object.freeze([0, -1, 1, 0, 0, 0]);
+export const MOUNT_SUPPORT_DY = Object.freeze([-1, 0, 0, 0, 0, 1]);
+export const MOUNT_SUPPORT_DZ = Object.freeze([0, 0, 0, -1, 1, 0]);
 
 // 標準 BlockState スキーマ定義（registerStateSchema で後から自由に拡張可能）
 export const STATE_SCHEMAS = {
@@ -48,7 +48,7 @@ export const STATE_SCHEMAS = {
         lit: Object.freeze({ shift: 3, mask: 1, bool: true })
     }),
     LEVER: Object.freeze({
-        mount: Object.freeze({ shift: 0, mask: 7, values: Object.freeze(['floor', 'east', 'west', 'south', 'north']) }),
+        mount: Object.freeze({ shift: 0, mask: 7, values: Object.freeze(['floor', 'east', 'west', 'south', 'north', 'ceiling']) }),
         powered: Object.freeze({ shift: 3, mask: 1, bool: true })
     }),
     REPEATER_4: Object.freeze({

@@ -226,6 +226,28 @@ export function createChunkMesher(deps) {
     // カスタム形状テンプレート事前ベイクキャッシュ
     const _bakedCustomTemplateCache = new Map();
 
+    const _OPEN_LIGHT_DX = [1, -1, 0, 0, 0, 0];
+    const _OPEN_LIGHT_DY = [0, 0, 1, -1, 0, 0];
+    const _OPEN_LIGHT_DZ = [0, 0, 0, 0, 1, -1];
+
+    function sampleOpenNeighborLight(x, y, z, getFn, getLightFn) {
+        let maxSky = 0;
+        let maxBlk = 0;
+        for (let i = 0; i < 6; i++) {
+            const nx = x + _OPEN_LIGHT_DX[i];
+            const ny = y + _OPEN_LIGHT_DY[i];
+            const nz = z + _OPEN_LIGHT_DZ[i];
+            const nt = getFn(nx, ny, nz);
+            if (nt !== 0 && isOpaqueBlock[nt] === 1) continue;
+            const lv = getLightFn(nx, ny, nz);
+            const s = (lv >> 4) & 15;
+            const b = lv & 15;
+            if (s > maxSky) maxSky = s;
+            if (b > maxBlk) maxBlk = b;
+        }
+        return (maxSky << 4) | maxBlk;
+    }
+
     // 3x3 隣接チャンク参照用再利用バッファ（index = (dx + 1) * 3 + (dz + 1)、中央は 4）
     const _boundaryVoxelGrid = new Array(9).fill(null);
     const _boundaryLightGrid = new Array(9).fill(null);
@@ -403,7 +425,8 @@ export function createChunkMesher(deps) {
         const isUpsideDown = ((transformMeta >> 2) & 1) !== 0;
         const isCross = (cfg.geometryType === "cross");
         const isFire = (cfg.geometryType === "fire");
-        const useSelfLight = isCross || isFire || (cfg.isLadder === true);
+        const isFence = (cfg.geometryType === "fence");
+        const useSelfLight = isCross || isFire || isFence || (cfg.isLadder === true);
         const bakedGroups = [];
 
         for (let g = 0; g < groups.length; g++) {
@@ -455,6 +478,10 @@ export function createChunkMesher(deps) {
                 else fw = 0.8;
             }
 
+            let minX = Infinity, maxX = -Infinity;
+            let minY = Infinity, maxY = -Infinity;
+            let minZ = Infinity, maxZ = -Infinity;
+
             for (let vi = 0; vi < vertCount; vi++) {
                 const oi = origVertIndices[vi];
                 const o3 = oi * 3;
@@ -467,6 +494,13 @@ export function createChunkMesher(deps) {
                 bPos[d3 + 1] = _v1.y;
                 bPos[d3 + 2] = _v1.z;
 
+                if (_v1.x < minX) minX = _v1.x;
+                if (_v1.x > maxX) maxX = _v1.x;
+                if (_v1.y < minY) minY = _v1.y;
+                if (_v1.y > maxY) maxY = _v1.y;
+                if (_v1.z < minZ) minZ = _v1.z;
+                if (_v1.z > maxZ) maxZ = _v1.z;
+
                 const ony = normAttr ? normAttr.array[o3 + 1] : 1;
                 let u = uvAttr ? uvAttr.array[o2] : 0;
                 let v = uvAttr ? uvAttr.array[o2 + 1] : 0;
@@ -476,6 +510,22 @@ export function createChunkMesher(deps) {
                 }
                 bUv[d2] = u;
                 bUv[d2 + 1] = v;
+            }
+
+            const cellReceivesLight = (cfg.transparent === true) && (cfg.lightOpacity === undefined || cfg.lightOpacity < 15);
+            let grpSelfLight = useSelfLight;
+
+            if (!grpSelfLight && cellReceivesLight && cfg.geometryType !== "water") {
+                const isFlushBoundary =
+                    (wdx > 0 && maxX >= 0.999) ||
+                    (wdx < 0 && minX <= 0.001) ||
+                    (wdy > 0 && maxY >= 0.999) ||
+                    (wdy < 0 && minY <= 0.001) ||
+                    (wdz > 0 && maxZ >= 0.999) ||
+                    (wdz < 0 && minZ <= 0.001);
+                if (!isFlushBoundary) {
+                    grpSelfLight = true;
+                }
             }
 
             bakedGroups.push({
@@ -490,7 +540,8 @@ export function createChunkMesher(deps) {
                 wdy,
                 wdz,
                 fw255: fw * 255.0,
-                useSelfLight
+                useSelfLight: grpSelfLight,
+                cellReceivesLight
             });
         }
 
@@ -1459,9 +1510,21 @@ export function createChunkMesher(deps) {
                             const ic = grp.idxCount;
                             ensureBatchCapacity(batch, vc, ic);
 
-                            const light = grp.useSelfLight
-                                ? getLightLevel(x, y, z)
-                                : getLightLevel(x + grp.wdx, y + grp.wdy, z + grp.wdz);
+                            let light;
+                            if (grp.useSelfLight) {
+                                light = getLightLevel(x, y, z);
+                            } else {
+                                const lnx = x + grp.wdx;
+                                const lny = y + grp.wdy;
+                                const lnz = z + grp.wdz;
+                                if (isOpaqueBlock[get(lnx, lny, lnz)] === 1) {
+                                    light = grp.cellReceivesLight
+                                        ? getLightLevel(x, y, z)
+                                        : sampleOpenNeighborLight(x, y, z, get, getLightLevel);
+                                } else {
+                                    light = getLightLevel(lnx, lny, lnz);
+                                }
+                            }
                             let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
                             let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
                             let fwByte = (grp.fw255 + 0.5) | 0;
@@ -2235,9 +2298,21 @@ export function createChunkMesher(deps) {
                     const ic = grp.idxCount;
                     ensureBatchCapacity(batch, vc, ic);
 
-                    const light = grp.useSelfLight
-                        ? getLightLevel(x, y, z)
-                        : getLightLevel(x + grp.wdx, y + grp.wdy, z + grp.wdz);
+                    let light;
+                    if (grp.useSelfLight) {
+                        light = getLightLevel(x, y, z);
+                    } else {
+                        const lnx = x + grp.wdx;
+                        const lny = y + grp.wdy;
+                        const lnz = z + grp.wdz;
+                        if (isOpaqueBlock[get(lnx, lny, lnz)] === 1) {
+                            light = grp.cellReceivesLight
+                                ? getLightLevel(x, y, z)
+                                : sampleOpenNeighborLight(x, y, z, get, getLightLevel);
+                        } else {
+                            light = getLightLevel(lnx, lny, lnz);
+                        }
+                    }
                     let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
                     let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
                     let fwByte = (grp.fw255 + 0.5) | 0;
