@@ -255,6 +255,7 @@ export function createOcclusionCuller(deps) {
     let _lastFov = NaN;
     let _lastAspect = NaN;
     let _lastRenderDist = -1;
+    let _lastDisableOcclusion = false;
 
     const _prevVisibleChunks = [];
     const _prevVisibleSections = [];
@@ -268,6 +269,7 @@ export function createOcclusionCuller(deps) {
         _lastSceneVersion = -1;
         _lastGridVersion = -1;
         _lastChunkCount = -1;
+        _lastDisableOcclusion = false;
         _cachedTotalSections = 0;
         _prevVisibleChunks.length = 0;
         _prevVisibleSections.length = 0;
@@ -291,9 +293,10 @@ export function createOcclusionCuller(deps) {
         _gridStamp = 1;
     }
 
-    function fallbackFrustumOnly(loadedChunks) {
+    function fallbackFrustumOnly(loadedChunks, startCx = NaN, startCz = NaN) {
         let total = 0;
         let rendered = 0;
+        const hasCenter = Number.isFinite(startCx) && Number.isFinite(startCz);
 
         for (const chunk of loadedChunks.values()) {
             const bbox = chunk.userData.boundingBox;
@@ -301,6 +304,10 @@ export function createOcclusionCuller(deps) {
             chunk.visible = colVisible;
             const sections = chunk.userData.sections;
             if (!sections) continue;
+
+            const dcx = hasCenter ? (chunk.userData.cx - startCx) : 0;
+            const dcz = hasCenter ? (chunk.userData.cz - startCz) : 0;
+            const detailVisible = !hasCenter || (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
 
             for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
                 const sec = sections[sy];
@@ -313,7 +320,11 @@ export function createOcclusionCuller(deps) {
                 const sbox = sec.userData.boundingBox;
                 const vis = sbox ? _frustum.intersectsBox(sbox) : true;
                 sec.visible = vis;
-                if (vis) rendered++;
+                if (vis) {
+                    const detailMesh = sec.userData.customDetailMesh;
+                    if (detailMesh) detailMesh.visible = detailVisible;
+                    rendered++;
+                }
             }
         }
 
@@ -326,16 +337,18 @@ export function createOcclusionCuller(deps) {
       * - 静止フレームは 0ms でスキップ
       * - 同一チャンク内の視点回転時は全チャンク走査を省き、前フレーム表示分のみリセット
       */
-    function update(loadedChunks, camera, renderDistance) {
+    function update(loadedChunks, camera, renderDistance, disableOcclusion = false) {
         const camPos = camera.position;
         const camQ = camera.quaternion;
         const chunkCount = loadedChunks.size;
+        const skipOcclusion = !!disableOcclusion;
 
         // 1. カメラ姿勢・描画設定・チャンク構成が一切変わっていなければ即スキップ（静止時 0ms）
         if (
             _lastSceneVersion === _sceneVersion &&
             _lastChunkCount === chunkCount &&
             _lastRenderDist === renderDistance &&
+            _lastDisableOcclusion === skipOcclusion &&
             Math.abs(camPos.x - _lastCamX) < 1e-4 &&
             Math.abs(camPos.y - _lastCamY) < 1e-4 &&
             Math.abs(camPos.z - _lastCamZ) < 1e-4 &&
@@ -358,13 +371,37 @@ export function createOcclusionCuller(deps) {
         const rawStartSy = Math.floor((camPos.y - BEDROCK_LEVEL) / SECTION_HEIGHT);
         const startSy = rawStartSy < 0 ? 0 : (rawStartSy >= SECTIONS_PER_CHUNK ? SECTIONS_PER_CHUNK - 1 : rawStartSy);
 
+        // Java Edition LevelRenderer#setupRender 準拠: スペクテイターで固体ブロック内へ入った時は
+        // VisGraph カリングを解除し、地中の洞窟や周囲空間をフラスタムカリングのみで描画する
+        if (skipOcclusion) {
+            _lastGridVersion = -1;
+            _prevVisibleChunks.length = 0;
+            _prevVisibleSections.length = 0;
+            fallbackFrustumOnly(loadedChunks, startCx, startCz);
+            _lastSceneVersion = _sceneVersion;
+            _lastChunkCount = chunkCount;
+            _lastRenderDist = renderDistance;
+            _lastDisableOcclusion = true;
+            _lastCamX = camPos.x;
+            _lastCamY = camPos.y;
+            _lastCamZ = camPos.z;
+            _lastQX = camQ.x;
+            _lastQY = camQ.y;
+            _lastQZ = camQ.z;
+            _lastQW = camQ.w;
+            _lastFov = camera.fov;
+            _lastAspect = camera.aspect;
+            return stats;
+        }
+
         const startChunk = loadedChunks.get(encodeChunkKey(startCx, startCz));
         if (!startChunk) {
             _lastSceneVersion = -1;
             _lastGridVersion = -1;
+            _lastDisableOcclusion = false;
             _prevVisibleChunks.length = 0;
             _prevVisibleSections.length = 0;
-            fallbackFrustumOnly(loadedChunks);
+            fallbackFrustumOnly(loadedChunks, startCx, startCz);
             return stats;
         }
 
@@ -449,7 +486,9 @@ export function createOcclusionCuller(deps) {
         _qNodeIdx[tail] = startNodeIdx;
         tail++;
 
-        const startSec = startChunk.userData.sections ? startChunk.userData.sections[startSy] : null;
+        const startMergeSy = startChunk.userData.mergedFar ? (startChunk.userData.mergedSurfaceStartSy ?? 0) : SECTIONS_PER_CHUNK;
+        const startSecIdx = (startSy >= startMergeSy) ? startMergeSy : startSy;
+        const startSec = startChunk.userData.sections ? startChunk.userData.sections[startSecIdx] : null;
         if (startSec) {
             if (!startChunk.visible) {
                 startChunk.visible = true;
@@ -563,45 +602,25 @@ export function createOcclusionCuller(deps) {
                 _nodeStamp[nNodeIdx] = stamp;
                 _nodeEnteredFaces[nNodeIdx] = enterBit;
 
-                if (nChunk.userData.mergedFar) {
-                    const mSec = nChunk.userData.sections ? nChunk.userData.sections[0] : null;
-                    if (mSec && !mSec.visible) {
-                        const sbox = mSec.userData.boundingBox;
-                        if (nearCamNext || !sbox || _frustum.intersectsBox(sbox)) {
-                            if (!nChunk.visible) {
-                                nChunk.visible = true;
-                                _prevVisibleChunks.push(nChunk);
-                            }
-                            mSec.visible = true;
-                            const detailMesh = mSec.userData.customDetailMesh;
-                            if (detailMesh) {
-                                const dcx = ncx - startCx;
-                                const dcz = ncz - startCz;
-                                detailMesh.visible = (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
-                            }
-                            _prevVisibleSections.push(mSec);
-                            renderedSections++;
+                const mergeSy = nChunk.userData.mergedFar ? (nChunk.userData.mergedSurfaceStartSy ?? 0) : SECTIONS_PER_CHUNK;
+                const secIdx = (nsy >= mergeSy) ? mergeSy : nsy;
+                const targetSec = nChunk.userData.sections ? nChunk.userData.sections[secIdx] : null;
+                if (targetSec && !targetSec.visible) {
+                    const sbox = targetSec.userData.boundingBox;
+                    if (nearCamNext || !sbox || _frustum.intersectsBox(sbox)) {
+                        if (!nChunk.visible) {
+                            nChunk.visible = true;
+                            _prevVisibleChunks.push(nChunk);
                         }
-                    }
-                } else {
-                    const nSec = nChunk.userData.sections ? nChunk.userData.sections[nsy] : null;
-                    if (nSec) {
-                        const sbox = nSec.userData.boundingBox;
-                        if (nearCamNext || !sbox || _frustum.intersectsBox(sbox)) {
-                            if (!nChunk.visible) {
-                                nChunk.visible = true;
-                                _prevVisibleChunks.push(nChunk);
-                            }
-                            nSec.visible = true;
-                            const detailMesh = nSec.userData.customDetailMesh;
-                            if (detailMesh) {
-                                const dcx = ncx - startCx;
-                                const dcz = ncz - startCz;
-                                detailMesh.visible = (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
-                            }
-                            _prevVisibleSections.push(nSec);
-                            renderedSections++;
+                        targetSec.visible = true;
+                        const detailMesh = targetSec.userData.customDetailMesh;
+                        if (detailMesh) {
+                            const dcx = ncx - startCx;
+                            const dcz = ncz - startCz;
+                            detailMesh.visible = (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
                         }
+                        _prevVisibleSections.push(targetSec);
+                        renderedSections++;
                     }
                 }
 
@@ -618,6 +637,7 @@ export function createOcclusionCuller(deps) {
         _lastSceneVersion = _sceneVersion;
         _lastChunkCount = chunkCount;
         _lastRenderDist = renderDistance;
+        _lastDisableOcclusion = false;
         _lastCamX = camPos.x;
         _lastCamY = camPos.y;
         _lastCamZ = camPos.z;

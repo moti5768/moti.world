@@ -394,7 +394,8 @@ export function createFirstPersonHand(deps) {
         getWorldLightCell,
         lightLevelFactors,
         sharedSkyUniform,
-        sharedBrightnessUniform
+        sharedBrightnessUniform,
+        getFireAnimationTexture = null
     } = deps;
 
     // Java Edition GameRenderer#renderItemInHand 準拠: 手持ち専用カメラは常に FOV 70°
@@ -411,6 +412,45 @@ export function createFirstPersonHand(deps) {
     poseRoot.matrixAutoUpdate = false;
     bobRoot.add(poseRoot);
     handScene.add(bobRoot);
+
+    // Java Edition ScreenEffectRenderer#renderFire 準拠: 一人称 fire_0 炎上オーバーレイ（ボビング無し）
+    const fireOverlayGroup = new THREE.Group();
+    fireOverlayGroup.visible = false;
+    const fireOverlayGeo = new THREE.PlaneGeometry(1.0, 0.9);
+    const fireOverlayMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.9,
+        alphaTest: 0.05,
+        depthTest: false,
+        depthWrite: false,
+        side: THREE.DoubleSide
+    });
+    for (let i = 0; i < 2; i++) {
+        const sign = (i === 0) ? 1 : -1;
+        const holder = new THREE.Group();
+        holder.position.set(sign * 0.24, -0.27, 0.0);
+        holder.rotation.y = -sign * 10.0 * DEG2RAD;
+        const plane = new THREE.Mesh(fireOverlayGeo, fireOverlayMat);
+        plane.position.set(0, 0, -0.5);
+        plane.renderOrder = 100;
+        holder.add(plane);
+        fireOverlayGroup.add(holder);
+    }
+    handScene.add(fireOverlayGroup);
+
+    function ensureFireOverlayTexture() {
+        if (fireOverlayMat.map) return true;
+        if (typeof getFireAnimationTexture === "function") {
+            const tex = getFireAnimationTexture();
+            if (tex) {
+                fireOverlayMat.map = tex;
+                fireOverlayMat.needsUpdate = true;
+                return true;
+            }
+        }
+        return false;
+    }
 
     const bareArm = createJavaPlayerRightArm();
     const _tmpBox = new THREE.Box3();
@@ -433,6 +473,10 @@ export function createFirstPersonHand(deps) {
         _stepMat.makeRotationAxis(axis, deg * DEG2RAD);
         _poseMat.multiply(_stepMat);
     }
+    function mulScale(x, y, z) {
+        _stepMat.makeScale(x, y, z);
+        _poseMat.multiply(_stepMat);
+    }
 
     // 表示中／切替先ブロックID
     let displayedBlockId = -1;
@@ -446,6 +490,13 @@ export function createFirstPersonHand(deps) {
     let active2DTintColor = new THREE.Color(0xffffff);
     let activeIsLightSource = false;
     let lastLightCell = -1;
+
+    // 弓引き絞りアニメーション状態
+    let activeItemConfig = null;
+    let bowPullActive = false;
+    let bowPullElapsed = 0.0;
+    let bowPullStage = -1;
+    let appliedBowTexPath = "";
 
     // Java Edition 20 TPS 離散アニメーション状態（o* が前Tick値、現在値との線形補間で滑らか描画）
     let tickAccum = 0.0;
@@ -478,6 +529,8 @@ export function createFirstPersonHand(deps) {
         }
         activeBlockShades = null;
         activeMesh = null;
+        activeItemConfig = null;
+        appliedBowTexPath = "";
         activeIsLightSource = false;
         lastLightCell = -1;
     }
@@ -587,10 +640,18 @@ export function createFirstPersonHand(deps) {
         poseRoot.add(mesh);
         activeMode = "item2d";
         activeMesh = mesh;
+        activeItemConfig = cfg;
+        appliedBowTexPath = iconSpec.texture || "";
         active2DMaterial = mat;
         active2DTintColor.setHex(resolve2DTintHex(cfg, maskedMeta, false));
         activeIsLightSource = !!(cfg.lightLevel > 0 || cfg.isLightSource);
         lastLightCell = -1;
+
+        if (cfg.isBow === true && Array.isArray(cfg.pullTextures)) {
+            for (let i = 0; i < cfg.pullTextures.length; i++) {
+                loadExtruded2DEntry(cfg.pullTextures[i], null);
+            }
+        }
 
         loadExtruded2DEntry(iconSpec, (entry) => {
             if (token !== buildToken) return;
@@ -658,6 +719,41 @@ export function createFirstPersonHand(deps) {
         }
         // ItemInHandRenderer#tick() が displayedBlockId !== targetBlockId を検知して
         // 0.4/tick で下げ、height < 0.1 で差し替えて再び 0.4/tick で持ち上げる
+    }
+
+    function syncBowPullVisual() {
+        if (activeMode !== "item2d" || !activeMesh || !active2DMaterial || !activeItemConfig || activeItemConfig.isBow !== true) {
+            return;
+        }
+        const pullList = Array.isArray(activeItemConfig.pullTextures) ? activeItemConfig.pullTextures : null;
+        const standbyPath = (typeof activeItemConfig.itemIcon === "string")
+            ? activeItemConfig.itemIcon
+            : (activeItemConfig.itemIcon && activeItemConfig.itemIcon.texture) || "";
+
+        let targetPath = standbyPath;
+        if (bowPullActive && pullList && bowPullStage >= 0) {
+            const idx = Math.min(pullList.length - 1, bowPullStage);
+            if (pullList[idx]) targetPath = pullList[idx];
+        }
+
+        if (!targetPath || targetPath === appliedBowTexPath) return;
+        appliedBowTexPath = targetPath;
+        const token = buildToken;
+        loadExtruded2DEntry(targetPath, (entry) => {
+            if (token !== buildToken || appliedBowTexPath !== targetPath) return;
+            if (!entry.failed && entry.texture && activeMesh && active2DMaterial) {
+                activeMesh.geometry = entry.geometry;
+                active2DMaterial.map = entry.texture;
+                active2DMaterial.needsUpdate = true;
+            }
+        });
+    }
+
+    function setBowPullState(active, elapsedSec = 0, pullStage = -1) {
+        bowPullActive = !!active;
+        bowPullElapsed = bowPullActive ? Math.max(0, elapsedSec || 0) : 0;
+        bowPullStage = bowPullActive ? (pullStage | 0) : -1;
+        syncBowPullVisual();
     }
 
     /**
@@ -742,13 +838,36 @@ export function createFirstPersonHand(deps) {
             // applyItemArmTransform
             mulTranslate(f * 0.56, -0.52 + equipProgress * -0.6, -0.72);
 
-            // applyItemArmAttackTransform
-            const f4 = Math.sin(swingProgress * swingProgress * Math.PI);
-            mulRotateAxisDeg(_axisY, f * (45.0 + f4 * -20.0));
-            const f5 = Math.sin(sqrtSwing * Math.PI);
-            mulRotateAxisDeg(_axisZ, f * f5 * -20.0);
-            mulRotateAxisDeg(_axisX, f5 * -80.0);
-            mulRotateAxisDeg(_axisY, f * -45.0);
+            if (activeMode === "item2d" && bowPullActive && activeItemConfig && activeItemConfig.isBow === true) {
+                // Java Edition ItemInHandRenderer#renderArmWithItem (UseAnim.BOW) 準拠
+                mulTranslate(f * -0.2785682, 0.18344387, 0.15731531);
+                mulRotateAxisDeg(_axisX, -13.935);
+                mulRotateAxisDeg(_axisY, f * 35.3);
+                mulRotateAxisDeg(_axisZ, f * -9.785);
+
+                const useTicks = bowPullElapsed * 20.0;
+                let pull = useTicks / 20.0;
+                pull = (pull * pull + pull * 2.0) / 3.0;
+                if (pull > 1.0) pull = 1.0;
+
+                if (pull > 0.1) {
+                    const wobble = Math.sin((useTicks - 0.1) * 1.3);
+                    const shake = (pull - 0.1) * wobble;
+                    mulTranslate(0.0, shake * 0.004, 0.0);
+                }
+
+                mulTranslate(0.0, 0.0, pull * 0.04);
+                mulScale(1.0, 1.0, 1.0 + pull * 0.2);
+                mulRotateAxisDeg(_axisY, f * -45.0);
+            } else {
+                // applyItemArmAttackTransform
+                const f4 = Math.sin(swingProgress * swingProgress * Math.PI);
+                mulRotateAxisDeg(_axisY, f * (45.0 + f4 * -20.0));
+                const f5 = Math.sin(sqrtSwing * Math.PI);
+                mulRotateAxisDeg(_axisZ, f * f5 * -20.0);
+                mulRotateAxisDeg(_axisX, f5 * -80.0);
+                mulRotateAxisDeg(_axisY, f * -45.0);
+            }
         }
 
         poseRoot.matrix.copy(_poseMat);
@@ -815,7 +934,7 @@ export function createFirstPersonHand(deps) {
         }
     }
 
-    function update({ delta, playerX, playerZ, eyeX, eyeY, eyeZ, onGround, flightMode, wasUnderwater, isPaused }) {
+    function update({ delta, playerX, playerZ, eyeX, eyeY, eyeZ, onGround, flightMode, wasUnderwater, isPaused, isOnFire = false }) {
         if (!activeMesh) setHeldBlock(0, false);
 
         const dt = Math.min(0.1, Math.max(0, delta || 0));
@@ -865,6 +984,13 @@ export function createFirstPersonHand(deps) {
         // 本家 Java Edition 変換行列を適用
         updatePoseMatrix(equipProgress, swingProgress);
         updateLighting(eyeX, eyeY, eyeZ);
+
+        // プレイヤー延焼時のみ fire_0 オーバーレイを表示
+        if (isOnFire && ensureFireOverlayTexture()) {
+            fireOverlayGroup.visible = true;
+        } else {
+            fireOverlayGroup.visible = false;
+        }
     }
 
     function render(renderer) {
@@ -891,10 +1017,16 @@ export function createFirstPersonHand(deps) {
         bobStrength = 0;
         hasPrevPos = false;
         lastLightCell = -1;
+        bowPullActive = false;
+        bowPullElapsed = 0.0;
+        bowPullStage = -1;
+        appliedBowTexPath = "";
+        fireOverlayGroup.visible = false;
     }
 
     return {
         setHeldBlock,
+        setBowPullState,
         triggerSwing,
         setAspect,
         update,

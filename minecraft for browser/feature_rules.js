@@ -80,12 +80,12 @@ export const FeatureRules = {
         ]
     },
 
-    // 砂漠 (Desert): サボテン ＋ 枯れ木 ＋ 水辺サトウキビ
+    // 砂漠 (Desert): サボテン ＋ 枯れ木 ＋ 水辺サトウキビ（Beta 1.8 の地表実密度準拠）
     [BIOME_TYPES.DESERT]: {
         attempts: 16,
         rules: [
-            { feature: 'CACTUS_PATCH', chance: 0.24, isStructure: true },
-            { feature: 'DEADBUSH_PATCH', chance: 0.18, isStructure: false },
+            { feature: 'CACTUS_PATCH', chance: 0.07, isStructure: true },
+            { feature: 'DEADBUSH_PATCH', chance: 0.14, isStructure: false },
             { feature: 'SUGAR_CANE_PATCH', chance: 0.12, isStructure: false }
         ]
     },

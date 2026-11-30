@@ -11,7 +11,12 @@ import * as THREE from '../build/three.module.js';
 export const MOB_TYPES = Object.freeze({
     PIG: "minecraft:pig",
     SHEEP: "minecraft:sheep",
-    ZOMBIE: "minecraft:zombie"
+    COW: "minecraft:cow",
+    CHICKEN: "minecraft:chicken",
+    ZOMBIE: "minecraft:zombie",
+    CREEPER: "minecraft:creeper",
+    SKELETON: "minecraft:skeleton",
+    SPIDER: "minecraft:spider"
 });
 
 const _mobDefinitions = new Map();
@@ -279,6 +284,175 @@ function loadEntityTexture(path, onLoaded, onError = null) {
     );
 }
 
+const _emissiveEyeTexCache = new Map();
+
+function buildEmissiveEyesTexture(cacheKey, img, mode) {
+    const cached = _emissiveEyeTexCache.get(cacheKey);
+    if (cached) return cached;
+
+    try {
+        const w = (img && (img.naturalWidth || img.width)) || 0;
+        const h = (img && (img.naturalHeight || img.height)) || 0;
+        if (w <= 0 || h <= 0) return null;
+
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+
+        ctx.imageSmoothingEnabled = false;
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const d = imgData.data;
+        for (let i = 0; i < d.length; i += 4) {
+            const r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3];
+            if (mode === "extractRed") {
+                // spider.png から赤い目ピクセルだけを抽出
+                if (a >= 128 && r >= 90 && r > g * 1.5 && r > b * 1.5) {
+                    d[i + 3] = 255;
+                } else {
+                    d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0;
+                }
+            } else {
+                // spider_eyes.png (黒背景・透過背景の両方に対応)
+                if (a < 128 || (r + g + b) < 18) {
+                    d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0;
+                } else {
+                    d[i + 3] = 255;
+                }
+            }
+        }
+        ctx.putImageData(imgData, 0, 0);
+
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.needsUpdate = true;
+
+        const result = { tex, width: w, height: h };
+        _emissiveEyeTexCache.set(cacheKey, result);
+        return result;
+    } catch (err) {
+        console.warn("[MobRegistry] Emissive eye texture generation skipped:", err);
+        return null;
+    }
+}
+
+const _heldItem2DCache = new Map();
+const _heldItemFallbackGeo = new THREE.PlaneGeometry(1, 1);
+
+function buildExtrudedHeldItemGeometry(img) {
+    const w = Math.min(32, Math.max(1, img.width | 0));
+    const h = Math.min(32, Math.max(1, img.height | 0));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return _heldItemFallbackGeo;
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+
+    const isOpaque = (px, py) => {
+        if (px < 0 || px >= w || py < 0 || py >= h) return false;
+        return data[((py * w + px) << 2) + 3] >= 128;
+    };
+
+    const halfD = 1.0 / 32.0;
+    const pos = [];
+    const uv = [];
+    const idx = [];
+    let vBase = 0;
+
+    const pushQuad = (ax, ay, az, au, av, bx, by, bz, bu, bv, cx, cy, cz, cu, cv, dx, dy, dz, du, dv) => {
+        pos.push(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz);
+        uv.push(au, av, bu, bv, cu, cv, du, dv);
+        idx.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
+        vBase += 4;
+    };
+
+    pushQuad(-0.5, -0.5, halfD, 0, 0, 0.5, -0.5, halfD, 1, 0, 0.5, 0.5, halfD, 1, 1, -0.5, 0.5, halfD, 0, 1);
+    pushQuad(0.5, -0.5, -halfD, 1, 0, -0.5, -0.5, -halfD, 0, 0, -0.5, 0.5, -halfD, 0, 1, 0.5, 0.5, -halfD, 1, 1);
+
+    for (let py = 0; py < h; py++) {
+        const y1 = 0.5 - py / h;
+        const y0 = 0.5 - (py + 1) / h;
+        const vC = 1.0 - (py + 0.5) / h;
+        for (let px = 0; px < w; px++) {
+            if (!isOpaque(px, py)) continue;
+            const x0 = -0.5 + px / w;
+            const x1 = -0.5 + (px + 1) / w;
+            const uC = (px + 0.5) / w;
+
+            if (!isOpaque(px - 1, py)) pushQuad(x0, y0, -halfD, uC, vC, x0, y0, halfD, uC, vC, x0, y1, halfD, uC, vC, x0, y1, -halfD, uC, vC);
+            if (!isOpaque(px + 1, py)) pushQuad(x1, y0, halfD, uC, vC, x1, y0, -halfD, uC, vC, x1, y1, -halfD, uC, vC, x1, y1, halfD, uC, vC);
+            if (!isOpaque(px, py - 1)) pushQuad(x0, y1, halfD, uC, vC, x1, y1, halfD, uC, vC, x1, y1, -halfD, uC, vC, x0, y1, -halfD, uC, vC);
+            if (!isOpaque(px, py + 1)) pushQuad(x0, y0, -halfD, uC, vC, x1, y0, -halfD, uC, vC, x1, y0, halfD, uC, vC, x0, y0, halfD, uC, vC);
+        }
+    }
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    geom.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+    geom.setIndex(idx);
+    geom.computeBoundingSphere();
+    return geom;
+}
+
+function loadExtrudedHeldItemEntry(path, onReady) {
+    if (!path) return null;
+    const cached = _heldItem2DCache.get(path);
+    if (cached) {
+        if (cached.ready && onReady) onReady(cached);
+        else if (!cached.ready && onReady) cached.callbacks.push(onReady);
+        return cached;
+    }
+
+    const entry = {
+        ready: false,
+        failed: false,
+        texture: null,
+        geometry: _heldItemFallbackGeo,
+        callbacks: onReady ? [onReady] : []
+    };
+    _heldItem2DCache.set(path, entry);
+
+    const img = new Image();
+    img.onload = () => {
+        const tex = new THREE.Texture(img);
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.needsUpdate = true;
+
+        entry.texture = tex;
+        entry.geometry = buildExtrudedHeldItemGeometry(img);
+        entry.ready = true;
+        const cbs = entry.callbacks;
+        entry.callbacks = [];
+        for (let i = 0; i < cbs.length; i++) cbs[i](entry);
+    };
+    img.onerror = () => {
+        entry.failed = true;
+        entry.ready = true;
+        const cbs = entry.callbacks;
+        entry.callbacks = [];
+        for (let i = 0; i < cbs.length; i++) cbs[i](entry);
+    };
+    img.src = path;
+    return entry;
+}
+
 export function registerMobType(id, def) {
     if (!id || !def) return null;
     const normalized = Object.freeze({
@@ -301,10 +475,26 @@ export function registerMobType(id, def) {
         attackCooldown: def.attackCooldown ?? 20,
         burnsInSunlight: def.burnsInSunlight === true,
         fleeOnHurt: def.fleeOnHurt === true,
+        slowFall: def.slowFall === true,
+        climbsWalls: def.climbsWalls === true,
+        neutralInDaylight: def.neutralInDaylight === true,
+        rangedRange: def.rangedRange ?? 15.0,
+        rangedCooldown: def.rangedCooldown ?? 40,
+        explodePower: def.explodePower ?? 0,
+        fuseTicks: def.fuseTicks ?? 30,
+        canDespawn: def.canDespawn !== undefined ? (def.canDespawn === true) : (def.category === "monster"),
+        spawnWeight: def.spawnWeight ?? 0,
+        spawnGroupMin: def.spawnGroupMin ?? 1,
+        spawnGroupMax: def.spawnGroupMax ?? 1,
+        cutout: def.cutout === true,
         texture: def.texture || null,
         overlayTexture: def.overlayTexture || null,
         overlayTint: def.overlayTint ?? 0xffffff,
+        emissiveTexture: def.emissiveTexture || null,
+        emissiveFallbackTextures: Object.freeze(def.emissiveFallbackTextures || []),
+        emissiveExtractRedFallback: def.emissiveExtractRedFallback === true,
         defaultTexSize: def.defaultTexSize || [64, 32],
+        heldItem: def.heldItem ? Object.freeze({ ...def.heldItem }) : null,
         drops: Object.freeze(def.drops || []),
         parts: Object.freeze(def.parts || [])
     });
@@ -338,6 +528,10 @@ registerMobType(MOB_TYPES.PIG, {
     aiType: "wander",
     lookRange: 6.0,
     fleeOnHurt: true,
+    canDespawn: false,
+    spawnWeight: 10,
+    spawnGroupMin: 2,
+    spawnGroupMax: 4,
     texture: "textures/entity/pig/pig.png",
     defaultTexSize: [64, 32],
     parts: [
@@ -368,6 +562,10 @@ registerMobType(MOB_TYPES.SHEEP, {
     aiType: "wander",
     lookRange: 6.0,
     fleeOnHurt: true,
+    canDespawn: false,
+    spawnWeight: 12,
+    spawnGroupMin: 2,
+    spawnGroupMax: 4,
     texture: "textures/entity/sheep/sheep.tga",
     overlayTint: 0xffffff,
     defaultTexSize: [64, 64],
@@ -408,6 +606,10 @@ registerMobType(MOB_TYPES.ZOMBIE, {
     attackRange: 1.65,
     attackCooldown: 20,
     burnsInSunlight: true,
+    canDespawn: true,
+    spawnWeight: 100,
+    spawnGroupMin: 1,
+    spawnGroupMax: 4,
     texture: "textures/entity/zombie/zombie.png",
     defaultTexSize: [64, 64],
     parts: [
@@ -417,6 +619,199 @@ registerMobType(MOB_TYPES.ZOMBIE, {
         { role: "armL", pivot: [6, 22, 0], offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [40, 16], uv64: [32, 48], mirror32: true, color: 0x4f7843 },
         { role: "legBR", pivot: [-2, 12, 0], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3a3f8f },
         { role: "legBL", pivot: [2, 12, 0], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], uv64: [16, 48], mirror32: true, color: 0x3a3f8f }
+    ]
+});
+
+// 4. 牛 (CowModel.java / QuadrupedModel.java - 64x32)
+registerMobType(MOB_TYPES.COW, {
+    name: "Cow",
+    category: "creature",
+    modelType: "quadruped",
+    width: 0.9,
+    height: 1.4,
+    eyeHeight: 1.3,
+    maxHealth: 10.0,
+    moveSpeed: 0.20,
+    jumpSpeed: 0.42,
+    aiType: "wander",
+    lookRange: 6.0,
+    fleeOnHurt: true,
+    canDespawn: false,
+    spawnWeight: 8,
+    spawnGroupMin: 2,
+    spawnGroupMax: 4,
+    texture: "textures/entity/cow/cow.png",
+    defaultTexSize: [64, 32],
+    parts: [
+        { role: "head", pivot: [0, 20, 8], offset: [0, 0, 3], pxSize: [8, 8, 6], uv: [0, 0], color: 0x443626 },
+        { role: "hornR", parent: "head", offset: [-4.5, 3.5, 3.5], pxSize: [1, 3, 1], uv: [22, 0], color: 0xc2b8a3 },
+        { role: "hornL", parent: "head", offset: [4.5, 3.5, 3.5], pxSize: [1, 3, 1], uv: [22, 0], color: 0xc2b8a3 },
+        { role: "body", pivot: [0, 19, -2], offset: [0, 2, 2], pxSize: [12, 18, 10], uv: [18, 4], rotX: Math.PI / 2, color: 0x4b3b2a },
+        { role: "udder", parent: "body", offset: [0, -3, 7.5], pxSize: [4, 6, 1], uv: [52, 0], color: 0xe6a8a8 },
+        { role: "legFR", pivot: [-4, 12, 7], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3e3123 },
+        { role: "legFL", pivot: [4, 12, 7], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3e3123 },
+        { role: "legBR", pivot: [-4, 12, -6], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3e3123 },
+        { role: "legBL", pivot: [4, 12, -6], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3e3123 }
+    ]
+});
+
+// 5. ニワトリ (ChickenModel.java - 64x32、羽ばたき低速落下対応)
+registerMobType(MOB_TYPES.CHICKEN, {
+    name: "Chicken",
+    category: "creature",
+    modelType: "chicken",
+    width: 0.4,
+    height: 0.7,
+    eyeHeight: 0.644,
+    maxHealth: 4.0,
+    moveSpeed: 0.25,
+    jumpSpeed: 0.42,
+    aiType: "wander",
+    lookRange: 6.0,
+    fleeOnHurt: true,
+    slowFall: true,
+    canDespawn: false,
+    spawnWeight: 10,
+    spawnGroupMin: 2,
+    spawnGroupMax: 4,
+    texture: "textures/entity/chicken.png",
+    defaultTexSize: [64, 32],
+    parts: [
+        { role: "head", pivot: [0, 9, 4], offset: [0, 3, 0.5], pxSize: [4, 6, 3], uv: [0, 0], color: 0xf4f4f4 },
+        { role: "beak", parent: "head", offset: [0, 3, 3], pxSize: [4, 2, 2], uv: [14, 0], color: 0xd9a032 },
+        { role: "wattle", parent: "head", offset: [0, 1, 2], pxSize: [2, 2, 2], uv: [14, 4], color: 0xb82828 },
+        { role: "body", pivot: [0, 8, 0], offset: [0, 0, 0], pxSize: [6, 8, 6], uv: [0, 9], rotX: Math.PI / 2, color: 0xeeeeee },
+        { role: "wingR", pivot: [-3.5, 11, 0], offset: [0, -2, 0], pxSize: [1, 4, 6], uv: [24, 13], color: 0xe6e6e6 },
+        { role: "wingL", pivot: [3.5, 11, 0], offset: [0, -2, 0], pxSize: [1, 4, 6], uv: [24, 13], color: 0xe6e6e6 },
+        { role: "legBR", pivot: [-1.5, 5, 1], offset: [0, -2.5, 0], pxSize: [3, 5, 3], uv: [26, 0], alphaTest: 0.5, doubleSide: true, color: 0xd9a032 },
+        { role: "legBL", pivot: [1.5, 5, 1], offset: [0, -2.5, 0], pxSize: [3, 5, 3], uv: [26, 0], alphaTest: 0.5, doubleSide: true, color: 0xd9a032 }
+    ]
+});
+
+// 6. クリーパー (CreeperModel.java - 64x32、接近起爆＆膨張爆発)
+registerMobType(MOB_TYPES.CREEPER, {
+    name: "Creeper",
+    category: "monster",
+    modelType: "creeper",
+    width: 0.6,
+    height: 1.7,
+    eyeHeight: 1.445,
+    maxHealth: 20.0,
+    moveSpeed: 0.25,
+    jumpSpeed: 0.42,
+    aiType: "creeper",
+    chaseRange: 16.0,
+    lookRange: 8.0,
+    explodePower: 3.0,
+    fuseTicks: 30,
+    burnsInSunlight: false,
+    canDespawn: true,
+    spawnWeight: 100,
+    spawnGroupMin: 1,
+    spawnGroupMax: 2,
+    texture: "textures/entity/creeper/creeper.png",
+    defaultTexSize: [64, 32],
+    parts: [
+        { role: "head", pivot: [0, 18, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0x4ca64c },
+        { role: "body", pivot: [0, 18, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0x3f963f },
+        { role: "legFR", pivot: [-2, 6, 4], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0x358235 },
+        { role: "legFL", pivot: [2, 6, 4], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0x358235 },
+        { role: "legBR", pivot: [-2, 6, -4], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0x358235 },
+        { role: "legBL", pivot: [2, 6, -4], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0x358235 }
+    ]
+});
+
+// 7. スケルトン (SkeletonModel.java - 64x32、細身2px手足・弓矢遠距離攻撃・日光炎上)
+registerMobType(MOB_TYPES.SKELETON, {
+    name: "Skeleton",
+    category: "monster",
+    modelType: "skeleton",
+    width: 0.6,
+    height: 1.99,
+    eyeHeight: 1.74,
+    maxHealth: 20.0,
+    moveSpeed: 0.25,
+    jumpSpeed: 0.42,
+    aiType: "skeleton",
+    chaseRange: 16.0,
+    rangedRange: 15.0,
+    rangedCooldown: 40,
+    lookRange: 8.0,
+    burnsInSunlight: true,
+    canDespawn: true,
+    spawnWeight: 100,
+    spawnGroupMin: 1,
+    spawnGroupMax: 4,
+    cutout: true,
+    texture: "textures/entity/skeleton/skeleton.png",
+    defaultTexSize: [64, 32],
+    heldItem: {
+        parent: "armR",
+        texture: "textures/items/bow_standby.png",
+        pullTextures: [
+            "textures/items/bow_pulling_0.png",
+            "textures/items/bow_pulling_1.png",
+            "textures/items/bow_pulling_2.png"
+        ],
+        pos: [-0.5, -10.5, 1.5],
+        scale: 0.85,
+        idleRot: [-0.25, Math.PI * 0.5, Math.PI * 0.75], // 待機時: 体の側面に沿って前後横向き＋下向き（プレイヤーへ面を向けない）
+        aimRot: [0, Math.PI * 0.5, Math.PI * 0.75]       // 敵対時: 縦構え・正面照準
+    },
+    drops: [{ key: "ARROW", min: 0, max: 2 }],
+    parts: [
+        { role: "head", pivot: [0, 24, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0xd8d8d8 },
+        { role: "body", pivot: [0, 24, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0xc8c8c8 },
+        { role: "armR", pivot: [-5, 22, 0], offset: [0, -5, 0], pxSize: [2, 12, 2], uv: [40, 16], color: 0xc4c4c4 },
+        { role: "armL", pivot: [5, 22, 0], offset: [0, -5, 0], pxSize: [2, 12, 2], uv: [40, 16], mirror: true, color: 0xc4c4c4 },
+        { role: "legBR", pivot: [-2, 12, 0], offset: [0, -6, 0], pxSize: [2, 12, 2], uv: [0, 16], color: 0xbcbcbc },
+        { role: "legBL", pivot: [2, 12, 0], offset: [0, -6, 0], pxSize: [2, 12, 2], uv: [0, 16], mirror: true, color: 0xbcbcbc }
+    ]
+});
+
+// 8. クモ (SpiderModel.java - 64x32、横長当たり判定・8本脚・壁登り・飛びかかり・昼間中立)
+registerMobType(MOB_TYPES.SPIDER, {
+    name: "Spider",
+    category: "monster",
+    modelType: "spider",
+    width: 1.4,
+    height: 0.9,
+    eyeHeight: 0.65,
+    maxHealth: 16.0,
+    moveSpeed: 0.30,
+    jumpSpeed: 0.42,
+    aiType: "spider",
+    chaseRange: 16.0,
+    lookRange: 8.0,
+    attackDamage: 2.0,
+    attackRange: 1.9,
+    attackCooldown: 20,
+    climbsWalls: true,
+    neutralInDaylight: true,
+    burnsInSunlight: false,
+    canDespawn: true,
+    spawnWeight: 100,
+    spawnGroupMin: 1,
+    spawnGroupMax: 4,
+    texture: "textures/entity/spider/spider.tga",
+    emissiveTexture: "textures/entity/spider/spider_eyes.png",
+    emissiveFallbackTextures: ["textures/entity/spider_eyes.png"],
+    emissiveExtractRedFallback: true,
+    defaultTexSize: [64, 32],
+    parts: [
+        { role: "head", pivot: [0, 9, 3], offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], color: 0x342d27 },
+        { role: "eyesHead", parent: "head", overlay: true, emissive: true, offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], inflate: 0.08, color: 0xff2222 },
+        { role: "body", pivot: [0, 9, 0], offset: [0, 0, 0], pxSize: [6, 6, 6], uv: [0, 0], color: 0x2e2823 },
+        { role: "body1", pivot: [0, 9, -9], offset: [0, 0, 0], pxSize: [10, 8, 12], uv: [0, 12], color: 0x26211d },
+        // 8本脚 (SpiderModel.java 準拠: 右脚 -X / 左脚 +X、YXZ 回転順で接地＆ハの字開き)
+        { role: "legR0", pivot: [-4, 9, -2], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 4, rotZ: Math.PI / 4, color: 0x2b2520 },
+        { role: "legL0", pivot: [4, 9, -2], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 4, rotZ: -Math.PI / 4, color: 0x2b2520 },
+        { role: "legR1", pivot: [-4, 9, -1], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 8, rotZ: 0.581195, color: 0x2b2520 },
+        { role: "legL1", pivot: [4, 9, -1], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 8, rotZ: -0.581195, color: 0x2b2520 },
+        { role: "legR2", pivot: [-4, 9, 0], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 8, rotZ: 0.581195, color: 0x2b2520 },
+        { role: "legL2", pivot: [4, 9, 0], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 8, rotZ: -0.581195, color: 0x2b2520 },
+        { role: "legR3", pivot: [-4, 9, 1], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 4, rotZ: Math.PI / 4, color: 0x2b2520 },
+        { role: "legL3", pivot: [4, 9, 1], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 4, rotZ: -Math.PI / 4, color: 0x2b2520 }
     ]
 });
 
@@ -431,8 +826,10 @@ export function createMobMesh(mobDef) {
     const partMaterials = [];
     const baseMaterials = [];
     const overlayMaterials = [];
+    const emissiveMaterials = [];
     const baseMeshes = [];
     const overlayMeshes = [];
+    const emissiveMeshes = [];
     const partGroups = {};
 
     const defaultTexW = mobDef.defaultTexSize ? mobDef.defaultTexSize[0] : 64;
@@ -441,6 +838,7 @@ export function createMobMesh(mobDef) {
     for (let i = 0; i < mobDef.parts.length; i++) {
         const p = mobDef.parts[i];
         const isOverlay = p.overlay === true;
+        const isEmissive = p.emissive === true;
 
         let container;
         if (p.parent && partGroups[p.parent]) {
@@ -450,29 +848,39 @@ export function createMobMesh(mobDef) {
             if (p.pivot) {
                 container.position.set(p.pivot[0] / 16, p.pivot[1] / 16, p.pivot[2] / 16);
             }
-            if (p.role === "head") {
+            if (p.rotOrder) {
+                container.rotation.order = p.rotOrder;
+            } else if (p.role === "head") {
                 // 水平旋回(Y) -> 上下首振り(X) の順にして斜め視線時の傾きを防止
                 container.rotation.order = "YXZ";
             }
             if (p.rotX) container.rotation.x = p.rotX;
+            if (p.rotY) container.rotation.y = p.rotY;
+            if (p.rotZ) container.rotation.z = p.rotZ;
             visualPivot.add(container);
             partGroups[p.role] = container;
         }
 
         const geom = createMinecraftPartGeometry(p, defaultTexW, defaultTexH);
         const baseColor = new THREE.Color(p.color ?? 0xffffff);
+        const useCutout = isOverlay || isEmissive || mobDef.cutout === true;
         const mat = new THREE.MeshBasicMaterial({
             color: baseColor.clone(),
             transparent: false,
-            alphaTest: isOverlay ? 0.5 : 0,
-            side: isOverlay ? THREE.DoubleSide : THREE.FrontSide
+            alphaTest: (p.alphaTest !== undefined) ? p.alphaTest : (useCutout ? 0.5 : 0),
+            side: (useCutout || p.doubleSide === true) ? THREE.DoubleSide : THREE.FrontSide
         });
         mat.userData.baseColor = baseColor;
+        mat.userData.emissive = isEmissive;
 
         const mesh = new THREE.Mesh(geom, mat);
         mesh.userData.partDef = p;
         mesh.userData.role = p.role;
-        if (isOverlay) {
+        if (isEmissive) {
+            mesh.visible = false;
+            emissiveMaterials.push(mat);
+            emissiveMeshes.push(mesh);
+        } else if (isOverlay) {
             mesh.visible = false;
             overlayMaterials.push(mat);
             overlayMeshes.push(mesh);
@@ -486,6 +894,9 @@ export function createMobMesh(mobDef) {
     }
 
     const overlayTintHex = mobDef.overlayTint ?? 0xffffff;
+    let emissiveApplied = false;
+    let emissiveFallbackNeeded = false;
+    let loadedBaseTexImg = null;
 
     const applyOverlayTexture = (tex, texW, texH, useUv64) => {
         if (root.userData.disposed) return;
@@ -505,10 +916,70 @@ export function createMobMesh(mobDef) {
         }
     };
 
+    const applyEmissiveTexture = (tex, texW, texH) => {
+        if (root.userData.disposed || emissiveApplied) return;
+        emissiveApplied = true;
+        for (let i = 0; i < emissiveMeshes.length; i++) {
+            const m = emissiveMeshes[i];
+            const p = m.userData.partDef;
+            applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], p.uv[0], p.uv[1], texW, texH, p.mirror === true);
+            m.visible = true;
+        }
+        for (let i = 0; i < emissiveMaterials.length; i++) {
+            const mat = emissiveMaterials[i];
+            mat.map = tex;
+            mat.userData.baseColor.setHex(0xffffff);
+            mat.color.setHex(0xffffff);
+            mat.needsUpdate = true;
+        }
+    };
+
+    const applyRedEyesFallbackIfReady = () => {
+        if (!emissiveFallbackNeeded || emissiveApplied || !loadedBaseTexImg || !mobDef.emissiveExtractRedFallback) return;
+        const built = buildEmissiveEyesTexture(`red|${mobDef.texture}`, loadedBaseTexImg, "extractRed");
+        if (built) applyEmissiveTexture(built.tex, built.width, built.height);
+    };
+
+    if (emissiveMeshes.length > 0) {
+        const candidates = [];
+        if (mobDef.emissiveTexture) candidates.push(mobDef.emissiveTexture);
+        if (mobDef.emissiveFallbackTextures) {
+            for (let i = 0; i < mobDef.emissiveFallbackTextures.length; i++) {
+                candidates.push(mobDef.emissiveFallbackTextures[i]);
+            }
+        }
+        const tryLoadEmissive = (idx) => {
+            if (root.userData.disposed || emissiveApplied) return;
+            if (idx >= candidates.length) {
+                emissiveFallbackNeeded = true;
+                applyRedEyesFallbackIfReady();
+                return;
+            }
+            const path = candidates[idx];
+            loadEntityTexture(
+                path,
+                (eTex) => {
+                    if (root.userData.disposed || emissiveApplied) return;
+                    if (eTex && eTex.image) {
+                        const built = buildEmissiveEyesTexture(`eyes|${path}`, eTex.image, "eyesFile");
+                        if (built) {
+                            applyEmissiveTexture(built.tex, built.width, built.height);
+                            return;
+                        }
+                    }
+                    tryLoadEmissive(idx + 1);
+                },
+                () => tryLoadEmissive(idx + 1)
+            );
+        };
+        tryLoadEmissive(0);
+    }
+
     // メインテクスチャ適用（64x64統合羊テクスチャの下半分羊毛コート／64x32別ファイル自動判別）
     if (mobDef.texture) {
         loadEntityTexture(mobDef.texture, (tex, texW, texH) => {
             if (root.userData.disposed) return;
+            loadedBaseTexImg = tex && tex.image ? tex.image : null;
             const use64 = (texH >= 64);
             for (let i = 0; i < baseMeshes.length; i++) {
                 const m = baseMeshes[i];
@@ -534,6 +1005,8 @@ export function createMobMesh(mobDef) {
                     });
                 }
             }
+
+            applyRedEyesFallbackIfReady();
         });
     } else if (mobDef.overlayTexture && overlayMeshes.length > 0) {
         loadEntityTexture(mobDef.overlayTexture, (oTex, oW, oH) => {
@@ -541,10 +1014,73 @@ export function createMobMesh(mobDef) {
         });
     }
 
+    let heldItemGroup = null;
+    let setHeldItemStage = null;
+
+    if (mobDef.heldItem && partGroups[mobDef.heldItem.parent]) {
+        const hi = mobDef.heldItem;
+        heldItemGroup = new THREE.Group();
+        heldItemGroup.rotation.order = "XYZ";
+        if (hi.pos) {
+            heldItemGroup.position.set(hi.pos[0] / 16, hi.pos[1] / 16, hi.pos[2] / 16);
+        }
+        const initRot = hi.idleRot || [0, Math.PI * 0.5, Math.PI * 0.75];
+        heldItemGroup.rotation.set(initRot[0], initRot[1], initRot[2]);
+        heldItemGroup.scale.setScalar(hi.scale ?? 0.85);
+
+        const heldBaseColor = new THREE.Color(0xffffff);
+        const heldMat = new THREE.MeshBasicMaterial({
+            color: heldBaseColor.clone(),
+            alphaTest: 0.5,
+            side: THREE.DoubleSide
+        });
+        heldMat.userData.baseColor = heldBaseColor;
+        partMaterials.push(heldMat);
+
+        const heldMesh = new THREE.Mesh(_heldItemFallbackGeo, heldMat);
+        heldMesh.visible = false;
+        heldMesh.userData.sharedGeometry = true;
+        heldItemGroup.add(heldMesh);
+        partGroups[hi.parent].add(heldItemGroup);
+
+        let currentHeldPath = "";
+        const applyHeldTexture = (path) => {
+            if (!path || path === currentHeldPath || root.userData.disposed) return;
+            currentHeldPath = path;
+            loadExtrudedHeldItemEntry(path, (entry) => {
+                if (root.userData.disposed || currentHeldPath !== path) return;
+                if (!entry.failed && entry.texture) {
+                    heldMesh.geometry = entry.geometry;
+                    heldMat.map = entry.texture;
+                    heldMat.needsUpdate = true;
+                    heldMesh.visible = true;
+                }
+            });
+        };
+
+        applyHeldTexture(hi.texture);
+        if (Array.isArray(hi.pullTextures)) {
+            for (let i = 0; i < hi.pullTextures.length; i++) {
+                loadExtrudedHeldItemEntry(hi.pullTextures[i], null);
+            }
+        }
+
+        setHeldItemStage = (stage) => {
+            let target = hi.texture;
+            if (stage >= 0 && Array.isArray(hi.pullTextures) && hi.pullTextures.length > 0) {
+                const idx = Math.min(hi.pullTextures.length - 1, stage | 0);
+                if (hi.pullTextures[idx]) target = hi.pullTextures[idx];
+            }
+            applyHeldTexture(target);
+        };
+    }
+
     root.userData.disposed = false;
     root.userData.visualPivot = visualPivot;
     root.userData.partGroups = partGroups;
     root.userData.partMaterials = partMaterials;
+    root.userData.heldItemGroup = heldItemGroup;
+    root.userData.setHeldItemStage = setHeldItemStage;
     return root;
 }
 
@@ -552,7 +1088,7 @@ export function disposeMobMesh(root) {
     if (!root) return;
     root.userData.disposed = true;
     root.traverse((obj) => {
-        if (obj.isMesh && obj.geometry) {
+        if (obj.isMesh && obj.geometry && !(obj.userData && obj.userData.sharedGeometry)) {
             obj.geometry.dispose();
         }
     });

@@ -2,7 +2,7 @@
 import * as THREE from '../build/three.module.js';
 import { getRawBlockId, getRawLocalState, getTransformMeta } from '../blockstate.js';
 import { getCollisionBoxesReadOnly, applyRotationToCollisionBox } from '../blocks.js';
-import { MOB_TYPES, getMobDefinition, createMobMesh, disposeMobMesh } from './mob_registry.js';
+import { MOB_TYPES, getMobDefinition, listMobTypes, createMobMesh, disposeMobMesh } from './mob_registry.js';
 
 /* ======================================================
    【エンティティ・モブ管理エンジン】(entities/entity_manager.js)
@@ -35,19 +35,41 @@ const MAX_ENTITY_COLL_BOXES = 128;
 
 const ENTITY_HURT_INVULN_TICKS = 10;
 const ENTITY_DEATH_TICKS = 20;
-const MAX_ENTITIES = 64;
+const MAX_ENTITIES = 256;
+const PLAYER_COLLISION_RADIUS = 0.3;
+const ENTITY_PUSH_STRENGTH = 0.08;        // Java Edition Entity#push (0.05 x 相互2回相当)
 
-// Java Edition WalkNodeEvaluator / LookControl / BodyRotationControl 定数
+// Java Edition / Beta 1.8 NaturalSpawner ＆ Mob#checkDespawn 準拠定数
+const SPAWN_MIN_DIST = 24.0;
+const SPAWN_MIN_DIST_SQ = SPAWN_MIN_DIST * SPAWN_MIN_DIST;
+const SPAWN_MAX_DIST = 112.0;
+const DESPAWN_RANDOM_DIST_SQ = 32.0 * 32.0;
+const DESPAWN_INSTANT_DIST_SQ = 128.0 * 128.0;
+const DESPAWN_IDLE_THRESHOLD_TICKS = 600; // 30秒 (20TPS)
+const MOB_CAP_MONSTER = 32;
+const MOB_CAP_CREATURE = 12;
+const MONSTER_SPAWN_INTERVAL = 4;         // 4 ticks (0.2秒) ごとに敵湧き抽選
+const CREATURE_SPAWN_INTERVAL = 200;      // 200 ticks (10秒) ごとに動物湧き抽選
+
+// Java Edition WalkNodeEvaluator / MoveControl / LookControl / BodyRotationControl 定数
 const NODE_BLOCKED = 0;
 const NODE_WATER = 1;
-const NODE_WALKABLE = 2;
+const NODE_DANGER = 2;      // 溶岩・炎・サボテン隣接8マス (DANGER_FIRE / DANGER_OTHER)
+const NODE_LEAVES = 3;      // 葉ブロック上 (通行可だが高コスト・散歩先除外)
+const NODE_WALKABLE = 4;
 const MAX_HEAD_YAW_OFFSET = 75 * (Math.PI / 180);   // BodyRotationControl: ±75°
 const MAX_HEAD_PITCH = 40 * (Math.PI / 180);        // Mob#getMaxHeadXRot: ±40°
-const HEAD_TURN_SPEED = 10 * (Math.PI / 180);       // Mob#getHeadRotSpeed: 10°/tick
+const HEAD_TURN_SPEED = 10 * (Math.PI / 180);       // 停止時 LookControl: 10°/tick
+const MOVE_HEAD_TURN_SPEED = 20 * (Math.PI / 180);  // 移動時の頭追従: 20°/tick
+const MOVE_YAW_TURN_SPEED = 24 * (Math.PI / 180);   // 移動方向の旋回上限: 24°/tick
+const BODY_TURN_LERP = 0.3;                         // Java Edition LivingEntity#tickHeadTurn 準拠 (残差30%)
+const BODY_TURN_MAX_SPEED = 16 * (Math.PI / 180);   // 描画胴体の最大回転速度: 16°/tick
 const PLAYER_EYE_HEIGHT = 1.62;
 
-const PATH_CARDINAL_DX = [1, -1, 0, 0];
-const PATH_CARDINAL_DZ = [0, 0, 1, -1];
+// 0..3: 東西南北 (コスト1.0) / 4..7: 斜め4方向 (コスト√2)
+const PATH_DIR_DX = [1, -1, 0, 0, 1, 1, -1, -1];
+const PATH_DIR_DZ = [0, 0, 1, -1, 1, -1, 1, -1];
+const PATH_DIR_COST = [1.0, 1.0, 1.0, 1.0, 1.41421356, 1.41421356, 1.41421356, 1.41421356];
 
 function wrapAngle(a) {
     while (a > Math.PI) a -= Math.PI * 2;
@@ -82,13 +104,583 @@ export function createEntityManager(deps) {
         getSkyLightFactor = () => 1.0,
         getLightBrightnessAt = () => 1.0,
         getPlayerPosition = () => null,
+        getPlayerVelocity = () => null,
+        getPlayerHeight = () => 1.8,
+        isPlayerPushable = () => true,
+        getRenderDistance = () => 6,
+        isNaturalSpawningEnabled = () => true,
         isPlayerTargetable = () => false,
+        onMessage = null,
         onDamagePlayer = null,
+        onMobExplode = null,
         onMobDrop = null,
+        onPickupArrow = null,
+        getFireAnimationTexture = null,
         spawnEffectParticle = null
     } = deps;
 
     const entities = [];
+    const projectiles = [];
+    let monsterSpawnTimer = 20;
+    let creatureSpawnTimer = 40;
+
+    // ======================================================
+    // Java Edition ArrowRenderer.java 準拠 矢エンティティモデル＆テクスチャ
+    // - 長さ 16px x 幅 5px の十字交差プレーン2枚 (45° / -45°) ＋ 後端羽根断面 5x5px
+    // - テクスチャ未配置時は 32x32 本家配色ドット絵を Canvas 自動生成
+    // ======================================================
+    function createFallbackArrowTexture() {
+        const canvas = document.createElement("canvas");
+        canvas.width = 32;
+        canvas.height = 32;
+        const ctx = canvas.getContext("2d");
+        ctx.imageSmoothingEnabled = false;
+        ctx.clearRect(0, 0, 32, 32);
+
+        const px = (x, y, c) => { ctx.fillStyle = c; ctx.fillRect(x, y, 1, 1); };
+        const featherLight = "#e6e6e6";
+        const featherShade = "#c6c6c6";
+        const woodMain = "#8a6234";
+        const woodDark = "#6b4922";
+        const tipLight = "#d8d8d8";
+        const tipMid = "#9a9a9a";
+        const tipDark = "#666666";
+
+        // 側面 UV (0..15, 0..4): 左(x=0)=後端羽根 -> 右(x=15)=鉄の矢じり
+        for (let x = 0; x <= 3; x++) {
+            px(x, 0, x === 0 ? featherShade : featherLight);
+            px(x, 1, x === 1 ? featherLight : featherShade);
+            px(x, 3, x === 1 ? featherLight : featherShade);
+            px(x, 4, x === 0 ? featherShade : featherLight);
+        }
+        px(4, 1, featherLight);
+        px(4, 3, featherLight);
+
+        // 木軸 (y=2, x=1..12)
+        for (let x = 1; x <= 12; x++) {
+            px(x, 2, (x & 1) === 0 ? woodMain : woodDark);
+        }
+
+        // 鉄の矢じり (x=12..15)
+        px(12, 1, tipDark); px(12, 3, tipDark);
+        px(13, 1, tipMid); px(13, 2, tipMid); px(13, 3, tipMid);
+        px(14, 1, tipLight); px(14, 2, tipLight); px(14, 3, tipLight);
+        px(15, 2, tipLight);
+
+        // 後端羽根断面 UV (0..4, 5..9)
+        for (let i = 0; i < 5; i++) {
+            px(2, 5 + i, i === 2 ? woodMain : (i === 0 || i === 4 ? featherShade : featherLight));
+            px(i, 7, i === 2 ? woodMain : (i === 0 || i === 4 ? featherShade : featherLight));
+        }
+        px(1, 6, featherShade); px(3, 6, featherShade);
+        px(1, 8, featherShade); px(3, 8, featherShade);
+
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.needsUpdate = true;
+        return tex;
+    }
+
+    function buildJavaArrowGeometry() {
+        // Java Edition: scale = 0.05625 (16px = 0.90ブロック, 5px = 0.28125ブロック)
+        const s = 0.05625;
+        const halfLen = 8.0 * s;     // 0.45 (+Z=先端, -Z=後端)
+        const halfW = 2.5 * s;       // 0.140625
+        const capZ = -7.0 * s;       // 後端から 1px 内側の羽根断面位置
+        const d = halfW * Math.SQRT1_2;
+
+        // 32x32 テクスチャ UV (Three.js は下原点なので v = 1 - py/32)
+        const uS0 = 0.0 / 32.0, uS1 = 16.0 / 32.0;
+        const vS0 = 1.0 - 5.0 / 32.0, vS1 = 1.0 - 0.0 / 32.0;
+        const uC0 = 0.0 / 32.0, uC1 = 5.0 / 32.0;
+        const vC0 = 1.0 - 10.0 / 32.0, vC1 = 1.0 - 5.0 / 32.0;
+
+        const pos = [];
+        const uv = [];
+        const idx = [];
+        let vBase = 0;
+
+        const pushQuad = (ax, ay, az, au, av, bx, by, bz, bu, bv, cx, cy, cz, cu, cv, dx, dy, dz, du, dv) => {
+            pos.push(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz);
+            uv.push(au, av, bu, bv, cu, cv, du, dv);
+            idx.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
+            vBase += 4;
+        };
+
+        // 1. 45° 傾斜プレーン (+X,+Y) <-> (-X,-Y)
+        pushQuad(
+            -d, -d, -halfLen, uS0, vS0,
+            -d, -d, halfLen, uS1, vS0,
+            d, d, halfLen, uS1, vS1,
+            d, d, -halfLen, uS0, vS1
+        );
+        // 2. -45° 傾斜プレーン (-X,+Y) <-> (+X,-Y)
+        pushQuad(
+            d, -d, -halfLen, uS0, vS0,
+            d, -d, halfLen, uS1, vS0,
+            -d, d, halfLen, uS1, vS1,
+            -d, d, -halfLen, uS0, vS1
+        );
+        // 3. 後端の十字羽根キャップ (45° 回転正方形)
+        pushQuad(
+            0, -halfW, capZ, uC0, vC0,
+            halfW, 0, capZ, uC1, vC0,
+            0, halfW, capZ, uC1, vC1,
+            -halfW, 0, capZ, uC0, vC1
+        );
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+        geom.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+        geom.setIndex(idx);
+        geom.computeBoundingSphere();
+        return geom;
+    }
+
+    const _arrowGeo = buildJavaArrowGeometry();
+    let _sharedArrowTex = createFallbackArrowTexture();
+    const _arrowMaterials = new Set();
+
+    // 実テクスチャ (Java / Bedrock 定番パス) があれば自動で差し替え
+    (() => {
+        const loader = new THREE.TextureLoader();
+        const paths = [
+            "textures/entity/projectiles/arrow.png",
+            "textures/entity/arrows.png",
+            "textures/entity/arrow.png"
+        ];
+        const tryLoad = (idx) => {
+            if (idx >= paths.length) return;
+            loader.load(
+                paths[idx],
+                (tex) => {
+                    tex.magFilter = THREE.NearestFilter;
+                    tex.minFilter = THREE.NearestFilter;
+                    tex.generateMipmaps = false;
+                    tex.wrapS = THREE.ClampToEdgeWrapping;
+                    tex.wrapT = THREE.ClampToEdgeWrapping;
+                    tex.needsUpdate = true;
+                    _sharedArrowTex = tex;
+                    for (const mat of _arrowMaterials) {
+                        mat.map = tex;
+                        mat.needsUpdate = true;
+                    }
+                },
+                undefined,
+                () => tryLoad(idx + 1)
+            );
+        };
+        tryLoad(0);
+    })();
+
+    function createArrowMesh() {
+        const group = new THREE.Group();
+        group.rotation.order = "YXZ";
+
+        const visual = new THREE.Group();
+        const mat = new THREE.MeshBasicMaterial({
+            map: _sharedArrowTex,
+            color: 0xffffff,
+            alphaTest: 0.5,
+            side: THREE.DoubleSide
+        });
+        _arrowMaterials.add(mat);
+
+        const mesh = new THREE.Mesh(_arrowGeo, mat);
+        visual.add(mesh);
+        group.add(visual);
+        group.userData.visual = visual;
+        group.userData.material = mat;
+        return group;
+    }
+
+    function removeProjectileAt(idx) {
+        if (idx < 0 || idx >= projectiles.length) return;
+        const pr = projectiles[idx];
+        if (pr && pr.mesh) {
+            if (pr.mesh.parent) pr.mesh.parent.remove(pr.mesh);
+            const mat = pr.mesh.userData && pr.mesh.userData.material;
+            if (mat) {
+                _arrowMaterials.delete(mat);
+                mat.dispose();
+            }
+        }
+        projectiles.splice(idx, 1);
+    }
+
+    // ======================================================
+    // Java Edition EntityRenderDispatcher#renderFlame 準拠 モブ炎上オーバーレイ
+    // - 既存ブロック用 fire_0 のライブアニメーションテクスチャをそのまま共有（GC・追加ロードゼロ）
+    // ======================================================
+    function buildEntityFireGeometry() {
+        const pos = [];
+        const uv = [];
+        const idx = [];
+        let vBase = 0;
+
+        const pushQuad = (ax, ay, az, au, av, bx, by, bz, bu, bv, cx, cy, cz, cu, cv, dx, dy, dz, du, dv) => {
+            pos.push(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz);
+            uv.push(au, av, bu, bv, cu, cv, du, dv);
+            idx.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
+            vBase += 4;
+        };
+
+        // 1. 手前下段の炎（カメラ向き、上部をわずかに内側へ傾ける）
+        pushQuad(
+            -0.50, 0.00, 0.28, 0, 0,
+            0.50, 0.00, 0.28, 1, 0,
+            0.46, 0.82, 0.16, 1, 1,
+            -0.46, 0.82, 0.16, 0, 1
+        );
+        // 2. 中〜上段の炎（背の高いモブの胴体〜頭部まで自然に覆う・左右反転）
+        pushQuad(
+            -0.44, 0.26, 0.12, 1, 0,
+            0.44, 0.26, 0.12, 0, 0,
+            0.40, 1.04, 0.02, 0, 1,
+            -0.40, 1.04, 0.02, 1, 1
+        );
+        // 3. 背面側の炎（斜めや真上から見ても体を包み込む厚み）
+        pushQuad(
+            -0.48, 0.00, -0.24, 1, 0,
+            0.48, 0.00, -0.24, 0, 0,
+            0.42, 0.90, -0.14, 0, 1,
+            -0.42, 0.90, -0.14, 1, 1
+        );
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+        geom.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+        geom.setIndex(idx);
+        geom.computeBoundingSphere();
+        return geom;
+    }
+
+    const _entityFireGeo = buildEntityFireGeometry();
+    const _entityFireMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        alphaTest: 0.5,
+        side: THREE.DoubleSide
+    });
+
+    function ensureEntityFireTexture() {
+        if (_entityFireMat.map) return true;
+        if (typeof getFireAnimationTexture === "function") {
+            const tex = getFireAnimationTexture();
+            if (tex) {
+                _entityFireMat.map = tex;
+                _entityFireMat.needsUpdate = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function ensureEntityFireMesh(ent) {
+        if (ent.mesh.userData.fireGroup) return ent.mesh.userData.fireGroup;
+        const fireGroup = new THREE.Group();
+        const fireMesh = new THREE.Mesh(_entityFireGeo, _entityFireMat);
+        fireMesh.userData.sharedGeometry = true;
+        fireGroup.add(fireMesh);
+
+        const fw = Math.max(0.75, ent.def.width * 1.4);
+        const fh = Math.max(0.85, ent.def.height * 0.95);
+        fireGroup.scale.set(fw, fh, fw);
+        fireGroup.visible = false;
+
+        ent.mesh.add(fireGroup);
+        ent.mesh.userData.fireGroup = fireGroup;
+        return fireGroup;
+    }
+
+    function spawnSkeletonArrow(shooter, targetX, targetY, targetZ) {
+        if (projectiles.length >= 64) {
+            removeProjectileAt(0);
+        }
+
+        const ox = shooter.x;
+        const oy = shooter.y + shooter.def.eyeHeight - 0.1;
+        const oz = shooter.z;
+        const dx = targetX - ox;
+        const dz = targetZ - oz;
+        const horizDist = Math.hypot(dx, dz);
+        // Java Edition Skeleton#performRangedAttack 準拠の放物線仰角補正 (+horizDist * 0.2)
+        const dy = (targetY - oy) + horizDist * 0.2;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist < 1e-4) return;
+
+        const speed = 1.6;
+        const spread = 0.07; // ノーマル難易度相当のわずかなバラつき
+        const vx = (dx / dist) * speed + (Math.random() - 0.5) * spread;
+        const vy = (dy / dist) * speed + (Math.random() - 0.5) * spread;
+        const vz = (dz / dist) * speed + (Math.random() - 0.5) * spread;
+
+        const mesh = createArrowMesh();
+        mesh.position.set(ox, oy, oz);
+        mesh.rotation.y = Math.atan2(vx, vz);
+        mesh.rotation.x = -Math.atan2(vy, Math.hypot(vx, vz));
+        scene.add(mesh);
+
+        projectiles.push({
+            ownerUuid: shooter.uuid,
+            ownerName: shooter.def.name,
+            isPlayerArrow: false,
+            canPickup: false,
+            isCrit: false,
+            x: ox, y: oy, z: oz,
+            prevX: ox, prevY: oy, prevZ: oz,
+            vx, vy, vz,
+            inGround: false,
+            stuckBx: 0, stuckBy: 0, stuckBz: 0,
+            shakeTime: 0,
+            prevShakeTime: 0,
+            age: 0,
+            groundTicks: 0,
+            baseDamage: 2.0,
+            mesh
+        });
+    }
+
+    /**
+     * Java Edition BowItem#releaseUsing / AbstractArrow 準拠のプレイヤー矢発射
+     * @param {number} chargeRatio - 0.1〜1.0 のチャージ率（1.0で最大初速3.0＆クリティカル）
+     */
+    function spawnPlayerArrow(ox, oy, oz, dirX, dirY, dirZ, chargeRatio = 1.0) {
+        if (projectiles.length >= 64) {
+            removeProjectileAt(0);
+        }
+
+        const power = Math.max(0.1, Math.min(1.0, chargeRatio));
+        const len = Math.hypot(dirX, dirY, dirZ);
+        if (len < 1e-5) return false;
+
+        const speed = power * 3.0; // Java Edition: 最大 3.0 blocks/tick
+        const spread = 0.015;
+        const vx = (dirX / len) * speed + (Math.random() - 0.5) * spread;
+        const vy = (dirY / len) * speed + (Math.random() - 0.5) * spread;
+        const vz = (dirZ / len) * speed + (Math.random() - 0.5) * spread;
+
+        // 目の少し前方・下側から射出して視界かぶりを防止
+        const sx = ox + (dirX / len) * 0.35;
+        const sy = oy - 0.1 + (dirY / len) * 0.35;
+        const sz = oz + (dirZ / len) * 0.35;
+
+        const mesh = createArrowMesh();
+        mesh.position.set(sx, sy, sz);
+        mesh.rotation.y = Math.atan2(vx, vz);
+        mesh.rotation.x = -Math.atan2(vy, Math.hypot(vx, vz));
+        scene.add(mesh);
+
+        projectiles.push({
+            ownerUuid: "__player__",
+            ownerName: "Player",
+            isPlayerArrow: true,
+            canPickup: true,
+            isCrit: power >= 0.98,
+            x: sx, y: sy, z: sz,
+            prevX: sx, prevY: sy, prevZ: sz,
+            vx, vy, vz,
+            inGround: false,
+            stuckBx: 0, stuckBy: 0, stuckBz: 0,
+            shakeTime: 0,
+            prevShakeTime: 0,
+            age: 0,
+            groundTicks: 0,
+            baseDamage: 2.0,
+            mesh
+        });
+        return true;
+    }
+
+    function hasLineOfSight(x0, y0, z0, x1, y1, z1) {
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const dz = z1 - z0;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist < 0.4) return true;
+        const steps = Math.min(48, Math.ceil(dist * 2.5));
+        for (let s = 1; s < steps; s++) {
+            const f = s / steps;
+            if (isSolidBlockAt(Math.floor(x0 + dx * f), Math.floor(y0 + dy * f), Math.floor(z0 + dz * f))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function stepProjectiles(playerPos, targetable) {
+        const pHeight = getPlayerHeight();
+        for (let i = projectiles.length - 1; i >= 0; i--) {
+            const pr = projectiles[i];
+            pr.prevX = pr.x;
+            pr.prevY = pr.y;
+            pr.prevZ = pr.z;
+            pr.prevShakeTime = pr.shakeTime;
+            if (pr.shakeTime > 0) pr.shakeTime--;
+            pr.age++;
+
+            if (pr.inGround) {
+                pr.groundTicks++;
+                // 刺さっているブロックが破壊されたら再び落下する（Java Edition 準拠）
+                if (!isSolidBlockAt(pr.stuckBx, pr.stuckBy, pr.stuckBz)) {
+                    pr.inGround = false;
+                    pr.groundTicks = 0;
+                    pr.vx = (Math.random() - 0.5) * 0.04;
+                    pr.vy = -0.05;
+                    pr.vz = (Math.random() - 0.5) * 0.04;
+                    continue;
+                }
+
+                // プレイヤーが撃った刺さり矢に近づくと回収
+                if (pr.canPickup && pr.groundTicks >= 3 && playerPos && typeof onPickupArrow === "function") {
+                    const pdx = playerPos.x - pr.x;
+                    const pdy = (playerPos.y + pHeight * 0.45) - pr.y;
+                    const pdz = playerPos.z - pr.z;
+                    if (Math.abs(pdx) <= 1.15 && Math.abs(pdz) <= 1.15 && Math.abs(pdy) <= 1.25) {
+                        if (onPickupArrow()) {
+                            removeProjectileAt(i);
+                            continue;
+                        }
+                    }
+                }
+
+                if (pr.groundTicks >= 1200) { // 60秒でデスポーン
+                    removeProjectileAt(i);
+                    continue;
+                }
+
+                const mat = pr.mesh.userData && pr.mesh.userData.material;
+                if (mat) {
+                    const lit = getLightBrightnessAt(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
+                    mat.color.setRGB(lit, lit, lit);
+                }
+                continue;
+            }
+
+            if (pr.age >= 240 || pr.y < -32) {
+                removeProjectileAt(i);
+                continue;
+            }
+
+            if (pr.isCrit && typeof spawnEffectParticle === "function" && (pr.age & 1) === 0) {
+                spawnEffectParticle("smoke", pr.x, pr.y, pr.z, 0, 0, 0, 0.55);
+            }
+
+            // 速度に応じたサブステップ判定（初速3.0でも薄い壁やモブをすり抜けない）
+            const curSpeed = Math.hypot(pr.vx, pr.vy, pr.vz);
+            const steps = Math.max(4, Math.min(12, Math.ceil(curSpeed * 3.0)));
+            const sdx = pr.vx / steps;
+            const sdy = pr.vy / steps;
+            const sdz = pr.vz / steps;
+            let hitSomething = false;
+
+            for (let s = 0; s < steps; s++) {
+                const nx = pr.x + sdx;
+                const ny = pr.y + sdy;
+                const nz = pr.z + sdz;
+
+                // 1. ブロック衝突判定（矢じりが刺さり、軸と羽根が自然に出る位置へ配置＋7 ticks振動）
+                const hitBx = Math.floor(nx);
+                const hitBy = Math.floor(ny);
+                const hitBz = Math.floor(nz);
+                if (isSolidBlockAt(hitBx, hitBy, hitBz)) {
+                    const invS = curSpeed > 1e-5 ? (1.0 / curSpeed) : 0;
+                    const pullBack = 0.28; // 矢の先端(+0.45)が約0.17m食い込み、軸と羽根が綺麗に見える深さ
+                    pr.x = nx - pr.vx * invS * pullBack;
+                    pr.y = ny - pr.vy * invS * pullBack;
+                    pr.z = nz - pr.vz * invS * pullBack;
+                    pr.prevX = pr.x;
+                    pr.prevY = pr.y;
+                    pr.prevZ = pr.z;
+                    pr.stuckBx = hitBx;
+                    pr.stuckBy = hitBy;
+                    pr.stuckBz = hitBz;
+                    pr.mesh.rotation.y = Math.atan2(pr.vx, pr.vz);
+                    pr.mesh.rotation.x = -Math.atan2(pr.vy, Math.hypot(pr.vx, pr.vz));
+                    pr.vx = 0;
+                    pr.vy = 0;
+                    pr.vz = 0;
+                    pr.isCrit = false;
+                    pr.inGround = true;
+                    pr.shakeTime = 7;
+                    pr.prevShakeTime = 7;
+                    hitSomething = true;
+                    break;
+                }
+
+                // 2. プレイヤー命中判定（自分が撃った直後の矢は除外）
+                if (targetable && playerPos && (!pr.isPlayerArrow || pr.age >= 5) && pr.age >= 1) {
+                    const prPad = PLAYER_COLLISION_RADIUS + 0.12;
+                    if (
+                        nx >= playerPos.x - prPad && nx <= playerPos.x + prPad &&
+                        ny >= playerPos.y && ny <= playerPos.y + pHeight &&
+                        nz >= playerPos.z - prPad && nz <= playerPos.z + prPad
+                    ) {
+                        const dmg = Math.max(1, Math.ceil(curSpeed * pr.baseDamage));
+                        if (typeof onDamagePlayer === "function") {
+                            onDamagePlayer(dmg, pr.vx, pr.vz, `${pr.ownerName} の矢`);
+                        }
+                        removeProjectileAt(i);
+                        hitSomething = true;
+                        break;
+                    }
+                }
+
+                // 3. モブ命中判定（プレイヤー矢は即時、敵矢は2 ticks後から同士討ち対応）
+                if (pr.isPlayerArrow || pr.age >= 2) {
+                    let hitMob = false;
+                    for (let eIdx = 0; eIdx < entities.length; eIdx++) {
+                        const ent = entities[eIdx];
+                        if (!ent.mesh.visible || ent.deathTime > 0 || ent.uuid === pr.ownerUuid) continue;
+                        const hw = ent.def.width * 0.5 + 0.14;
+                        if (
+                            nx >= ent.x - hw && nx <= ent.x + hw &&
+                            ny >= ent.y && ny <= ent.y + ent.def.height &&
+                            nz >= ent.z - hw && nz <= ent.z + hw
+                        ) {
+                            let dmg = Math.max(1, Math.ceil(curSpeed * pr.baseDamage));
+                            if (pr.isCrit) {
+                                dmg += ((Math.random() * (Math.floor(dmg * 0.5) + 2)) | 0);
+                            }
+                            damageEntity(ent, dmg, {
+                                ignoreInvuln: false,
+                                knockbackX: pr.vx,
+                                knockbackZ: pr.vz,
+                                knockback: 0.45 + Math.min(0.35, curSpeed * 0.12)
+                            });
+                            removeProjectileAt(i);
+                            hitMob = true;
+                            hitSomething = true;
+                            break;
+                        }
+                    }
+                    if (hitMob) break;
+                }
+
+                pr.x = nx;
+                pr.y = ny;
+                pr.z = nz;
+            }
+
+            if (hitSomething) continue;
+
+            // Java Edition AbstractArrow 準拠: 空気抵抗 0.99（水中 0.6）・重力 0.05
+            const curBid = getWorldBlockIdLoaded(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
+            const drag = (blockTypes && curBid === blockTypes.WATER) ? 0.6 : 0.99;
+            pr.vx *= drag;
+            pr.vy = pr.vy * drag - 0.05;
+            pr.vz *= drag;
+
+            const mat = pr.mesh.userData && pr.mesh.userData.material;
+            if (mat) {
+                const lit = getLightBrightnessAt(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
+                mat.color.setRGB(lit, lit, lit);
+            }
+        }
+    }
     const _collBoxes = new Float64Array(MAX_ENTITY_COLL_BOXES * 6);
     const _collRotBox = new THREE.Box3();
 
@@ -281,6 +873,8 @@ export function createEntityManager(deps) {
             vz: (saved && Number.isFinite(saved.vz)) ? saved.vz : 0,
             yaw,
             prevYaw: yaw,
+            bodyYaw: yaw,
+            prevBodyYaw: yaw,
             headYaw: yaw,
             prevHeadYaw: yaw,
             headPitch: 0,
@@ -318,6 +912,25 @@ export function createEntityManager(deps) {
             lookTargetYaw: yaw,
             lookTargetPitch: 0,
             wantsJump: false,
+            // クリーパー起爆状態 (Java Edition Creeper#swell)
+            swell: 0,
+            prevSwell: 0,
+            swelling: false,
+            pendingExplode: false,
+            // ニワトリ羽ばたき状態 (Java Edition Chicken#flap / flapSpeed)
+            flap: 0,
+            prevFlap: 0,
+            flapSpeed: 0,
+            prevFlapSpeed: 0,
+            // スケルトン弓AI＆クモ敵対/飛びかかり状態
+            rangedCooldown: 20,
+            strafeDir: Math.random() < 0.5 ? 1 : -1,
+            strafeTimer: 20,
+            bowAiming: false,
+            hostileTicks: 0,
+            leapCooldown: 0,
+            noActionTime: 0,
+            persistent: !!(saved && saved.persistent),
             customName: (saved && typeof saved.customName === "string") ? saved.customName : "",
             mesh
         };
@@ -328,7 +941,10 @@ export function createEntityManager(deps) {
 
     function spawn(typeId, x, y, z, saved = null) {
         if (entities.length >= MAX_ENTITIES) {
-            removeAtIndex(0);
+            if (!saved && typeof onMessage === "function") {
+                onMessage(`エンティティの上限 (${MAX_ENTITIES}体) に達しているため召喚できません`, "#ff5555");
+            }
+            return null;
         }
         return createEntityRecord(typeId, x, y, z, saved);
     }
@@ -355,6 +971,11 @@ export function createEntityManager(deps) {
             disposeMobMesh(entities[i].mesh);
         }
         entities.length = 0;
+        for (let i = projectiles.length - 1; i >= 0; i--) {
+            removeProjectileAt(i);
+        }
+        monsterSpawnTimer = 20;
+        creatureSpawnTimer = 40;
     }
 
     /**
@@ -440,6 +1061,7 @@ export function createEntityManager(deps) {
 
         ent.health = Math.max(0, ent.health - amount);
         ent.hurtTime = ENTITY_HURT_INVULN_TICKS;
+        ent.noActionTime = 0;
 
         const kbStrength = (options && Number.isFinite(options.knockback)) ? options.knockback : 0.4;
         if (options && Number.isFinite(options.knockbackX) && Number.isFinite(options.knockbackZ)) {
@@ -466,9 +1088,35 @@ export function createEntityManager(deps) {
             ent.path = null;
             ent.pathRepathCooldown = 0;
             ent.lookMode = "none";
+        } else if (ent.def.neutralInDaylight) {
+            // 昼間中立のクモは攻撃されると30秒間反撃敵対
+            ent.hostileTicks = 600;
         }
 
         return true;
+    }
+
+    function damageEntitiesInRadius(ex, ey, ez, radius, maxDamage) {
+        const rSq = radius * radius;
+        for (let i = entities.length - 1; i >= 0; i--) {
+            const ent = entities[i];
+            if (!ent.mesh.visible || ent.deathTime > 0) continue;
+            const dx = ent.x - ex;
+            const dy = (ent.y + ent.def.height * 0.5) - ey;
+            const dz = ent.z - ez;
+            const distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq >= rSq) continue;
+
+            const dist = Math.sqrt(distSq);
+            const exposure = 1.0 - (dist / radius);
+            const dmg = Math.max(1, Math.round(exposure * maxDamage));
+            damageEntity(ent, dmg, {
+                ignoreInvuln: true,
+                knockbackX: dx,
+                knockbackZ: dz,
+                knockback: 0.55 + exposure * 0.6
+            });
+        }
     }
 
     function spawnDeathDropsAndSmoke(ent) {
@@ -501,11 +1149,44 @@ export function createEntityManager(deps) {
         }
     }
 
+    function isDirectHazardBlockId(id) {
+        if (id <= 0) return false;
+        if (blockTypes) {
+            if (id === blockTypes.LAVA || id === blockTypes.FIRE || id === blockTypes.CACTUS) return true;
+        }
+        const cfg = blockConfigFastArray[id];
+        return !!(cfg && (cfg.geometryType === "fire" || cfg.isHazard === true));
+    }
+
+    function isFenceOrWallGeometry(gType) {
+        return gType === "fence" || gType === "pane" || gType === "wall";
+    }
+
     /**
-       * Java Edition WalkNodeEvaluator 準拠の足場評価
-       * @returns {number} NODE_BLOCKED(0) | NODE_WATER(1) | NODE_WALKABLE(2)
-       */
-    function evaluateNodeType(bx, by, bz, needHeight) {
+     * Java Edition WalkNodeEvaluator#checkNeighbourBlocks 準拠:
+     * 水平8近傍＋足元に溶岩・炎・サボテンがあるセルを DANGER と判定して擦り傷事故を防止
+     */
+    function hasAdjacentDirectHazard(bx, by, bz, needHeight) {
+        const yMax = Math.min(chunkHeight - 1, by + needHeight - 1);
+        const yMin = Math.max(0, by - 1);
+        for (let dx = -1; dx <= 1; dx++) {
+            for (let dz = -1; dz <= 1; dz++) {
+                if (dx === 0 && dz === 0) continue;
+                for (let y = yMin; y <= yMax; y++) {
+                    if (isDirectHazardBlockId(getWorldBlockIdLoaded(bx + dx, y, bz + dz))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Java Edition WalkNodeEvaluator (BlockPathTypes) 準拠の足場評価
+     * @returns {number} NODE_BLOCKED(0) | NODE_WATER(1) | NODE_DANGER(2) | NODE_LEAVES(3) | NODE_WALKABLE(4)
+     */
+    function evaluateNodeType(bx, by, bz, needHeight, isWideMob = false) {
         if (by <= 0 || by + needHeight >= chunkHeight) return NODE_BLOCKED;
         if (!isChunkLoaded(bx >> 4, bz >> 4)) return NODE_BLOCKED;
 
@@ -513,47 +1194,57 @@ export function createEntityManager(deps) {
         for (let dy = 0; dy < needHeight; dy++) {
             const id = getWorldBlockIdLoaded(bx, by + dy, bz);
             if (id <= 0) continue;
-            if (blockTypes) {
-                if (id === blockTypes.LAVA || id === blockTypes.FIRE || id === blockTypes.CACTUS) return NODE_BLOCKED;
-                if (id === blockTypes.WATER) { hasWater = true; continue; }
-            }
+            if (isDirectHazardBlockId(id)) return NODE_BLOCKED;
+            if (blockTypes && id === blockTypes.WATER) { hasWater = true; continue; }
             const cfg = blockConfigFastArray[id];
             if (cfg && cfg.collision !== false) return NODE_BLOCKED;
         }
         if (hasWater) return NODE_WATER;
 
         const floorId = getWorldBlockIdLoaded(bx, by - 1, bz);
-        if (blockTypes) {
-            if (floorId === blockTypes.LAVA || floorId === blockTypes.FIRE || floorId === blockTypes.CACTUS) return NODE_BLOCKED;
-            if (floorId === blockTypes.WATER) return NODE_WATER;
-        }
+        if (isDirectHazardBlockId(floorId)) return NODE_BLOCKED;
+        if (blockTypes && floorId === blockTypes.WATER) return NODE_WATER;
         if (floorId <= 0) return NODE_BLOCKED;
+
         const floorCfg = blockConfigFastArray[floorId];
         if (!floorCfg || floorCfg.collision === false) return NODE_BLOCKED;
-        if (floorCfg.geometryType === "fence") return NODE_BLOCKED;
+        if (isFenceOrWallGeometry(floorCfg.geometryType)) return NODE_BLOCKED;
+
+        // 幅広モブ(クモ1.4m等)は1マス幅の狭い両側壁の隙間を避ける
+        if (isWideMob) {
+            const blockPX = isSolidBlockAt(bx + 1, by, bz);
+            const blockNX = isSolidBlockAt(bx - 1, by, bz);
+            const blockPZ = isSolidBlockAt(bx, by, bz + 1);
+            const blockNZ = isSolidBlockAt(bx, by, bz - 1);
+            if ((blockPX && blockNX) || (blockPZ && blockNZ)) return NODE_BLOCKED;
+        }
+
+        if (hasAdjacentDirectHazard(bx, by, bz, needHeight)) return NODE_DANGER;
+        if (floorCfg.geometryType === "leaves") return NODE_LEAVES;
 
         return NODE_WALKABLE;
     }
 
     /**
      * Java Edition LandRandomPos / WaterAvoidingRandomStrollGoal 準拠:
-     * 水・溶岩・炎・サボテン・崖を避けた乾燥地面の目的地を最大10回サンプリング
+     * 水・溶岩・炎・サボテン・危険隣接・葉・崖を避けた乾燥地面の目的地を最大10回サンプリング
      */
     function findRandomLandTarget(ent, maxDistXZ = 10, maxDistY = 4) {
         const sx = Math.floor(ent.x);
         const sy = Math.floor(ent.y + 0.5);
         const sz = Math.floor(ent.z);
         const needH = Math.max(1, Math.ceil(ent.def.height));
+        const isWide = ent.def.width > 1.0;
 
         for (let attempt = 0; attempt < 10; attempt++) {
             const tx = sx + ((Math.random() * (maxDistXZ * 2 + 1)) | 0) - maxDistXZ;
             const tz = sz + ((Math.random() * (maxDistXZ * 2 + 1)) | 0) - maxDistXZ;
             if (tx === sx && tz === sz) continue;
 
-            // 上下 maxDistY 範囲から最初の乾燥した地面を探す
+            // 上下 maxDistY 範囲から最初の安全な乾燥地面を探す
             for (let dy = maxDistY; dy >= -maxDistY; dy--) {
                 const ty = sy + dy;
-                if (evaluateNodeType(tx, ty, tz, needH) === NODE_WALKABLE) {
+                if (evaluateNodeType(tx, ty, tz, needH, isWide) === NODE_WALKABLE) {
                     return { x: tx, y: ty, z: tz };
                 }
             }
@@ -569,6 +1260,7 @@ export function createEntityManager(deps) {
         const sy = Math.floor(ent.y + 0.5);
         const sz = Math.floor(ent.z);
         const needH = Math.max(1, Math.ceil(ent.def.height));
+        const isWide = ent.def.width > 1.0;
         let best = null;
         let bestDistSq = Infinity;
 
@@ -578,7 +1270,8 @@ export function createEntityManager(deps) {
                 if (dSq === 0 || dSq >= bestDistSq) continue;
                 for (let dy = 1; dy >= -1; dy--) {
                     const ty = sy + dy;
-                    if (evaluateNodeType(sx + dx, ty, sz + dz, needH) === NODE_WALKABLE) {
+                    const t = evaluateNodeType(sx + dx, ty, sz + dz, needH, isWide);
+                    if (t === NODE_WALKABLE || t === NODE_LEAVES) {
                         bestDistSq = dSq;
                         best = { x: sx + dx, y: ty, z: sz + dz };
                         break;
@@ -616,18 +1309,99 @@ export function createEntityManager(deps) {
     }
 
     /**
-     * 軽量グリッド A* 経路探索 (最大48ノード展開・水ペナルティ+8・最大安全落下3マス・フェンス回避)
+      * 同一高さの2点間を肩幅込みで安全に直線移動できるか判定（パス平滑化用）
+      */
+    function canWalkStraightFlat(x0, z0, x1, z1, y, halfW, needH, isWide, allowWater) {
+        const dx = x1 - x0;
+        const dz = z1 - z0;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 0.25) return true;
+
+        const dirX = dx / dist;
+        const dirZ = dz / dist;
+        const sideX = -dirZ * (halfW * 0.85);
+        const sideZ = dirX * (halfW * 0.85);
+        const steps = Math.ceil(dist * 2.5);
+
+        for (let s = 1; s <= steps; s++) {
+            const f = s / steps;
+            const cx = x0 + dx * f;
+            const cz = z0 + dz * f;
+
+            for (let lat = -1; lat <= 1; lat++) {
+                const bx = Math.floor(cx + sideX * lat);
+                const bz = Math.floor(cz + sideZ * lat);
+                const t = evaluateNodeType(bx, y, bz, needH, isWide);
+                if (t === NODE_WALKABLE || t === NODE_LEAVES || (allowWater && t === NODE_WATER)) {
+                    continue;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * グリッドパス上の不要な折れ曲がり（ジグザグ）を間引き、任意の角度へ滑らかに直進させる
+     */
+    function smoothGridPath(ent, pts, allowWater) {
+        if (!pts || pts.length <= 1) return pts;
+        const halfW = ent.def.width * 0.5;
+        const needH = Math.max(1, Math.ceil(ent.def.height));
+        const isWide = ent.def.width > 1.0;
+
+        const smoothed = [];
+        let anchorX = ent.x;
+        let anchorY = Math.floor(ent.y + 0.5);
+        let anchorZ = ent.z;
+        let idx = 0;
+
+        while (idx < pts.length) {
+            let farthest = idx;
+            const targetY = pts[idx].y;
+            if (targetY === anchorY) {
+                for (let j = pts.length - 1; j > idx; j--) {
+                    if (pts[j].y !== anchorY) continue;
+                    if (canWalkStraightFlat(anchorX, anchorZ, pts[j].x, pts[j].z, anchorY, halfW, needH, isWide, allowWater)) {
+                        farthest = j;
+                        break;
+                    }
+                }
+            }
+            const chosen = pts[farthest];
+            smoothed.push(chosen);
+            anchorX = chosen.x;
+            anchorY = chosen.y;
+            anchorZ = chosen.z;
+            idx = farthest + 1;
+        }
+        return smoothed;
+    }
+
+    /**
+     * 軽量グリッド 8方向 A* 経路探索 (Java Edition WalkNodeEvaluator 準拠:
+     * 斜め移動＋角抜け防止 / 水+8 / 危険ブロック隣接+16 / 葉+1.5 / 最大安全落下3マス / パス直線平滑化)
      */
     function computeGridPath(ent, goalX, goalY, goalZ, allowWater) {
         const sx = Math.floor(ent.x);
         const sy = Math.floor(ent.y + 0.5);
         const sz = Math.floor(ent.z);
         const needH = Math.max(1, Math.ceil(ent.def.height));
+        const isWide = ent.def.width > 1.0;
 
         const keyOf = (x, y, z) => `${x},${y},${z}`;
+        const heuristic = (x, y, z) => Math.hypot(goalX - x, goalZ - z) + Math.abs(goalY - y);
+
         const startKey = keyOf(sx, sy, sz);
-        const startH = Math.abs(goalX - sx) + Math.abs(goalY - sy) + Math.abs(goalZ - sz);
-        if (startH === 0) return null;
+        const startH = heuristic(sx, sy, sz);
+        if (startH < 0.5) return null;
+
+        const canUseNode = (t) => (
+            t === NODE_WALKABLE ||
+            t === NODE_LEAVES ||
+            t === NODE_DANGER ||
+            (allowWater && t === NODE_WATER)
+        );
 
         const open = [{ x: sx, y: sy, z: sz, g: 0, f: startH, parent: null }];
         const gScores = new Map([[startKey, 0]]);
@@ -636,7 +1410,7 @@ export function createEntityManager(deps) {
         let bestNode = open[0];
         let bestH = startH;
         let expanded = 0;
-        const MAX_EXPAND = 48;
+        const MAX_EXPAND = 56;
 
         while (open.length > 0 && expanded < MAX_EXPAND) {
             let bestIdx = 0;
@@ -651,46 +1425,59 @@ export function createEntityManager(deps) {
             closed.add(ck);
             expanded++;
 
-            const ch = Math.abs(goalX - cur.x) + Math.abs(goalY - cur.y) + Math.abs(goalZ - cur.z);
+            const ch = heuristic(cur.x, cur.y, cur.z);
             if (ch < bestH) {
                 bestH = ch;
                 bestNode = cur;
             }
-            if (ch <= 1 && Math.abs(goalY - cur.y) <= 1) {
+            if (Math.abs(goalX - cur.x) <= 1 && Math.abs(goalZ - cur.z) <= 1 && Math.abs(goalY - cur.y) <= 1) {
                 bestNode = cur;
                 break;
             }
 
-            for (let d = 0; d < 4; d++) {
-                const nx = cur.x + PATH_CARDINAL_DX[d];
-                const nz = cur.z + PATH_CARDINAL_DZ[d];
+            for (let d = 0; d < 8; d++) {
+                const ddx = PATH_DIR_DX[d];
+                const ddz = PATH_DIR_DZ[d];
+                const nx = cur.x + ddx;
+                const nz = cur.z + ddz;
                 if (Math.abs(nx - sx) > 16 || Math.abs(nz - sz) > 16) continue;
+
+                const isDiag = d >= 4;
+                // Java Edition WalkNodeEvaluator#isDiagonalValid 準拠:
+                // 斜め移動は隣接2辺が両方とも安全に通行可能な場合のみ許可（角抜け・壁擦り・サボテン接触防止）
+                if (isDiag) {
+                    const sideA = evaluateNodeType(cur.x + ddx, cur.y, cur.z, needH, isWide);
+                    const sideB = evaluateNodeType(cur.x, cur.y, cur.z + ddz, needH, isWide);
+                    if (!canUseNode(sideA) || !canUseNode(sideB) || sideA === NODE_DANGER || sideB === NODE_DANGER) {
+                        continue;
+                    }
+                }
 
                 // 同じ高さ -> 1段登り -> 1〜3段降り（4段以上の崖落下は禁止）
                 let ny = -1;
                 let nType = NODE_BLOCKED;
 
-                const sameType = evaluateNodeType(nx, cur.y, nz, needH);
-                if (sameType === NODE_WALKABLE || (allowWater && sameType === NODE_WATER)) {
+                const sameType = evaluateNodeType(nx, cur.y, nz, needH, isWide);
+                if (canUseNode(sameType)) {
                     ny = cur.y;
                     nType = sameType;
                 } else {
-                    // 1マス登り（現在位置の頭上クリア確認付き）
                     const headClear = !isSolidBlockAt(cur.x, cur.y + needH, cur.z);
                     if (headClear) {
-                        const upType = evaluateNodeType(nx, cur.y + 1, nz, needH);
-                        if (upType === NODE_WALKABLE || (allowWater && upType === NODE_WATER)) {
-                            ny = cur.y + 1;
-                            nType = upType;
+                        const upType = evaluateNodeType(nx, cur.y + 1, nz, needH, isWide);
+                        if (canUseNode(upType)) {
+                            if (!isDiag || (!isSolidBlockAt(cur.x + ddx, cur.y + 1, cur.z) && !isSolidBlockAt(cur.x, cur.y + 1, cur.z + ddz))) {
+                                ny = cur.y + 1;
+                                nType = upType;
+                            }
                         }
                     }
 
-                    // 1〜3マス降り（水平移動先の胴体空間が空いている場合のみ）
                     if (ny < 0 && !isSolidBlockAt(nx, cur.y, nz)) {
                         for (let drop = 1; drop <= 3; drop++) {
                             const dy = cur.y - drop;
-                            const dropType = evaluateNodeType(nx, dy, nz, needH);
-                            if (dropType === NODE_WALKABLE || (allowWater && dropType === NODE_WATER)) {
+                            const dropType = evaluateNodeType(nx, dy, nz, needH, isWide);
+                            if (canUseNode(dropType)) {
                                 ny = dy;
                                 nType = dropType;
                                 break;
@@ -704,14 +1491,17 @@ export function createEntityManager(deps) {
                 const nk = keyOf(nx, ny, nz);
                 if (closed.has(nk)) continue;
 
-                // Java Edition WalkNodeEvaluator: WATER の通過ペナルティ +8.0
-                const stepCost = (nType === NODE_WATER) ? 9.0 : (ny > cur.y ? 1.3 : 1.0);
+                let stepCost = PATH_DIR_COST[d] + (ny > cur.y ? 0.3 : 0.0);
+                if (nType === NODE_WATER) stepCost += 8.0;
+                else if (nType === NODE_DANGER) stepCost += 16.0;
+                else if (nType === NODE_LEAVES) stepCost += 1.5;
+
                 const tentativeG = cur.g + stepCost;
                 const prevG = gScores.get(nk);
                 if (prevG !== undefined && tentativeG >= prevG) continue;
 
                 gScores.set(nk, tentativeG);
-                const nh = Math.abs(goalX - nx) + Math.abs(goalY - ny) + Math.abs(goalZ - nz);
+                const nh = heuristic(nx, ny, nz);
                 open.push({ x: nx, y: ny, z: nz, g: tentativeG, f: tentativeG + nh, parent: cur });
             }
         }
@@ -724,41 +1514,69 @@ export function createEntityManager(deps) {
             node = node.parent;
         }
         pts.reverse();
-        return pts;
+        return smoothGridPath(ent, pts, allowWater);
     }
 
     /**
-     * 移動直前のリアルタイム水・溶岩・炎・サボテン・崖ガード
+     * 移動直前のリアルタイム危険回避（Java Edition 準拠:
+     * 溶岩・炎・サボテン・4マス超の崖は追跡中でも肩幅3点で常に回避、水のみ allowWater で許可）
      */
     function isHazardousAhead(ent, moveDirX, moveDirZ) {
-        if (ent.inWater || ent.inLava || ent.pathAllowsWater) return false;
+        if (ent.inLava) return false;
         const halfW = ent.def.width * 0.5;
-        const probeDist = halfW + 0.4;
+        const probeDist = halfW + 0.38;
+        const sideX = -moveDirZ * (halfW * 0.8);
+        const sideZ = moveDirX * (halfW * 0.8);
         const curBX = Math.floor(ent.x);
         const curBZ = Math.floor(ent.z);
         const fy = Math.floor(ent.y + 0.5);
         const needH = Math.max(1, Math.ceil(ent.def.height));
+        const avoidWater = (!ent.inWater && !ent.pathAllowsWater);
+        const alreadyNearHazard = hasAdjacentDirectHazard(curBX, fy, curBZ, needH);
+
+        // 1. 肩幅3点(中央・右・左)に溶岩・炎・サボテンが直接あるか即判定（追跡中でも絶対回避）
+        const lateralOffsets = [0, 1, -1];
+        for (let s = 0; s < 3; s++) {
+            const px = Math.floor(ent.x + moveDirX * probeDist + sideX * lateralOffsets[s]);
+            const pz = Math.floor(ent.z + moveDirZ * probeDist + sideZ * lateralOffsets[s]);
+            for (let dy = -1; dy < needH; dy++) {
+                if (isDirectHazardBlockId(getWorldBlockIdLoaded(px, fy + dy, pz))) {
+                    return true;
+                }
+            }
+        }
 
         const fx = Math.floor(ent.x + moveDirX * probeDist);
         const fz = Math.floor(ent.z + moveDirZ * probeDist);
         if (fx === curBX && fz === curBZ) return false;
 
-        const frontType = evaluateNodeType(fx, fy, fz, needH);
-        if (frontType === NODE_WALKABLE) return false;
-        if (frontType === NODE_WATER) return true;
+        const isSafeNode = (t) => (
+            t === NODE_WALKABLE ||
+            t === NODE_LEAVES ||
+            (!avoidWater && t === NODE_WATER) ||
+            (alreadyNearHazard && t === NODE_DANGER)
+        );
 
-        // 1段上が歩ける段差なら安全
-        if (evaluateNodeType(fx, fy + 1, fz, needH) === NODE_WALKABLE) return false;
+        const frontType = evaluateNodeType(fx, fy, fz, needH, false);
+        if (isSafeNode(frontType)) return false;
+        if (frontType === NODE_WATER && avoidWater) return true;
+        if (frontType === NODE_DANGER && !alreadyNearHazard) return true;
 
-        // 進行先が固体壁（行き止まり）なら段差/壁判定に委ねる
-        if (isSolidBlockAt(fx, fy, fz)) return false;
+        // 1段上が安全な段差なら通過許可
+        if (isSafeNode(evaluateNodeType(fx, fy + 1, fz, needH, false))) return false;
 
-        // 段差降り先を3マス下まで確認（水・溶岩・4マス以上の崖は即ブロック）
+        // 進行先が安全な固体壁なら段差/壁登り判定へ委ねる
+        if (isSolidBlockAt(fx, fy, fz) && !isDirectHazardBlockId(getWorldBlockIdLoaded(fx, fy, fz))) return false;
+
+        // 段差降り先を3マス下まで確認（水・溶岩・炎・サボテン・4マス以上の崖はブロック）
         for (let drop = 1; drop <= 3; drop++) {
             const dy = fy - drop;
-            const dType = evaluateNodeType(fx, dy, fz, needH);
-            if (dType === NODE_WALKABLE) return false;
-            if (dType === NODE_WATER) return true;
+            if (isDirectHazardBlockId(getWorldBlockIdLoaded(fx, dy, fz)) || isDirectHazardBlockId(getWorldBlockIdLoaded(fx, dy - 1, fz))) {
+                return true;
+            }
+            const dType = evaluateNodeType(fx, dy, fz, needH, false);
+            if (isSafeNode(dType)) return false;
+            if (dType === NODE_WATER && avoidWater) return true;
             if (isSolidBlockAt(fx, dy, fz)) return true;
         }
         return true;
@@ -808,11 +1626,34 @@ export function createEntityManager(deps) {
         if (ent.jumpCooldown > 0) ent.jumpCooldown--;
         if (ent.pathRepathCooldown > 0) ent.pathRepathCooldown--;
         if (ent.strollCooldown > 0) ent.strollCooldown--;
+        if (ent.rangedCooldown > 0) ent.rangedCooldown--;
+        if (ent.leapCooldown > 0) ent.leapCooldown--;
+        if (ent.hostileTicks > 0) ent.hostileTicks--;
+        ent.bowAiming = false;
 
         // ------------------------------------------------------
-        // 1. 優先度付きゴール選択 (Float -> Panic -> MeleeAttack -> WaterAvoidingRandomStroll)
+        // 1. 優先度付きゴール選択 (Float -> Panic -> Hostile AI -> WaterAvoidingRandomStroll)
         // ------------------------------------------------------
-        if (ent.inWater && ent.panicTicks <= 0 && !(def.aiType === "chase_player" && targetable)) {
+        let isHostileAI = (def.aiType === "chase_player" || def.aiType === "creeper" || def.aiType === "skeleton");
+        if (def.aiType === "spider") {
+            // Java Edition Spider 準拠: 暗い場所(実効光量 < 11)では敵対、昼間の明るい場所では反撃時のみ敵対
+            let isDark = true;
+            if (def.neutralInDaylight && typeof getWorldLightCell === "function") {
+                const cell = getWorldLightCell(Math.floor(ent.x), Math.floor(ent.y + 0.5), Math.floor(ent.z));
+                if (cell >= 0) {
+                    const effSky = Math.floor(((cell >> 4) & 15) * getSkyLightFactor());
+                    const blk = cell & 15;
+                    isDark = Math.max(effSky, blk) < 11;
+                }
+            }
+            isHostileAI = (ent.hostileTicks > 0 || isDark);
+        }
+
+        let skeletonStrafeMove = false;
+        let skeletonMoveX = 0;
+        let skeletonMoveZ = 0;
+
+        if (ent.inWater && ent.panicTicks <= 0 && !(isHostileAI && targetable)) {
             // 水中に入った場合は最寄りの乾いた岸辺へ脱出する
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
                 const shore = findDryShoreTarget(ent, 8);
@@ -838,7 +1679,7 @@ export function createEntityManager(deps) {
                 }
                 ent.pathRepathCooldown = 12;
             }
-        } else if (def.aiType === "chase_player" && targetable && playerPos) {
+        } else if (isHostileAI && targetable && playerPos) {
             const dx = playerPos.x - ent.x;
             const dy = playerPos.y - ent.y;
             const dz = playerPos.z - ent.z;
@@ -847,31 +1688,125 @@ export function createEntityManager(deps) {
 
             if (distSq < rangeSq) {
                 isChasingPlayer = true;
-                if (ent.pathRepathCooldown <= 0) {
-                    const ptx = Math.floor(playerPos.x);
-                    const pty = Math.floor(playerPos.y + 0.5);
-                    const ptz = Math.floor(playerPos.z);
-                    ent.path = computeGridPath(ent, ptx, pty, ptz, true);
-                    ent.pathIndex = 0;
-                    ent.pathAllowsWater = true;
-                    ent.pathRepathCooldown = 12;
-                }
 
-                const reach = def.attackRange + 0.3;
-                if (
-                    def.attackDamage > 0 &&
-                    ent.attackCooldown <= 0 &&
-                    distSq <= reach * reach &&
-                    Math.abs(dy) <= 1.8 &&
-                    typeof onDamagePlayer === "function"
-                ) {
-                    ent.attackCooldown = def.attackCooldown;
-                    onDamagePlayer(def.attackDamage, dx, dz, def.name);
+                if (def.aiType === "creeper") {
+                    // Java Edition SwellGoal 準拠: 3.0m 以内で起爆開始、7.0m 超で解除
+                    if (!ent.swelling && distSq <= 9.0) {
+                        ent.swelling = true;
+                    } else if (ent.swelling && distSq > 49.0) {
+                        ent.swelling = false;
+                    }
+
+                    if (ent.swelling) {
+                        ent.path = null;
+                        ent.yaw = rotlerp(ent.yaw, Math.atan2(dx, dz), 0.25);
+                    } else if (ent.pathRepathCooldown <= 0) {
+                        const ptx = Math.floor(playerPos.x);
+                        const pty = Math.floor(playerPos.y + 0.5);
+                        const ptz = Math.floor(playerPos.z);
+                        ent.path = computeGridPath(ent, ptx, pty, ptz, true);
+                        ent.pathIndex = 0;
+                        ent.pathAllowsWater = true;
+                        ent.pathRepathCooldown = 12;
+                    }
+                } else if (def.aiType === "skeleton") {
+                    // Java Edition RangedBowAttackGoal 準拠: 視線通過＆射程内で弓構え・ストレイフ・矢発射
+                    const rRange = def.rangedRange || 15.0;
+                    const canSee = (distSq <= rRange * rRange) && hasLineOfSight(
+                        ent.x, ent.y + def.eyeHeight, ent.z,
+                        playerPos.x, playerPos.y + getPlayerHeight() * 0.7, playerPos.z
+                    );
+
+                    if (canSee) {
+                        ent.bowAiming = true;
+                        ent.path = null;
+                        const aimYaw = Math.atan2(dx, dz);
+                        ent.yaw = rotlerp(ent.yaw, aimYaw, 0.3);
+
+                        // 横移動（ストレイフ）＋近すぎる場合は後退
+                        ent.strafeTimer--;
+                        if (ent.strafeTimer <= 0) {
+                            ent.strafeTimer = 20 + ((Math.random() * 20) | 0);
+                            if (Math.random() < 0.35) ent.strafeDir = -ent.strafeDir;
+                        }
+                        const invH = 1.0 / Math.max(0.01, Math.hypot(dx, dz));
+                        const fwdX = dx * invH;
+                        const fwdZ = dz * invH;
+                        const sideX = -fwdZ * ent.strafeDir;
+                        const sideZ = fwdX * ent.strafeDir;
+                        const backMult = (distSq < 25.0) ? -0.55 : (distSq > 100.0 ? 0.45 : 0.0);
+                        const mx = sideX * 0.65 + fwdX * backMult;
+                        const mz = sideZ * 0.65 + fwdZ * backMult;
+                        const mLen = Math.hypot(mx, mz);
+                        if (mLen > 0.05) {
+                            skeletonStrafeMove = true;
+                            skeletonMoveX = mx / mLen;
+                            skeletonMoveZ = mz / mLen;
+                        }
+
+                        if (ent.rangedCooldown <= 0) {
+                            ent.rangedCooldown = def.rangedCooldown || 40;
+                            spawnSkeletonArrow(ent, playerPos.x, playerPos.y + getPlayerHeight() * 0.55, playerPos.z);
+                        }
+                    } else if (ent.pathRepathCooldown <= 0) {
+                        const ptx = Math.floor(playerPos.x);
+                        const pty = Math.floor(playerPos.y + 0.5);
+                        const ptz = Math.floor(playerPos.z);
+                        ent.path = computeGridPath(ent, ptx, pty, ptz, true);
+                        ent.pathIndex = 0;
+                        ent.pathAllowsWater = true;
+                        ent.pathRepathCooldown = 12;
+                    }
+                } else {
+                    if (ent.pathRepathCooldown <= 0) {
+                        const ptx = Math.floor(playerPos.x);
+                        const pty = Math.floor(playerPos.y + 0.5);
+                        const ptz = Math.floor(playerPos.z);
+                        ent.path = computeGridPath(ent, ptx, pty, ptz, true);
+                        ent.pathIndex = 0;
+                        ent.pathAllowsWater = true;
+                        ent.pathRepathCooldown = 12;
+                    }
+
+                    // Java Edition LeapAtTargetGoal 準拠: クモは 2.0〜4.0m の距離で飛びかかる
+                    if (
+                        def.aiType === "spider" &&
+                        ent.onGround &&
+                        ent.leapCooldown <= 0 &&
+                        distSq >= 4.0 &&
+                        distSq <= 16.0 &&
+                        Math.abs(dy) <= 2.5 &&
+                        Math.random() < 0.25
+                    ) {
+                        const invH = 1.0 / Math.max(0.01, Math.hypot(dx, dz));
+                        ent.vx = ent.vx * 0.2 + dx * invH * 0.4;
+                        ent.vz = ent.vz * 0.2 + dz * invH * 0.4;
+                        ent.vy = 0.4;
+                        ent.onGround = false;
+                        ent.leapCooldown = 25;
+                    }
+
+                    const reach = def.attackRange + 0.3;
+                    if (
+                        def.attackDamage > 0 &&
+                        ent.attackCooldown <= 0 &&
+                        distSq <= reach * reach &&
+                        Math.abs(dy) <= 1.8 &&
+                        typeof onDamagePlayer === "function"
+                    ) {
+                        ent.attackCooldown = def.attackCooldown;
+                        onDamagePlayer(def.attackDamage, dx, dz, def.name);
+                    }
                 }
-            } else if (ent.pathAllowsWater && !ent.inWater) {
-                ent.path = null;
-                ent.pathAllowsWater = false;
+            } else {
+                ent.swelling = false;
+                if (ent.pathAllowsWater && !ent.inWater) {
+                    ent.path = null;
+                    ent.pathAllowsWater = false;
+                }
             }
+        } else if (ent.swelling) {
+            ent.swelling = false;
         }
 
         // 平常時の WaterAvoidingRandomStrollGoal（Java Edition: 平均120 ticks間隔で乾燥地面へ散歩）
@@ -892,11 +1827,13 @@ export function createEntityManager(deps) {
         }
 
         // ------------------------------------------------------
-        // 2. 経路ウェイポイント追従 ＋ 水・崖リアルタイムガード
+        // 2. 経路ウェイポイント追従 ＋ 滑らかな旋回＆横滑り防止ガード
         // ------------------------------------------------------
         let wantsMove = false;
         let moveDirX = 0;
         let moveDirZ = 0;
+        let turnAlignFactor = 1.0;
+        let moveTargetYaw = null;
 
         if (ent.path && ent.pathIndex < ent.path.length) {
             const wp = ent.path[ent.pathIndex];
@@ -914,24 +1851,32 @@ export function createEntityManager(deps) {
                 }
             } else {
                 const targetMoveYaw = Math.atan2(wdx, wdz);
-                moveDirX = Math.sin(targetMoveYaw);
-                moveDirZ = Math.cos(targetMoveYaw);
+                const probeDirX = Math.sin(targetMoveYaw);
+                const probeDirZ = Math.cos(targetMoveYaw);
 
-                if (isHazardousAhead(ent, moveDirX, moveDirZ)) {
+                if (isHazardousAhead(ent, probeDirX, probeDirZ)) {
                     ent.path = null;
                     ent.pathStuckTicks = 0;
                     ent.strollCooldown = 30 + ((Math.random() * 40) | 0);
                 } else {
                     wantsMove = true;
-                    ent.yaw = rotlerp(ent.yaw, targetMoveYaw, 0.25);
+                    moveTargetYaw = targetMoveYaw;
+                    ent.yaw = rotlerp(ent.yaw, targetMoveYaw, MOVE_YAW_TURN_SPEED);
+                    moveDirX = Math.sin(ent.yaw);
+                    moveDirZ = Math.cos(ent.yaw);
 
-                    // ウェイポイントが段差上にある場合はジャンプ予約
-                    if (ent.onGround && !ent.inWater && !ent.inLava && ent.jumpCooldown === 0 && wp.y > ent.y + 0.5) {
+                    // 正面との角度差に応じて滑らかに減速し、急旋回時の横滑り・大回りを防ぐ
+                    const yawErr = Math.abs(wrapAngle(targetMoveYaw - ent.yaw));
+                    const cosAlign = Math.cos(yawErr);
+                    turnAlignFactor = cosAlign > 0.25 ? cosAlign : 0.15;
+
+                    // ウェイポイントが段差上にある場合は向きが合ってからジャンプ予約
+                    if (ent.onGround && !ent.inWater && !ent.inLava && ent.jumpCooldown === 0 && wp.y > ent.y + 0.5 && yawErr <= 0.6) {
                         ent.wantsJump = true;
                     }
 
-                    // 詰まり検出（20 ticks 進展が無ければ経路破棄）
-                    if (Math.hypot(ent.x - ent.prevX, ent.z - ent.prevZ) < 0.01) {
+                    // 詰まり検出（旋回途中の減速中は誤判定しないよう除外）
+                    if (yawErr <= 0.6 && Math.hypot(ent.x - ent.prevX, ent.z - ent.prevZ) < 0.01) {
                         ent.pathStuckTicks++;
                         if (ent.pathStuckTicks >= 20) {
                             ent.path = null;
@@ -943,22 +1888,33 @@ export function createEntityManager(deps) {
                     }
                 }
             }
-        } else if (isChasingPlayer && playerPos) {
-            // 至近距離で経路不要な直接接近（ただし水回避チェック済みでない至近距離）
+        } else if (skeletonStrafeMove) {
+            if (!isHazardousAhead(ent, skeletonMoveX, skeletonMoveZ)) {
+                moveDirX = skeletonMoveX;
+                moveDirZ = skeletonMoveZ;
+                speedModifier = 0.72;
+                wantsMove = true;
+            }
+        } else if (isChasingPlayer && !ent.swelling && !ent.bowAiming && playerPos) {
             const dx = playerPos.x - ent.x;
             const dz = playerPos.z - ent.z;
             const horizDistSq = dx * dx + dz * dz;
             if (horizDistSq > 0.85 && horizDistSq < 9.0) {
                 const targetMoveYaw = Math.atan2(dx, dz);
-                ent.yaw = rotlerp(ent.yaw, targetMoveYaw, 0.25);
-                moveDirX = Math.sin(ent.yaw);
-                moveDirZ = Math.cos(ent.yaw);
-                wantsMove = true;
+                if (!isHazardousAhead(ent, Math.sin(targetMoveYaw), Math.cos(targetMoveYaw))) {
+                    moveTargetYaw = targetMoveYaw;
+                    ent.yaw = rotlerp(ent.yaw, targetMoveYaw, MOVE_YAW_TURN_SPEED);
+                    moveDirX = Math.sin(ent.yaw);
+                    moveDirZ = Math.cos(ent.yaw);
+                    const cosAlign = Math.cos(Math.abs(wrapAngle(targetMoveYaw - ent.yaw)));
+                    turnAlignFactor = cosAlign > 0.25 ? cosAlign : 0.15;
+                    wantsMove = true;
+                }
             }
         }
 
         if (wantsMove) {
-            const effSpeed = def.moveSpeed * speedModifier;
+            const effSpeed = def.moveSpeed * speedModifier * turnAlignFactor;
             let accel;
             if (ent.inWater || ent.inLava) {
                 accel = JAVA_WATER_ACCEL;
@@ -995,7 +1951,7 @@ export function createEntityManager(deps) {
             playerDyEye = (playerPos.y + PLAYER_EYE_HEIGHT) - (ent.y + def.eyeHeight);
         }
 
-        let desiredHeadYaw = ent.yaw;
+        let desiredHeadYaw = (moveTargetYaw !== null) ? moveTargetYaw : ent.yaw;
         let desiredHeadPitch = 0;
 
         if (isChasingPlayer && playerPos) {
@@ -1052,31 +2008,40 @@ export function createEntityManager(deps) {
         else if (desiredHeadPitch < -MAX_HEAD_PITCH) desiredHeadPitch = -MAX_HEAD_PITCH;
 
         const prevHeadY = ent.headYaw;
-        ent.headYaw = rotlerp(ent.headYaw, desiredHeadYaw, HEAD_TURN_SPEED);
+        const headSpeed = (wantsMove || ent.swelling || ent.bowAiming) ? MOVE_HEAD_TURN_SPEED : HEAD_TURN_SPEED;
+        ent.headYaw = rotlerp(ent.headYaw, desiredHeadYaw, headSpeed);
         ent.headPitch += Math.max(-HEAD_TURN_SPEED, Math.min(HEAD_TURN_SPEED, desiredHeadPitch - ent.headPitch));
 
-        // Java Edition BodyRotationControl 準拠:
-        // 停止中に頭だけ ±75° まで回り、10 ticks 視線が安定すると体もゆっくり頭側へ追従する
-        if (wantsMove) {
+        // Java Edition LivingEntity#tickHeadTurn / BodyRotationControl 準拠:
+        // 移動・照準中は胴体(bodyYaw)が移動方向(yaw)へ残差30%ずつ滑らかに追従
+        if (wantsMove || ent.swelling || ent.bowAiming) {
             ent.headStableTicks = 0;
-            const rel = wrapAngle(ent.headYaw - ent.yaw);
-            if (rel > MAX_HEAD_YAW_OFFSET) ent.headYaw = wrapAngle(ent.yaw + MAX_HEAD_YAW_OFFSET);
-            else if (rel < -MAX_HEAD_YAW_OFFSET) ent.headYaw = wrapAngle(ent.yaw - MAX_HEAD_YAW_OFFSET);
+            const bodyDiff = wrapAngle(ent.yaw - ent.bodyYaw);
+            let bodyStep = bodyDiff * BODY_TURN_LERP;
+            if (bodyStep > BODY_TURN_MAX_SPEED) bodyStep = BODY_TURN_MAX_SPEED;
+            else if (bodyStep < -BODY_TURN_MAX_SPEED) bodyStep = -BODY_TURN_MAX_SPEED;
+            ent.bodyYaw = wrapAngle(ent.bodyYaw + bodyStep);
+
+            const rel = wrapAngle(ent.headYaw - ent.bodyYaw);
+            if (rel > MAX_HEAD_YAW_OFFSET) ent.headYaw = wrapAngle(ent.bodyYaw + MAX_HEAD_YAW_OFFSET);
+            else if (rel < -MAX_HEAD_YAW_OFFSET) ent.headYaw = wrapAngle(ent.bodyYaw - MAX_HEAD_YAW_OFFSET);
         } else {
             if (Math.abs(wrapAngle(ent.headYaw - prevHeadY)) > 0.04) {
                 ent.headStableTicks = 0;
-                const rel = wrapAngle(ent.headYaw - ent.yaw);
-                if (rel > MAX_HEAD_YAW_OFFSET) ent.yaw = wrapAngle(ent.headYaw - MAX_HEAD_YAW_OFFSET);
-                else if (rel < -MAX_HEAD_YAW_OFFSET) ent.yaw = wrapAngle(ent.headYaw + MAX_HEAD_YAW_OFFSET);
+                const rel = wrapAngle(ent.headYaw - ent.bodyYaw);
+                if (rel > MAX_HEAD_YAW_OFFSET) ent.bodyYaw = wrapAngle(ent.headYaw - MAX_HEAD_YAW_OFFSET);
+                else if (rel < -MAX_HEAD_YAW_OFFSET) ent.bodyYaw = wrapAngle(ent.headYaw + MAX_HEAD_YAW_OFFSET);
             } else {
                 ent.headStableTicks++;
                 if (ent.headStableTicks > 10) {
                     const allowed = Math.max(0, 1.0 - (ent.headStableTicks - 10) / 10.0) * MAX_HEAD_YAW_OFFSET;
-                    const rel = wrapAngle(ent.headYaw - ent.yaw);
-                    if (rel > allowed) ent.yaw = wrapAngle(ent.headYaw - allowed);
-                    else if (rel < -allowed) ent.yaw = wrapAngle(ent.headYaw + allowed);
+                    const rel = wrapAngle(ent.headYaw - ent.bodyYaw);
+                    if (rel > allowed) ent.bodyYaw = wrapAngle(ent.headYaw - allowed);
+                    else if (rel < -allowed) ent.bodyYaw = wrapAngle(ent.headYaw + allowed);
                 }
             }
+            // 停止終了時に次の移動開始向きが胴体から滑らかに繋がるよう同期
+            ent.yaw = ent.bodyYaw;
         }
     }
 
@@ -1217,6 +2182,12 @@ export function createEntityManager(deps) {
         if (hitGround || hitCeiling || steppedUp) ent.vy = 0;
         ent.onGround = hitGround || steppedUp;
 
+        // Java Edition Spider#tick / LivingEntity#onClimbable 準拠: 壁に接触中は垂直登攀
+        if (ent.def.climbsWalls && ent.deathTime === 0 && ent.horizontalCollision && !hitCeiling) {
+            ent.vy = 0.2;
+            ent.fallDistance = 0;
+        }
+
         // 4. 移動後フェーズ（Java Edition LivingEntity#travel: 重力・摩擦・空気抵抗・岸上がり）
         if (inWater) {
             ent.vx *= JAVA_WATER_DRAG;
@@ -1237,6 +2208,10 @@ export function createEntityManager(deps) {
             }
         } else {
             ent.vy = (ent.vy - JAVA_GRAVITY) * JAVA_AIR_DRAG_Y;
+            // Java Edition Chicken#aiStep 準拠: 落下速度を毎 tick 0.6倍へ減衰（羽ばたき低速落下）
+            if (ent.def.slowFall && ent.deathTime === 0 && !ent.onGround && ent.vy < 0) {
+                ent.vy *= 0.6;
+            }
             const dragXZ = wasOnGroundBeforeMove ? JAVA_GROUND_DRAG_XZ : JAVA_AIR_DRAG_XZ;
             ent.vx *= dragXZ;
             ent.vz *= dragXZ;
@@ -1248,8 +2223,8 @@ export function createEntityManager(deps) {
 
         if (ent.deathTime > 0) return;
 
-        // 5. 落下ダメージ（3マス超で1ダメージ/マス、水中リセット・溶岩半減）
-        if (inWater) {
+        // 5. 落下ダメージ（3マス超で1ダメージ/マス、水中・ニワトリはリセット・溶岩半減）
+        if (inWater || ent.def.slowFall) {
             ent.fallDistance = 0;
         } else {
             if (inLava) ent.fallDistance *= 0.5;
@@ -1285,7 +2260,8 @@ export function createEntityManager(deps) {
                     Math.floor(ent.z)
                 );
                 if (headCell >= 0 && ((headCell >> 4) & 15) === 15) {
-                    if (ent.fireTicks < 160) ent.fireTicks = 160;
+                    // 残り20 ticks以下になった時だけ再延焼させ、20 ticksごとの炎上ダメージが止まらないようにする
+                    if (ent.fireTicks <= 20) ent.fireTicks = 160;
                 }
             }
         }
@@ -1296,26 +2272,324 @@ export function createEntityManager(deps) {
 
         if (ent.fireTicks > 0 && ent.deathTime === 0) {
             ent.fireTicks--;
-            if ((ent.age % 4) === 0 && typeof spawnEffectParticle === "function") {
+            if ((ent.age % 10) === 0 && typeof spawnEffectParticle === "function") {
                 spawnEffectParticle(
-                    "flame",
+                    "smoke",
                     ent.x + (Math.random() - 0.5) * ent.def.width,
-                    ent.y + Math.random() * height,
+                    ent.y + height * 0.75 + Math.random() * 0.25,
                     ent.z + (Math.random() - 0.5) * ent.def.width,
                     0, 0.04, 0, 1.0
                 );
-                if ((ent.age % 8) === 0) {
-                    spawnEffectParticle(
-                        "smoke",
-                        ent.x + (Math.random() - 0.5) * ent.def.width,
-                        ent.y + height * 0.7 + Math.random() * 0.3,
-                        ent.z + (Math.random() - 0.5) * ent.def.width,
-                        0, 0.05, 0, 1.0
-                    );
-                }
             }
             if (!inLava && !inFire && (ent.fireTicks % 20) === 0 && ent.fireTicks > 0) {
                 damageEntity(ent, 1, { ignoreInvuln: true });
+            }
+        }
+    }
+
+    /**
+     * 指定座標にモブの AABB を置いたとき固体ブロックと重なるか厳密判定（壁めり込み防止）
+     */
+    function hasSolidCollisionAt(cx, feetY, cz, halfW, height) {
+        const minX = cx - halfW, maxX = cx + halfW;
+        const minY = feetY + 0.001, maxY = feetY + height - 0.001;
+        const minZ = cz - halfW, maxZ = cz + halfW;
+        const boxCount = collectEntityCollisionBoxes(minX, minY, minZ, maxX, maxY, maxZ);
+        for (let i = 0, ptr = 0; i < boxCount; i++, ptr += 6) {
+            if (
+                maxX > _collBoxes[ptr] + COLL_OVERLAP_EPS &&
+                minX < _collBoxes[ptr + 3] - COLL_OVERLAP_EPS &&
+                maxY > _collBoxes[ptr + 1] + COLL_OVERLAP_EPS &&
+                minY < _collBoxes[ptr + 4] - COLL_OVERLAP_EPS &&
+                maxZ > _collBoxes[ptr + 2] + COLL_OVERLAP_EPS &&
+                minZ < _collBoxes[ptr + 5] - COLL_OVERLAP_EPS
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function pickWeightedMobDef(category) {
+        const typeIds = listMobTypes();
+        let totalWeight = 0;
+        for (let i = 0; i < typeIds.length; i++) {
+            const d = getMobDefinition(typeIds[i]);
+            if (d && d.category === category && d.spawnWeight > 0) {
+                totalWeight += d.spawnWeight;
+            }
+        }
+        if (totalWeight <= 0) return null;
+
+        let pick = Math.random() * totalWeight;
+        for (let i = 0; i < typeIds.length; i++) {
+            const d = getMobDefinition(typeIds[i]);
+            if (!d || d.category !== category || d.spawnWeight <= 0) continue;
+            pick -= d.spawnWeight;
+            if (pick < 0) return d;
+        }
+        return null;
+    }
+
+    function canNaturalSpawnAt(bx, by, bz, def, playerPos, skyFactor) {
+        const needH = Math.max(1, Math.ceil(def.height));
+        if (by < 2 || by + needH >= chunkHeight) return false;
+        if (!isChunkLoaded(bx >> 4, bz >> 4)) return false;
+
+        // 24m 湧き禁止球チェック
+        const dx = (bx + 0.5) - playerPos.x;
+        const dy = by - playerPos.y;
+        const dz = (bz + 0.5) - playerPos.z;
+        if ((dx * dx + dy * dy + dz * dz) < SPAWN_MIN_DIST_SQ) return false;
+
+        // 足元ブロック条件（動物: 草ブロック / 敵: 岩盤以外の不透明フルブロック）
+        const floorId = getWorldBlockIdLoaded(bx, by - 1, bz);
+        if (floorId <= 0) return false;
+        if (def.category === "creature") {
+            if (!blockTypes || floorId !== blockTypes.GRASS) return false;
+        } else {
+            if (blockTypes && floorId === blockTypes.BEDROCK) return false;
+            const floorCfg = blockConfigFastArray[floorId];
+            if (!floorCfg || floorCfg.isOpaqueCube !== true) return false;
+        }
+
+        // 胴体空間の流体・危険ブロック・衝突チェック
+        for (let oy = 0; oy < needH; oy++) {
+            const bid = getWorldBlockIdLoaded(bx, by + oy, bz);
+            if (bid <= 0) continue;
+            if (blockTypes && (bid === blockTypes.WATER || bid === blockTypes.LAVA || bid === blockTypes.FIRE || bid === blockTypes.CACTUS)) {
+                return false;
+            }
+            const cfg = blockConfigFastArray[bid];
+            if (cfg && cfg.collision !== false) return false;
+        }
+
+        if (hasSolidCollisionAt(bx + 0.5, by, bz + 0.5, def.width * 0.5, def.height)) {
+            return false;
+        }
+
+        // Java Edition 光量条件（敵: 実効光量 <= 7 / 動物: 実効光量 >= 9）
+        if (typeof getWorldLightCell === "function") {
+            const cell = getWorldLightCell(bx, by, bz);
+            if (cell < 0) return false;
+            const effSky = Math.floor(((cell >> 4) & 15) * skyFactor);
+            const blk = cell & 15;
+            const effLight = effSky > blk ? effSky : blk;
+
+            if (def.category === "monster" && effLight > 7) return false;
+            if (def.category === "creature" && effLight < 9) return false;
+        }
+
+        return true;
+    }
+
+    function findNaturalSpawnY(bx, bz, playerY, category) {
+        if (category === "creature") {
+            if (!blockTypes || !blockTypes.GRASS) return -1;
+            const yTop = Math.min(chunkHeight - 3, Math.floor(playerY) + 32);
+            const yBot = Math.max(2, Math.floor(playerY) - 24);
+            for (let y = yTop; y >= yBot; y--) {
+                if (getWorldBlockIdLoaded(bx, y - 1, bz) !== blockTypes.GRASS) continue;
+                const bid = getWorldBlockIdLoaded(bx, y, bz);
+                const cfg = bid > 0 ? blockConfigFastArray[bid] : null;
+                if (!cfg || cfg.collision === false) return y;
+            }
+            return -1;
+        }
+
+        // 敵モブは地表（夜間）と地下洞窟（昼夜問わず）の双方を均等にサンプル
+        const startY = Math.max(3, Math.min(chunkHeight - 4, Math.floor(playerY) + ((Math.random() * 49) | 0) - 24));
+        if (isSolidBlockAt(bx, startY, bz)) {
+            for (let dy = 1; dy <= 8; dy++) {
+                const y = startY + dy;
+                if (y >= chunkHeight - 3) break;
+                if (!isSolidBlockAt(bx, y, bz) && isSolidBlockAt(bx, y - 1, bz)) return y;
+            }
+        } else {
+            for (let dy = 0; dy <= 12; dy++) {
+                const y = startY - dy;
+                if (y < 2) break;
+                if (!isSolidBlockAt(bx, y, bz) && isSolidBlockAt(bx, y - 1, bz)) return y;
+            }
+        }
+        return -1;
+    }
+
+    function trySpawnPack(category, currentCatCount, cap, playerPos) {
+        if (currentCatCount >= cap || entities.length >= MAX_ENTITIES) return 0;
+        const def = pickWeightedMobDef(category);
+        if (!def) return 0;
+
+        const rdBlocks = Math.max(SPAWN_MIN_DIST + 8, (getRenderDistance() * 16) - 8);
+        const maxDist = Math.min(SPAWN_MAX_DIST, rdBlocks);
+        const minSq = SPAWN_MIN_DIST_SQ;
+        const maxSq = maxDist * maxDist;
+
+        const angle = Math.random() * Math.PI * 2;
+        const radius = Math.sqrt(minSq + Math.random() * Math.max(1, maxSq - minSq));
+        const centerX = Math.floor(playerPos.x + Math.cos(angle) * radius);
+        const centerZ = Math.floor(playerPos.z + Math.sin(angle) * radius);
+        if (!isChunkLoaded(centerX >> 4, centerZ >> 4)) return 0;
+
+        const centerY = findNaturalSpawnY(centerX, centerZ, playerPos.y, category);
+        if (centerY < 0) return 0;
+
+        const skyFactor = getSkyLightFactor();
+        const minG = def.spawnGroupMin || 1;
+        const maxG = Math.max(minG, def.spawnGroupMax || minG);
+        const packTarget = minG + ((Math.random() * (maxG - minG + 1)) | 0);
+
+        let spawned = 0;
+        const maxAttempts = packTarget * 2;
+        let wx = centerX;
+        let wz = centerZ;
+
+        for (let a = 0; a < maxAttempts; a++) {
+            if (spawned >= packTarget || (currentCatCount + spawned) >= cap || entities.length >= MAX_ENTITIES) {
+                break;
+            }
+            if (a > 0) {
+                wx = centerX + ((Math.random() * 7) | 0) - 3;
+                wz = centerZ + ((Math.random() * 7) | 0) - 3;
+            }
+
+            // 緩やかな斜面(±1マス)へ追従して群れ配置
+            let wy = -1;
+            if (canNaturalSpawnAt(wx, centerY, wz, def, playerPos, skyFactor)) {
+                wy = centerY;
+            } else if (canNaturalSpawnAt(wx, centerY + 1, wz, def, playerPos, skyFactor)) {
+                wy = centerY + 1;
+            } else if (canNaturalSpawnAt(wx, centerY - 1, wz, def, playerPos, skyFactor)) {
+                wy = centerY - 1;
+            }
+            if (wy < 0) continue;
+
+            const ent = createEntityRecord(def.id, wx + 0.5, wy, wz + 0.5);
+            if (ent) spawned++;
+        }
+        return spawned;
+    }
+
+    function stepNaturalSpawning(playerPos) {
+        let monsterCount = 0;
+        let creatureCount = 0;
+        for (let i = 0; i < entities.length; i++) {
+            const cat = entities[i].def.category;
+            if (cat === "monster") monsterCount++;
+            else if (cat === "creature") creatureCount++;
+        }
+
+        monsterSpawnTimer--;
+        if (monsterSpawnTimer <= 0) {
+            monsterSpawnTimer = MONSTER_SPAWN_INTERVAL;
+            if (monsterCount < MOB_CAP_MONSTER && entities.length < MAX_ENTITIES) {
+                trySpawnPack("monster", monsterCount, MOB_CAP_MONSTER, playerPos);
+            }
+        }
+
+        creatureSpawnTimer--;
+        if (creatureSpawnTimer <= 0) {
+            creatureSpawnTimer = CREATURE_SPAWN_INTERVAL;
+            if (creatureCount < MOB_CAP_CREATURE && entities.length < MAX_ENTITIES) {
+                trySpawnPack("creature", creatureCount, MOB_CAP_CREATURE, playerPos);
+            }
+        }
+    }
+
+    /**
+     * Java Edition Entity#push / LivingEntity#pushEntities 準拠のソフト衝突押し出し
+     * - モブ同士の重なり解消（同じ位置に湧いても自然に分散）
+     * - プレイヤーとモブの相互押し出し（壁めり込み防止のため速度へ加算し次物理ステップで解決）
+     */
+    function resolveEntityPushing(playerPos) {
+        const count = entities.length;
+        if (count === 0) return;
+
+        // 1. モブ同士の相互押し出し
+        for (let i = 0; i < count; i++) {
+            const a = entities[i];
+            if (!a.mesh.visible || a.deathTime > 0) continue;
+            const aHalfW = a.def.width * 0.5;
+            const aMinY = a.y;
+            const aMaxY = a.y + a.def.height;
+
+            for (let j = i + 1; j < count; j++) {
+                const b = entities[j];
+                if (!b.mesh.visible || b.deathTime > 0) continue;
+
+                const sumHalfW = aHalfW + b.def.width * 0.5;
+                let dx = b.x - a.x;
+                if (dx >= sumHalfW || dx <= -sumHalfW) continue;
+                let dz = b.z - a.z;
+                if (dz >= sumHalfW || dz <= -sumHalfW) continue;
+                if (aMaxY <= b.y || aMinY >= b.y + b.def.height) continue;
+
+                let maxAbs = Math.abs(dx);
+                const absZ = Math.abs(dz);
+                if (absZ > maxAbs) maxAbs = absZ;
+
+                let pushX, pushZ;
+                if (maxAbs >= 0.01) {
+                    const invSqrt = 1.0 / Math.sqrt(maxAbs);
+                    dx *= invSqrt;
+                    dz *= invSqrt;
+                    const invScale = invSqrt > 1.0 ? 1.0 : invSqrt;
+                    pushX = dx * invScale * ENTITY_PUSH_STRENGTH;
+                    pushZ = dz * invScale * ENTITY_PUSH_STRENGTH;
+                } else {
+                    // 完全同座標に重なった場合は微小角度で分離
+                    const ang = ((i * 17 + j * 31) & 255) * (Math.PI * 2 / 256);
+                    pushX = Math.cos(ang) * ENTITY_PUSH_STRENGTH;
+                    pushZ = Math.sin(ang) * ENTITY_PUSH_STRENGTH;
+                }
+
+                a.vx -= pushX;
+                a.vz -= pushZ;
+                b.vx += pushX;
+                b.vz += pushZ;
+            }
+        }
+
+        // 2. プレイヤーとモブの相互押し出し（スペクテイター時は無効）
+        if (!playerPos || !isPlayerPushable()) return;
+        const playerVel = getPlayerVelocity();
+        const pMinY = playerPos.y;
+        const pMaxY = playerPos.y + getPlayerHeight();
+
+        for (let i = 0; i < count; i++) {
+            const ent = entities[i];
+            if (!ent.mesh.visible || ent.deathTime > 0) continue;
+
+            const sumHalfW = ent.def.width * 0.5 + PLAYER_COLLISION_RADIUS;
+            let dx = ent.x - playerPos.x;
+            if (dx >= sumHalfW || dx <= -sumHalfW) continue;
+            let dz = ent.z - playerPos.z;
+            if (dz >= sumHalfW || dz <= -sumHalfW) continue;
+            if (pMaxY <= ent.y || pMinY >= ent.y + ent.def.height) continue;
+
+            let maxAbs = Math.abs(dx);
+            const absZ = Math.abs(dz);
+            if (absZ > maxAbs) maxAbs = absZ;
+
+            let pushX, pushZ;
+            if (maxAbs >= 0.01) {
+                const invSqrt = 1.0 / Math.sqrt(maxAbs);
+                dx *= invSqrt;
+                dz *= invSqrt;
+                const invScale = invSqrt > 1.0 ? 1.0 : invSqrt;
+                pushX = dx * invScale * ENTITY_PUSH_STRENGTH;
+                pushZ = dz * invScale * ENTITY_PUSH_STRENGTH;
+            } else {
+                const ang = (i * 2.39996) % (Math.PI * 2);
+                pushX = Math.cos(ang) * ENTITY_PUSH_STRENGTH;
+                pushZ = Math.sin(ang) * ENTITY_PUSH_STRENGTH;
+            }
+
+            ent.vx += pushX;
+            ent.vz += pushZ;
+            if (playerVel) {
+                playerVel.x -= pushX;
+                playerVel.z -= pushZ;
             }
         }
     }
@@ -1333,11 +2607,36 @@ export function createEntityManager(deps) {
             ent.prevY = ent.y;
             ent.prevZ = ent.z;
             ent.prevYaw = ent.yaw;
+            ent.prevBodyYaw = ent.bodyYaw;
             ent.prevHeadYaw = ent.headYaw;
             ent.prevHeadPitch = ent.headPitch;
             ent.prevDeathTime = ent.deathTime;
             ent.prevLimbSwing = ent.limbSwing;
             ent.prevLimbSwingAmount = ent.limbSwingAmount;
+            ent.prevSwell = ent.swell;
+            ent.prevFlap = ent.flap;
+            ent.prevFlapSpeed = ent.flapSpeed;
+
+            // Java Edition Mob#checkDespawn 準拠 (128m超で即消滅 / 32m超かつ30秒以上経過で毎tick 1/800確率消滅)
+            if (playerPos && ent.deathTime === 0 && ent.def.canDespawn && !ent.persistent && !ent.customName) {
+                const dpx = ent.x - playerPos.x;
+                const dpy = ent.y - playerPos.y;
+                const dpz = ent.z - playerPos.z;
+                const distSq = dpx * dpx + dpy * dpy + dpz * dpz;
+                if (distSq > DESPAWN_INSTANT_DIST_SQ) {
+                    removeAtIndex(i);
+                    continue;
+                }
+                if (distSq > DESPAWN_RANDOM_DIST_SQ) {
+                    ent.noActionTime++;
+                    if (ent.noActionTime > DESPAWN_IDLE_THRESHOLD_TICKS && Math.random() < (1 / 800)) {
+                        removeAtIndex(i);
+                        continue;
+                    }
+                } else {
+                    ent.noActionTime = 0;
+                }
+            }
 
             const cx = Math.floor(ent.x) >> 4;
             const cz = Math.floor(ent.z) >> 4;
@@ -1368,6 +2667,42 @@ export function createEntityManager(deps) {
                 continue;
             }
 
+            // クリーパー起爆カウント＆爆発発火 (Java Edition Creeper#tick 準拠)
+            if (ent.def.aiType === "creeper" && ent.deathTime === 0) {
+                const fuseMax = ent.def.fuseTicks || 30;
+                if (ent.swelling) {
+                    ent.swell++;
+                    if ((ent.swell % 3) === 0 && typeof spawnEffectParticle === "function") {
+                        spawnEffectParticle(
+                            "smoke",
+                            ent.x + (Math.random() - 0.5) * 0.5,
+                            ent.y + ent.def.height * 0.85,
+                            ent.z + (Math.random() - 0.5) * 0.5,
+                            0, 0.06, 0, 1.0
+                        );
+                    }
+                    if (ent.swell >= fuseMax) {
+                        const ex = ent.x, ey = ent.y + ent.def.height * 0.5, ez = ent.z;
+                        const power = ent.def.explodePower || 3.0;
+                        removeAtIndex(i);
+                        if (typeof onMobExplode === "function") {
+                            onMobExplode(ex, ey, ez, power, ent.def.name);
+                        }
+                        continue;
+                    }
+                } else if (ent.swell > 0) {
+                    ent.swell--;
+                }
+            } else if (ent.swell > 0) {
+                ent.swell = 0;
+            }
+
+            // ニワトリ羽ばたき位相更新 (Java Edition Chicken#aiStep 準拠)
+            if (ent.def.modelType === "chicken") {
+                ent.flapSpeed = Math.max(0.0, Math.min(1.0, ent.flapSpeed + (ent.onGround ? -1.0 : 4.0) * 0.3));
+                ent.flap += (ent.onGround ? 0.0 : 1.0) * 2.0 * 0.9;
+            }
+
             // Minecraft Java Edition LivingEntity#calculateEntityAnimation 完全準拠
             if (ent.deathTime === 0) {
                 const distXZ = Math.hypot(ent.x - ent.prevX, ent.z - ent.prevZ);
@@ -1380,14 +2715,23 @@ export function createEntityManager(deps) {
                 ent.limbSwingAmount *= 0.6;
             }
 
-            // 周囲の天空光＋ブロック光＋被弾赤フラッシュを個体カラーへ反映
+            // 周囲の天空光＋ブロック光＋被弾赤フラッシュ＋クリーパー白点滅を個体カラーへ反映
             const lit = getLightBrightnessAt(Math.floor(ent.x), Math.floor(ent.y + ent.def.height * 0.5), Math.floor(ent.z));
             const isHurtTint = (ent.hurtTime > 0 || ent.deathTime > 0);
+            const isCreeperFlash = (ent.swell > 0 && ((ent.swell >> 1) & 1) === 1);
             const mats = ent.mesh.userData.partMaterials;
             if (mats) {
                 for (let m = 0; m < mats.length; m++) {
                     const bc = mats[m].userData.baseColor;
-                    if (isHurtTint) {
+                    if (mats[m].userData && mats[m].userData.emissive) {
+                        if (isHurtTint) {
+                            mats[m].color.setRGB(1.0, 0.45, 0.45);
+                        } else {
+                            mats[m].color.setRGB(bc.r, bc.g, bc.b);
+                        }
+                    } else if (isCreeperFlash) {
+                        mats[m].color.setRGB(1.0, 1.0, 1.0);
+                    } else if (isHurtTint) {
                         mats[m].color.setRGB(
                             Math.min(1.0, bc.r * lit * 0.65 + 0.45),
                             bc.g * lit * 0.45,
@@ -1399,6 +2743,13 @@ export function createEntityManager(deps) {
                 }
             }
         }
+
+        resolveEntityPushing(playerPos);
+        stepProjectiles(playerPos, targetable);
+
+        if (playerPos && isNaturalSpawningEnabled()) {
+            stepNaturalSpawning(playerPos);
+        }
     }
 
     /**
@@ -1406,6 +2757,7 @@ export function createEntityManager(deps) {
      */
     function updateRenderInterpolation(alpha) {
         const t = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
+        const playerPos = getPlayerPosition();
         for (let i = 0; i < entities.length; i++) {
             const ent = entities[i];
             if (!ent.mesh.visible) continue;
@@ -1415,8 +2767,22 @@ export function createEntityManager(deps) {
             const rz = ent.prevZ + (ent.z - ent.prevZ) * t;
             ent.mesh.position.set(rx, ry, rz);
 
-            const interpBodyYaw = ent.prevYaw + wrapAngle(ent.yaw - ent.prevYaw) * t;
+            const interpBodyYaw = ent.prevBodyYaw + wrapAngle(ent.bodyYaw - ent.prevBodyYaw) * t;
             ent.mesh.rotation.y = interpBodyYaw;
+
+            // モブ炎上オーバーレイ（既存ブロックの fire_0 アニメーションを適用・カメラ方向へYビルボード）
+            const isBurning = (ent.fireTicks > 0 && ent.deathTime === 0);
+            if (isBurning) {
+                if (ensureEntityFireTexture()) {
+                    const fireGroup = ensureEntityFireMesh(ent);
+                    fireGroup.visible = true;
+                    if (playerPos) {
+                        fireGroup.rotation.y = Math.atan2(playerPos.x - rx, playerPos.z - rz) - interpBodyYaw;
+                    }
+                }
+            } else if (ent.mesh.userData.fireGroup) {
+                ent.mesh.userData.fireGroup.visible = false;
+            }
 
             const pivot = ent.mesh.userData.visualPivot;
             if (pivot) {
@@ -1424,8 +2790,21 @@ export function createEntityManager(deps) {
                     const dtInterp = ent.prevDeathTime + (ent.deathTime - ent.prevDeathTime) * t;
                     const f = Math.min(1.0, Math.sqrt(Math.max(0, (dtInterp - 1) / (ENTITY_DEATH_TICKS - 1))));
                     pivot.rotation.z = -f * (Math.PI * 0.5);
+                    pivot.scale.set(1, 1, 1);
                 } else {
                     pivot.rotation.z = 0;
+                    // Java Edition CreeperRenderer#scale 完全準拠の起爆膨張変形
+                    if (ent.swell > 0 || ent.prevSwell > 0) {
+                        const fuseMax = Math.max(1, (ent.def.fuseTicks || 30) - 2);
+                        let f = Math.max(0, Math.min(1, (ent.prevSwell + (ent.swell - ent.prevSwell) * t) / fuseMax));
+                        const wobble = 1.0 + Math.sin(f * 100.0) * f * 0.01;
+                        const f4 = f * f * f * f;
+                        const scaleXZ = (1.0 + f4 * 0.4) * wobble;
+                        const scaleY = (1.0 + f4 * 0.1) / wobble;
+                        pivot.scale.set(scaleXZ, scaleY, scaleXZ);
+                    } else {
+                        pivot.scale.set(1, 1, 1);
+                    }
                 }
             }
 
@@ -1463,8 +2842,78 @@ export function createEntityManager(deps) {
                     parts.armL.rotation.x = -Math.PI * 0.5 - breathX;
                     parts.armL.rotation.z = breathZ;
                 }
+            } else if (ent.def.modelType === "skeleton") {
+                if (parts.legBR) parts.legBR.rotation.x = legAngle;
+                if (parts.legBL) parts.legBL.rotation.x = -legAngle;
+                const breathX = Math.sin(ageInTicks * 0.067) * 0.05;
+                const breathZ = Math.cos(ageInTicks * 0.09) * 0.05 + 0.05;
+                const heldGroup = ent.mesh.userData.heldItemGroup;
+                const setHeldStage = ent.mesh.userData.setHeldItemStage;
+                const hi = ent.def.heldItem;
+
+                if (ent.bowAiming) {
+                    // SkeletonModel 弓構えポーズ: 両腕を前へ構えて狙い、発射直前にかけて弦を引き絞る
+                    if (parts.armR) {
+                        parts.armR.rotation.x = -Math.PI * 0.5 + (ent.headPitch * 0.6) + breathX;
+                        parts.armR.rotation.z = -breathZ;
+                    }
+                    if (parts.armL) {
+                        parts.armL.rotation.x = -Math.PI * 0.48 + (ent.headPitch * 0.6) - breathX;
+                        parts.armL.rotation.z = breathZ + 0.15;
+                    }
+                    if (heldGroup && hi && hi.aimRot) {
+                        heldGroup.rotation.set(hi.aimRot[0], hi.aimRot[1], hi.aimRot[2]);
+                    }
+                    if (typeof setHeldStage === "function") {
+                        const cdMax = Math.max(1, ent.def.rangedCooldown || 40);
+                        const drawRatio = 1.0 - (ent.rangedCooldown / cdMax);
+                        const stage = drawRatio >= 0.80 ? 2 : (drawRatio >= 0.55 ? 1 : (drawRatio >= 0.25 ? 0 : -1));
+                        setHeldStage(stage);
+                    }
+                } else {
+                    if (parts.armR) {
+                        parts.armR.rotation.x = -legAngle * 0.7 + breathX;
+                        parts.armR.rotation.z = -breathZ;
+                    }
+                    if (parts.armL) {
+                        parts.armL.rotation.x = legAngle * 0.7 - breathX;
+                        parts.armL.rotation.z = breathZ;
+                    }
+                    if (heldGroup && hi && hi.idleRot) {
+                        heldGroup.rotation.set(hi.idleRot[0], hi.idleRot[1], hi.idleRot[2]);
+                    }
+                    if (typeof setHeldStage === "function") setHeldStage(-1);
+                }
+            } else if (ent.def.modelType === "spider") {
+                // SpiderModel#setupAnim 完全準拠: 8本脚の位相差シャカシャカ歩行
+                const c0 = -Math.cos(limbSwing * 0.6662 * 2.0 + 0.0) * 0.4 * limbSwingAmount;
+                const c1 = -Math.cos(limbSwing * 0.6662 * 2.0 + Math.PI) * 0.4 * limbSwingAmount;
+                const c2 = -Math.cos(limbSwing * 0.6662 * 2.0 + Math.PI * 0.5) * 0.4 * limbSwingAmount;
+                const c3 = -Math.cos(limbSwing * 0.6662 * 2.0 + Math.PI * 1.5) * 0.4 * limbSwingAmount;
+                const s0 = Math.abs(Math.sin(limbSwing * 0.6662 + 0.0) * 0.4) * limbSwingAmount;
+                const s1 = Math.abs(Math.sin(limbSwing * 0.6662 + Math.PI) * 0.4) * limbSwingAmount;
+                const s2 = Math.abs(Math.sin(limbSwing * 0.6662 + Math.PI * 0.5) * 0.4) * limbSwingAmount;
+                const s3 = Math.abs(Math.sin(limbSwing * 0.6662 + Math.PI * 1.5) * 0.4) * limbSwingAmount;
+
+                if (parts.legR0) { parts.legR0.rotation.y = -Math.PI / 4 + c0; parts.legR0.rotation.z = Math.PI / 4 - s0; }
+                if (parts.legL0) { parts.legL0.rotation.y = Math.PI / 4 - c0; parts.legL0.rotation.z = -Math.PI / 4 + s0; }
+                if (parts.legR1) { parts.legR1.rotation.y = -Math.PI / 8 + c1; parts.legR1.rotation.z = 0.581195 - s1; }
+                if (parts.legL1) { parts.legL1.rotation.y = Math.PI / 8 - c1; parts.legL1.rotation.z = -0.581195 + s1; }
+                if (parts.legR2) { parts.legR2.rotation.y = Math.PI / 8 + c2; parts.legR2.rotation.z = 0.581195 - s2; }
+                if (parts.legL2) { parts.legL2.rotation.y = -Math.PI / 8 - c2; parts.legL2.rotation.z = -0.581195 + s2; }
+                if (parts.legR3) { parts.legR3.rotation.y = Math.PI / 4 + c3; parts.legR3.rotation.z = Math.PI / 4 - s3; }
+                if (parts.legL3) { parts.legL3.rotation.y = -Math.PI / 4 - c3; parts.legL3.rotation.z = -Math.PI / 4 + s3; }
+            } else if (ent.def.modelType === "chicken") {
+                // ChickenModel#setupAnim 準拠: 2本脚歩行 ＋ 空中羽ばたき
+                if (parts.legBR) parts.legBR.rotation.x = legAngle;
+                if (parts.legBL) parts.legBL.rotation.x = -legAngle;
+                const interpFlap = ent.prevFlap + (ent.flap - ent.prevFlap) * t;
+                const interpFlapSpeed = ent.prevFlapSpeed + (ent.flapSpeed - ent.prevFlapSpeed) * t;
+                const wingAngle = (Math.sin(interpFlap) + 1.0) * interpFlapSpeed;
+                if (parts.wingR) parts.wingR.rotation.z = -wingAngle;
+                if (parts.wingL) parts.wingL.rotation.z = wingAngle;
             } else {
-                // QuadrupedModel#setupAnim 準拠:
+                // QuadrupedModel / CreeperModel 準拠:
                 // rightHind(legBR) & leftFront(legFL) が同位相、leftHind(legBL) & rightFront(legFR) が逆位相
                 if (parts.legBR) parts.legBR.rotation.x = legAngle;
                 if (parts.legFL) parts.legFL.rotation.x = legAngle;
@@ -1472,11 +2921,37 @@ export function createEntityManager(deps) {
                 if (parts.legFR) parts.legFR.rotation.x = -legAngle;
             }
         }
+
+        // 矢エンティティの滑らかな位置・角度補間 ＋ 着弾時プルプル振動 (ArrowRenderer.java 準拠)
+        for (let i = 0; i < projectiles.length; i++) {
+            const pr = projectiles[i];
+            const rx = pr.prevX + (pr.x - pr.prevX) * t;
+            const ry = pr.prevY + (pr.y - pr.prevY) * t;
+            const rz = pr.prevZ + (pr.z - pr.prevZ) * t;
+            pr.mesh.position.set(rx, ry, rz);
+            if (!pr.inGround) {
+                const spdXZ = Math.hypot(pr.vx, pr.vz);
+                if (spdXZ > 1e-4 || Math.abs(pr.vy) > 1e-4) {
+                    pr.mesh.rotation.y = Math.atan2(pr.vx, pr.vz);
+                    pr.mesh.rotation.x = -Math.atan2(pr.vy, spdXZ);
+                }
+            }
+            const visual = pr.mesh.userData && pr.mesh.userData.visual;
+            if (visual) {
+                const shake = pr.prevShakeTime + (pr.shakeTime - pr.prevShakeTime) * t;
+                if (shake > 0.01) {
+                    visual.rotation.x = -Math.sin(shake * 3.0) * shake * (Math.PI / 180);
+                } else {
+                    visual.rotation.x = 0;
+                }
+            }
+        }
     }
 
     function isAnyEntityInBox(minX, minY, minZ, maxX, maxY, maxZ) {
         for (let i = 0; i < entities.length; i++) {
             const ent = entities[i];
+            if (!ent.mesh.visible || ent.deathTime > 0) continue;
             const hw = ent.def.width * 0.5;
             if (
                 ent.x + hw > minX && ent.x - hw < maxX &&
@@ -1502,6 +2977,7 @@ export function createEntityManager(deps) {
                 Health: e.health,
                 Fire: e.fireTicks,
                 Age: e.age,
+                PersistenceRequired: e.persistent,
                 CustomName: e.customName
             });
         }
@@ -1523,6 +2999,7 @@ export function createEntityManager(deps) {
                 health: s.Health,
                 fireTicks: s.Fire,
                 age: s.Age,
+                persistent: !!s.PersistenceRequired,
                 customName: s.CustomName
             });
         }
@@ -1537,6 +3014,8 @@ export function createEntityManager(deps) {
         clear,
         raycastEntity,
         damageEntity,
+        damageEntitiesInRadius,
+        spawnPlayerArrow,
         tick,
         updateRenderInterpolation,
         isAnyEntityInBox,

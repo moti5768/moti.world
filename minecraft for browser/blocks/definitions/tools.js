@@ -101,7 +101,30 @@ const TOOL_AND_MATERIAL_DEFS = {
     CHARCOAL: makeMaterialItem("charcoal", "textures/items/charcoal.png"),
     IRON_INGOT: makeMaterialItem("iron_ingot", "textures/items/iron_ingot.png"),
     GOLD_INGOT: makeMaterialItem("gold_ingot", "textures/items/gold_ingot.png"),
-    DIAMOND: makeMaterialItem("diamond", "textures/items/diamond.png")
+    DIAMOND: makeMaterialItem("diamond", "textures/items/diamond.png"),
+    ARROW: makeMaterialItem("arrow", "textures/items/arrow.png"),
+    BOW: {
+        name: "bow",
+        creativeTab: "tools",
+        isItemOnly: true,
+        isTool: true,
+        isHandheld: true,
+        isBow: true,
+        toolType: "bow",
+        maxDurability: 384,
+        maxStackSize: 1,
+        geometryType: "none",
+        collision: false,
+        transparent: true,
+        previewType: "2D",
+        itemIcon: "textures/items/bow_standby.png",
+        pullTextures: [
+            "textures/items/bow_pulling_0.png",
+            "textures/items/bow_pulling_1.png",
+            "textures/items/bow_pulling_2.png"
+        ],
+        textures: {}
+    }
 };
 
 for (const tierKey of ["wood", "stone", "iron", "gold", "diamond"]) {

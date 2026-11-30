@@ -83,6 +83,8 @@ export function createInputController(deps) {
         addLookDelta,
         onInteractBlock,
         onPlaceRelease = null,
+        isRightHoldUseMode = null,
+        onRightHoldStateChange = null,
         isHoldMiningMode,
         onMiningStateChange,
         onDropHeldItem,
@@ -133,13 +135,16 @@ export function createInputController(deps) {
         return !!getRenderer() && !getIsPaused() && !getIsInventoryOpen() && !getIsContainerOpen() && isMainMenuHidden();
     }
 
-    function stopInteraction(key = "default") {
+    function stopInteraction(key = "default", cancelled = false) {
         if (interactIntervalIds[key] != null) {
             clearInterval(interactIntervalIds[key]);
             interactIntervalIds[key] = null;
         }
         if ((key === "left" || key === "touch") && typeof onMiningStateChange === "function") {
             onMiningStateChange(false);
+        }
+        if ((key === "right" || key === "touch") && typeof onRightHoldStateChange === "function") {
+            onRightHoldStateChange(false, !!cancelled);
         }
         if ((key === "right" || key === "touch") && typeof onPlaceRelease === "function") {
             onPlaceRelease();
@@ -161,10 +166,18 @@ export function createInputController(deps) {
             return;
         }
 
+        // 弓など右クリック長押しチャージ系アイテムは連続設置にせずホールド状態へ委譲
+        if (action === "place" && (key === "right" || key === "touch") && typeof isRightHoldUseMode === "function" && isRightHoldUseMode()) {
+            if (typeof onRightHoldStateChange === "function") {
+                onRightHoldStateChange(true, false);
+            }
+            return;
+        }
+
         onInteractBlock(action);
         interactIntervalIds[key] = setInterval(() => {
             if (!isGameplayInputActive()) {
-                stopInteraction(key);
+                stopInteraction(key, true);
                 return;
             }
             onInteractBlock(action);
@@ -182,9 +195,9 @@ export function createInputController(deps) {
         if (typeof onMiningStateChange === "function") {
             onMiningStateChange(false);
         }
-        stopInteraction("left");
-        stopInteraction("right");
-        stopInteraction("touch");
+        stopInteraction("left", true);
+        stopInteraction("right", true);
+        stopInteraction("touch", true);
     }
 
     function updatePauseUI() {
@@ -372,8 +385,8 @@ export function createInputController(deps) {
     }, { passive: true });
 
     document.addEventListener("mouseup", (event) => {
-        if (event.button === 0) stopInteraction("left");
-        else if (event.button === 2) stopInteraction("right");
+        if (event.button === 0) stopInteraction("left", false);
+        else if (event.button === 2) stopInteraction("right", false);
     }, false);
 
     window.addEventListener("mousemove", (e) => {

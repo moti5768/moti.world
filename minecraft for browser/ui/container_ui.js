@@ -1005,8 +1005,8 @@ export function createContainerUI(deps) {
         if (hudHpEl.textContent !== hpStr) hudHpEl.textContent = hpStr;
         if (hudFoodEl.textContent !== fdStr) hudFoodEl.textContent = fdStr;
 
-        const fireTicks = playerDataObj.fireTicks | 0;
-        fireVignetteEl.style.display = fireTicks > 0 ? "block" : "none";
+        // 炎上エフェクトは FirstPersonHand の fire_0 オーバーレイへ一本化
+        if (fireVignetteEl.style.display !== "none") fireVignetteEl.style.display = "none";
 
         const showAir = !!isUnderwater;
         survivalExtraHud.style.display = showAir ? "flex" : "none";

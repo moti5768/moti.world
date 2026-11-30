@@ -29,6 +29,10 @@ const D_SX = 5;
 const D_SY = 17; // 0..16 -> Y=0..128 (8ブロック間隔)
 const D_SZ = 5;
 
+const C_SX = 5;
+const C_SY = 33; // 0..32 -> Y=0..128 (4ブロック間隔・洞窟ノイズ補間用)
+const C_SZ = 5;
+
 // Minecraft Java Edition (BiomeDecorator / WorldGenMinable) 準拠の鉱脈・地下ポケット設定
 const ORE_VEIN_SPECS = [
     { key: "DIRT", size: 33, count: 10, minY: 0, maxY: 128, triangular: false, salt: 0x10101 },
@@ -153,6 +157,8 @@ export function createBeta18TerrainEngine() {
     const p = new Uint8Array(512);
     const biomeGen = createBeta18BiomeGenerator(0, 4);
     const densityGrid = new Float32Array(D_SX * D_SY * D_SZ);
+    const caveN1Grid = new Float32Array(C_SX * C_SY * C_SZ);
+    const caveN2Grid = new Float32Array(C_SX * C_SY * C_SZ);
     const colTopYMap = new Int16Array(256);
     let currentSeed = 0;
 
@@ -453,26 +459,24 @@ export function createBeta18TerrainEngine() {
             }
         }
 
-        // 4. Beta 1.8 準拠 replaceBlocksForBiome（上から走査して草・土・砂・砂岩・海底を貼る）
+        // 4. Beta 1.8 準拠 replaceBlocksForBiome（表土・海底置換 ＋ 岩盤層 Y=0..4）
         const seedMix = currentSeed | 0;
         const scaleXZ = CAVE_SCALE_XZ;
         const scaleY = CAVE_SCALE_Y;
+        let chunkMaxCaveY = 0;
 
         for (let x = 0; x < 16; x = (x + 1) | 0) {
             const worldX = (baseX + x) | 0;
-            const nx = worldX * scaleXZ;
             const xOff = (x << 12) | 0;
             const xMap = (x << 4) | 0;
 
             for (let z = 0; z < 16; z = (z + 1) | 0) {
                 const worldZ = (baseZ + z) | 0;
-                const nz = worldZ * scaleXZ;
                 const xzOff = (xOff | (z << 8)) | 0;
 
                 const bId = areaBiomes[(z + 8) * 33 + (x + 8)];
                 const biome = biomeList[bId] || biomeList[0];
                 const isDesert = (bId === BETA18_IDS.DESERT);
-                const isMountain = (bId === BETA18_IDS.EXTREME_HILLS);
                 const isOceanOrRiver = (bId === BETA18_IDS.OCEAN || bId === BETA18_IDS.RIVER);
 
                 let colHash = (Math.imul(worldX, 374761393) ^ Math.imul(worldZ, 668265263) ^ seedMix) | 0;
@@ -504,10 +508,8 @@ export function createBeta18TerrainEngine() {
                             runDepth = surfDepth;
                             const above = outData[(xzOff | (y + 1)) | 0];
                             if (y >= seaLevel - 1 && above === SKY) {
-                                // 水辺の浅い岸（Y=62付近）は砂浜が少し出ると自然
                                 outData[idx] = topBlock;
                             } else {
-                                // 水底は砂または土（Ocean は砂地、川底は土／砂）
                                 outData[idx] = isOceanOrRiver ? (((colHash >>> 8) & 3) === 0 ? DIRT : SAND) : fillerBlock;
                             }
                         } else if (runDepth > 0) {
@@ -524,21 +526,144 @@ export function createBeta18TerrainEngine() {
                 }
 
                 colTopYMap[xMap | z] = topSolidY;
-
-                // 5. 岩盤層 (Y=0..4) ＆ 洞窟カービング
-                outData[xzOff] = BEDROCK;
                 const caveMaxY = (topSolidY <= seaLevel) ? (topSolidY - 3) : topSolidY;
+                if (caveMaxY > chunkMaxCaveY) chunkMaxCaveY = caveMaxY;
 
-                for (let y = 1; y <= topSolidY; y = (y + 1) | 0) {
-                    const idx = (xzOff | y) | 0;
+                // 岩盤層 (Y=0..bedrockTopY)
+                for (let y = 0; y <= bedrockTopY; y = (y + 1) | 0) {
+                    outData[xzOff | y] = BEDROCK;
+                }
+            }
+        }
 
-                    if (y <= bedrockTopY) {
-                        outData[idx] = BEDROCK;
-                        continue;
+        // 5. 高速 4x4x4 粗グリッド補間 ＋ 凸包早期スキップによる洞窟カービング（境界シームレス）
+        if (chunkMaxCaveY > 5) {
+            const maxGy = Math.min(32, (chunkMaxCaveY + 3) >> 2);
+
+            for (let gx = 0; gx < C_SX; gx++) {
+                const nx = (baseX + (gx << 2)) * scaleXZ;
+                for (let gz = 0; gz < C_SZ; gz++) {
+                    const nz = (baseZ + (gz << 2)) * scaleXZ;
+                    const colBase = (gx * C_SZ + gz) * C_SY;
+                    for (let gy = 1; gy <= maxGy; gy++) {
+                        const ny = (gy << 2) * scaleY;
+                        caveN1Grid[colBase + gy] = perlin3D(nx, ny, nz);
+                        caveN2Grid[colBase + gy] = perlin3D(nx + OFF_X, ny + OFF_Y, nz + OFF_Z);
                     }
+                }
+            }
 
-                    if (y >= 5 && y < caveMaxY && isCave(y, topSolidY, nx, y * scaleY, nz)) {
-                        outData[idx] = (y <= 11) ? LAVA : SKY;
+            const posThr = CAVE_THRESHOLD;
+            const negThr = -CAVE_THRESHOLD;
+
+            for (let gx = 0; gx < 4; gx++) {
+                const xBase = gx << 2;
+                for (let gz = 0; gz < 4; gz++) {
+                    const zBase = gz << 2;
+                    const c00 = (gx * C_SZ + gz) * C_SY;
+                    const c01 = (gx * C_SZ + (gz + 1)) * C_SY;
+                    const c10 = ((gx + 1) * C_SZ + gz) * C_SY;
+                    const c11 = ((gx + 1) * C_SZ + (gz + 1)) * C_SY;
+
+                    for (let gy = 1; gy < maxGy; gy++) {
+                        const n1_000 = caveN1Grid[c00 + gy];
+                        const n1_001 = caveN1Grid[c01 + gy];
+                        const n1_100 = caveN1Grid[c10 + gy];
+                        const n1_101 = caveN1Grid[c11 + gy];
+                        const n1_010 = caveN1Grid[c00 + gy + 1];
+                        const n1_011 = caveN1Grid[c01 + gy + 1];
+                        const n1_110 = caveN1Grid[c10 + gy + 1];
+                        const n1_111 = caveN1Grid[c11 + gy + 1];
+
+                        // 8隅すべてが閾値外なら、補間結果も必ず閾値外のため 64 ブロックを一括スキップ
+                        if (
+                            (n1_000 >= posThr && n1_001 >= posThr && n1_100 >= posThr && n1_101 >= posThr &&
+                                n1_010 >= posThr && n1_011 >= posThr && n1_110 >= posThr && n1_111 >= posThr) ||
+                            (n1_000 <= negThr && n1_001 <= negThr && n1_100 <= negThr && n1_101 <= negThr &&
+                                n1_010 <= negThr && n1_011 <= negThr && n1_110 <= negThr && n1_111 <= negThr)
+                        ) {
+                            continue;
+                        }
+
+                        const n2_000 = caveN2Grid[c00 + gy];
+                        const n2_001 = caveN2Grid[c01 + gy];
+                        const n2_100 = caveN2Grid[c10 + gy];
+                        const n2_101 = caveN2Grid[c11 + gy];
+                        const n2_010 = caveN2Grid[c00 + gy + 1];
+                        const n2_011 = caveN2Grid[c01 + gy + 1];
+                        const n2_110 = caveN2Grid[c10 + gy + 1];
+                        const n2_111 = caveN2Grid[c11 + gy + 1];
+
+                        if (
+                            (n2_000 >= posThr && n2_001 >= posThr && n2_100 >= posThr && n2_101 >= posThr &&
+                                n2_010 >= posThr && n2_011 >= posThr && n2_110 >= posThr && n2_111 >= posThr) ||
+                            (n2_000 <= negThr && n2_001 <= negThr && n2_100 <= negThr && n2_101 <= negThr &&
+                                n2_010 <= negThr && n2_011 <= negThr && n2_110 <= negThr && n2_111 <= negThr)
+                        ) {
+                            continue;
+                        }
+
+                        let d00_1 = n1_000, d01_1 = n1_001, d10_1 = n1_100, d11_1 = n1_101;
+                        const sY00_1 = (n1_010 - n1_000) * 0.25;
+                        const sY01_1 = (n1_011 - n1_001) * 0.25;
+                        const sY10_1 = (n1_110 - n1_100) * 0.25;
+                        const sY11_1 = (n1_111 - n1_101) * 0.25;
+
+                        let d00_2 = n2_000, d01_2 = n2_001, d10_2 = n2_100, d11_2 = n2_101;
+                        const sY00_2 = (n2_010 - n2_000) * 0.25;
+                        const sY01_2 = (n2_011 - n2_001) * 0.25;
+                        const sY10_2 = (n2_110 - n2_100) * 0.25;
+                        const sY11_2 = (n2_111 - n2_101) * 0.25;
+
+                        const yBase = gy << 2;
+                        for (let ly = 0; ly < 4; ly++) {
+                            const y = yBase + ly;
+                            if (y >= 5) {
+                                let dx0_1 = d00_1, dx1_1 = d01_1;
+                                const sX0_1 = (d10_1 - d00_1) * 0.25;
+                                const sX1_1 = (d11_1 - d01_1) * 0.25;
+
+                                let dx0_2 = d00_2, dx1_2 = d01_2;
+                                const sX0_2 = (d10_2 - d00_2) * 0.25;
+                                const sX1_2 = (d11_2 - d01_2) * 0.25;
+
+                                for (let lx = 0; lx < 4; lx++) {
+                                    const x = xBase + lx;
+                                    const xOff = (x << 12) | y;
+                                    const xMap = x << 4;
+
+                                    let val1 = dx0_1;
+                                    const sZ1 = (dx1_1 - dx0_1) * 0.25;
+                                    let val2 = dx0_2;
+                                    const sZ2 = (dx1_2 - dx0_2) * 0.25;
+
+                                    for (let lz = 0; lz < 4; lz++) {
+                                        const z = zBase + lz;
+                                        const topSolidY = colTopYMap[xMap | z];
+                                        const caveMaxY = (topSolidY <= seaLevel) ? (topSolidY - 3) : topSolidY;
+                                        if (y < caveMaxY) {
+                                            const depth = topSolidY - y;
+                                            const thresh = (depth < 5) ? (posThr * (depth * 0.16 + 0.6)) : posThr;
+                                            const absN1 = val1 < 0 ? -val1 : val1;
+                                            if (absN1 < thresh) {
+                                                const rem = thresh - absN1;
+                                                if (val2 < rem && val2 > -rem) {
+                                                    outData[xOff | (z << 8)] = (y <= 11) ? LAVA : SKY;
+                                                }
+                                            }
+                                        }
+                                        val1 += sZ1;
+                                        val2 += sZ2;
+                                    }
+                                    dx0_1 += sX0_1;
+                                    dx1_1 += sX1_1;
+                                    dx0_2 += sX0_2;
+                                    dx1_2 += sX1_2;
+                                }
+                            }
+                            d00_1 += sY00_1; d01_1 += sY01_1; d10_1 += sY10_1; d11_1 += sY11_1;
+                            d00_2 += sY00_2; d01_2 += sY01_2; d10_2 += sY10_2; d11_2 += sY11_2;
+                        }
                     }
                 }
             }

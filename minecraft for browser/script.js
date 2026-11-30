@@ -385,6 +385,13 @@ const _getRawHeightAt = (wx, wz) => {
     return Beta18Terrain.getApproxHeightAt(wx, wz, BIOME_CONFIG);
 };
 
+const chunkEditVersions = new Map();     // プレイヤー編集・Tick更新ごとのバージョン（Worker再構築の巻き戻り防止）
+const _decoTouchedNeighbors = new Set(); // applyDecorations 中に越境書き込みされた隣接チャンクの一括集約用
+
+function bumpChunkEditVersion(key) {
+    chunkEditVersions.set(key, ((chunkEditVersions.get(key) || 0) + 1) | 0);
+}
+
 export const ChunkSaveManager = {
     modifiedChunks: new Map(),
     workerBaseCache: new Map(),    // Web Worker で事前生成した未装飾ベース地形の一時待機キャッシュ（回路・保存対象から完全隔離）
@@ -431,6 +438,7 @@ export const ChunkSaveManager = {
 
         // 5. ブロック配置 ＋ プレイヤー編集チャンクおよび未保存差分として登録
         dataArray[this.getBlockIndex(lxInt, yInt, lzInt)] = blockType & 0xFFFF;
+        bumpChunkEditVersion(key);
         this.playerModifiedKeys.add(key);
         this.dirtySaveKeys.add(key);
 
@@ -531,7 +539,7 @@ export const ChunkSaveManager = {
         const cx = wx >> 4;
         const cz = wz >> 4;
         const key = encodeChunkKey(cx, cz);
-        // 遠方チャンク回収→再訪問時に、隣接するプレイヤー編集済み・読込済みチャンクへ木が上書き復活するのを防止
+        // プレイヤー編集済み・セーブ読込済みチャンクには他チャンクからの木・草花を絶対に上書きさせない
         if (this.playerModifiedKeys.has(key)) return;
 
         const lx = wx & 15;
@@ -539,18 +547,26 @@ export const ChunkSaveManager = {
 
         const dataArray = this.getOrCreateBaseTerrain(cx, cz);
         const idx = (wy | (lz << 8) | (lx << 12)) | 0;
-        const currentId = getRawBlockId(dataArray[idx]);
+        const oldRaw = dataArray[idx];
+        const currentId = getRawBlockId(oldRaw);
 
         const SKY = BLOCK_TYPES.SKY;
-        const LEAVES = BLOCK_TYPES.LEAVES_OAK;
+        const isLeaf = (currentId === BLOCK_TYPES.LEAVES_OAK || currentId === BLOCK_TYPES.LEAVES_BIRCH);
 
         if (
             currentId === SKY ||
-            (allowLeafOverwrite && currentId === LEAVES) ||
+            (allowLeafOverwrite && isLeaf) ||
             allowOverwrite
         ) {
-            dataArray[idx] = blockId;
+            const packed = blockId & 0xFFFF;
+            if (oldRaw === packed) return;
+            dataArray[idx] = packed;
             this._markChunkForUpdate(cx, cz, wy);
+
+            // 葉1ブロックごとの同期ライトBFSを廃止し、越境先の既ロード/ライト済チャンクだけを集約して後で1回だけ非同期更新する
+            if (chunkLightCache.has(key) || loadedChunks.has(key)) {
+                _decoTouchedNeighbors.add(key);
+            }
         }
     },
 
@@ -572,6 +588,8 @@ export const ChunkSaveManager = {
         const baseX = (cx << 4) | 0;
         const baseZ = (cz << 4) | 0;
         const seaLevel = SEA_LEVEL | 0;
+        const selfKey = encodeChunkKey(cx, cz);
+        _decoTouchedNeighbors.clear();
 
         const centerData = this.getOrCreateBaseTerrain(cx, cz);
 
@@ -656,6 +674,31 @@ export const ChunkSaveManager = {
                 rnd -= chance;
                 if (rnd < 0) break;
             }
+        }
+
+        // 越境した既ロード/ライト済の隣接チャンクをまとめて1回だけ非同期再計算へ回す
+        if (_decoTouchedNeighbors.size > 0) {
+            for (const nKey of _decoTouchedNeighbors) {
+                if (nKey === selfKey) continue;
+                const nVoxel = this.modifiedChunks.get(nKey);
+                if (!nVoxel) continue;
+                const ncx = nKey >> 16;
+                const ncz = (nKey << 16) >> 16;
+
+                if (chunkLightCache.has(nKey)) {
+                    if (LightWorkerPool.isAvailable()) {
+                        if (!LightWorkerPool.request(ncx, ncz, nVoxel, true)) {
+                            pendingChunkUpdates.add(nKey);
+                        }
+                    } else {
+                        generateChunkLightMap(nKey, nVoxel);
+                        if (loadedChunks.has(nKey)) pendingChunkUpdates.add(nKey);
+                    }
+                } else if (loadedChunks.has(nKey)) {
+                    pendingChunkUpdates.add(nKey);
+                }
+            }
+            _decoTouchedNeighbors.clear();
         }
     },
 
@@ -1105,12 +1148,19 @@ const _sharedHeadPos = new THREE.Vector3();
 const _screenOverlayEl = document.getElementById("screenOverlayHtml");
 
 function updateScreenOverlay() {
+    const el = _screenOverlayEl; // キャッシュを使用
+    if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) {
+        if (el && el.style.display !== "none") {
+            el.style.display = "none";
+        }
+        return;
+    }
+
     const headY = player.position.y + getCurrentPlayerHeight() * 0.85;
     _sharedHeadPos.set(player.position.x, headY, player.position.z);
 
     const voxelID = getPreciseHeadBlockType(_sharedHeadPos);
     const config = getBlockConfiguration(voxelID);
-    const el = _screenOverlayEl; // キャッシュを使用
 
     // --- 🟢 判定ロジック ---
     const sf = config?.screenFill;
@@ -1280,6 +1330,7 @@ function refreshChunkSections(cx, cz, syMask) {
         return;
     }
 
+    bumpChunkEditVersion(key);
     finalizeChunkFadeImmediately(container);
 
     let voxelData = ChunkSaveManager.modifiedChunks.get(key);
@@ -1561,7 +1612,7 @@ const TerrainWorkerPool = (() => {
                 const ncz = msg.cz + dz;
                 if (!isChunkWithinRenderDistance(ncx, ncz, pCx, pCz)) continue;
                 const nKey = encodeChunkKey(ncx, ncz);
-                if (loadedChunks.has(nKey) || MeshWorkerPool.isPending(nKey)) continue;
+                if (loadedChunks.has(nKey) || LightWorkerPool.isPending(nKey) || MeshWorkerPool.isPending(nKey)) continue;
                 if (TerrainWorkerPool.isAreaBaseReady(ncx, ncz)) {
                     enqueueChunkForBuild(nKey);
                 }
@@ -1678,7 +1729,7 @@ const TerrainWorkerPool = (() => {
 // ==========================================
 const LightWorkerPool = (() => {
     const workers = [];
-    const inFlight = new Set();
+    const inFlight = new Map(); // key -> { forceRecompute, editVer }
     let nextWorkerIdx = 0;
     let generation = 0;
     let reqSeq = 0;
@@ -1705,10 +1756,13 @@ const LightWorkerPool = (() => {
         if (msg.gen !== generation) return;
 
         const key = msg.key;
+        const job = inFlight.get(key);
         inFlight.delete(key);
 
-        // 待機中にメインスレッド側で同期ライト構築・編集済みなら上書きしない
-        if (chunkLightCache.has(key)) return;
+        const forceRecompute = !!(job && job.forceRecompute);
+        // 計算中にプレイヤー編集が入っていたら最新のインクリメンタルライトを保護するため破棄
+        if (job && job.editVer !== (chunkEditVersions.get(key) || 0)) return;
+        if (!forceRecompute && chunkLightCache.has(key)) return;
 
         const pCx = getChunkCoord(player.position.x);
         const pCz = getChunkCoord(player.position.z);
@@ -1719,21 +1773,33 @@ const LightWorkerPool = (() => {
         const voxelData = ChunkSaveManager.modifiedChunks.get(key);
         if (!voxelData) return;
 
+        // ライト計算中に隣接チャンクから木などが越境書き込みされた場合は古いライトを破棄して再計算
+        const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
+        if (dirtyInfo && dirtyInfo.needsRebuild) {
+            dirtyInfo.needsRebuild = false;
+            if (!LightWorkerPool.request(msg.cx, msg.cz, voxelData, forceRecompute)) {
+                if (loadedChunks.has(key)) pendingChunkUpdates.add(key);
+                else enqueueChunkForBuild(key);
+            }
+            return;
+        }
+
         const lightData = new Uint8Array(msg.buffer);
         chunkLightCache.set(key, lightData);
 
-        // 隣接4チャンクと双方向境界同期し、光が流出した既ロード隣接セクションを即座に更新予約
+        // 隣接4チャンクと双方向境界同期し、光が流出した既ロード隣接チャンクは非同期再構築キューへ積む
         _lightDirtySet.clear();
         syncBorderLightFromNeighbors(key, voxelData, _lightDirtySet);
-        for (const [dKey, dMask] of _lightDirtySet.entries()) {
+        for (const dKey of _lightDirtySet.keys()) {
             if (dKey !== key && loadedChunks.has(dKey)) {
-                requestChunkUpdateMaskByKey(dKey, dMask);
+                pendingChunkUpdates.add(dKey);
             }
         }
         _lightDirtySet.clear();
 
-        // 描画範囲内かつ未メッシュ化ならメッシュ化キューへ即戻す
-        if (isChunkWithinRenderDistance(msg.cx, msg.cz, pCx, pCz) && !loadedChunks.has(key)) {
+        if (loadedChunks.has(key)) {
+            pendingChunkUpdates.add(key);
+        } else if (isChunkWithinRenderDistance(msg.cx, msg.cz, pCx, pCz)) {
             enqueueChunkForBuild(key);
         }
     }
@@ -1784,17 +1850,28 @@ const LightWorkerPool = (() => {
             return available;
         },
 
+        isPending(key) {
+            return inFlight.has(key);
+        },
+
         get pendingCount() {
             return inFlight.size;
         },
 
-        request(cx, cz, voxelData) {
+        request(cx, cz, voxelData, forceRecompute = false) {
             if (!available || !voxelData) return false;
             const key = encodeChunkKey(cx, cz);
-            if (inFlight.has(key) || chunkLightCache.has(key)) return false;
+            if (inFlight.has(key)) return false;
+            if (!forceRecompute && chunkLightCache.has(key)) return false;
+            if (inFlight.size >= 24) return false;
 
-            inFlight.add(key);
-            // メインスレッドの voxelData 本体を保護するためコピーをゼロコピー転送
+            const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
+            if (dirtyInfo) dirtyInfo.needsRebuild = false;
+
+            inFlight.set(key, {
+                forceRecompute: !!forceRecompute,
+                editVer: chunkEditVersions.get(key) || 0
+            });
             const copy = new Uint16Array(voxelData);
             const w = workers[nextWorkerIdx];
             nextWorkerIdx = (nextWorkerIdx + 1) % workers.length;
@@ -1812,7 +1889,7 @@ const LightWorkerPool = (() => {
 // ==========================================
 const MeshWorkerPool = (() => {
     const workers = [];
-    const inFlight = new Set();
+    const inFlight = new Map(); // key -> { isRebuild, editVer }
     const readyQueue = [];
     const readyKeys = new Set();
     let nextWorkerIdx = 0;
@@ -1826,14 +1903,24 @@ const MeshWorkerPool = (() => {
         if (msg.gen !== generation) return;
 
         const key = msg.key;
+        const job = inFlight.get(key);
         inFlight.delete(key);
 
-        if (loadedChunks.has(key) || readyKeys.has(key)) return;
+        const isRebuild = !!(job && job.isRebuild);
+        const editVer = job ? job.editVer : 0;
+        if (editVer !== (chunkEditVersions.get(key) || 0)) return;
+        if (readyKeys.has(key)) return;
 
         const pCx = getChunkCoord(player.position.x);
         const pCz = getChunkCoord(player.position.z);
-        if (!isChunkWithinRenderDistance(msg.cx, msg.cz, pCx, pCz)) return;
+        if (isRebuild) {
+            if (!loadedChunks.has(key) || !isChunkWithinUnloadDistance(msg.cx, msg.cz, pCx, pCz)) return;
+        } else {
+            if (loadedChunks.has(key) || !isChunkWithinRenderDistance(msg.cx, msg.cz, pCx, pCz)) return;
+        }
 
+        msg.isRebuild = isRebuild;
+        msg.editVer = editVer;
         readyKeys.add(key);
         readyQueue.push(msg);
     }
@@ -1954,16 +2041,24 @@ const MeshWorkerPool = (() => {
             return msg;
         },
 
-        request(cx, cz, voxelData, lightMap) {
+        request(cx, cz, voxelData, lightMap, isRebuild = false) {
             if (!available || !voxelData || !lightMap) return false;
             const key = encodeChunkKey(cx, cz);
-            if (inFlight.has(key) || readyKeys.has(key) || loadedChunks.has(key)) return false;
+            if (inFlight.has(key) || readyKeys.has(key)) return false;
+            if (!isRebuild && loadedChunks.has(key)) return false;
             if (inFlight.size >= 36) return false;
+
+            // 投入時点で最新の voxelData をパックするため、それ以前の dirty フラグを消化する
+            const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
+            if (dirtyInfo) dirtyInfo.needsRebuild = false;
 
             const chunkBiomeColors = getChunkBiomeColors(cx, cz);
             const { payload, transferables } = ChunkMesher.packWorkerChunkJob(cx, cz, voxelData, lightMap, chunkBiomeColors);
 
-            inFlight.add(key);
+            inFlight.set(key, {
+                isRebuild: !!isRebuild,
+                editVer: chunkEditVersions.get(key) || 0
+            });
             const w = workers[nextWorkerIdx];
             nextWorkerIdx = (nextWorkerIdx + 1) % workers.length;
             w.postMessage(
@@ -1975,26 +2070,75 @@ const MeshWorkerPool = (() => {
     };
 })();
 
+const FAR_MERGE_CHUNK_RADIUS = 5;   // 5チャンク(80m)以遠の地上帯(sy=3..15)をマテリアル別に本物の結合
+const FAR_UNMERGE_CHUNK_RADIUS = 4; // 4チャンク以内へ近づいたら16セクションへ自動分割復帰
+
 function enqueueChunkForBuild(key) {
-    if (chunkQueueSet.has(key) || loadedChunks.has(key) || MeshWorkerPool.isPending(key)) return;
+    if (chunkQueueSet.has(key) || loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) return;
     chunkQueueSet.add(key);
-    chunkQueue.push(key);
-    chunkQueueDirtySort = true;
+    priorityBuildQueue.push(key);
 }
 
 function popNearestQueuedChunk(pCx, pCz) {
-    if (chunkQueue.length === 0) return undefined;
-    if (chunkQueueDirtySort && chunkQueue.length > 1) {
-        chunkQueue.sort((a, b) => {
-            const ax = (a >> 16) - pCx, az = ((a << 16) >> 16) - pCz;
-            const bx = (b >> 16) - pCx, bz = ((b << 16) >> 16) - pCz;
-            return (bx * bx + bz * bz) - (ax * ax + az * az);
-        });
-        chunkQueueDirtySort = false;
+    const pLen = priorityBuildQueue.length;
+    const cLen = chunkQueue.length;
+    if (pLen === 0 && cLen === 0) return undefined;
+
+    // 事前距離ソート済み chunkQueue の末尾(O(1)) と Worker 復帰済み priorityBuildQueue の最近傍(O(K)) を比較
+    let bestPriIdx = -1;
+    let bestPriD2 = Infinity;
+    for (let i = 0; i < pLen; i++) {
+        const k = priorityBuildQueue[i];
+        const dx = (k >> 16) - pCx;
+        const dz = ((k << 16) >> 16) - pCz;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestPriD2) {
+            bestPriD2 = d2;
+            bestPriIdx = i;
+        }
     }
-    const key = chunkQueue.pop();
+
+    let cTopD2 = Infinity;
+    if (cLen > 0) {
+        const ck = chunkQueue[cLen - 1];
+        const dx = (ck >> 16) - pCx;
+        const dz = ((ck << 16) >> 16) - pCz;
+        cTopD2 = dx * dx + dz * dz;
+    }
+
+    let key;
+    if (bestPriIdx >= 0 && bestPriD2 <= cTopD2) {
+        key = priorityBuildQueue[bestPriIdx];
+        priorityBuildQueue[bestPriIdx] = priorityBuildQueue[pLen - 1];
+        priorityBuildQueue.pop();
+    } else {
+        key = chunkQueue.pop();
+    }
+
     if (key !== undefined) chunkQueueSet.delete(key);
     return key;
+}
+
+function replaceLoadedChunkMesh(key, newMesh, oldChunk, needsBorderSync = false) {
+    newMesh.userData.fadedIn = true;
+    syncSingleChunkSkyLight(newMesh);
+    scene.add(newMesh);
+    loadedChunks.set(key, newMesh);
+    OcclusionCuller.invalidate();
+
+    if (oldChunk) {
+        for (let i = activeFadeTasks.length - 1; i >= 0; i--) {
+            if (activeFadeTasks[i].object === oldChunk) {
+                activeFadeTasks.splice(i, 1);
+                break;
+            }
+        }
+        disposeMesh(oldChunk);
+    }
+
+    if (needsBorderSync) {
+        pendingChunkUpdates.add(key);
+    }
 }
 
 function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = false) {
@@ -2026,18 +2170,18 @@ function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = fal
 }
 
 function processChunkQueue(isInitialBoost = false) {
-    if (chunkQueue.length === 0 && MeshWorkerPool.readyCount === 0) return 0;
+    if (chunkQueue.length === 0 && priorityBuildQueue.length === 0 && MeshWorkerPool.readyCount === 0) return 0;
 
-    const MAX_CHUNKS_PER_FRAME = isInitialBoost ? 6 : (CHUNK_VISIBLE_DISTANCE >= 16 ? 6 : 4);
-    const FRAME_TIME_BUDGET = isInitialBoost ? 12.0 : 5.5;
+    const MAX_CHUNKS_PER_FRAME = isInitialBoost ? 6 : (CHUNK_VISIBLE_DISTANCE >= 16 ? 4 : 3);
+    const FRAME_TIME_BUDGET = isInitialBoost ? 12.0 : 4.0;
     const startTime = performance.now();
     let tasksProcessed = 0;
     let workerDispatches = 0;
     let lightDispatches = 0;
     let meshDispatches = 0;
     const MAX_WORKER_DISPATCH_PER_FRAME = CHUNK_VISIBLE_DISTANCE >= 16 ? 20 : 12;
-    const MAX_LIGHT_DISPATCH_PER_FRAME = CHUNK_VISIBLE_DISTANCE >= 16 ? 10 : 6;
-    const MAX_MESH_DISPATCH_PER_FRAME = CHUNK_VISIBLE_DISTANCE >= 16 ? 10 : 6;
+    const MAX_LIGHT_DISPATCH_PER_FRAME = 2; // 1フレームの applyDecorations 同期負荷を上限2チャンクに抑えてスパイク防止
+    const MAX_MESH_DISPATCH_PER_FRAME = CHUNK_VISIBLE_DISTANCE >= 16 ? 8 : 6;
 
     const pCx = getChunkCoord(player.position.x);
     const pCz = getChunkCoord(player.position.z);
@@ -2048,7 +2192,7 @@ function processChunkQueue(isInitialBoost = false) {
     const useLightWorker = !isInitialBoost && LightWorkerPool.isAvailable();
     const useMeshWorker = !isInitialBoost && MeshWorkerPool.isAvailable();
 
-    // 1. MeshWorker で計算完了済みのチャンクを最優先で至近順に GPU 登録
+    // 1. MeshWorker で計算完了済みのチャンク（新規＆非同期再構築）を最優先で至近順に GPU 登録
     while (
         MeshWorkerPool.readyCount > 0 &&
         tasksProcessed < MAX_CHUNKS_PER_FRAME &&
@@ -2057,28 +2201,41 @@ function processChunkQueue(isInitialBoost = false) {
         const res = MeshWorkerPool.shiftReady(pCx, pCz);
         if (!res) break;
         const { key, cx, cz } = res;
-        if (loadedChunks.has(key) || !isChunkWithinRenderDistance(cx, cz, pCx, pCz)) continue;
+        if (res.editVer !== (chunkEditVersions.get(key) || 0)) continue;
+
+        const isRebuild = !!res.isRebuild;
+        const oldChunk = loadedChunks.get(key);
+        if (isRebuild) {
+            if (!oldChunk || !isChunkWithinUnloadDistance(cx, cz, pCx, pCz)) continue;
+        } else {
+            if (oldChunk || !isChunkWithinRenderDistance(cx, cz, pCx, pCz)) continue;
+        }
 
         const vData = ChunkSaveManager.modifiedChunks.get(key);
         const lMap = chunkLightCache.get(key);
         if (!vData || !lMap) continue;
 
+        const applyFade = useFade && !isRebuild;
         const dcx = cx - pCx;
         const dcz = cz - pCz;
-        const mergeFar = (dcx * dcx + dcz * dcz) > (12 * 12);
-        const assembled = ChunkMesher.assembleChunkFromWorkerResult(cx, cz, vData, lMap, res, useFade, mergeFar);
+        const mergeFar = (dcx * dcx + dcz * dcz) > (FAR_MERGE_CHUNK_RADIUS * FAR_MERGE_CHUNK_RADIUS);
+        const assembled = ChunkMesher.assembleChunkFromWorkerResult(cx, cz, vData, lMap, res, applyFade, mergeFar);
         if (assembled && assembled.container) {
             const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
             const needsSync = assembled.needsBorderSync || !!(dirtyInfo && dirtyInfo.needsRebuild);
             if (dirtyInfo) dirtyInfo.needsRebuild = false;
-            commitLoadedChunkMesh(cx, cz, key, assembled.container, useFade, needsSync);
+            if (isRebuild) {
+                replaceLoadedChunkMesh(key, assembled.container, oldChunk, needsSync);
+            } else {
+                commitLoadedChunkMesh(cx, cz, key, assembled.container, applyFade, needsSync);
+            }
         }
         tasksProcessed++;
     }
 
     // 2. 新規チャンクの地形・ライト・メッシュ投入（近距離順・RD=32対応）
     while (
-        chunkQueue.length > 0 &&
+        (chunkQueue.length > 0 || priorityBuildQueue.length > 0) &&
         tasksProcessed < MAX_CHUNKS_PER_FRAME &&
         (performance.now() - startTime) < FRAME_TIME_BUDGET
     ) {
@@ -2090,7 +2247,7 @@ function processChunkQueue(isInitialBoost = false) {
         const cz = _sharedChunkCoord.cz;
 
         if (!isChunkWithinRenderDistance(cx, cz, pCx, pCz)) continue;
-        if (loadedChunks.has(key) || MeshWorkerPool.isPending(key)) continue;
+        if (loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
 
         // 本体または周囲 3x3 のベース地形が未生成なら Web Worker へ委譲（完了時に依存ウェイクアップで自動再投入）
         if (useWorker && !TerrainWorkerPool.isAreaBaseReady(cx, cz)) {
@@ -2104,9 +2261,15 @@ function processChunkQueue(isInitialBoost = false) {
             const vData = ChunkSaveManager.captureBaseChunkData(cx, cz);
             if (vData && !chunkLightCache.has(key)) {
                 if (useLightWorker) {
-                    LightWorkerPool.request(cx, cz, vData);
-                    if (++lightDispatches >= MAX_LIGHT_DISPATCH_PER_FRAME) break;
-                    continue;
+                    if (LightWorkerPool.request(cx, cz, vData)) {
+                        if (++lightDispatches >= MAX_LIGHT_DISPATCH_PER_FRAME) break;
+                        continue;
+                    }
+                    if (LightWorkerPool.isPending(key)) {
+                        continue;
+                    }
+                    enqueueChunkForBuild(key);
+                    break;
                 }
                 generateChunkLightMap(key, vData);
             }
@@ -2181,27 +2344,62 @@ function processPendingChunkUpdates(budgetMs = 3.0) {
 
     const startTime = performance.now();
     const FRAME_BUDGET = budgetMs;
+    const useMeshWorker = MeshWorkerPool.isAvailable();
+    const useLightWorker = LightWorkerPool.isAvailable();
+    const maxDispatch = useMeshWorker ? 4 : 1;
     let processed = 0;
 
     for (const key of pendingChunkUpdates) {
-        pendingChunkUpdates.delete(key);
+        if (!loadedChunks.has(key)) {
+            pendingChunkUpdates.delete(key);
+            continue;
+        }
+        if (LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) {
+            continue;
+        }
 
         decodeChunkKey(key, _pendingCoordTmp);
         const cx = _pendingCoordTmp.cx;
         const cz = _pendingCoordTmp.cz;
 
-        if (!loadedChunks.has(key)) continue;
-
         const voxelData = ChunkSaveManager.modifiedChunks.get(key) || chunkReadOnlyCache.get(key);
-        if (voxelData) {
-            if (!chunkLightCache.has(key)) {
-                generateChunkLightMap(key, voxelData);
-            } else {
-                // 既にライトマップが存在するチャンクは 65536 セル全再計算せず境界からの差分光のみ取り込む
-                syncBorderLightFromNeighbors(key, voxelData);
-            }
+        if (!voxelData) {
+            pendingChunkUpdates.delete(key);
+            continue;
         }
 
+        // 越境デコレーション等でライト再計算待ちのチャンクは LightWorkerPool へ非同期投入
+        const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
+        if (useLightWorker && (!chunkLightCache.has(key) || (dirtyInfo && dirtyInfo.needsRebuild))) {
+            if (LightWorkerPool.request(cx, cz, voxelData, true)) {
+                pendingChunkUpdates.delete(key);
+                processed++;
+                if (processed >= maxDispatch || (performance.now() - startTime) > FRAME_BUDGET) break;
+                continue;
+            }
+            // LightWorkerPool 満杯時はキューへ残して次フレームへ持ち越し
+            break;
+        }
+
+        if (!chunkLightCache.has(key)) {
+            generateChunkLightMap(key, voxelData);
+        } else {
+            syncBorderLightFromNeighbors(key, voxelData);
+        }
+
+        if (useMeshWorker) {
+            const lightMap = chunkLightCache.get(key);
+            if (lightMap && MeshWorkerPool.request(cx, cz, voxelData, lightMap, true)) {
+                pendingChunkUpdates.delete(key);
+                processed++;
+                if (processed >= maxDispatch || (performance.now() - startTime) > FRAME_BUDGET) break;
+                continue;
+            }
+            // MeshWorkerPool 満杯時はキューへ残して次フレームへ持ち越し
+            break;
+        }
+
+        pendingChunkUpdates.delete(key);
         refreshChunkAt(cx, cz);
         processed++;
 
@@ -2216,9 +2414,9 @@ function processPendingChunkUpdates(budgetMs = 3.0) {
    ====================================================== */
 // グローバル変数
 const loadedChunks = new Map();       // 現在シーンに配置中のチャンク（キーは32bit整数）
-let chunkQueue = [];                  // 新規チャンク生成用のキュー
-const chunkQueueSet = new Set();      // chunkQueue の重複投入防止 Set
-let chunkQueueDirtySort = false;
+let chunkQueue = [];                  // 事前距離ソート済みの新規チャンク生成キュー
+const priorityBuildQueue = [];        // Worker完了で復帰した優先チャンクキュー（ソート不要）
+const chunkQueueSet = new Set();      // chunkQueue / priorityBuildQueue の重複投入防止 Set
 const chunkUnloadQueue = [];          // フレーム予算分散アンロード用キュー
 const chunkUnloadLookup = new Set();  // アンロードキュー重複防止Set
 const _unloadCoordTmp = { cx: 0, cz: 0 };
@@ -2325,6 +2523,7 @@ function evictDistantChunkCaches(pCx, pCz) {
             ChunkSaveManager.modifiedChunks.delete(key);
             ChunkSaveManager.decoratedChunks.delete(key);
             ChunkSaveManager.chunkUpdateInfo.delete(key);
+            chunkEditVersions.delete(key);
             FluidEngine.onChunkEvicted(key);
             invalidateVoxelReadCache(key);
             if (++evictedVoxels >= MAX_EVICT_PER_MAP) break;
@@ -2349,6 +2548,17 @@ function evictDistantChunkCaches(pCx, pCz) {
         if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
             ChunkSaveManager.workerBaseCache.delete(key);
             if (++evictedWorkerBase >= MAX_EVICT_PER_MAP) break;
+        }
+    }
+
+    // 5. 遠方のバイオーム色ブレンドキャッシュを回収
+    let evictedBiomeColors = 0;
+    for (const key of chunkBiomeColorCache.keys()) {
+        if (loadedChunks.has(key)) continue;
+        decodeChunkKey(key, _evictCoordTmp);
+        if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
+            chunkBiomeColorCache.delete(key);
+            if (++evictedBiomeColors >= MAX_EVICT_PER_MAP) break;
         }
     }
 }
@@ -2516,23 +2726,30 @@ for (let i = 0; i < BIOME_COUNT; i++) {
     _biomeWaterPalette[i * 3 + 2] = wc & 255;
 }
 
-const _chunkBiomeColorBuf = {
-    ids: new Uint8Array(256),
-    grassCell: new Uint8Array(256 * 3),
-    foliageCell: new Uint8Array(256 * 3),
-    waterCell: new Uint8Array(256 * 3),
-    grassPalette: _biomeGrassPalette,
-    foliagePalette: _biomeFoliagePalette,
-    waterPalette: _biomeWaterPalette
-};
+const MAX_BIOME_COLOR_CACHE = 2048;
+const chunkBiomeColorCache = new Map();
 
 function getChunkBiomeColors(cx, cz) {
+    const key = encodeChunkKey(cx, cz);
+    const cached = chunkBiomeColorCache.get(key);
+    if (cached !== undefined) {
+        // LRU: 参照されたチャンクを末尾へ移動し、足元付近が先に追い出されるのを防ぐ
+        chunkBiomeColorCache.delete(key);
+        chunkBiomeColorCache.set(key, cached);
+        return cached;
+    }
+
     const area = Beta18Terrain.getBiomeArea((cx << 4) - 1, (cz << 4) - 1, 18, 18);
+    const ids = new Uint8Array(256);
+    const grassCell = new Uint8Array(256 * 3);
+    const foliageCell = new Uint8Array(256 * 3);
+    const waterCell = new Uint8Array(256 * 3);
+
     for (let z = 0; z < 16; z++) {
         for (let x = 0; x < 16; x++) {
             const cId = area[(z + 1) * 18 + (x + 1)] | 0;
             const idx = (z << 4) | x;
-            _chunkBiomeColorBuf.ids[idx] = cId;
+            ids[idx] = cId;
 
             // 3x3 平均ブレンドで境界の草花・水色を滑らかにグラデーション
             let gr = 0, gg = 0, gb = 0, fr = 0, fg = 0, fb = 0, wr = 0, wg = 0, wb = 0;
@@ -2552,18 +2769,33 @@ function getChunkBiomeColors(cx, cz) {
                 }
             }
             const c3 = idx * 3;
-            _chunkBiomeColorBuf.grassCell[c3] = (gr / 9) | 0;
-            _chunkBiomeColorBuf.grassCell[c3 + 1] = (gg / 9) | 0;
-            _chunkBiomeColorBuf.grassCell[c3 + 2] = (gb / 9) | 0;
-            _chunkBiomeColorBuf.foliageCell[c3] = (fr / 9) | 0;
-            _chunkBiomeColorBuf.foliageCell[c3 + 1] = (fg / 9) | 0;
-            _chunkBiomeColorBuf.foliageCell[c3 + 2] = (fb / 9) | 0;
-            _chunkBiomeColorBuf.waterCell[c3] = (wr / 9) | 0;
-            _chunkBiomeColorBuf.waterCell[c3 + 1] = (wg / 9) | 0;
-            _chunkBiomeColorBuf.waterCell[c3 + 2] = (wb / 9) | 0;
+            grassCell[c3] = (gr / 9) | 0;
+            grassCell[c3 + 1] = (gg / 9) | 0;
+            grassCell[c3 + 2] = (gb / 9) | 0;
+            foliageCell[c3] = (fr / 9) | 0;
+            foliageCell[c3 + 1] = (fg / 9) | 0;
+            foliageCell[c3 + 2] = (fb / 9) | 0;
+            waterCell[c3] = (wr / 9) | 0;
+            waterCell[c3 + 1] = (wg / 9) | 0;
+            waterCell[c3 + 2] = (wb / 9) | 0;
         }
     }
-    return _chunkBiomeColorBuf;
+
+    const entry = {
+        ids,
+        grassCell,
+        foliageCell,
+        waterCell,
+        grassPalette: _biomeGrassPalette,
+        foliagePalette: _biomeFoliagePalette,
+        waterPalette: _biomeWaterPalette
+    };
+    if (chunkBiomeColorCache.size >= MAX_BIOME_COLOR_CACHE) {
+        const firstKey = chunkBiomeColorCache.keys().next().value;
+        chunkBiomeColorCache.delete(firstKey);
+    }
+    chunkBiomeColorCache.set(key, entry);
+    return entry;
 }
 
 const ChunkMesher = createChunkMesher({
@@ -2652,8 +2884,8 @@ function updateChunks() {
 
     // 1. 事前距離ソート済みの offsets から未ロードチャンクのみを直接再構築
     chunkQueue.length = 0;
+    priorityBuildQueue.length = 0;
     chunkQueueSet.clear();
-    chunkQueueDirtySort = false;
     const cands = offsets;
     for (let i = 0, len = cands.length; i < len; i++) {
         const offset = cands[i];
@@ -2661,19 +2893,26 @@ function updateChunks() {
         const cz = pCz + offset.dz;
         const hashKey = encodeChunkKey(cx, cz);
 
-        if (!loadedChunks.has(hashKey) && !MeshWorkerPool.isPending(hashKey)) {
+        if (!loadedChunks.has(hashKey) && !LightWorkerPool.isPending(hashKey) && !MeshWorkerPool.isPending(hashKey)) {
             chunkQueueSet.add(hashKey);
             chunkQueue.push(hashKey);
         }
     }
 
-    // 2. ヒステリシス外（CHUNK_VISIBLE_DISTANCE + 1.5 超）のチャンクを予算分散アンロードキューへ登録
-    for (const hashKey of loadedChunks.keys()) {
+    // 2. ヒステリシス外のアンロード予約 ＋ 近づいた遠景結合チャンクを16セクションへ自動分割復帰
+    const unmergeR2 = FAR_UNMERGE_CHUNK_RADIUS * FAR_UNMERGE_CHUNK_RADIUS;
+    for (const [hashKey, chunkObj] of loadedChunks.entries()) {
         decodeChunkKey(hashKey, _sharedChunkCoord);
         if (!isChunkWithinUnloadDistance(_sharedChunkCoord.cx, _sharedChunkCoord.cz, pCx, pCz)) {
             if (!chunkUnloadLookup.has(hashKey)) {
                 chunkUnloadLookup.add(hashKey);
                 chunkUnloadQueue.push(hashKey);
+            }
+        } else if (chunkObj && chunkObj.userData.mergedFar) {
+            const dcx = _sharedChunkCoord.cx - pCx;
+            const dcz = _sharedChunkCoord.cz - pCz;
+            if ((dcx * dcx + dcz * dcz) <= unmergeR2) {
+                pendingChunkUpdates.add(hashKey);
             }
         }
     }
@@ -2834,6 +3073,54 @@ function blockIntersectsPlayer(blockPos, playerAABB, tolerance = 0.01, blockId =
         playerAABB.max.y > by + tolerance &&
         playerAABB.min.z < bz + 1 - tolerance &&
         playerAABB.max.z > bz + tolerance
+    );
+}
+
+/**
+ * 設置予定ブロックの実形状衝突ボックスが生存モブの AABB と重なっているか判定する（ゼロGC）
+ */
+function blockIntersectsAnyMob(blockPos, tolerance = 0.001, blockId = null, meta = 0) {
+    const bx = blockPos.x;
+    const by = blockPos.y;
+    const bz = blockPos.z;
+
+    if (blockId !== null) {
+        const cfg = getBlockConfiguration(blockId);
+        if (!cfg || cfg.collision === false) return false;
+
+        const geomType = cfg.geometryType || "cube";
+        const boxes = getCollisionBoxesReadOnly(geomType, meta);
+        const tMeta = getTransformMeta(blockId, meta);
+
+        for (let i = 0; i < boxes.length; i++) {
+            let box = boxes[i];
+            if (tMeta !== 0) {
+                applyRotationToCollisionBox(box, tMeta, _placeRotatedBox);
+                box = _placeRotatedBox;
+            }
+
+            const minX = bx + box.min.x + tolerance;
+            const maxX = bx + box.max.x - tolerance;
+            const minY = by + box.min.y + tolerance;
+            const maxY = by + box.max.y - tolerance;
+            const minZ = bz + box.min.z + tolerance;
+            const maxZ = bz + box.max.z - tolerance;
+            if (minX >= maxX || minY >= maxY || minZ >= maxZ) continue;
+
+            if (EntityManager.isAnyEntityInBox(minX, minY, minZ, maxX, maxY, maxZ)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    return EntityManager.isAnyEntityInBox(
+        bx + tolerance,
+        by + tolerance,
+        bz + tolerance,
+        bx + 1 - tolerance,
+        by + 1 - tolerance,
+        bz + 1 - tolerance
     );
 }
 
@@ -3349,6 +3636,144 @@ function resetMiningState() {
     miningState.swingTimer = 0;
     miningState.particleTimer = 0;
     MiningOverlay.hide();
+}
+
+// ======================================================
+// 【弓の引き絞りチャージ＆発射システム】(Java Edition BowItem.java 準拠)
+// ======================================================
+const bowChargeState = {
+    active: false,
+    elapsed: 0,      // 秒（1.0秒 = 20 ticks でフルチャージ）
+    pullStage: -1    // -1:待機, 0:引き始め, 1:中引き(>=0.65), 2:フル(>=0.9)
+};
+
+const _bowChargeBarWrap = (() => {
+    const wrap = document.createElement("div");
+    wrap.id = "mc-bow-charge-bar";
+    wrap.style.cssText =
+        "position:fixed;left:50%;top:calc(50% + 20px);transform:translateX(-50%);" +
+        "width:52px;height:6px;background:rgba(0,0,0,0.65);border:1px solid rgba(255,255,255,0.45);" +
+        "pointer-events:none;z-index:1600;display:none;";
+    const fill = document.createElement("div");
+    fill.style.cssText = "height:100%;width:0%;background:#e0e0e0;transition:none;";
+    wrap.appendChild(fill);
+    document.body.appendChild(wrap);
+    return { wrap, fill };
+})();
+
+/**
+ * Java Edition BowItem#getPowerForTime 完全準拠 (chargeTicks = elapsed * 20)
+ */
+function computeJavaBowPower(chargeSeconds) {
+    let f = Math.max(0, chargeSeconds);
+    f = (f * f + f * 2.0) / 3.0;
+    return f > 1.0 ? 1.0 : f;
+}
+
+function updateBowChargeUI() {
+    FirstPersonHand.setBowPullState(bowChargeState.active, bowChargeState.elapsed, bowChargeState.pullStage);
+    if (!bowChargeState.active) {
+        if (_bowChargeBarWrap.wrap.style.display !== "none") {
+            _bowChargeBarWrap.wrap.style.display = "none";
+        }
+        return;
+    }
+    const power = computeJavaBowPower(bowChargeState.elapsed);
+    _bowChargeBarWrap.wrap.style.display = "block";
+    _bowChargeBarWrap.fill.style.width = `${Math.round(power * 100)}%`;
+    _bowChargeBarWrap.fill.style.background = (power >= 0.98) ? "#ffff55" : "#e8e8e8";
+}
+
+function cancelBowCharge() {
+    if (!bowChargeState.active && bowChargeState.elapsed === 0) return;
+    bowChargeState.active = false;
+    bowChargeState.elapsed = 0;
+    bowChargeState.pullStage = -1;
+    updateBowChargeUI();
+}
+
+function canStartBowCharge() {
+    if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return false;
+    const cfg = _blockConfigFastArray[activeBlockType];
+    if (!cfg || cfg.isBow !== true) return false;
+
+    // スニーク中でないとき、チェスト・作業台・レバー等へ照準していればブロック操作を優先
+    if (!sneakActive) {
+        camera.getWorldDirection(_workVec3_CamDir);
+        const hit = raycastVoxel(camera.position, _workVec3_CamDir, BLOCK_INTERACT_RANGE, false);
+        if (hit) {
+            const hitCfg = _blockConfigFastArray[hit.blockId];
+            if (hitCfg && typeof hitCfg.onInteract === "function") return false;
+        }
+    }
+    return true;
+}
+
+function setBowChargeHeld(active, cancelled = false) {
+    if (active) {
+        if (!canStartBowCharge()) return;
+        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && !InventoryUI.hasItemKey("ARROW", 1)) {
+            addChatMessage("矢がありません", "#ffaa55");
+            return;
+        }
+        bowChargeState.active = true;
+        bowChargeState.elapsed = 0;
+        bowChargeState.pullStage = 0;
+        updateBowChargeUI();
+        return;
+    }
+
+    if (!bowChargeState.active) return;
+
+    const heldSeconds = bowChargeState.elapsed;
+    bowChargeState.active = false;
+    bowChargeState.elapsed = 0;
+    bowChargeState.pullStage = -1;
+    updateBowChargeUI();
+
+    if (cancelled || isPaused || isInventoryOpen || isContainerOpen) return;
+    const cfg = _blockConfigFastArray[activeBlockType];
+    if (!cfg || cfg.isBow !== true) return;
+
+    const power = computeJavaBowPower(heldSeconds);
+    if (power < 0.1) return;
+
+    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        if (!InventoryUI.consumeItemKey("ARROW", 1)) return;
+    }
+
+    camera.getWorldDirection(_workVec3_CamDir);
+    const fired = EntityManager.spawnPlayerArrow(
+        camera.position.x,
+        camera.position.y,
+        camera.position.z,
+        _workVec3_CamDir.x,
+        _workVec3_CamDir.y,
+        _workVec3_CamDir.z,
+        power
+    );
+    if (fired) {
+        FirstPersonHand.triggerSwing();
+        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+            const wearRes = InventoryUI.damageSelectedTool(1);
+            if (wearRes && wearRes.broken) {
+                addChatMessage("bow が壊れました", "#ffaa55");
+            }
+        }
+    }
+}
+
+function updateBowCharge(delta) {
+    if (!bowChargeState.active) return;
+    const cfg = _blockConfigFastArray[activeBlockType];
+    if (!cfg || cfg.isBow !== true || isPaused || isInventoryOpen || isContainerOpen) {
+        cancelBowCharge();
+        return;
+    }
+    bowChargeState.elapsed = Math.min(1.5, bowChargeState.elapsed + delta);
+    const ratio = Math.min(1.0, bowChargeState.elapsed);
+    bowChargeState.pullStage = (ratio >= 0.9) ? 2 : (ratio >= 0.65 ? 1 : 0);
+    updateBowChargeUI();
 }
 
 /**
@@ -3883,6 +4308,8 @@ function interactWithBlock(action) {
                     InventoryUI.consumeSelectedSlot(1);
                 }
                 FirstPersonHand.triggerSwing();
+            } else {
+                console.warn("[SpawnEgg] 召喚失敗:", newBlockCfg.name, "mobType=", newBlockCfg.spawnMobType, "def=", mobDef);
             }
             stopInteraction("right");
             stopInteraction("touch");
@@ -3940,9 +4367,10 @@ function interactWithBlock(action) {
         // 2) 支持条件（壁面・土壌・下面）チェック
         if (!canPlaceBlockAt(placeBlockId, meta, bx, by, bz, _getBlockIdForPlacement, _getRawForPlacement)) return;
 
-        // 3) 実形状＋メタデータ適用済み衝突ボックスによるプレイヤー干渉判定
-        if (newBlockCfg.collision !== false && playerBox) {
-            if (blockIntersectsPlayer({ x: bx, y: by, z: bz }, playerBox, 0.001, placeBlockId, meta)) return;
+        // 3) 実形状＋メタデータ適用済み衝突ボックスによるプレイヤー＆モブ干渉判定
+        if (newBlockCfg.collision !== false) {
+            if (playerBox && blockIntersectsPlayer({ x: bx, y: by, z: bz }, playerBox, 0.001, placeBlockId, meta)) return;
+            if (blockIntersectsAnyMob({ x: bx, y: by, z: bz }, 0.001, placeBlockId, meta)) return;
         }
 
         // 4) スニーク時の足元設置制限（飛行中の下降Shiftは除外）
@@ -4036,6 +4464,26 @@ function resetLastPlacedIfOnGround() {
 let activeBlockType = 0;
 let selectedHotbarIndex = 0;
 
+function getSharedFireAnimationTexture() {
+    if (BLOCK_TYPES.FIRE) {
+        const mats = getBlockMaterials(BLOCK_TYPES.FIRE);
+        if (Array.isArray(mats)) {
+            for (let i = 0; i < mats.length; i++) {
+                if (mats[i] && mats[i].map) return mats[i].map;
+            }
+        } else if (mats && mats.map) {
+            return mats.map;
+        }
+        const cfg = getBlockConfiguration(BLOCK_TYPES.FIRE);
+        if (cfg) {
+            const animCfg = (cfg.animated === true || !cfg.animated) ? {} : cfg.animated;
+            const path = animCfg.texture || cfg.textures?.all || cfg.textures?.side || cfg.textures?.top || "textures/blocks/fire_0.png";
+            return TextureAnimator.getOrCreateTexture(path, animCfg);
+        }
+    }
+    return TextureAnimator.getOrCreateTexture("textures/blocks/fire_0.png", {});
+}
+
 const FirstPersonHand = createFirstPersonHand({
     getBlockConfiguration,
     getBlockGeometry,
@@ -4043,7 +4491,8 @@ const FirstPersonHand = createFirstPersonHand({
     getWorldLightCell: _getWorldLightCell,
     lightLevelFactors: LIGHT_LEVEL_FACTORS,
     sharedSkyUniform: SHARED_SKY_UNIFORM,
-    sharedBrightnessUniform: SHARED_BRIGHTNESS_UNIFORM
+    sharedBrightnessUniform: SHARED_BRIGHTNESS_UNIFORM,
+    getFireAnimationTexture: getSharedFireAnimationTexture
 });
 
 const PlayerData = createPlayerData();
@@ -4082,6 +4531,7 @@ const InventoryUI = createInventoryUI({
     onActiveBlockChanged: (blockId, slotIdx) => {
         activeBlockType = blockId;
         selectedHotbarIndex = slotIdx;
+        cancelBowCharge();
         FirstPersonHand.setHeldBlock(blockId);
     },
     onOpenChanged: (opened) => {
@@ -4770,14 +5220,185 @@ const EntityManager = createEntityManager({
         return applyJavaGamma(Math.max(sky, blk), SHARED_GAMMA_UNIFORM.value);
     },
     getPlayerPosition: () => (player ? player.position : null),
+    getPlayerVelocity: () => (player ? player.velocity : null),
+    getPlayerHeight: getCurrentPlayerHeight,
+    isPlayerPushable: () => PlayerData.data.gameMode !== GAME_MODES.SPECTATOR,
+    getRenderDistance: () => CHUNK_VISIBLE_DISTANCE,
     isPlayerTargetable: () => PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
+    onMessage: (text, color) => {
+        if (typeof addChatMessage === "function") addChatMessage(text, color);
+    },
     onDamagePlayer: damagePlayerFromMob,
+    onMobExplode: (ex, ey, ez, power, sourceName) => {
+        const radius = Math.max(1.5, power || 3.0);
+
+        // Java Edition 準拠ブロック別爆破耐性（水・溶岩=100で水中地形破壊を完全遮断、石/丸石/レンガ=6.0）
+        const getBlastResistance = (bid) => {
+            if (bid === BLOCK_TYPES.BEDROCK) return 3600000.0;
+            if (bid === BLOCK_TYPES.WATER || bid === BLOCK_TYPES.LAVA) return 100.0;
+            const cfg = _blockConfigFastArray[bid];
+            if (!cfg) return 0.0;
+            if (typeof cfg.blastResistance === "number") return cfg.blastResistance;
+            if (typeof cfg.hardness === "number" && cfg.hardness < 0) return 3600000.0;
+            const n = cfg.name || "";
+            if (
+                n === "stone" || n === "cobblestone" || n === "cobblestone_mossy" ||
+                n === "brick" || n === "redstone_block" ||
+                n.includes("stone_stairs") || n.includes("stone_slab") || n.includes("brick_slab")
+            ) return 6.0;
+            if (n === "furnace" || n.endsWith("_ore") || n.includes("plank") || n.includes("fence")) return 3.0;
+            if (cfg.isLog || n === "chest" || n === "crafting_table") return 2.5;
+            if (n === "sandstone" || n === "white_wool") return 0.8;
+            if (n === "dirt" || n === "grass_block" || n === "sand" || n === "gravel") return 0.5;
+            if (n.includes("leaves") || n.includes("glass")) return 0.25;
+            if (cfg.hardness === 0) return 0.0;
+            return Math.max(0.0, (typeof cfg.hardness === "number" ? cfg.hardness : 1.0) * 1.5);
+        };
+
+        // 1. Java Edition Explosion#explode 準拠: 16x16x16 格子表面 1,352 本レイキャスト
+        const toDestroy = new Map();
+        const STEP = 0.3;
+        const AIR_ATTEN = 0.225; // STEP * 0.75
+
+        for (let gx = 0; gx < 16; gx++) {
+            for (let gy = 0; gy < 16; gy++) {
+                for (let gz = 0; gz < 16; gz++) {
+                    if (gx !== 0 && gx !== 15 && gy !== 0 && gy !== 15 && gz !== 0 && gz !== 15) continue;
+
+                    let dx = (gx / 15.0) * 2.0 - 1.0;
+                    let dy = (gy / 15.0) * 2.0 - 1.0;
+                    let dz = (gz / 15.0) * 2.0 - 1.0;
+                    const invLen = STEP / Math.hypot(dx, dy, dz);
+                    dx *= invLen;
+                    dy *= invLen;
+                    dz *= invLen;
+
+                    let energy = radius * (0.7 + Math.random() * 0.6);
+                    let rx = ex, ry = ey, rz = ez;
+
+                    while (energy > 0.0) {
+                        const bx = Math.floor(rx);
+                        const by = Math.floor(ry);
+                        const bz = Math.floor(rz);
+                        if (by < 0 || by >= CHUNK_HEIGHT) break;
+
+                        const raw = _getWorldRawLoaded(bx, by, bz);
+                        if (raw < 0) break;
+
+                        if (raw > 0) {
+                            const bid = getRawBlockId(raw);
+                            const res = getBlastResistance(bid);
+                            energy -= (res + 0.3) * STEP;
+
+                            if (
+                                energy > 0.0 &&
+                                by > BEDROCK_LEVEL &&
+                                bid !== BLOCK_TYPES.BEDROCK &&
+                                bid !== BLOCK_TYPES.WATER &&
+                                bid !== BLOCK_TYPES.LAVA
+                            ) {
+                                const wKey = encodeWorldBlockKey(bx, by, bz);
+                                if (!toDestroy.has(wKey)) {
+                                    toDestroy.set(wKey, { bx, by, bz, bid, meta: getRawLocalState(raw) });
+                                }
+                            }
+                        }
+
+                        rx += dx;
+                        ry += dy;
+                        rz += dz;
+                        energy -= AIR_ATTEN;
+                    }
+                }
+            }
+        }
+
+        // 2. 破壊確定（サバイバル時は Java Edition 準拠の確率 1/power でドロップ）
+        const dropChance = 1.0 / radius;
+        for (const item of toDestroy.values()) {
+            if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && Math.random() < dropChance) {
+                const drops = LootTableEngine.resolveBlockDrops(item.bid, item.meta);
+                for (let d = 0; d < drops.length; d++) {
+                    ItemEntityManager.spawnBlockDrop(drops[d].blockId, item.bx, item.by, item.bz, drops[d].count);
+                }
+            }
+            setWorldBlock(item.bx, item.by, item.bz, BLOCK_TYPES.SKY);
+        }
+
+        // 3. 爆煙パーティクル
+        for (let i = 0; i < 32; i++) {
+            spawnEffectParticle(
+                "smoke",
+                ex + (Math.random() - 0.5) * radius * 1.4,
+                ey + (Math.random() - 0.5) * radius * 1.2,
+                ez + (Math.random() - 0.5) * radius * 1.4,
+                (Math.random() - 0.5) * 0.25,
+                0.06 + Math.random() * 0.16,
+                (Math.random() - 0.5) * 0.25,
+                1.6
+            );
+        }
+
+        // 4. 周囲モブ＆プレイヤーへの遮蔽考慮ダメージ＋ノックバック
+        const blastRadius = radius * 2.0;
+        EntityManager.damageEntitiesInRadius(ex, ey, ez, blastRadius, 22);
+
+        if (player) {
+            const pdx = player.position.x - ex;
+            const pdy = (player.position.y + 0.9) - ey;
+            const pdz = player.position.z - ez;
+            const pDist = Math.hypot(pdx, pdy, pdz);
+            if (pDist < blastRadius) {
+                // 簡易3点視線チェックで壁の後ろにいるプレイヤーへの爆風ダメージを減衰
+                const sampleHeights = [0.25, 0.9, 1.55];
+                let clearRays = 0;
+                for (let s = 0; s < sampleHeights.length; s++) {
+                    const tx = player.position.x - ex;
+                    const ty = (player.position.y + sampleHeights[s]) - ey;
+                    const tz = player.position.z - ez;
+                    const dist = Math.hypot(tx, ty, tz);
+                    if (dist < 0.2) { clearRays++; continue; }
+                    const steps = Math.min(24, Math.ceil(dist * 3));
+                    let blocked = false;
+                    for (let k = 1; k < steps; k++) {
+                        const f = k / steps;
+                        const bid = _getWorldBlockIdLoaded(
+                            Math.floor(ex + tx * f),
+                            Math.floor(ey + ty * f),
+                            Math.floor(ez + tz * f)
+                        );
+                        if (bid > 0 && _isOpaqueBlock[bid] === 1) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (!blocked) clearRays++;
+                }
+
+                const exposure = clearRays / sampleHeights.length;
+                const distRatio = 1.0 - (pDist / blastRadius);
+                const impact = distRatio * (0.15 + 0.85 * exposure);
+                const dmg = Math.max(1, Math.round((impact * impact + impact) * 7.0 * radius + 1));
+                damagePlayerFromMob(dmg, pdx, pdz, `${sourceName || "Creeper"} の爆発`);
+                if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                    player.velocity.y = Math.max(player.velocity.y, (0.3 + impact * 0.4) * (0.3 + 0.7 * exposure));
+                    player.onGround = false;
+                }
+            }
+        }
+    },
     onMobDrop: (dropKey, wx, wy, wz, count) => {
         const bid = keyToId(dropKey);
         if (bid > 0) {
             ItemEntityManager.spawnBlockDrop(bid, wx, wy, wz, count);
         }
     },
+    onPickupArrow: () => {
+        if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return false;
+        if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL) return true;
+        return InventoryUI.addPickedBlock(BLOCK_TYPES.ARROW, 1);
+    },
+    getFireAnimationTexture: getSharedFireAnimationTexture,
     spawnEffectParticle
 });
 
@@ -5040,7 +5661,22 @@ function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP 
         BlockEntityManager.remove(wx, wy, wz);
     }
     dataArray[idx] = packed;
-    if (forcePersist) {
+    bumpChunkEditVersion(key);
+    let shouldPersist = forcePersist;
+    if (!shouldPersist && !ChunkSaveManager.playerModifiedKeys.has(key)) {
+        const oldId = getRawBlockId(oldRaw);
+        if (_isLeavesBlock[oldId] === 1 && getRawBlockId(packed) === BLOCK_TYPES.SKY) {
+            if (
+                ChunkSaveManager.playerModifiedKeys.has(encodeChunkKey(cx + 1, cz)) ||
+                ChunkSaveManager.playerModifiedKeys.has(encodeChunkKey(cx - 1, cz)) ||
+                ChunkSaveManager.playerModifiedKeys.has(encodeChunkKey(cx, cz + 1)) ||
+                ChunkSaveManager.playerModifiedKeys.has(encodeChunkKey(cx, cz - 1))
+            ) {
+                shouldPersist = true;
+            }
+        }
+    }
+    if (shouldPersist) {
         ChunkSaveManager.playerModifiedKeys.add(key);
         ChunkSaveManager.dirtySaveKeys.add(key);
     } else if (ChunkSaveManager.playerModifiedKeys.has(key)) {
@@ -5650,11 +6286,42 @@ function runWorldTick(pCx, pCz) {
     }
 }
 
+function isOpaqueBlockAtCameraPos(wx, wy, wz) {
+    const raw = _getWorldRawLoaded(Math.floor(wx), Math.floor(wy), Math.floor(wz));
+    if (raw <= 0) return false;
+    const bid = getRawBlockId(raw);
+    if (_isOpaqueBlock[bid] === 1) return true;
+    const bCfg = _blockConfigFastArray[bid];
+    return !!(
+        bCfg &&
+        bCfg.isSlab === true &&
+        hasBlockStateProp(bid, "type") &&
+        getBlockStateProp(bid, getRawLocalState(raw), "type") === "double"
+    );
+}
+
+function isCameraInsideSolidBlock() {
+    const cx = camera.position.x;
+    const cy = camera.position.y;
+    const cz = camera.position.z;
+    const eps = 0.12; // nearクリップ境界での1フレーム暗転・チラつきを防止
+    return (
+        isOpaqueBlockAtCameraPos(cx, cy, cz) ||
+        isOpaqueBlockAtCameraPos(cx + eps, cy, cz) ||
+        isOpaqueBlockAtCameraPos(cx - eps, cy, cz) ||
+        isOpaqueBlockAtCameraPos(cx, cy + eps, cz) ||
+        isOpaqueBlockAtCameraPos(cx, cy - eps, cz) ||
+        isOpaqueBlockAtCameraPos(cx, cy, cz + eps) ||
+        isOpaqueBlockAtCameraPos(cx, cy, cz - eps)
+    );
+}
+
 /**
  * Java Edition 準拠 セクション可視グラフ(VisGraph) ＋ 視錐台 BFS オクルージョンカリング
  */
 function updateChunkFrustumCulling() {
-    OcclusionCuller.update(loadedChunks, camera, CHUNK_VISIBLE_DISTANCE);
+    const disableOcclusion = (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) && isCameraInsideSolidBlock();
+    OcclusionCuller.update(loadedChunks, camera, CHUNK_VISIBLE_DISTANCE, disableOcclusion);
 }
 
 function animate() {
@@ -5731,8 +6398,10 @@ function animate() {
         PistonAnimator.update(delta);
         ChestAnimator.update(delta);
         updateSurvivalMining(delta);
+        updateBowCharge(delta);
     } else {
         resetMiningState();
+        cancelBowCharge();
         // ポーズ中は残余アキュムレータを破棄し、再開時のワープを防止
         physicsAccumulator = 0;
         worldTickAccumulator = 0;
@@ -5757,7 +6426,7 @@ function animate() {
         measuredTps = isPaused ? 0 : Math.min(WORLD_TPS, Math.round((ticksInSecond / elapsedSec) * 10) / 10);
 
         measuredChunkUpdates = chunkUpdatesInSecond;
-        const queuedUpdates = pendingChunkUpdates.size + chunkQueue.length + chunkUpdateLookup.size + TerrainWorkerPool.pendingCount + LightWorkerPool.pendingCount + MeshWorkerPool.pendingCount;
+        const queuedUpdates = pendingChunkUpdates.size + chunkQueue.length + priorityBuildQueue.length + chunkUpdateLookup.size + TerrainWorkerPool.pendingCount + LightWorkerPool.pendingCount + MeshWorkerPool.pendingCount;
         const editedCount = ChunkSaveManager.playerModifiedKeys.size;
         const unsavedCount = ChunkSaveManager.dirtySaveKeys.size;
         const cachedChunkCount = ChunkSaveManager.modifiedChunks.size;
@@ -5848,11 +6517,15 @@ function animate() {
         _interpPlayerPos.z
     );
 
-    // Java Edition 準拠の動的視野角 (FOV Effects: ダッシュ+10% / 飛行+5%)
-    const fovMult = fovEffectsEnabled
+    // Java Edition 準拠の動的視野角 (FOV Effects: ダッシュ+10% / 飛行+5% / 弓チャージ最大-15%)
+    let fovMult = fovEffectsEnabled
         ? (dashActive ? (flightMode ? 1.15 : 1.10) : (flightMode ? 1.05 : 1.0))
         : 1.0;
-    const targetFov = Math.min(125, baseCameraFov * fovMult);
+    if (fovEffectsEnabled && bowChargeState.active) {
+        const pullT = Math.min(1.0, bowChargeState.elapsed);
+        fovMult *= (1.0 - (pullT * pullT) * 0.15);
+    }
+    const targetFov = Math.max(20, Math.min(125, baseCameraFov * fovMult));
     if (Math.abs(currentRenderFov - targetFov) > 0.02) {
         currentRenderFov += (targetFov - currentRenderFov) * (1.0 - Math.exp(-14.0 * delta));
         camera.fov = currentRenderFov;
@@ -5896,7 +6569,8 @@ function animate() {
             onGround: viewBobbingEnabled && player.onGround,
             flightMode,
             wasUnderwater,
-            isPaused
+            isPaused,
+            isOnFire: (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && PlayerData.data.fireTicks > 0)
         });
     }
     renderer.render(scene, camera);
@@ -6446,6 +7120,9 @@ async function startGame(
     MeshWorkerPool.reset();
     OcclusionCuller.reset();
     chunkLightCache.clear();
+    chunkBiomeColorCache.clear();
+    chunkEditVersions.clear();
+    _decoTouchedNeighbors.clear();
     chunkReadOnlyCache.clear();
     pendingChunkUpdates.clear();
     chunkUpdateQueue.length = 0;
@@ -6453,8 +7130,8 @@ async function startGame(
     chunkUpdateLookup.clear();
     chunkUpdateMasks.clear();
     chunkQueue.length = 0;
+    priorityBuildQueue.length = 0;
     chunkQueueSet.clear();
-    chunkQueueDirtySort = false;
     chunkUnloadQueue.length = 0;
     chunkUnloadLookup.clear();
     _vC0_key = null; _vC0_data = null;
@@ -6502,6 +7179,7 @@ async function startGame(
     ItemEntityManager.clear();
     FirstPersonHand.reset();
     resetMiningState();
+    cancelBowCharge();
     isMiningHeld = false;
     miningCooldown = 0;
     PlayerData.reset();
@@ -6760,8 +7438,8 @@ function applyRenderDistance(val) {
 
     offsets = null;
     chunkQueue.length = 0;
+    priorityBuildQueue.length = 0;
     chunkQueueSet.clear();
-    chunkQueueDirtySort = false;
     lastChunk.x = null;
     lastChunk.z = null;
 
@@ -6854,6 +7532,8 @@ const InputController = createInputController({
     },
     onInteractBlock: (action) => interactWithBlock(action),
     onPlaceRelease: () => { lastPlacedKey = null; },
+    isRightHoldUseMode: canStartBowCharge,
+    onRightHoldStateChange: setBowChargeHeld,
     isHoldMiningMode: () => PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
     onMiningStateChange: (active) => {
         if (active && tryAttackEntity()) {
@@ -6901,7 +7581,16 @@ const InputController = createInputController({
         const sx = hit ? (hit.x + hit.normal.x + 0.5) : (player.position.x + 2);
         const sy = hit ? (hit.y + hit.normal.y) : (player.position.y + 0.5);
         const sz = hit ? (hit.z + hit.normal.z + 0.5) : (player.position.z + 2);
-        const types = [MOB_TYPES.PIG, MOB_TYPES.SHEEP, MOB_TYPES.ZOMBIE];
+        const types = [
+            MOB_TYPES.PIG,
+            MOB_TYPES.SHEEP,
+            MOB_TYPES.COW,
+            MOB_TYPES.CHICKEN,
+            MOB_TYPES.ZOMBIE,
+            MOB_TYPES.CREEPER,
+            MOB_TYPES.SKELETON,
+            MOB_TYPES.SPIDER
+        ];
         const chosen = types[(Math.random() * types.length) | 0];
         const ent = EntityManager.spawn(chosen, sx, sy, sz);
         if (ent) addChatMessage(`モブを召喚しました: ${ent.def.name} (計 ${EntityManager.count} 体)`, "#55ffff");

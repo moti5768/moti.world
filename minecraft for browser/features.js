@@ -444,17 +444,18 @@ export const Features = {
         placePlantPatch(lx, ly, lz, setBlock, getBlock, ID_DEADBUSH, 5, 4, true);
     },
 
-    // 🌵 サボテン群生パッチ（砂漠用: 高さ 1〜3 ブロック・水平4隣接クリア確認付き）
+    // 🌵 サボテン群生パッチ（砂漠用: Beta 1.8 実密度準拠・最大2本・高さ 1〜3 ブロック）
     CACTUS_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
         if (!ID_CACTUS) return;
         const bx = lx | 0;
         const by = ly | 0;
         const bz = lz | 0;
         const next = makeCoordRng(bx, by, bz, 0xCAC705);
+        let placed = 0;
 
-        for (let i = 0; i < 6; i++) {
-            const wx = bx + ((next() % 9) | 0) - 4;
-            const wz = bz + ((next() % 9) | 0) - 4;
+        for (let i = 0; i < 4 && placed < 2; i++) {
+            const wx = bx + ((next() % 11) | 0) - 5;
+            const wz = bz + ((next() % 11) | 0) - 5;
             const wy = by + ((next() % 5) | 0) - 2;
             if (wy <= 62 || wy >= 251) continue;
 
@@ -471,7 +472,9 @@ export const Features = {
                 }
             }
 
-            const h = 1 + (next() % 3); // 高さ 1..3
+            // Beta 1.8 準拠の重み付き高さ（1〜3ブロック）
+            const h = 1 + (next() % ((next() % 3) + 1));
+            let grew = false;
             for (let dy = 0; dy < h; dy++) {
                 const cy = wy + dy;
                 if (getBlock) {
@@ -486,7 +489,9 @@ export const Features = {
                     }
                 }
                 setBlock(wx, cy, wz, ID_CACTUS, false);
+                grew = true;
             }
+            if (grew) placed++;
         }
     },
 

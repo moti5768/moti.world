@@ -2115,6 +2115,144 @@ export function createChunkMesher(deps) {
     }
 
     /**
+     * 複数セクション (syFrom..syTo) の Worker キューブ出力をマテリアル別に 1 つの BufferGeometry へ本物の結合を行う
+     * （同一マテリアルの Draw call をチャンク内で 1 本化し、アトラス化なしで Draw calls を大幅削減）
+     */
+    function buildMergedCubeMeshFromWorkerSections(workerSecs, syFrom, syTo, useFadeIn, baseX, baseZ) {
+        const matPieces = new Map(); // matId -> Array<{ pos, col, bCol, uv, idx, iStart, iCount, vStart, vc }>
+        let totalVerts = 0;
+        let totalIndices = 0;
+        let minY = CH_H;
+        let maxY = -1;
+
+        for (let sy = syFrom; sy <= syTo; sy++) {
+            const ws = workerSecs[sy];
+            if (!ws || !ws.cube || !ws.cube.groups || ws.cube.groups.length === 0) continue;
+
+            const cube = ws.cube;
+            const pos = new Float32Array(cube.pos);
+            const col = new Uint8Array(cube.col);
+            const bCol = new Uint8Array(cube.bCol);
+            const uv = new Float32Array(cube.uv);
+            const idx = cube.isUint16Idx ? new Uint16Array(cube.idx) : new Uint32Array(cube.idx);
+            const g = cube.groups;
+
+            if (ws.minY < minY) minY = ws.minY;
+            if (ws.maxY > maxY) maxY = ws.maxY;
+
+            for (let i = 0; i < g.length; i += 3) {
+                const iStart = g[i];
+                const iCount = g[i + 1];
+                const matId = g[i + 2];
+                if (iCount <= 0 || !_workerMatRegistry[matId]) continue;
+
+                let minV = 0x7FFFFFFF;
+                let maxV = -1;
+                const iEnd = iStart + iCount;
+                for (let k = iStart; k < iEnd; k++) {
+                    const v = idx[k];
+                    if (v < minV) minV = v;
+                    if (v > maxV) maxV = v;
+                }
+                if (maxV < minV) continue;
+
+                const vc = maxV - minV + 1;
+                let list = matPieces.get(matId);
+                if (!list) {
+                    list = [];
+                    matPieces.set(matId, list);
+                }
+                list.push({ pos, col, bCol, uv, idx, iStart, iCount, vStart: minV, vc });
+                totalVerts += vc;
+                totalIndices += iCount;
+            }
+        }
+
+        if (totalVerts === 0 || totalIndices === 0 || maxY < minY) return null;
+
+        const finalPos = new Float32Array(totalVerts * 3);
+        const finalCol = new Uint8Array(totalVerts * 3);
+        const finalBCol = new Uint8Array(totalVerts * 3);
+        const finalUv = new Float32Array(totalVerts * 2);
+        const finalIdx = (totalVerts <= 65535)
+            ? new Uint16Array(totalIndices)
+            : new Uint32Array(totalIndices);
+
+        const geom = new THREE.BufferGeometry();
+        const materials = [];
+        let vOffset = 0;
+        let iOffset = 0;
+
+        for (const [matId, list] of matPieces.entries()) {
+            const originMat = _workerMatRegistry[matId];
+            if (!originMat) continue;
+            const groupStart = iOffset;
+
+            for (let p = 0; p < list.length; p++) {
+                const piece = list[p];
+                const v3Start = piece.vStart * 3;
+                const v3End = (piece.vStart + piece.vc) * 3;
+                const v2Start = piece.vStart * 2;
+                const v2End = (piece.vStart + piece.vc) * 2;
+
+                finalPos.set(piece.pos.subarray(v3Start, v3End), vOffset * 3);
+                finalCol.set(piece.col.subarray(v3Start, v3End), vOffset * 3);
+                finalBCol.set(piece.bCol.subarray(v3Start, v3End), vOffset * 3);
+                finalUv.set(piece.uv.subarray(v2Start, v2End), vOffset * 2);
+
+                const srcIdx = piece.idx;
+                const iStart = piece.iStart;
+                const iCount = piece.iCount;
+                const vDelta = vOffset - piece.vStart;
+                for (let k = 0; k < iCount; k++) {
+                    finalIdx[iOffset + k] = srcIdx[iStart + k] + vDelta;
+                }
+
+                vOffset += piece.vc;
+                iOffset += iCount;
+            }
+
+            const groupCount = iOffset - groupStart;
+            if (groupCount > 0) {
+                const matIndex = materials.length;
+                materials.push(useFadeIn ? createFadeCloneMaterial(originMat) : originMat);
+                geom.addGroup(groupStart, groupCount, matIndex);
+            }
+        }
+
+        if (materials.length === 0) {
+            geom.dispose();
+            return null;
+        }
+
+        geom.setAttribute('position', new THREE.BufferAttribute(finalPos, 3).onUpload(releaseUploadedTypedArray));
+        geom.setAttribute('color', new THREE.BufferAttribute(finalCol, 3, true).onUpload(releaseUploadedTypedArray));
+        geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(finalBCol, 3, true).onUpload(releaseUploadedTypedArray));
+        geom.setAttribute('uv', new THREE.BufferAttribute(finalUv, 2).onUpload(releaseUploadedTypedArray));
+        geom.setIndex(new THREE.BufferAttribute(finalIdx, 1).onUpload(releaseUploadedTypedArray));
+
+        const boxMinY = BEDROCK_LEVEL + minY;
+        const boxMaxY = BEDROCK_LEVEL + ((maxY + 1) < CH_H ? (maxY + 1) : CH_H);
+        const halfH = (boxMaxY - boxMinY) * 0.5;
+        geom.boundingBox = new THREE.Box3(
+            new THREE.Vector3(baseX, boxMinY, baseZ),
+            new THREE.Vector3(baseX + CH_S, boxMaxY, baseZ + CH_S)
+        );
+        geom.boundingSphere = new THREE.Sphere(
+            new THREE.Vector3(baseX + 8.0, (boxMinY + boxMaxY) * 0.5, baseZ + 8.0),
+            Math.sqrt(64.0 + halfH * halfH + 64.0)
+        );
+
+        const mesh = new THREE.Mesh(geom, materials.length === 1 ? materials[0] : materials);
+        mesh.renderOrder = 0;
+        mesh.frustumCulled = false;
+        mesh.matrixAutoUpdate = false;
+        mesh.updateMatrix();
+        if (useFadeIn) mesh.userData.finalizeFade = finalizeChunkMeshFade;
+        return { mesh, minY, maxY };
+    }
+
+    /**
      * Worker が抽出したカスタム形状・横原木座標リストのみをピンポイント構築する（PASS 1 スキップ）
      */
     function buildCustomOnlySectionMeshes(cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, biomeTintTable, minY, maxY) {
@@ -2511,17 +2649,17 @@ export function createChunkMesher(deps) {
 
         let chunkBiomeColors = null;
         const workerSecs = workerResult.sections;
-        let mergedGroup = null;
-        let mergedDetailGroup = null;
-        let mergedMinY = CH_H;
-        let mergedMaxY = -1;
+        const MERGE_SURFACE_START_SY = 3; // Y=0..47(sy=0..2)は個別維持してVisGraph地下カリングを100%保持
 
-        for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
-            if (!hasWorkerVis) {
+        if (!hasWorkerVis) {
+            for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
                 sectionVis[sy] = computeSectionVisibility(voxelData, sy);
             }
+        }
+
+        const buildNormalSection = (sy) => {
             const ws = workerSecs[sy];
-            if (!ws) continue;
+            if (!ws) return;
 
             const cubeMesh = ws.cube
                 ? buildCubeMeshFromWorkerPayload(ws.cube, useFadeIn, baseX, baseZ, ws.minY, ws.maxY)
@@ -2541,70 +2679,116 @@ export function createChunkMesher(deps) {
                 waterMesh = built.waterMesh;
             }
 
-            if (!cubeMesh && !customOpaqueMesh && !waterMesh) continue;
+            if (!cubeMesh && !customOpaqueMesh && !waterMesh) return;
 
             const boxMinY = BEDROCK_LEVEL + ws.minY;
             const boxMaxY = BEDROCK_LEVEL + ((ws.maxY + 1) < CH_H ? (ws.maxY + 1) : CH_H);
 
-            if (mergeFarSections) {
+            const secGroup = new THREE.Object3D();
+            secGroup.userData.sy = sy;
+            if (cubeMesh) secGroup.add(cubeMesh);
+            if (customOpaqueMesh) {
+                secGroup.add(customOpaqueMesh);
+                secGroup.userData.customDetailMesh = customOpaqueMesh;
+            }
+            if (waterMesh) secGroup.add(waterMesh);
+
+            secGroup.userData.boundingBox = new THREE.Box3(
+                new THREE.Vector3(baseX, boxMinY, baseZ),
+                new THREE.Vector3(baseX + CH_S, boxMaxY, baseZ + CH_S)
+            );
+            secGroup.matrixAutoUpdate = false;
+            secGroup.updateMatrix();
+            secGroup.updateMatrixWorld(true);
+
+            container.add(secGroup);
+            sections[sy] = secGroup;
+            if (typeof onSectionBuilt === "function") onSectionBuilt();
+        };
+
+        if (!mergeFarSections) {
+            for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
+                buildNormalSection(sy);
+            }
+        } else {
+            // 1. 地下帯 (sy=0..2) は個別セクションのまま保持し、VisGraph で不可視洞窟を完全カリング
+            for (let sy = 0; sy < MERGE_SURFACE_START_SY; sy++) {
+                buildNormalSection(sy);
+            }
+
+            // 2. 地表〜樹木帯 (sy=3..15) のキューブはマテリアル別に 1 つの BufferGeometry へ本物の結合
+            let mergedGroup = null;
+            let mergedDetailGroup = null;
+            let mergedMinY = CH_H;
+            let mergedMaxY = -1;
+
+            const ensureMergedGroup = () => {
                 if (!mergedGroup) {
                     mergedGroup = new THREE.Object3D();
-                    mergedGroup.userData.sy = 0;
+                    mergedGroup.userData.sy = MERGE_SURFACE_START_SY;
                     mergedGroup.userData.isMergedChunk = true;
                     mergedGroup.matrixAutoUpdate = false;
                 }
-                if (cubeMesh) mergedGroup.add(cubeMesh);
-                if (customOpaqueMesh) {
+                return mergedGroup;
+            };
+
+            const mergedCube = buildMergedCubeMeshFromWorkerSections(
+                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ
+            );
+            if (mergedCube && mergedCube.mesh) {
+                ensureMergedGroup().add(mergedCube.mesh);
+                if (mergedCube.minY < mergedMinY) mergedMinY = mergedCube.minY;
+                if (mergedCube.maxY > mergedMaxY) mergedMaxY = mergedCube.maxY;
+            }
+
+            for (let sy = MERGE_SURFACE_START_SY; sy < SECTIONS_PER_CHUNK; sy++) {
+                const ws = workerSecs[sy];
+                if (!ws || !ws.customBuf) continue;
+
+                if (!chunkBiomeColors && typeof getChunkBiomeColors === "function") {
+                    chunkBiomeColors = getChunkBiomeColors(cx, cz);
+                }
+                const customCoords = new Uint16Array(ws.customBuf);
+                const built = buildCustomOnlySectionMeshes(
+                    cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, chunkBiomeColors, ws.minY, ws.maxY
+                );
+
+                if (built.customOpaqueMesh) {
+                    const mg = ensureMergedGroup();
                     if (!mergedDetailGroup) {
                         mergedDetailGroup = new THREE.Object3D();
                         mergedDetailGroup.matrixAutoUpdate = false;
                         mergedDetailGroup.updateMatrix();
-                        mergedDetailGroup.visible = false; // 遠方生成時は初期非表示（8チャンク以内に近づくと自動復帰）
-                        mergedGroup.add(mergedDetailGroup);
-                        mergedGroup.userData.customDetailMesh = mergedDetailGroup;
+                        mergedDetailGroup.visible = false;
+                        mg.add(mergedDetailGroup);
+                        mg.userData.customDetailMesh = mergedDetailGroup;
                     }
-                    mergedDetailGroup.add(customOpaqueMesh);
+                    mergedDetailGroup.add(built.customOpaqueMesh);
                 }
-                if (waterMesh) mergedGroup.add(waterMesh);
-                if (ws.minY < mergedMinY) mergedMinY = ws.minY;
-                if (ws.maxY > mergedMaxY) mergedMaxY = ws.maxY;
-                if (typeof onSectionBuilt === "function") onSectionBuilt();
-            } else {
-                const secGroup = new THREE.Object3D();
-                secGroup.userData.sy = sy;
-                if (cubeMesh) secGroup.add(cubeMesh);
-                if (customOpaqueMesh) {
-                    secGroup.add(customOpaqueMesh);
-                    secGroup.userData.customDetailMesh = customOpaqueMesh;
+                if (built.waterMesh) {
+                    ensureMergedGroup().add(built.waterMesh);
                 }
-                if (waterMesh) secGroup.add(waterMesh);
+                if (built.customOpaqueMesh || built.waterMesh) {
+                    if (ws.minY < mergedMinY) mergedMinY = ws.minY;
+                    if (ws.maxY > mergedMaxY) mergedMaxY = ws.maxY;
+                }
+            }
 
-                secGroup.userData.boundingBox = new THREE.Box3(
-                    new THREE.Vector3(baseX, boxMinY, baseZ),
-                    new THREE.Vector3(baseX + CH_S, boxMaxY, baseZ + CH_S)
+            if (mergedGroup && mergedMaxY >= 0) {
+                const mMinY = BEDROCK_LEVEL + mergedMinY;
+                const mMaxY = BEDROCK_LEVEL + ((mergedMaxY + 1) < CH_H ? (mergedMaxY + 1) : CH_H);
+                mergedGroup.userData.boundingBox = new THREE.Box3(
+                    new THREE.Vector3(baseX, mMinY, baseZ),
+                    new THREE.Vector3(baseX + CH_S, mMaxY, baseZ + CH_S)
                 );
-                secGroup.matrixAutoUpdate = false;
-                secGroup.updateMatrix();
-                secGroup.updateMatrixWorld(true);
-
-                container.add(secGroup);
-                sections[sy] = secGroup;
+                mergedGroup.updateMatrix();
+                mergedGroup.updateMatrixWorld(true);
+                container.add(mergedGroup);
+                sections[MERGE_SURFACE_START_SY] = mergedGroup;
+                container.userData.mergedFar = true;
+                container.userData.mergedSurfaceStartSy = MERGE_SURFACE_START_SY;
                 if (typeof onSectionBuilt === "function") onSectionBuilt();
             }
-        }
-
-        if (mergeFarSections && mergedGroup && mergedMaxY >= 0) {
-            const mMinY = BEDROCK_LEVEL + mergedMinY;
-            const mMaxY = BEDROCK_LEVEL + ((mergedMaxY + 1) < CH_H ? (mergedMaxY + 1) : CH_H);
-            mergedGroup.userData.boundingBox = new THREE.Box3(
-                new THREE.Vector3(baseX, mMinY, baseZ),
-                new THREE.Vector3(baseX + CH_S, mMaxY, baseZ + CH_S)
-            );
-            mergedGroup.updateMatrix();
-            mergedGroup.updateMatrixWorld(true);
-            container.add(mergedGroup);
-            sections[0] = mergedGroup;
-            container.userData.mergedFar = true;
         }
 
         recomputeChunkBoundingBox(container);

@@ -1683,6 +1683,25 @@ export function createInventoryUI(deps) {
         return false;
     }
 
+    function hasItemKey(key, minCount = 1) {
+        if (!key) return false;
+        if (!isSurvivalMode()) return true;
+        return store.countItem(key) >= Math.max(1, minCount | 0);
+    }
+
+    function consumeItemKey(key, amount = 1) {
+        if (!key) return false;
+        if (!isSurvivalMode()) return true;
+        const qty = Math.max(1, amount | 0);
+        if (store.countItem(key) < qty) return false;
+        const taken = store.takeItem(key, qty);
+        if (taken >= qty) {
+            syncAllInventoryViews();
+            return true;
+        }
+        return false;
+    }
+
     /**
      * サバイバル時: 選択中ツールの耐久値を指定量消費する（0以下で破損・消去）
      */
@@ -1799,6 +1818,8 @@ export function createInventoryUI(deps) {
         clearHotbarSlot,
         addPickedBlock,
         consumeSelectedSlot,
+        hasItemKey,
+        consumeItemKey,
         damageSelectedTool,
         dropFromSelectedSlot,
         getSelectedSlotItem: () => store.getSlot(selectedHotbarIndex),
