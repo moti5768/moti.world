@@ -491,12 +491,15 @@ export function createFirstPersonHand(deps) {
     let activeIsLightSource = false;
     let lastLightCell = -1;
 
-    // 弓引き絞りアニメーション状態
+    // 弓引き絞り＆食事アニメーション状態
     let activeItemConfig = null;
     let bowPullActive = false;
     let bowPullElapsed = 0.0;
     let bowPullStage = -1;
     let appliedBowTexPath = "";
+    let eatActive = false;
+    let eatElapsed = 0.0;
+    let eatDurationSec = 1.6;
 
     // Java Edition 20 TPS 離散アニメーション状態（o* が前Tick値、現在値との線形補間で滑らか描画）
     let tickAccum = 0.0;
@@ -583,7 +586,7 @@ export function createFirstPersonHand(deps) {
 
     function attach3DBlockModel(blockId, cfg) {
         const maskedMeta = resolvePreviewMeta(cfg);
-        const srcGeom = getBlockGeometry(cfg.geometryType, cfg, maskedMeta);
+        const srcGeom = getBlockGeometry(cfg.previewGeometryType || cfg.geometryType, cfg, maskedMeta);
         const mats = getBlockMaterialsFast(blockId, maskedMeta);
         if (!srcGeom || !mats) {
             attachBareArm();
@@ -608,7 +611,8 @@ export function createFirstPersonHand(deps) {
         holder.rotation.order = 'YXZ';
         holder.rotation.set(0, 45 * DEG2RAD, 0);
         holder.position.set(0, 0, 0);
-        holder.scale.setScalar(0.4 / maxDim);
+        const handScale = (typeof cfg.handScale === "number" && cfg.handScale > 0) ? cfg.handScale : 0.4;
+        holder.scale.setScalar(handScale / maxDim);
 
         poseRoot.add(holder);
         activeMode = "block3d";
@@ -756,6 +760,12 @@ export function createFirstPersonHand(deps) {
         syncBowPullVisual();
     }
 
+    function setEatState(active, elapsedSec = 0, durationSec = 1.6) {
+        eatActive = !!active;
+        eatElapsed = eatActive ? Math.max(0, elapsedSec || 0) : 0;
+        eatDurationSec = (Number.isFinite(durationSec) && durationSec > 0.1) ? durationSec : 1.6;
+    }
+
     /**
      * 本家 Java Edition LivingEntity#swing() 準拠:
      * スイングが半分(3 ticks)以上進むまでは連打・長押しでもリセットしない
@@ -827,6 +837,23 @@ export function createFirstPersonHand(deps) {
             mulRotateAxisDeg(_axisX, 200.0);
             mulRotateAxisDeg(_axisY, f * -135.0);
             mulTranslate(f * 5.6, 0.0, 0.0);
+        } else if (activeMode === "item2d" && eatActive && activeItemConfig && activeItemConfig.isFood === true) {
+            // === 本家 ItemInHandRenderer#applyEatTransform + applyItemArmTransform 完全一致 ===
+            const totalTicks = eatDurationSec * 20.0;
+            const remTicks = Math.max(0.0, totalTicks - eatElapsed * 20.0);
+            const f1 = Math.max(0.0, Math.min(1.0, remTicks / totalTicks));
+            if (f1 < 0.8) {
+                const crunchBob = Math.abs(Math.cos((remTicks / 4.0) * Math.PI) * 0.1);
+                mulTranslate(0.0, crunchBob, 0.0);
+            }
+            const f3 = 1.0 - Math.pow(f1, 27.0);
+            mulTranslate(f * f3 * 0.6, f3 * -0.5, 0.0);
+            mulRotateAxisDeg(_axisY, f * f3 * 90.0);
+            mulRotateAxisDeg(_axisX, f3 * 10.0);
+            mulRotateAxisDeg(_axisZ, f * f3 * 30.0);
+
+            // applyItemArmTransform
+            mulTranslate(f * 0.56, -0.52 + equipProgress * -0.6, -0.72);
         } else {
             // === 本家 ItemInHandRenderer#renderArmWithItem (通常ブロック/アイテム) 完全一致 ===
             const sqrtSwing = Math.sqrt(swingProgress);
@@ -1021,12 +1048,15 @@ export function createFirstPersonHand(deps) {
         bowPullElapsed = 0.0;
         bowPullStage = -1;
         appliedBowTexPath = "";
+        eatActive = false;
+        eatElapsed = 0.0;
         fireOverlayGroup.visible = false;
     }
 
     return {
         setHeldBlock,
         setBowPullState,
+        setEatState,
         triggerSwing,
         setAspect,
         update,

@@ -287,6 +287,7 @@ body>canvas {
     height: 100dvh;
     background: rgba(0, 0, 0, 0.45);
     z-index: 5000;
+    touch-action: auto;
 }
 
 /* ホットバー上の空間に常に収まるレスポンシブパネル（Java Edition クラシックGUI統一） */
@@ -308,6 +309,12 @@ body>canvas {
     font-family: monospace, sans-serif;
     box-sizing: border-box;
     overflow: hidden;
+    touch-action: auto;
+}
+
+/* 持ち物・クラフト表示時は Java 版準拠の見やすいコンパクト幅に引き締める */
+#inventory-panel.survival-compact {
+    width: min(94vw, 468px);
 }
 
 #inventory-header {
@@ -390,6 +397,7 @@ body>canvas {
     overflow-y: auto;
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
     touch-action: pan-y;
     padding: 10px 12px 12px;
     display: grid;
@@ -429,7 +437,11 @@ body>canvas {
     border-right: 2px solid #ffffff;
     border-bottom: 2px solid #ffffff;
     cursor: pointer;
-    touch-action: manipulation;
+    touch-action: pan-y;
+}
+
+.inventory-item>canvas {
+    pointer-events: none;
 }
 
 .inventory-item:hover {
@@ -1027,12 +1039,13 @@ canvas,
     overflow-y: auto;
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
     touch-action: pan-y;
-    padding: 10px 14px 14px;
+    padding: 8px 12px 10px;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
 }
 
 .inv-section-label {
@@ -1041,14 +1054,14 @@ canvas,
     font-size: 11px;
     font-weight: bold;
     text-shadow: none;
-    margin-top: 2px;
+    margin-top: 1px;
 }
 
 #crafting-area {
     display: flex;
     flex-wrap: wrap;
-    gap: 12px;
-    padding: 10px;
+    gap: 10px;
+    padding: 8px;
     background: rgba(0, 0, 0, 0.08);
     border: 2px solid #8b8b8b;
     align-items: flex-start;
@@ -1136,9 +1149,12 @@ canvas,
 
 .inv-slot-grid {
     display: grid;
-    grid-template-columns: repeat(9, 1fr);
+    grid-template-columns: repeat(9, minmax(0, 44px));
+    justify-content: center;
     gap: 3px;
     width: 100%;
+    max-width: 420px;
+    margin: 0 auto;
     box-sizing: border-box;
 }
 
@@ -1156,7 +1172,7 @@ canvas,
     border-right: 2px solid #ffffff;
     border-bottom: 2px solid #ffffff;
     cursor: pointer;
-    touch-action: manipulation;
+    touch-action: pan-y;
 }
 
 .inv-slot:hover {
@@ -1223,7 +1239,7 @@ canvas,
     color: #222222;
     font-family: monospace, sans-serif;
     font-size: 11px;
-    touch-action: manipulation;
+    touch-action: pan-y;
 }
 
 .recipe-row:hover {
@@ -1300,21 +1316,121 @@ canvas,
 }
 
 @media (max-width: 600px) {
+    #hotbar {
+        gap: 2px;
+        padding: 3px;
+        max-width: calc(100vw - 84px);
+    }
+
+    .hotbar-item {
+        width: min(36px, calc((100vw - 110px) / 9));
+        height: min(36px, calc((100vw - 110px) / 9));
+    }
+
+    .hotbar-item>canvas {
+        width: 82% !important;
+        height: 82% !important;
+    }
+
+    #inventory-panel.survival-compact {
+        width: 96vw;
+    }
+
+    #survival-inventory-view {
+        padding: 6px 8px 8px;
+        gap: 4px;
+    }
+
+    #crafting-area {
+        padding: 6px;
+        gap: 8px;
+    }
+
     .inv-slot-grid {
+        grid-template-columns: repeat(9, minmax(0, 1fr));
+        gap: 2px;
+        max-width: 100%;
+    }
+
+    .crafting-grid.grid-2x2 {
+        grid-template-columns: repeat(2, 36px);
+        grid-auto-rows: 36px;
+    }
+
+    .crafting-grid.grid-3x3 {
+        grid-template-columns: repeat(3, 34px);
+        grid-auto-rows: 34px;
+    }
+
+    .inv-slot.output-slot {
+        width: 40px;
+        height: 40px;
+    }
+
+    .slot-count {
+        font-size: 10px;
+    }
+}
+
+/* スマホ横画面など高さが狭い端末向け（全枠を画面内にスッキリ収める） */
+@media (max-height: 500px) {
+    #hotbar {
+        bottom: 4px;
+        padding: 2px;
+        gap: 2px;
+    }
+
+    .hotbar-item {
+        width: 34px;
+        height: 34px;
+    }
+
+    .hotbar-item>canvas {
+        width: 28px !important;
+        height: 28px !important;
+    }
+
+    #inventory-panel.survival-compact {
+        width: min(94vw, 404px);
+        top: calc((100dvh - 48px) / 2);
+        max-height: calc(100dvh - 56px);
+    }
+
+    #survival-inventory-view {
+        padding: 5px 8px 6px;
+        gap: 3px;
+    }
+
+    #crafting-area {
+        padding: 5px 6px;
+        gap: 6px;
+    }
+
+    .inv-slot-grid {
+        grid-template-columns: repeat(9, minmax(0, 36px));
         gap: 2px;
     }
 
     .crafting-grid.grid-2x2 {
-        grid-template-columns: repeat(2, 38px);
-        grid-auto-rows: 38px;
+        grid-template-columns: repeat(2, 32px);
+        grid-auto-rows: 32px;
     }
 
     .crafting-grid.grid-3x3 {
-        grid-template-columns: repeat(3, 38px);
-        grid-auto-rows: 38px;
+        grid-template-columns: repeat(3, 30px);
+        grid-auto-rows: 30px;
     }
 
-    .slot-count {
+    .inv-slot.output-slot {
+        width: 36px;
+        height: 36px;
+    }
+
+    .crafting-arrow {
+        font-size: 16px;
+    }
+
+    .inv-section-label {
         font-size: 10px;
     }
 }

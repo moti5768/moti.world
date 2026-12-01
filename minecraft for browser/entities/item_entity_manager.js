@@ -372,7 +372,7 @@ export function createItemEntityManager(deps) {
 
         const attach3D = () => {
             const maskedMeta = resolvePreviewMeta(cfg);
-            const srcGeom = getBlockGeometry(cfg.geometryType, cfg, maskedMeta);
+            const srcGeom = getBlockGeometry(cfg.previewGeometryType || cfg.geometryType, cfg, maskedMeta);
             const mats = getBlockMaterialsFast(blockId, maskedMeta);
             if (!srcGeom || !mats) return false;
 
@@ -388,7 +388,8 @@ export function createItemEntityManager(deps) {
             const maxDim = Math.max(_tmpSize.x, _tmpSize.y, _tmpSize.z, 1.0);
             const holder = new THREE.Group();
             holder.add(mesh);
-            holder.scale.setScalar(0.25 / maxDim);
+            const dropScale = (typeof cfg.dropScale === "number" && cfg.dropScale > 0) ? cfg.dropScale : 0.25;
+            holder.scale.setScalar(dropScale / maxDim);
 
             spinGroup.add(holder);
             ent.mode = "block3d";
@@ -852,6 +853,21 @@ export function createItemEntityManager(deps) {
         }
     }
 
+    function isAnyItemInBox(minX, minY, minZ, maxX, maxY, maxZ) {
+        for (let i = 0; i < items.length; i++) {
+            const ent = items[i];
+            if (!ent || ent.disposed) continue;
+            if (
+                ent.x + ITEM_HALF_WIDTH > minX && ent.x - ITEM_HALF_WIDTH < maxX &&
+                ent.y + ITEM_HEIGHT > minY && ent.y < maxY &&
+                ent.z + ITEM_HALF_WIDTH > minZ && ent.z - ITEM_HALF_WIDTH < maxZ
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function clear() {
         for (let i = items.length - 1; i >= 0; i--) {
             disposeItemEntity(items[i]);
@@ -868,6 +884,7 @@ export function createItemEntityManager(deps) {
         spawnPlayerThrow,
         tick,
         updateRenderInterpolation,
+        isAnyItemInBox,
         exportState,
         importState,
         clear

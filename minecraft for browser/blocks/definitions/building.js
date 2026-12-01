@@ -290,3 +290,46 @@ defineBlocks({
         selectionOffset: { x: 0.5, y: 0.3125, z: 0.5 }
     }
 });
+
+// 16色羊毛ブロック（WHITE_WOOL は既存定義を維持し、残り15色をセーブ互換のため末尾へ追加）
+const EXTRA_WOOL_SPECS = [
+    ["ORANGE_WOOL", "orange_wool", "wool_colored_orange.png"],
+    ["MAGENTA_WOOL", "magenta_wool", "wool_colored_magenta.png"],
+    ["LIGHT_BLUE_WOOL", "light_blue_wool", "wool_colored_light_blue.png"],
+    ["YELLOW_WOOL", "yellow_wool", "wool_colored_yellow.png"],
+    ["LIME_WOOL", "lime_wool", "wool_colored_lime.png"],
+    ["PINK_WOOL", "pink_wool", "wool_colored_pink.png"],
+    ["GRAY_WOOL", "gray_wool", "wool_colored_gray.png"],
+    ["LIGHT_GRAY_WOOL", "light_gray_wool", "wool_colored_silver.png"],
+    ["CYAN_WOOL", "cyan_wool", "wool_colored_cyan.png"],
+    ["PURPLE_WOOL", "purple_wool", "wool_colored_purple.png"],
+    ["BLUE_WOOL", "blue_wool", "wool_colored_blue.png"],
+    ["BROWN_WOOL", "brown_wool", "wool_colored_brown.png"],
+    ["GREEN_WOOL", "green_wool", "wool_colored_green.png"],
+    ["RED_WOOL", "red_wool", "wool_colored_red.png"],
+    ["BLACK_WOOL", "black_wool", "wool_colored_black.png"]
+];
+
+const EXTRA_WOOL_DEFS = {};
+const EXTRA_CARPET_DEFS = {};
+for (let i = 0; i < EXTRA_WOOL_SPECS.length; i++) {
+    const [key, name, texFile] = EXTRA_WOOL_SPECS[i];
+    const texPath = `textures/blocks/${texFile}`;
+    EXTRA_WOOL_DEFS[key] = cube(name, texPath, { hardness: 0.8 });
+    EXTRA_CARPET_DEFS[`${key}_CARPET`] = {
+        name: `${name}_carpet`,
+        hardness: 0.1,
+        textures: { all: texPath },
+        geometryType: "carpet",
+        transparent: true,
+        lightOpacity: 0,
+        customCollision: () => getCustomCollision("carpet"),
+        Gamma: 0.8,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        selectionSize: { x: 1, y: 0.0625, z: 1 },
+        selectionOffset: { x: 0.5, y: 0.03125, z: 0.5 }
+    };
+}
+defineBlocks(EXTRA_WOOL_DEFS);
+defineBlocks(EXTRA_CARPET_DEFS);

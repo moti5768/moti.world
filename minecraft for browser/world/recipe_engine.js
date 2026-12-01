@@ -309,6 +309,185 @@ export function createRecipeEngine(deps) {
     }
 
     /**
+      * 弓・矢・羊毛クラフト＆生肉精錬の Java Edition 準拠ビルトイン補完
+      * （recipes/recipes.json 側に同名レシピや同一入力の精錬定義がある場合はそちらを優先）
+      */
+    function registerBuiltinSurvivalRecipes() {
+        let added = 0;
+
+        // 1. 弓 (3x3: 棒×3 + 糸×3 / 左右反転配置も matchGrid で自動対応)
+        if (registerRecipe({
+            id: "builtin_bow",
+            type: "crafting_shaped",
+            pattern: [" ST", "S T", " ST"],
+            key: { S: "STICK", T: "STRING" },
+            result: { key: "BOW", count: 1 }
+        })) added++;
+
+        // 2. 矢 ×4 (3x3: 火打石 + 棒 + 羽)
+        if (registerRecipe({
+            id: "builtin_arrow",
+            type: "crafting_shaped",
+            pattern: ["F", "S", "E"],
+            key: { F: "FLINT", S: "STICK", E: "FEATHER" },
+            result: { key: "ARROW", count: 4 }
+        })) added++;
+
+        // 3. 白色の羊毛 (2x2: 糸×4)
+        if (registerRecipe({
+            id: "builtin_wool_from_string",
+            type: "crafting_shaped",
+            pattern: ["SS", "SS"],
+            key: { S: "STRING" },
+            result: { key: "WHITE_WOOL", count: 1 }
+        })) added++;
+
+        // 3.5. ハサミ (2x2: 鉄インゴット×2 斜め配置)
+        if (registerRecipe({
+            id: "builtin_shears",
+            type: "crafting_shaped",
+            pattern: [" I", "I "],
+            key: { I: "IRON_INGOT" },
+            result: { key: "SHEARS", count: 1 }
+        })) added++;
+
+        // 4. 生肉 → 焼き肉のかまど精錬 (200 ticks = 10秒, exp 0.35)
+        const meatSmelts = [
+            { id: "builtin_smelt_porkchop", ingredient: "PORKCHOP", result: "COOKED_PORKCHOP" },
+            { id: "builtin_smelt_beef", ingredient: "BEEF", result: "COOKED_BEEF" },
+            { id: "builtin_smelt_chicken", ingredient: "RAW_CHICKEN", result: "COOKED_CHICKEN" }
+        ];
+        for (let i = 0; i < meatSmelts.length; i++) {
+            const m = meatSmelts[i];
+            if (!smeltingMap.has(m.ingredient)) {
+                if (registerSmeltingRecipe({
+                    id: m.id,
+                    ingredient: m.ingredient,
+                    result: m.result,
+                    experience: 0.35,
+                    cookingTime: 200
+                })) added++;
+            }
+        }
+
+        // 5. 弓の燃料登録 (Java Edition 準拠: 300 ticks = 1.5個分)
+        if (!fuelBurnTicks.has("BOW")) {
+            registerFuel("BOW", 300);
+        }
+
+        // 6. 染料生成（花・骨・サボテン精錬・ラピス精錬）＆ 混色レシピ
+        const dyeCraftRecipes = [
+            { id: "builtin_dye_yellow_from_flower", ingredients: ["FLOWER"], result: { key: "YELLOW_DYE", count: 1 } },
+            { id: "builtin_dye_red_from_rose", ingredients: ["FLOWER_ROSE"], result: { key: "RED_DYE", count: 1 } },
+            { id: "builtin_dye_white_from_bone", ingredients: ["BONE"], result: { key: "WHITE_DYE", count: 3 } },
+            { id: "builtin_dye_orange", ingredients: ["RED_DYE", "YELLOW_DYE"], result: { key: "ORANGE_DYE", count: 2 } },
+            { id: "builtin_dye_pink", ingredients: ["RED_DYE", "WHITE_DYE"], result: { key: "PINK_DYE", count: 2 } },
+            { id: "builtin_dye_lime", ingredients: ["GREEN_DYE", "WHITE_DYE"], result: { key: "LIME_DYE", count: 2 } },
+            { id: "builtin_dye_light_blue", ingredients: ["BLUE_DYE", "WHITE_DYE"], result: { key: "LIGHT_BLUE_DYE", count: 2 } },
+            { id: "builtin_dye_cyan", ingredients: ["BLUE_DYE", "GREEN_DYE"], result: { key: "CYAN_DYE", count: 2 } },
+            { id: "builtin_dye_purple", ingredients: ["BLUE_DYE", "RED_DYE"], result: { key: "PURPLE_DYE", count: 2 } },
+            { id: "builtin_dye_magenta", ingredients: ["PURPLE_DYE", "PINK_DYE"], result: { key: "MAGENTA_DYE", count: 2 } },
+            { id: "builtin_dye_gray", ingredients: ["BLACK_DYE", "WHITE_DYE"], result: { key: "GRAY_DYE", count: 2 } },
+            { id: "builtin_dye_light_gray", ingredients: ["GRAY_DYE", "WHITE_DYE"], result: { key: "LIGHT_GRAY_DYE", count: 2 } }
+        ];
+        for (let i = 0; i < dyeCraftRecipes.length; i++) {
+            const d = dyeCraftRecipes[i];
+            if (registerRecipe({
+                id: d.id,
+                type: "crafting_shapeless",
+                ingredients: d.ingredients,
+                result: d.result
+            })) added++;
+        }
+
+        // サボテン精錬 -> 緑の染料 / ラピス鉱石精錬 -> 青の染料
+        if (!smeltingMap.has("CACTUS")) {
+            if (registerSmeltingRecipe({
+                id: "builtin_smelt_cactus_green",
+                ingredient: "CACTUS",
+                result: "GREEN_DYE",
+                experience: 1.0,
+                cookingTime: 200
+            })) added++;
+        }
+        if (!smeltingMap.has("LAPIS_ORE")) {
+            if (registerSmeltingRecipe({
+                id: "builtin_smelt_lapis_blue",
+                ingredient: "LAPIS_ORE",
+                result: "BLUE_DYE",
+                experience: 0.2,
+                cookingTime: 200
+            })) added++;
+        }
+
+        // 7. 16色羊毛染色レシピ（任意の色の羊毛 + 染料 -> 対象色の羊毛 ×1）
+        const woolColors = [
+            "WHITE", "ORANGE", "MAGENTA", "LIGHT_BLUE",
+            "YELLOW", "LIME", "PINK", "GRAY",
+            "LIGHT_GRAY", "CYAN", "PURPLE", "BLUE",
+            "BROWN", "GREEN", "RED", "BLACK"
+        ];
+        const allWoolKeys = woolColors.map((c) => `${c}_WOOL`);
+        const allCarpetKeys = woolColors.map((c) => `${c}_WOOL_CARPET`);
+        for (let i = 0; i < woolColors.length; i++) {
+            const c = woolColors[i];
+            const lower = c.toLowerCase();
+            const targetWool = `${c}_WOOL`;
+            const targetCarpet = `${c}_WOOL_CARPET`;
+
+            const sourceWools = allWoolKeys.filter((wk) => wk !== targetWool);
+            if (registerRecipe({
+                id: `builtin_dye_wool_${lower}`,
+                type: "crafting_shapeless",
+                ingredients: [sourceWools, `${c}_DYE`],
+                result: { key: targetWool, count: 1 }
+            })) added++;
+
+            // 8. 16色カーペット作成 (2x2対応: 同色羊毛×2 -> カーペット×3)
+            const hasShapedCarpet = recipes.some(
+                (r) => r.type === "crafting_shaped" && r.result.key === targetCarpet
+            );
+            if (!hasShapedCarpet) {
+                if (registerRecipe({
+                    id: `builtin_carpet_${lower}`,
+                    type: "crafting_shaped",
+                    pattern: ["WW"],
+                    key: { W: targetWool },
+                    result: { key: targetCarpet, count: 3 }
+                })) added++;
+            }
+
+            // 9. 16色カーペット染色 (任意色カーペット + 染料 -> 対象色カーペット×1)
+            const sourceCarpets = allCarpetKeys.filter((ck) => ck !== targetCarpet);
+            if (registerRecipe({
+                id: `builtin_dye_carpet_${lower}`,
+                type: "crafting_shapeless",
+                ingredients: [sourceCarpets, `${c}_DYE`],
+                result: { key: targetCarpet, count: 1 }
+            })) added++;
+
+            // 10. カーペット燃料 (Java Edition 準拠: 67 ticks)
+            if (!fuelBurnTicks.has(targetCarpet)) {
+                registerFuel(targetCarpet, 67);
+            }
+        }
+
+        // 11. 赤色ベッド (Beta 1.8 基準: 任意の16色羊毛×3 + 任意の板材×3 -> RED_BED ×1)
+        if (registerRecipe({
+            id: "builtin_red_bed",
+            type: "crafting_shaped",
+            pattern: ["WWW", "PPP"],
+            key: {
+                W: allWoolKeys,
+                P: ["PLANKS_OAK", "PLANKS_BIRCH"]
+            },
+            result: { key: "RED_BED", count: 1 }
+        })) added++;
+
+        return added;
+    }
+
+    /**
       * recipes/recipes.json（統合データ）をロードする
       * ※ externalFiles 配列が定義されている場合のみ追加 JSON を読み込み、不要な index.json の 404 を防止
       */
@@ -316,23 +495,25 @@ export function createRecipeEngine(deps) {
         let loaded = 0;
         try {
             const bundleRes = await fetch(`${basePath}/recipes.json`, { cache: "no-cache" });
-            if (!bundleRes.ok) return 0;
-            const bundleJson = await bundleRes.json();
-            loaded += registerRecipeBundle(bundleJson);
+            if (bundleRes.ok) {
+                const bundleJson = await bundleRes.json();
+                loaded += registerRecipeBundle(bundleJson);
 
-            if (Array.isArray(bundleJson.externalFiles) && bundleJson.externalFiles.length > 0) {
-                await Promise.all(bundleJson.externalFiles.map(async (file) => {
-                    const fName = String(file || "").endsWith(".json") ? String(file) : `${file}.json`;
-                    try {
-                        const r = await fetch(`${basePath}/${fName}`, { cache: "no-cache" });
-                        if (r.ok) {
-                            const json = await r.json();
-                            if (registerRecipe(json)) loaded++;
-                        }
-                    } catch (_) { }
-                }));
+                if (Array.isArray(bundleJson.externalFiles) && bundleJson.externalFiles.length > 0) {
+                    await Promise.all(bundleJson.externalFiles.map(async (file) => {
+                        const fName = String(file || "").endsWith(".json") ? String(file) : `${file}.json`;
+                        try {
+                            const r = await fetch(`${basePath}/${fName}`, { cache: "no-cache" });
+                            if (r.ok) {
+                                const json = await r.json();
+                                if (registerRecipe(json)) loaded++;
+                            }
+                        } catch (_) { }
+                    }));
+                }
             }
         } catch (_) { }
+        loaded += registerBuiltinSurvivalRecipes();
         return loaded;
     }
 

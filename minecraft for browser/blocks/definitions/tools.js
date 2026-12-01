@@ -71,6 +71,26 @@ function makeMaterialItem(name, texturePath, extra = null) {
     };
 }
 
+function makeFoodItem(name, texturePath, nutrition, saturationMod, extra = null) {
+    return {
+        name,
+        creativeTab: "tools",
+        isItemOnly: true,
+        isFood: true,
+        foodNutrition: nutrition,
+        foodSaturation: nutrition * saturationMod * 2.0, // Java Edition FoodData#eat 準拠
+        eatDuration: 1.6,                                // 32 ticks @ 20TPS
+        maxStackSize: 64,
+        geometryType: "none",
+        collision: false,
+        transparent: true,
+        previewType: "2D",
+        itemIcon: texturePath,
+        textures: {},
+        ...extra
+    };
+}
+
 function makeToolItem(tierKey, toolType) {
     const spec = TIER_SPECS[tierKey];
     const name = `${spec.prefix.toLowerCase()}_${toolType}`;
@@ -124,6 +144,40 @@ const TOOL_AND_MATERIAL_DEFS = {
             "textures/items/bow_pulling_2.png"
         ],
         textures: {}
+    },
+    // --- モブ・採掘ドロップ素材 ---
+    STRING: makeMaterialItem("string", "textures/items/string.png"),
+    FEATHER: makeMaterialItem("feather", "textures/items/feather.png"),
+    FLINT: makeMaterialItem("flint", "textures/items/flint.png"),
+    BONE: makeMaterialItem("bone", "textures/items/bone.png", { isHandheld: true }),
+    GUNPOWDER: makeMaterialItem("gunpowder", "textures/items/gunpowder.png"),
+    // --- Java Edition / Beta 1.8 準拠 食料 (nutrition, saturationModifier) ---
+    PORKCHOP: makeFoodItem("porkchop", "textures/items/porkchop_raw.png", 3, 0.3),
+    COOKED_PORKCHOP: makeFoodItem("cooked_porkchop", "textures/items/porkchop_cooked.png", 8, 0.8),
+    BEEF: makeFoodItem("beef", "textures/items/beef_raw.png", 3, 0.3),
+    COOKED_BEEF: makeFoodItem("cooked_beef", "textures/items/beef_cooked.png", 8, 0.8),
+    RAW_CHICKEN: makeFoodItem("chicken", "textures/items/chicken_raw.png", 2, 0.3, { hungerEffectChance: 0.3 }),
+    COOKED_CHICKEN: makeFoodItem("cooked_chicken", "textures/items/chicken_cooked.png", 6, 0.6),
+    ROTTEN_FLESH: makeFoodItem("rotten_flesh", "textures/items/rotten_flesh.png", 4, 0.1, { hungerEffectChance: 0.8 }),
+    SHEARS: {
+        name: "shears",
+        creativeTab: "tools",
+        isItemOnly: true,
+        isTool: true,
+        isHandheld: true,
+        isShears: true,
+        toolType: "shears",
+        toolTier: 0,
+        maxDurability: 238,
+        miningSpeed: 5.0,
+        attackDamage: 1,
+        maxStackSize: 1,
+        geometryType: "none",
+        collision: false,
+        transparent: true,
+        previewType: "2D",
+        itemIcon: "textures/items/shears.png",
+        textures: {}
     }
 };
 
@@ -132,6 +186,34 @@ for (const tierKey of ["wood", "stone", "iron", "gold", "diamond"]) {
     for (const toolType of ["pickaxe", "axe", "shovel", "sword", "hoe"]) {
         TOOL_AND_MATERIAL_DEFS[`${prefix}_${toolType.toUpperCase()}`] = makeToolItem(tierKey, toolType);
     }
+}
+
+// 16色染料アイテム (DyeColor 0..15 / 羊の右クリック染色・羊毛染色クラフト対応)
+const DYE_SPECS = [
+    [0, "WHITE_DYE", "white_dye", "dye_powder_white_new.png"],
+    [1, "ORANGE_DYE", "orange_dye", "dye_powder_orange.png"],
+    [2, "MAGENTA_DYE", "magenta_dye", "dye_powder_magenta.png"],
+    [3, "LIGHT_BLUE_DYE", "light_blue_dye", "dye_powder_light_blue.png"],
+    [4, "YELLOW_DYE", "yellow_dye", "dye_powder_yellow.png"],
+    [5, "LIME_DYE", "lime_dye", "dye_powder_lime.png"],
+    [6, "PINK_DYE", "pink_dye", "dye_powder_pink.png"],
+    [7, "GRAY_DYE", "gray_dye", "dye_powder_gray.png"],
+    [8, "LIGHT_GRAY_DYE", "light_gray_dye", "dye_powder_silver.png"],
+    [9, "CYAN_DYE", "cyan_dye", "dye_powder_cyan.png"],
+    [10, "PURPLE_DYE", "purple_dye", "dye_powder_purple.png"],
+    [11, "BLUE_DYE", "blue_dye", "dye_powder_blue_new.png"],
+    [12, "BROWN_DYE", "brown_dye", "dye_powder_brown_new.png"],
+    [13, "GREEN_DYE", "green_dye", "dye_powder_green.png"],
+    [14, "RED_DYE", "red_dye", "dye_powder_red.png"],
+    [15, "BLACK_DYE", "black_dye", "dye_powder_black_new.png"]
+];
+
+for (let i = 0; i < DYE_SPECS.length; i++) {
+    const [dyeColor, key, name, texFile] = DYE_SPECS[i];
+    TOOL_AND_MATERIAL_DEFS[key] = makeMaterialItem(name, `textures/items/${texFile}`, {
+        isDye: true,
+        dyeColor
+    });
 }
 
 defineBlocks(TOOL_AND_MATERIAL_DEFS);

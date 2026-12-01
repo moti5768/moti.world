@@ -83,6 +83,7 @@ export function createInputController(deps) {
         addLookDelta,
         onInteractBlock,
         onPlaceRelease = null,
+        onTapAttackEntity = null,
         isRightHoldUseMode = null,
         onRightHoldStateChange = null,
         isHoldMiningMode,
@@ -474,19 +475,25 @@ export function createInputController(deps) {
         let lookTouchId = null;
         let lastTouchX = 0, lastTouchY = 0;
         let touchStartTime = 0;
+        let touchMoveDist = 0;
         let isLongPress = false;
+        let isTouchRightHold = false;
+        let touchCanRightHold = false;
         let hasMovedSinceTouchStart = false;
         let longPressTimer = null;
 
-        const resetLookTouchState = () => {
+        const resetLookTouchState = (cancelled = true) => {
             lookTouchId = null;
             isLongPress = false;
+            isTouchRightHold = false;
+            touchCanRightHold = false;
             hasMovedSinceTouchStart = false;
+            touchMoveDist = 0;
             if (longPressTimer !== null) {
                 clearTimeout(longPressTimer);
                 longPressTimer = null;
             }
-            stopInteraction("touch");
+            stopInteraction("touch", !!cancelled);
         };
 
         const bindButton = (id, key, onStart, onEnd) => {
@@ -629,12 +636,28 @@ export function createInputController(deps) {
                     lastTouchX = touch.clientX;
                     lastTouchY = touch.clientY;
                     touchStartTime = performance.now();
+                    touchMoveDist = 0;
                     isLongPress = false;
+                    isTouchRightHold = false;
                     hasMovedSinceTouchStart = false;
-                    longPressTimer = setTimeout(() => {
-                        isLongPress = true;
-                        startInteraction("destroy", "touch");
-                    }, 450);
+                    touchCanRightHold = (typeof isRightHoldUseMode === "function") && !!isRightHoldUseMode();
+
+                    if (touchCanRightHold) {
+                        // 弓・食料は短めの長押し(180ms)で引き絞り/食事へ移行（そのままドラッグで照準調整可）
+                        longPressTimer = setTimeout(() => {
+                            if (lookTouchId === null || !isGameplayInputActive()) return;
+                            isLongPress = true;
+                            isTouchRightHold = true;
+                            startInteraction("place", "touch");
+                        }, 180);
+                    } else {
+                        longPressTimer = setTimeout(() => {
+                            if (lookTouchId === null || !isGameplayInputActive()) return;
+                            isLongPress = true;
+                            isTouchRightHold = false;
+                            startInteraction("destroy", "touch");
+                        }, 450);
+                    }
                     break;
                 }
             }
@@ -651,8 +674,12 @@ export function createInputController(deps) {
                     addLookDelta(-dx * TOUCH_SENSITIVITY * sens, -dy * TOUCH_SENSITIVITY * sens);
                     lastTouchX = touch.clientX;
                     lastTouchY = touch.clientY;
-                    if (!hasMovedSinceTouchStart && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) {
+                    touchMoveDist += Math.hypot(dx, dy);
+
+                    const cancelMoveLimit = touchCanRightHold ? 22 : 12;
+                    if (!hasMovedSinceTouchStart && touchMoveDist > cancelMoveLimit) {
                         hasMovedSinceTouchStart = true;
+                        // 引き絞り/食事開始前なら視点スワイプとみなしてタイマーを解除
                         if (!isLongPress && longPressTimer !== null) {
                             clearTimeout(longPressTimer);
                             longPressTimer = null;
@@ -668,10 +695,18 @@ export function createInputController(deps) {
                 const touch = e.changedTouches[i];
                 if (touch.identifier === lookTouchId) {
                     const wasLong = isLongPress;
+                    const wasRightHold = isTouchRightHold;
                     const moved = hasMovedSinceTouchStart;
                     const duration = performance.now() - touchStartTime;
-                    resetLookTouchState();
+
+                    // 弓チャージ解放時は cancelled = isCancel（touchend なら発射、touchcancel なら中止）
+                    resetLookTouchState(wasRightHold ? isCancel : true);
+
                     if (!isCancel && isGameplayInputActive() && !wasLong && !moved && duration < 300) {
+                        // 本家タッチ操作準拠: 照準先にモブがいればタップで即攻撃（ハサミ・染料は右クリック操作）
+                        if (typeof onTapAttackEntity === "function" && onTapAttackEntity()) {
+                            break;
+                        }
                         onInteractBlock("place");
                     }
                     break;

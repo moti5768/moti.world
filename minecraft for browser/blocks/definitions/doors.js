@@ -3,6 +3,7 @@ import {
     getBlockStateProp, setBlockStateProp,
     getRawBlockId, getRawLocalState, packRawBlock
 } from '../../blockstate.js';
+import { getCustomCollision } from '../collision.js';
 import { BLOCK_TYPES, defineBlocks, getBlockConfiguration, registerPlacementRule } from '../registry.js';
 
 // blockstates 配下のサブフォルダ設定（フォルダ構成を変えたらここ1行だけで全ドア・トラップドアへ反映）
@@ -287,4 +288,130 @@ defineBlocks({
     OAK_DOOR: doorBlock("oak_door", "textures/blocks/planks_oak.png", {
         itemIcon: "textures/items/door_wood.png"
     })
+});
+
+// ======================================================
+// 赤色ベッド (Minecraft Beta 1.8 準拠: 2マス連結・高さ 9/16・夜間就寝＆リスポーン設定)
+// ======================================================
+const BED_DIRS = ['north', 'east', 'south', 'west'];
+const BED_DIR_DX = [0, 1, 0, -1]; // north(-Z), east(+X), south(+Z), west(-X)
+const BED_DIR_DZ = [-1, 0, 1, 0];
+
+registerPlacementRule("bed", (cfg, camDir) => {
+    let dirIdx = 0;
+    if (Math.abs(camDir.x) > Math.abs(camDir.z)) {
+        dirIdx = camDir.x > 0 ? 1 : 3; // east(1) or west(3)
+    } else {
+        dirIdx = camDir.z > 0 ? 2 : 0; // south(2) or north(0)
+    }
+    let meta = 0;
+    meta = setBlockStateProp(cfg.id, meta, "bedDir", BED_DIRS[dirIdx]);
+    meta = setBlockStateProp(cfg.id, meta, "part", "foot");
+    return meta;
+});
+
+function isReplaceableForBedHead(blockId) {
+    if (blockId === BLOCK_TYPES.SKY) return true;
+    const cfg = getBlockConfiguration(blockId);
+    return !!(cfg && (cfg.overwrite === true || cfg.geometryType === "water"));
+}
+
+defineBlocks({
+    RED_BED: {
+        name: "red_bed",
+        creativeTab: "functional",
+        maxStackSize: 1,
+        geometryType: "bed",
+        previewGeometryType: "bed_item",
+        shapeMode: "raw",
+        textures: { all: "textures/entity/bed/red.png" },
+        properties: {
+            bedDir: BED_DIRS,
+            part: ['foot', 'head']
+        },
+        previewState: 0,
+        previewOptions: { scale: 1.65 },
+        handScale: 0.56,
+        dropScale: 0.36,
+        previewState: 4, // part="head"(枕＋赤毛布＋木脚) をインベントリ＆ホットバーの3Dプレビューに使用
+        placementRule: "bed",
+        collision: true,
+        customCollision: () => getCustomCollision("bed"),
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        hardness: 0.2,
+        selectionSize: { x: 1, y: 9 / 16, z: 1 },
+        selectionOffset: { x: 0.5, y: 9 / 32, z: 0.5 },
+
+        // 設置前チェック（頭側1マス確保）＆ 破壊時の足/頭ペア自動連鎖破壊
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+            const dirName = getBlockStateProp(cfg.id, meta, "bedDir");
+            const dirIdx = BED_DIRS.indexOf(dirName);
+            if (dirIdx < 0 || wy < 0 || wy >= 256) return false;
+            const dx = BED_DIR_DX[dirIdx];
+            const dz = BED_DIR_DZ[dirIdx];
+            const part = getBlockStateProp(cfg.id, meta, "part");
+
+            const matchesPartner = (px, py, pz, expectedPart) => {
+                if (typeof getRawFn === "function") {
+                    const pRaw = getRawFn(px, py, pz);
+                    if (pRaw <= 0 || getRawBlockId(pRaw) !== cfg.id) return false;
+                    const pMeta = getRawLocalState(pRaw);
+                    return (
+                        getBlockStateProp(cfg.id, pMeta, "part") === expectedPart &&
+                        getBlockStateProp(cfg.id, pMeta, "bedDir") === dirName
+                    );
+                }
+                return getBlockIdFn(px, py, pz) === cfg.id;
+            };
+
+            if (part === "head") {
+                return matchesPartner(wx - dx, wy, wz - dz, "foot");
+            }
+
+            // foot: 既に設置済みなら相棒の head が残っているか判定、新規設置前なら頭側が空か判定
+            const alreadyPlaced = (getBlockIdFn(wx, wy, wz) === cfg.id);
+            if (alreadyPlaced) {
+                return matchesPartner(wx + dx, wy, wz + dz, "head");
+            }
+            return isReplaceableForBedHead(getBlockIdFn(wx + dx, wy, wz + dz));
+        },
+
+        // 足側を置いた直後に頭側パーツを自動配置
+        onAfterPlace: ({ x, y, z, blockId, state, setBlock }) => {
+            if (getBlockStateProp(blockId, state, "part") !== "foot") return;
+            const dirName = getBlockStateProp(blockId, state, "bedDir");
+            const dirIdx = BED_DIRS.indexOf(dirName);
+            if (dirIdx < 0) return;
+            const hx = x + BED_DIR_DX[dirIdx];
+            const hz = z + BED_DIR_DZ[dirIdx];
+            const headState = setBlockStateProp(blockId, state, "part", "head");
+            setBlock(hx, y, hz, packRawBlock(blockId, headState), {
+                notifyNC: false,
+                notifyRedstone: false
+            });
+        },
+
+        // 右クリックで夜間就寝＆リスポーン地点設定
+        onInteract: ({ x, y, z, blockId, state, trySleepAtBed }) => {
+            if (typeof trySleepAtBed !== "function") return null;
+            const dirName = getBlockStateProp(blockId, state, "bedDir");
+            const dirIdx = BED_DIRS.indexOf(dirName);
+            const part = getBlockStateProp(blockId, state, "part");
+            let headX = x, headZ = z, footX = x, footZ = z;
+            if (dirIdx >= 0) {
+                if (part === "foot") {
+                    headX = x + BED_DIR_DX[dirIdx];
+                    headZ = z + BED_DIR_DZ[dirIdx];
+                } else {
+                    footX = x - BED_DIR_DX[dirIdx];
+                    footZ = z - BED_DIR_DZ[dirIdx];
+                }
+            }
+            trySleepAtBed({ headX, headY: y, headZ, footX, footY: y, footZ });
+            return "consumed";
+        }
+    }
 });

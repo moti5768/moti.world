@@ -130,9 +130,96 @@ const ITEM_NAME_ALIASES = Object.freeze({
     oak_pressure_plate: "OAK_PRESSURE_PLATE",
     wooden_pressure_plate: "OAK_PRESSURE_PLATE",
     piston: "PISTON",
-    sticky_piston: "STICKY_PISTON"
+    sticky_piston: "STICKY_PISTON",
+    bow: "BOW",
+    arrow: "ARROW",
+    string: "STRING",
+    feather: "FEATHER",
+    flint: "FLINT",
+    bone: "BONE",
+    gunpowder: "GUNPOWDER",
+    sulphur: "GUNPOWDER",
+    porkchop: "PORKCHOP",
+    raw_porkchop: "PORKCHOP",
+    cooked_porkchop: "COOKED_PORKCHOP",
+    beef: "BEEF",
+    raw_beef: "BEEF",
+    cooked_beef: "COOKED_BEEF",
+    steak: "COOKED_BEEF",
+    chicken: "RAW_CHICKEN",
+    raw_chicken: "RAW_CHICKEN",
+    cooked_chicken: "COOKED_CHICKEN",
+    rotten_flesh: "ROTTEN_FLESH",
+    shears: "SHEARS",
+    orange_wool: "ORANGE_WOOL",
+    magenta_wool: "MAGENTA_WOOL",
+    light_blue_wool: "LIGHT_BLUE_WOOL",
+    yellow_wool: "YELLOW_WOOL",
+    lime_wool: "LIME_WOOL",
+    pink_wool: "PINK_WOOL",
+    gray_wool: "GRAY_WOOL",
+    light_gray_wool: "LIGHT_GRAY_WOOL",
+    cyan_wool: "CYAN_WOOL",
+    purple_wool: "PURPLE_WOOL",
+    blue_wool: "BLUE_WOOL",
+    brown_wool: "BROWN_WOOL",
+    green_wool: "GREEN_WOOL",
+    red_wool: "RED_WOOL",
+    black_wool: "BLACK_WOOL",
+    white_dye: "WHITE_DYE",
+    bone_meal: "WHITE_DYE",
+    orange_dye: "ORANGE_DYE",
+    magenta_dye: "MAGENTA_DYE",
+    light_blue_dye: "LIGHT_BLUE_DYE",
+    yellow_dye: "YELLOW_DYE",
+    dandelion_yellow: "YELLOW_DYE",
+    lime_dye: "LIME_DYE",
+    pink_dye: "PINK_DYE",
+    gray_dye: "GRAY_DYE",
+    light_gray_dye: "LIGHT_GRAY_DYE",
+    cyan_dye: "CYAN_DYE",
+    purple_dye: "PURPLE_DYE",
+    blue_dye: "BLUE_DYE",
+    brown_dye: "BROWN_DYE",
+    green_dye: "GREEN_DYE",
+    cactus_green: "GREEN_DYE",
+    red_dye: "RED_DYE",
+    rose_red: "RED_DYE",
+    black_dye: "BLACK_DYE",
+    ink_sac: "BLACK_DYE",
+    orange_carpet: "ORANGE_WOOL_CARPET",
+    orange_wool_carpet: "ORANGE_WOOL_CARPET",
+    magenta_carpet: "MAGENTA_WOOL_CARPET",
+    magenta_wool_carpet: "MAGENTA_WOOL_CARPET",
+    light_blue_carpet: "LIGHT_BLUE_WOOL_CARPET",
+    light_blue_wool_carpet: "LIGHT_BLUE_WOOL_CARPET",
+    yellow_carpet: "YELLOW_WOOL_CARPET",
+    yellow_wool_carpet: "YELLOW_WOOL_CARPET",
+    lime_carpet: "LIME_WOOL_CARPET",
+    lime_wool_carpet: "LIME_WOOL_CARPET",
+    pink_carpet: "PINK_WOOL_CARPET",
+    pink_wool_carpet: "PINK_WOOL_CARPET",
+    gray_carpet: "GRAY_WOOL_CARPET",
+    gray_wool_carpet: "GRAY_WOOL_CARPET",
+    light_gray_carpet: "LIGHT_GRAY_WOOL_CARPET",
+    light_gray_wool_carpet: "LIGHT_GRAY_WOOL_CARPET",
+    cyan_carpet: "CYAN_WOOL_CARPET",
+    cyan_wool_carpet: "CYAN_WOOL_CARPET",
+    purple_carpet: "PURPLE_WOOL_CARPET",
+    purple_wool_carpet: "PURPLE_WOOL_CARPET",
+    blue_carpet: "BLUE_WOOL_CARPET",
+    blue_wool_carpet: "BLUE_WOOL_CARPET",
+    brown_carpet: "BROWN_WOOL_CARPET",
+    brown_wool_carpet: "BROWN_WOOL_CARPET",
+    green_carpet: "GREEN_WOOL_CARPET",
+    green_wool_carpet: "GREEN_WOOL_CARPET",
+    red_carpet: "RED_WOOL_CARPET",
+    red_wool_carpet: "RED_WOOL_CARPET",
+    black_carpet: "BLACK_WOOL_CARPET",
+    black_wool_carpet: "BLACK_WOOL_CARPET",
+    bed: "RED_BED",
+    red_bed: "RED_BED"
 });
-
 function stripNamespace(str) {
     if (typeof str !== "string") return "";
     const trimmed = str.trim().toLowerCase();
@@ -370,8 +457,9 @@ export function createLootTableEngine(deps) {
     /**
      * JSON 未配置時の Java Edition 準拠デフォルトドロップ解決
      */
-    function resolveFallbackDrops(blockId, meta) {
+    function resolveFallbackDrops(blockId, meta, heldCfg = null) {
         const bid = blockId | 0;
+        const withShears = !!(heldCfg && heldCfg.isShears === true);
         if (bid <= 0 || bid === BLOCK_TYPES.SKY) return [];
         if (
             bid === BLOCK_TYPES.BEDROCK ||
@@ -380,11 +468,12 @@ export function createLootTableEngine(deps) {
             bid === BLOCK_TYPES.FIRE ||
             bid === BLOCK_TYPES.PISTON_HEAD ||
             bid === BLOCK_TYPES.GLASS ||
-            bid === BLOCK_TYPES.GLASS_PANE ||
-            bid === BLOCK_TYPES.TALLGRASS ||
-            bid === BLOCK_TYPES.DEADBUSH
+            bid === BLOCK_TYPES.GLASS_PANE
         ) {
             return [];
+        }
+        if (bid === BLOCK_TYPES.TALLGRASS || bid === BLOCK_TYPES.DEADBUSH || (BLOCK_TYPES.VINE && bid === BLOCK_TYPES.VINE)) {
+            return withShears ? [{ blockId: bid, key: idToKey(bid), count: 1 }] : [];
         }
 
         const cfg = getBlockConfiguration(bid);
@@ -393,6 +482,13 @@ export function createLootTableEngine(deps) {
         // ドアは上半分破壊時の二重ドロップを防止
         if (cfg.redstoneRole === "door" && hasBlockStateProp(bid, "half")) {
             if (getBlockStateProp(bid, meta, "half") === "upper") {
+                return [];
+            }
+        }
+
+        // ベッドは頭側破壊時の二重ドロップを防止（常に足側から1個だけドロップ）
+        if (cfg.geometryType === "bed" && hasBlockStateProp(bid, "part")) {
+            if (getBlockStateProp(bid, meta, "part") === "head") {
                 return [];
             }
         }
@@ -411,8 +507,16 @@ export function createLootTableEngine(deps) {
             const dirt = BLOCK_TYPES.DIRT;
             return [{ blockId: dirt, key: idToKey(dirt), count: 1 }];
         }
-        if (bid === BLOCK_TYPES.LEAVES_OAK) {
-            if (Math.random() < 0.05) {
+        if (bid === BLOCK_TYPES.GRAVEL && BLOCK_TYPES.FLINT) {
+            // Java Edition 準拠: 砂利破壊時は 10% の確率で火打石、90% で砂利をドロップ
+            const dropId = (Math.random() < 0.1) ? BLOCK_TYPES.FLINT : BLOCK_TYPES.GRAVEL;
+            return [{ blockId: dropId, key: idToKey(dropId), count: 1 }];
+        }
+        if (bid === BLOCK_TYPES.LEAVES_OAK || (BLOCK_TYPES.LEAVES_BIRCH && bid === BLOCK_TYPES.LEAVES_BIRCH)) {
+            if (withShears) {
+                return [{ blockId: bid, key: idToKey(bid), count: 1 }];
+            }
+            if (bid === BLOCK_TYPES.LEAVES_OAK && Math.random() < 0.05) {
                 const sapling = BLOCK_TYPES.SAPLING_OAK;
                 return [{ blockId: sapling, key: idToKey(sapling), count: 1 }];
             }
@@ -451,14 +555,29 @@ export function createLootTableEngine(deps) {
      * ブロック破壊時のドロップ一覧を同期解決する
      * @returns {Array<{ blockId: number, key: string, count: number }>}
      */
-    function resolveBlockDrops(blockId, meta = 0) {
+    function resolveBlockDrops(blockId, meta = 0, heldCfg = null) {
         const bid = blockId | 0;
         const cfg = getBlockConfiguration(bid);
         if (!cfg || bid === BLOCK_TYPES.SKY) return [];
 
-        // ドア上半分だけは JSON 有無に関わらず二重ドロップ防止
+        // ドア上半分・ベッド頭側は JSON 有無に関わらず二重ドロップ防止
         if (cfg.redstoneRole === "door" && hasBlockStateProp(bid, "half")) {
             if (getBlockStateProp(bid, meta, "half") === "upper") return [];
+        }
+        if (cfg.geometryType === "bed" && hasBlockStateProp(bid, "part")) {
+            if (getBlockStateProp(bid, meta, "part") === "head") return [];
+        }
+
+        // ハサミでの葉・草・ツタ回収は JSON 定義より優先して本体ドロップ
+        if (heldCfg && heldCfg.isShears === true) {
+            if (
+                cfg.geometryType === "leaves" ||
+                bid === BLOCK_TYPES.TALLGRASS ||
+                bid === BLOCK_TYPES.DEADBUSH ||
+                (BLOCK_TYPES.VINE && bid === BLOCK_TYPES.VINE)
+            ) {
+                return [{ blockId: bid, key: idToKey(bid), count: 1 }];
+            }
         }
 
         const blockName = (cfg.name || "").toLowerCase();
@@ -473,7 +592,7 @@ export function createLootTableEngine(deps) {
             return drops.filter((d) => d && d.blockId > 0 && d.count > 0);
         }
 
-        return resolveFallbackDrops(bid, meta);
+        return resolveFallbackDrops(bid, meta, heldCfg);
     }
 
     return {

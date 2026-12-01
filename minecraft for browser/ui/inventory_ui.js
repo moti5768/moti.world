@@ -486,7 +486,7 @@ export function createInventoryUI(deps) {
             ? cfg.previewState
             : (cfg.defaultState ?? 0);
         const maskedMeta = previewMeta & (cfg.stateMask ?? 0xFFF);
-        const sharedGeom = getBlockGeometry(cfg.geometryType, cfg, maskedMeta);
+        const sharedGeom = getBlockGeometry(cfg.previewGeometryType || cfg.geometryType, cfg, maskedMeta);
         const sharedMats = getBlockMaterialsFast(id, maskedMeta);
         if (!sharedGeom || !sharedMats) return previewCanvas;
 
@@ -698,6 +698,7 @@ export function createInventoryUI(deps) {
 
     // --- DOM 要素参照 ---
     const inventoryContainer = document.getElementById("inventory-container");
+    const inventoryPanelEl = document.getElementById("inventory-panel");
     const inventoryTabsEl = document.getElementById("inventory-tabs");
     const inventoryModeTitleEl = document.getElementById("inventory-mode-title");
     const creativeCatalogEl = document.getElementById("inventory");
@@ -1481,6 +1482,7 @@ export function createInventoryUI(deps) {
             inventoryModeTitleEl.style.display = lockToSurvivalView ? "flex" : "none";
             inventoryModeTitleEl.textContent = isCraftingTableSession ? "作業台 (3×3)" : "持ち物・クラフト";
         }
+        if (inventoryPanelEl) inventoryPanelEl.classList.toggle("survival-compact", showSurvivalView);
         if (creativeCatalogEl) creativeCatalogEl.style.display = showSurvivalView ? "none" : "grid";
         if (survivalViewEl) survivalViewEl.style.display = showSurvivalView ? "flex" : "none";
 

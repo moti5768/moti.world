@@ -34,11 +34,12 @@ export function createPlayerData() {
         fireTicks: 0,
         fallDistance: 0.0,
 
-        // 位置・視点・能力（Java Edition NBT: Pos / Motion / Rotation / abilities 準拠）
+        // 位置・視点・リスポーン地点・能力（Java Edition NBT 準拠）
         pos: [0, 64, 0],
         motion: [0, 0, 0],
         rotation: [0, 0],
         onGround: false,
+        spawnPoint: null, // { x, y, z, dimension } | null
         abilities: {
             mayfly: true,
             flying: false,
@@ -71,6 +72,7 @@ export function createPlayerData() {
         data.motion = [0, 0, 0];
         data.rotation = [0, 0];
         data.onGround = false;
+        data.spawnPoint = null;
         data.abilities.flying = false;
         data.selectedItemSlot = 0;
         data.inventory.fill(null);
@@ -152,6 +154,7 @@ export function createPlayerData() {
             Rotation: [...data.rotation],
             OnGround: data.onGround,
             abilities: { ...data.abilities },
+            SpawnPoint: data.spawnPoint ? { ...data.spawnPoint } : null,
             SelectedItemSlot: data.selectedItemSlot,
             Inventory: compactInv
         };
@@ -182,6 +185,19 @@ export function createPlayerData() {
         if (typeof nbt.OnGround === "boolean") data.onGround = nbt.OnGround;
         if (nbt.abilities && typeof nbt.abilities === "object") {
             Object.assign(data.abilities, nbt.abilities);
+        }
+        if (
+            nbt.SpawnPoint &&
+            Number.isFinite(nbt.SpawnPoint.x) &&
+            Number.isFinite(nbt.SpawnPoint.y) &&
+            Number.isFinite(nbt.SpawnPoint.z)
+        ) {
+            data.spawnPoint = {
+                x: Math.floor(nbt.SpawnPoint.x),
+                y: Math.floor(nbt.SpawnPoint.y),
+                z: Math.floor(nbt.SpawnPoint.z),
+                dimension: nbt.SpawnPoint.dimension || "minecraft:overworld"
+            };
         }
         if (Number.isInteger(nbt.SelectedItemSlot)) {
             data.selectedItemSlot = Math.max(0, Math.min(8, nbt.SelectedItemSlot));

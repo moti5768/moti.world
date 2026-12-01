@@ -54,6 +54,7 @@ export function createRedstoneEngine(deps) {
         getCurrentTick = () => 0,
         onTorchBurnout = null,
         isEntityOnBlock = () => false,
+        isArrowPressingButton = () => false,
         getBlockEntity = null,
         ensureBlockEntity = null,
         getContainerAnalogSignal = null
@@ -1193,9 +1194,16 @@ export function createRedstoneEngine(deps) {
 
         if (cfg.redstoneRole === "button") {
             if (getBlockStateProp(id, meta, "powered")) {
-                const nextMeta = setBlockStateProp(id, meta, "powered", false);
-                setBlockFromWorldTick(x, y, z, packRawBlock(id, nextMeta));
-                resolveFromOrigin(x, y, z, raw);
+                // Java Edition ButtonBlock#checkPressed 準拠: 木のボタンは矢が刺さっている間 ON を維持
+                const arrowsCanPress = (id === BLOCK_TYPES.OAK_BUTTON || cfg.arrowsCanPress === true);
+                if (arrowsCanPress && isArrowPressingButton(x, y, z)) {
+                    const holdTicks = cfg.buttonHoldTicks ?? 30;
+                    tickScheduler.schedule(x, y, z, holdTicks, "redstone_device", -1, 0);
+                } else {
+                    const nextMeta = setBlockStateProp(id, meta, "powered", false);
+                    setBlockFromWorldTick(x, y, z, packRawBlock(id, nextMeta));
+                    resolveFromOrigin(x, y, z, raw);
+                }
             }
             return;
         }

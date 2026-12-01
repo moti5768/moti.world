@@ -2,7 +2,18 @@
 import * as THREE from '../build/three.module.js';
 import { getRawBlockId, getRawLocalState, getTransformMeta } from '../blockstate.js';
 import { getCollisionBoxesReadOnly, applyRotationToCollisionBox } from '../blocks.js';
-import { MOB_TYPES, getMobDefinition, listMobTypes, createMobMesh, disposeMobMesh } from './mob_registry.js';
+import { MOB_TYPES, SHEEP_COLORS, getMobDefinition, listMobTypes, createMobMesh, disposeMobMesh } from './mob_registry.js';
+
+// Java Edition Sheep#getRandomSheepColor 完全準拠 (白81.836% / 黒5% / 灰5% / 薄灰5% / 茶3% / ピンク0.164%)
+function rollNaturalSheepColor() {
+    const r = Math.random() * 100.0;
+    if (r < 5.0) return 15;
+    if (r < 10.0) return 7;
+    if (r < 15.0) return 8;
+    if (r < 18.0) return 12;
+    if (r < 18.164) return 6;
+    return 0;
+}
 
 /* ======================================================
    【エンティティ・モブ管理エンジン】(entities/entity_manager.js)
@@ -115,6 +126,8 @@ export function createEntityManager(deps) {
         onMobExplode = null,
         onMobDrop = null,
         onPickupArrow = null,
+        onSheepEatGrass = null,
+        onProjectileTouchBlock = null,
         getFireAnimationTexture = null,
         spawnEffectParticle = null
     } = deps;
@@ -582,10 +595,13 @@ export function createEntityManager(deps) {
                 const ny = pr.y + sdy;
                 const nz = pr.z + sdz;
 
-                // 1. ブロック衝突判定（矢じりが刺さり、軸と羽根が自然に出る位置へ配置＋7 ticks振動）
+                // 1. ブロック衝突判定（非衝突ブロックの木のボタン・感圧板通過も即時通知）
                 const hitBx = Math.floor(nx);
                 const hitBy = Math.floor(ny);
                 const hitBz = Math.floor(nz);
+                if (typeof onProjectileTouchBlock === "function") {
+                    onProjectileTouchBlock(hitBx, hitBy, hitBz);
+                }
                 if (isSolidBlockAt(hitBx, hitBy, hitBz)) {
                     const invS = curSpeed > 1e-5 ? (1.0 / curSpeed) : 0;
                     const pullBack = 0.28; // 矢の先端(+0.45)が約0.17m食い込み、軸と羽根が綺麗に見える深さ
@@ -607,6 +623,9 @@ export function createEntityManager(deps) {
                     pr.inGround = true;
                     pr.shakeTime = 7;
                     pr.prevShakeTime = 7;
+                    if (typeof onProjectileTouchBlock === "function") {
+                        onProjectileTouchBlock(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
+                    }
                     hitSomething = true;
                     break;
                 }
@@ -892,6 +911,7 @@ export function createEntityManager(deps) {
             deathTime: 0,
             prevDeathTime: 0,
             fireTicks: (saved && Number.isFinite(saved.fireTicks)) ? (saved.fireTicks | 0) : 0,
+            diedOnFire: false,
             attackCooldown: 0,
             panicTicks: 0,
             age: (saved && Number.isFinite(saved.age)) ? (saved.age | 0) : 0,
@@ -929,11 +949,21 @@ export function createEntityManager(deps) {
             bowAiming: false,
             hostileTicks: 0,
             leapCooldown: 0,
+            // 羊の16色カラー・毛刈り・草食い再生状態 (Java Edition Sheep.java 準拠)
+            woolColor: (typeId === MOB_TYPES.SHEEP)
+                ? ((saved && Number.isInteger(saved.woolColor)) ? (saved.woolColor & 15) : rollNaturalSheepColor())
+                : 0,
+            sheared: (typeId === MOB_TYPES.SHEEP) ? !!(saved && saved.sheared) : false,
+            eatGrassTicks: 0,
             noActionTime: 0,
             persistent: !!(saved && saved.persistent),
             customName: (saved && typeof saved.customName === "string") ? saved.customName : "",
             mesh
         };
+
+        if (typeId === MOB_TYPES.SHEEP && typeof mesh.userData.setSheepAppearance === "function") {
+            mesh.userData.setSheepAppearance(ent.woolColor, ent.sheared);
+        }
 
         entities.push(ent);
         return ent;
@@ -1077,6 +1107,7 @@ export function createEntityManager(deps) {
         }
 
         if (ent.health <= 0) {
+            ent.diedOnFire = (ent.fireTicks > 0);
             ent.deathTime = 1;
             ent.prevDeathTime = 0;
             ent.fireTicks = 0;
@@ -1119,6 +1150,45 @@ export function createEntityManager(deps) {
         }
     }
 
+    /**
+      * プレイヤーのモブ右クリック操作（ハサミによる羊の毛刈り / 染料による16色染色）
+      */
+    function interactWithEntity(origin, dir, maxDistance, heldCfg) {
+        if (!heldCfg || (heldCfg.isShears !== true && heldCfg.isDye !== true)) return null;
+        const hit = raycastEntity(origin, dir, maxDistance);
+        if (!hit || !hit.entity) return null;
+        const ent = hit.entity;
+
+        if (ent.type === MOB_TYPES.SHEEP && ent.deathTime === 0) {
+            // 1. ハサミによる毛刈り (Java Edition Sheep#shear: 1〜3個ドロップ・耐久1消費)
+            if (heldCfg.isShears === true && !ent.sheared) {
+                ent.sheared = true;
+                if (typeof ent.mesh.userData.setSheepAppearance === "function") {
+                    ent.mesh.userData.setSheepAppearance(ent.woolColor, true);
+                }
+                const woolKey = (SHEEP_COLORS[ent.woolColor] || SHEEP_COLORS[0]).woolKey;
+                const dropCount = 1 + ((Math.random() * 3) | 0);
+                if (typeof onMobDrop === "function") {
+                    onMobDrop(woolKey, Math.floor(ent.x), Math.floor(ent.y + 0.5), Math.floor(ent.z), dropCount);
+                }
+                return { handled: true, action: "shear", toolWear: 1, consumeItem: false };
+            }
+
+            // 2. 染料による16色染色 (Java Edition DyeItem#interactLivingEntity)
+            if (heldCfg.isDye === true && Number.isInteger(heldCfg.dyeColor)) {
+                const nextColor = heldCfg.dyeColor & 15;
+                if (ent.woolColor !== nextColor) {
+                    ent.woolColor = nextColor;
+                    if (typeof ent.mesh.userData.setSheepAppearance === "function") {
+                        ent.mesh.userData.setSheepAppearance(ent.woolColor, ent.sheared);
+                    }
+                    return { handled: true, action: "dye", toolWear: 0, consumeItem: true };
+                }
+            }
+        }
+        return null;
+    }
+
     function spawnDeathDropsAndSmoke(ent) {
         if (typeof spawnEffectParticle === "function") {
             const cy = ent.y + ent.def.height * 0.5;
@@ -1139,11 +1209,16 @@ export function createEntityManager(deps) {
         if (typeof onMobDrop === "function" && ent.def.drops && ent.def.drops.length > 0) {
             for (let i = 0; i < ent.def.drops.length; i++) {
                 const d = ent.def.drops[i];
+                if (ent.type === MOB_TYPES.SHEEP && d.key === "WHITE_WOOL" && ent.sheared) continue;
                 const minC = d.min ?? 1;
                 const maxC = d.max ?? minC;
                 const count = minC + ((Math.random() * (maxC - minC + 1)) | 0);
                 if (count > 0) {
-                    onMobDrop(d.key, Math.floor(ent.x), Math.floor(ent.y), Math.floor(ent.z), count);
+                    let dropKey = (ent.diedOnFire && d.cookedKey) ? d.cookedKey : d.key;
+                    if (ent.type === MOB_TYPES.SHEEP && d.key === "WHITE_WOOL") {
+                        dropKey = (SHEEP_COLORS[ent.woolColor] || SHEEP_COLORS[0]).woolKey;
+                    }
+                    onMobDrop(dropKey, Math.floor(ent.x), Math.floor(ent.y), Math.floor(ent.z), count);
                 }
             }
         }
@@ -1809,8 +1884,40 @@ export function createEntityManager(deps) {
             ent.swelling = false;
         }
 
+        // 羊の草食い＆羊毛再生 (Java Edition EatBlockGoal 準拠: 40 ticksかけて草を食べて毛が再生)
+        if (ent.type === MOB_TYPES.SHEEP && ent.panicTicks <= 0 && !ent.inWater && ent.onGround && blockTypes && blockTypes.GRASS) {
+            const gx = Math.floor(ent.x);
+            const gy = Math.floor(ent.y - 0.1);
+            const gz = Math.floor(ent.z);
+            const standingOnGrass = (getWorldBlockIdLoaded(gx, gy, gz) === blockTypes.GRASS);
+
+            if (ent.eatGrassTicks > 0) {
+                ent.eatGrassTicks--;
+                ent.path = null;
+                ent.lookMode = "none";
+                if (ent.eatGrassTicks === 4 && standingOnGrass) {
+                    if (typeof onSheepEatGrass === "function") onSheepEatGrass(gx, gy, gz);
+                    if (ent.sheared) {
+                        ent.sheared = false;
+                        if (typeof ent.mesh.userData.setSheepAppearance === "function") {
+                            ent.mesh.userData.setSheepAppearance(ent.woolColor, false);
+                        }
+                    }
+                }
+            } else if (standingOnGrass && (!ent.path || ent.pathIndex >= ent.path.length)) {
+                const eatChance = ent.sheared ? (1 / 300) : (1 / 1000);
+                if (Math.random() < eatChance) {
+                    ent.eatGrassTicks = 40;
+                    ent.path = null;
+                    ent.lookMode = "none";
+                }
+            }
+        } else if (ent.eatGrassTicks > 0) {
+            ent.eatGrassTicks = 0;
+        }
+
         // 平常時の WaterAvoidingRandomStrollGoal（Java Edition: 平均120 ticks間隔で乾燥地面へ散歩）
-        if (!isChasingPlayer && ent.panicTicks <= 0 && !ent.inWater) {
+        if (!isChasingPlayer && ent.panicTicks <= 0 && !ent.inWater && ent.eatGrassTicks <= 0) {
             const isStaringAtPlayer = (ent.lookMode === "player");
             if ((!ent.path || ent.pathIndex >= ent.path.length) && !isStaringAtPlayer && ent.strollCooldown <= 0) {
                 if (Math.random() < (1 / 120)) {
@@ -2003,9 +2110,15 @@ export function createEntityManager(deps) {
             }
         }
 
-        // LookControl: 頭は 10°/tick で滑らかに目標方向へ回転、上下 ±40° クランプ
-        if (desiredHeadPitch > MAX_HEAD_PITCH) desiredHeadPitch = MAX_HEAD_PITCH;
-        else if (desiredHeadPitch < -MAX_HEAD_PITCH) desiredHeadPitch = -MAX_HEAD_PITCH;
+        // 羊が草を食べている間は地面へ向かって首を下げてもぐもぐ揺らす
+        if (ent.eatGrassTicks > 0) {
+            desiredHeadYaw = ent.bodyYaw;
+            desiredHeadPitch = 0.85 + Math.sin(ent.eatGrassTicks * 0.9) * 0.15;
+        } else {
+            // LookControl: 頭は 10°/tick で滑らかに目標方向へ回転、上下 ±40° クランプ
+            if (desiredHeadPitch > MAX_HEAD_PITCH) desiredHeadPitch = MAX_HEAD_PITCH;
+            else if (desiredHeadPitch < -MAX_HEAD_PITCH) desiredHeadPitch = -MAX_HEAD_PITCH;
+        }
 
         const prevHeadY = ent.headYaw;
         const headSpeed = (wantsMove || ent.swelling || ent.bowAiming) ? MOVE_HEAD_TURN_SPEED : HEAD_TURN_SPEED;
@@ -2964,11 +3077,26 @@ export function createEntityManager(deps) {
         return false;
     }
 
+    function isAnyProjectileInBox(minX, minY, minZ, maxX, maxY, maxZ) {
+        const pad = 0.25;
+        for (let i = 0; i < projectiles.length; i++) {
+            const pr = projectiles[i];
+            if (
+                pr.x + pad > minX && pr.x - pad < maxX &&
+                pr.y + pad > minY && pr.y - pad < maxY &&
+                pr.z + pad > minZ && pr.z - pad < maxZ
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function exportState() {
         const out = [];
         for (let i = 0; i < entities.length; i++) {
             const e = entities[i];
-            out.push({
+            const rec = {
                 uuid: e.uuid,
                 id: e.type,
                 Pos: [e.x, e.y, e.z],
@@ -2979,7 +3107,12 @@ export function createEntityManager(deps) {
                 Age: e.age,
                 PersistenceRequired: e.persistent,
                 CustomName: e.customName
-            });
+            };
+            if (e.type === MOB_TYPES.SHEEP) {
+                rec.Color = e.woolColor;
+                rec.Sheared = e.sheared;
+            }
+            out.push(rec);
         }
         return out;
     }
@@ -2999,6 +3132,8 @@ export function createEntityManager(deps) {
                 health: s.Health,
                 fireTicks: s.Fire,
                 age: s.Age,
+                woolColor: Number.isInteger(s.Color) ? s.Color : undefined,
+                sheared: !!s.Sheared,
                 persistent: !!s.PersistenceRequired,
                 customName: s.CustomName
             });
@@ -3008,17 +3143,20 @@ export function createEntityManager(deps) {
     return {
         MOB_TYPES,
         get entities() { return entities; },
+        get projectiles() { return projectiles; },
         get count() { return entities.length; },
         spawn,
         removeByUuid,
         clear,
         raycastEntity,
+        interactWithEntity,
         damageEntity,
         damageEntitiesInRadius,
         spawnPlayerArrow,
         tick,
         updateRenderInterpolation,
         isAnyEntityInBox,
+        isAnyProjectileInBox,
         exportState,
         importState
     };

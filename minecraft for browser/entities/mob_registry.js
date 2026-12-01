@@ -19,6 +19,26 @@ export const MOB_TYPES = Object.freeze({
     SPIDER: "minecraft:spider"
 });
 
+// Minecraft Java Edition DyeColor.java 準拠 16色パレット (0..15)
+export const SHEEP_COLORS = Object.freeze([
+    Object.freeze({ id: 0, name: "white", woolKey: "WHITE_WOOL", dyeKey: "WHITE_DYE", hex: 0xF9FFFE }),
+    Object.freeze({ id: 1, name: "orange", woolKey: "ORANGE_WOOL", dyeKey: "ORANGE_DYE", hex: 0xF9801D }),
+    Object.freeze({ id: 2, name: "magenta", woolKey: "MAGENTA_WOOL", dyeKey: "MAGENTA_DYE", hex: 0xC74EBD }),
+    Object.freeze({ id: 3, name: "light_blue", woolKey: "LIGHT_BLUE_WOOL", dyeKey: "LIGHT_BLUE_DYE", hex: 0x3AB3DA }),
+    Object.freeze({ id: 4, name: "yellow", woolKey: "YELLOW_WOOL", dyeKey: "YELLOW_DYE", hex: 0xFED83D }),
+    Object.freeze({ id: 5, name: "lime", woolKey: "LIME_WOOL", dyeKey: "LIME_DYE", hex: 0x80C71F }),
+    Object.freeze({ id: 6, name: "pink", woolKey: "PINK_WOOL", dyeKey: "PINK_DYE", hex: 0xF38BAA }),
+    Object.freeze({ id: 7, name: "gray", woolKey: "GRAY_WOOL", dyeKey: "GRAY_DYE", hex: 0x474F52 }),
+    Object.freeze({ id: 8, name: "light_gray", woolKey: "LIGHT_GRAY_WOOL", dyeKey: "LIGHT_GRAY_DYE", hex: 0x9D9D97 }),
+    Object.freeze({ id: 9, name: "cyan", woolKey: "CYAN_WOOL", dyeKey: "CYAN_DYE", hex: 0x169C9C }),
+    Object.freeze({ id: 10, name: "purple", woolKey: "PURPLE_WOOL", dyeKey: "PURPLE_DYE", hex: 0x8932B8 }),
+    Object.freeze({ id: 11, name: "blue", woolKey: "BLUE_WOOL", dyeKey: "BLUE_DYE", hex: 0x3C44AA }),
+    Object.freeze({ id: 12, name: "brown", woolKey: "BROWN_WOOL", dyeKey: "BROWN_DYE", hex: 0x835432 }),
+    Object.freeze({ id: 13, name: "green", woolKey: "GREEN_WOOL", dyeKey: "GREEN_DYE", hex: 0x5E7C16 }),
+    Object.freeze({ id: 14, name: "red", woolKey: "RED_WOOL", dyeKey: "RED_DYE", hex: 0xB02E26 }),
+    Object.freeze({ id: 15, name: "black", woolKey: "BLACK_WOOL", dyeKey: "BLACK_DYE", hex: 0x1D1D21 })
+]);
+
 const _mobDefinitions = new Map();
 const _textureLoader = new THREE.TextureLoader();
 const _entityTextureCache = new Map(); // path -> { texture, state: "loading"|"loaded"|"error", width, height, waiters }
@@ -534,6 +554,7 @@ registerMobType(MOB_TYPES.PIG, {
     spawnGroupMax: 4,
     texture: "textures/entity/pig/pig.png",
     defaultTexSize: [64, 32],
+    drops: [{ key: "PORKCHOP", cookedKey: "COOKED_PORKCHOP", min: 1, max: 3 }],
     parts: [
         // 頭＋鼻（首関節 pivot: y=12px, z=+6px）
         { role: "head", pivot: [0, 12, 6], offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [0, 0], color: 0xf4b2af },
@@ -612,6 +633,7 @@ registerMobType(MOB_TYPES.ZOMBIE, {
     spawnGroupMax: 4,
     texture: "textures/entity/zombie/zombie.png",
     defaultTexSize: [64, 64],
+    drops: [{ key: "ROTTEN_FLESH", min: 0, max: 2 }],
     parts: [
         { role: "head", pivot: [0, 24, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0x568249 },
         { role: "body", pivot: [0, 24, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0x2b8b96 },
@@ -642,6 +664,7 @@ registerMobType(MOB_TYPES.COW, {
     spawnGroupMax: 4,
     texture: "textures/entity/cow/cow.png",
     defaultTexSize: [64, 32],
+    drops: [{ key: "BEEF", cookedKey: "COOKED_BEEF", min: 1, max: 3 }],
     parts: [
         { role: "head", pivot: [0, 20, 8], offset: [0, 0, 3], pxSize: [8, 8, 6], uv: [0, 0], color: 0x443626 },
         { role: "hornR", parent: "head", offset: [-4.5, 3.5, 3.5], pxSize: [1, 3, 1], uv: [22, 0], color: 0xc2b8a3 },
@@ -676,6 +699,10 @@ registerMobType(MOB_TYPES.CHICKEN, {
     spawnGroupMax: 4,
     texture: "textures/entity/chicken.png",
     defaultTexSize: [64, 32],
+    drops: [
+        { key: "RAW_CHICKEN", cookedKey: "COOKED_CHICKEN", min: 1, max: 1 },
+        { key: "FEATHER", min: 0, max: 2 }
+    ],
     parts: [
         { role: "head", pivot: [0, 9, 4], offset: [0, 3, 0.5], pxSize: [4, 6, 3], uv: [0, 0], color: 0xf4f4f4 },
         { role: "beak", parent: "head", offset: [0, 3, 3], pxSize: [4, 2, 2], uv: [14, 0], color: 0xd9a032 },
@@ -711,6 +738,7 @@ registerMobType(MOB_TYPES.CREEPER, {
     spawnGroupMax: 2,
     texture: "textures/entity/creeper/creeper.png",
     defaultTexSize: [64, 32],
+    drops: [{ key: "GUNPOWDER", min: 0, max: 2 }],
     parts: [
         { role: "head", pivot: [0, 18, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0x4ca64c },
         { role: "body", pivot: [0, 18, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0x3f963f },
@@ -758,7 +786,10 @@ registerMobType(MOB_TYPES.SKELETON, {
         idleRot: [-0.25, Math.PI * 0.5, Math.PI * 0.75], // 待機時: 体の側面に沿って前後横向き＋下向き（プレイヤーへ面を向けない）
         aimRot: [0, Math.PI * 0.5, Math.PI * 0.75]       // 敵対時: 縦構え・正面照準
     },
-    drops: [{ key: "ARROW", min: 0, max: 2 }],
+    drops: [
+        { key: "ARROW", min: 0, max: 2 },
+        { key: "BONE", min: 0, max: 2 }
+    ],
     parts: [
         { role: "head", pivot: [0, 24, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0xd8d8d8 },
         { role: "body", pivot: [0, 24, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0xc8c8c8 },
@@ -798,6 +829,7 @@ registerMobType(MOB_TYPES.SPIDER, {
     emissiveFallbackTextures: ["textures/entity/spider_eyes.png"],
     emissiveExtractRedFallback: true,
     defaultTexSize: [64, 32],
+    drops: [{ key: "STRING", min: 0, max: 2 }],
     parts: [
         { role: "head", pivot: [0, 9, 3], offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], color: 0x342d27 },
         { role: "eyesHead", parent: "head", overlay: true, emissive: true, offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], inflate: 0.08, color: 0xff2222 },
@@ -893,26 +925,44 @@ export function createMobMesh(mobDef) {
         partMaterials.push(mat);
     }
 
-    const overlayTintHex = mobDef.overlayTint ?? 0xffffff;
+    let currentOverlayTintHex = mobDef.overlayTint ?? 0xffffff;
+    let overlayHidden = false;
+    let overlayReady = false;
     let emissiveApplied = false;
     let emissiveFallbackNeeded = false;
     let loadedBaseTexImg = null;
 
     const applyOverlayTexture = (tex, texW, texH, useUv64) => {
         if (root.userData.disposed) return;
+        overlayReady = true;
         for (let i = 0; i < overlayMeshes.length; i++) {
             const m = overlayMeshes[i];
             const p = m.userData.partDef;
             const uvOrigin = (useUv64 && p.uv64) ? p.uv64 : p.uv;
             applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], uvOrigin[0], uvOrigin[1], texW, texH, p.mirror === true);
-            m.visible = true;
+            m.visible = !overlayHidden;
         }
         for (let i = 0; i < overlayMaterials.length; i++) {
             const mat = overlayMaterials[i];
             mat.map = tex;
-            mat.userData.baseColor.setHex(overlayTintHex);
-            mat.color.setHex(overlayTintHex);
+            mat.userData.baseColor.setHex(currentOverlayTintHex);
+            mat.color.setHex(currentOverlayTintHex);
             mat.needsUpdate = true;
+        }
+    };
+
+    const setSheepAppearance = (colorIdx, sheared) => {
+        const entry = SHEEP_COLORS[colorIdx & 15] || SHEEP_COLORS[0];
+        currentOverlayTintHex = entry.hex;
+        overlayHidden = !!sheared;
+        if (!overlayReady) return;
+        for (let i = 0; i < overlayMeshes.length; i++) {
+            overlayMeshes[i].visible = !overlayHidden;
+        }
+        for (let i = 0; i < overlayMaterials.length; i++) {
+            const mat = overlayMaterials[i];
+            mat.userData.baseColor.setHex(currentOverlayTintHex);
+            mat.color.setHex(currentOverlayTintHex);
         }
     };
 
@@ -1081,6 +1131,7 @@ export function createMobMesh(mobDef) {
     root.userData.partMaterials = partMaterials;
     root.userData.heldItemGroup = heldItemGroup;
     root.userData.setHeldItemStage = setHeldItemStage;
+    root.userData.setSheepAppearance = setSheepAppearance;
     return root;
 }
 

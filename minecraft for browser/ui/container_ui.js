@@ -784,7 +784,7 @@ export function createContainerUI(deps) {
             <div class="mc-slot-label">持ち物</div>
             <div class="mc-slot-grid" id="mc-player-main-grid"></div>
             <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
-            <div class="mc-ui-hint">精錬: 丸石→石 / 砂→ガラス / 鉄鉱石→鉄インゴット / 金鉱石→金インゴット / 原木→木炭</div>
+            <div class="mc-ui-hint">精錬: 丸石→石 / 砂→ガラス / 鉄・金鉱石→インゴット / 原木→木炭 / 生肉→焼き肉</div>
         `;
         panel.querySelector("#mc-ui-close-btn").onclick = close;
 

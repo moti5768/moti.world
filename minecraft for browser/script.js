@@ -3424,6 +3424,7 @@ function setWorldBlock(wx, wy, wz, newRaw, options = null) {
                 if (notifyRedstone) RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
                 if (notifyFluid) FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
                 FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
+                checkFallingBlocksNear(pos.x, pos.y, pos.z);
                 requestBlockSectionUpdate(pos.x, pos.y, pos.z);
             }
         } finally {
@@ -3469,6 +3470,7 @@ function notifyWorldBlockChanged(wx, wy, wz, oldRaw = 0, newRaw = null) {
                 RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
                 FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
                 FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
+                checkFallingBlocksNear(pos.x, pos.y, pos.z);
                 requestBlockSectionUpdate(pos.x, pos.y, pos.z);
             }
         } finally {
@@ -3776,6 +3778,396 @@ function updateBowCharge(delta) {
     updateBowChargeUI();
 }
 
+// ======================================================
+// 【食事システム ＆ Beta 1.8 / Java Edition 準拠 満腹度・体力自然回復】
+// ======================================================
+const eatState = {
+    active: false,
+    elapsed: 0,
+    duration: 1.6,
+    particleTimer: 0
+};
+
+function ensureHungerState() {
+    const d = PlayerData.data;
+    if (!Number.isFinite(d.foodSaturation)) d.foodSaturation = 5.0;
+    if (!Number.isFinite(d.foodExhaustion)) d.foodExhaustion = 0.0;
+    if (!Number.isFinite(d.foodTickTimer)) d.foodTickTimer = 0;
+    if (!Number.isFinite(d.hungerEffectTicks)) d.hungerEffectTicks = 0;
+    return d;
+}
+
+function resetPlayerHungerState() {
+    const d = PlayerData.data;
+    d.foodLevel = 20;
+    d.foodSaturation = 5.0;
+    d.foodExhaustion = 0.0;
+    d.foodTickTimer = 0;
+    d.hungerEffectTicks = 0;
+}
+
+function addPlayerExhaustion(amount) {
+    if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL || amount <= 0) return;
+    const d = ensureHungerState();
+    d.foodExhaustion = Math.min(40.0, d.foodExhaustion + amount);
+}
+
+function cancelEatState() {
+    if (!eatState.active && eatState.elapsed === 0) return;
+    eatState.active = false;
+    eatState.elapsed = 0;
+    eatState.particleTimer = 0;
+    FirstPersonHand.setEatState(false, 0, eatState.duration);
+}
+
+function canStartEating() {
+    if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return false;
+    const cfg = _blockConfigFastArray[activeBlockType];
+    if (!cfg || cfg.isFood !== true) return false;
+
+    // サバイバル時は満腹度20未満（または alwaysEdible）のときだけ食べられる
+    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        if (PlayerData.data.foodLevel >= 20 && cfg.alwaysEdible !== true) return false;
+        const heldSlot = InventoryUI.getSelectedSlotItem();
+        if (!heldSlot || heldSlot.count <= 0) return false;
+    }
+
+    // スニーク中でないとき、チェスト・かまど・作業台等へ照準していればブロック操作を優先
+    if (!sneakActive) {
+        camera.getWorldDirection(_workVec3_CamDir);
+        const hit = raycastVoxel(camera.position, _workVec3_CamDir, BLOCK_INTERACT_RANGE, false);
+        if (hit) {
+            const hitCfg = _blockConfigFastArray[hit.blockId];
+            if (hitCfg && typeof hitCfg.onInteract === "function") return false;
+        }
+    }
+    return true;
+}
+
+function canStartRightHoldUse() {
+    return canStartBowCharge() || canStartEating();
+}
+
+function setRightHoldUse(active, cancelled = false) {
+    if (active) {
+        if (canStartBowCharge()) {
+            cancelEatState();
+            setBowChargeHeld(true, false);
+            return;
+        }
+        if (canStartEating()) {
+            cancelBowCharge();
+            const cfg = _blockConfigFastArray[activeBlockType];
+            eatState.active = true;
+            eatState.elapsed = 0;
+            eatState.duration = (cfg && Number.isFinite(cfg.eatDuration)) ? cfg.eatDuration : 1.6;
+            eatState.particleTimer = 0.25;
+            FirstPersonHand.setEatState(true, 0, eatState.duration);
+        }
+        return;
+    }
+
+    if (bowChargeState.active) {
+        setBowChargeHeld(false, cancelled);
+    }
+    if (eatState.active) {
+        cancelEatState();
+    }
+}
+
+function finishEatingHeldFood(cfg) {
+    const d = ensureHungerState();
+    const nutrition = cfg.foodNutrition ?? 2;
+    const satAdd = cfg.foodSaturation ?? (nutrition * 0.6);
+
+    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        if (!InventoryUI.consumeSelectedSlot(1)) return;
+    }
+
+    d.foodLevel = Math.min(20, (d.foodLevel | 0) + nutrition);
+    d.foodSaturation = Math.min(d.foodLevel, d.foodSaturation + satAdd);
+
+    if (cfg.hungerEffectChance && Math.random() < cfg.hungerEffectChance) {
+        d.hungerEffectTicks = Math.max(d.hungerEffectTicks, 600); // 30秒間の空腹（食中毒）
+        addChatMessage(`${cfg.name} を食べてお腹を壊した... (30秒)`, "#a3d955");
+    } else {
+        addChatMessage(`${cfg.name} を食べた (満腹度: ${d.foodLevel}/20)`, "#88ff88");
+    }
+    ContainerUI.updateSurvivalHUD(PlayerData.data, isEyeInWater);
+}
+
+function updateEating(delta) {
+    if (!eatState.active) return;
+    const cfg = _blockConfigFastArray[activeBlockType];
+    if (
+        !cfg ||
+        cfg.isFood !== true ||
+        isPaused ||
+        isInventoryOpen ||
+        isContainerOpen ||
+        (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && PlayerData.data.foodLevel >= 20 && cfg.alwaysEdible !== true)
+    ) {
+        cancelEatState();
+        return;
+    }
+
+    eatState.elapsed += delta;
+    FirstPersonHand.setEatState(true, eatState.elapsed, eatState.duration);
+
+    // 咀嚼中の細かいクランチパーティクル
+    eatState.particleTimer -= delta;
+    if (eatState.particleTimer <= 0) {
+        eatState.particleTimer = 0.22;
+        camera.getWorldDirection(_workVec3_CamDir);
+        spawnEffectParticle(
+            "smoke",
+            camera.position.x + _workVec3_CamDir.x * 0.55 + (Math.random() - 0.5) * 0.14,
+            camera.position.y - 0.22 + _workVec3_CamDir.y * 0.45,
+            camera.position.z + _workVec3_CamDir.z * 0.55 + (Math.random() - 0.5) * 0.14,
+            (Math.random() - 0.5) * 0.04,
+            0.03,
+            (Math.random() - 0.5) * 0.04,
+            0.5
+        );
+    }
+
+    if (eatState.elapsed >= eatState.duration) {
+        finishEatingHeldFood(cfg);
+        cancelEatState();
+    }
+}
+
+/**
+ * 固定 20 TPS で実行する Beta 1.8 / Java Edition 準拠の満腹度・体力自然回復・空腹ダメージ
+ */
+function stepPlayerHungerAndRegen() {
+    if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL) return;
+    const d = ensureHungerState();
+
+    // 食中毒（腐った肉・生鶏肉）による追加消耗
+    if (d.hungerEffectTicks > 0) {
+        d.hungerEffectTicks--;
+        d.foodExhaustion += 0.005;
+    }
+
+    // 1. 消耗値 (Exhaustion) >= 4.0 で隠し満腹度 -> 満腹度の順に 1 減少
+    if (d.foodExhaustion >= 4.0) {
+        d.foodExhaustion -= 4.0;
+        if (d.foodSaturation > 0) {
+            d.foodSaturation = Math.max(0.0, d.foodSaturation - 1.0);
+        } else if (d.foodLevel > 0) {
+            d.foodLevel = Math.max(0, (d.foodLevel | 0) - 1);
+        }
+    }
+
+    // 2. 満腹度 18 以上で 80 ticks (4秒) ごとに HP +1 自然回復
+    if (d.foodLevel >= 18 && d.health > 0 && d.health < d.maxHealth) {
+        d.foodTickTimer++;
+        if (d.foodTickTimer >= 80) {
+            d.health = Math.min(d.maxHealth, d.health + 1);
+            d.foodExhaustion += 3.0;
+            d.foodTickTimer = 0;
+        }
+    } else if (d.foodLevel <= 0) {
+        // 3. 満腹度 0 で 80 ticks (4秒) ごとに空腹ダメージ -1（ノーマル準拠で HP 1 まで）
+        d.foodTickTimer++;
+        if (d.foodTickTimer >= 80) {
+            if (d.health > 1) {
+                d.health = Math.max(1, d.health - 1);
+                addChatMessage(`空腹でダメージ -1 (HP: ${Math.ceil(d.health)}/20)`, "#ff8855");
+            }
+            d.foodTickTimer = 0;
+        }
+    } else {
+        d.foodTickTimer = 0;
+    }
+}
+
+// ======================================================
+// 【Beta 1.8 準拠 ベッド就寝・朝スキップ ＆ リスポーン地点管理】
+// ======================================================
+const sleepState = {
+    active: false,
+    elapsed: 0,
+    duration: 1.4,
+    bedInfo: null
+};
+
+const _sleepFadeOverlayEl = (() => {
+    const el = document.createElement("div");
+    el.id = "mc-sleep-fade-overlay";
+    el.style.cssText =
+        "position:fixed;inset:0;background:#000;opacity:0;pointer-events:none;" +
+        "z-index:2200;display:none;align-items:center;justify-content:center;" +
+        "color:#fff;font-family:monospace,sans-serif;font-size:18px;text-shadow:2px 2px 0 #000;";
+    el.textContent = "おやすみなさい...";
+    document.body.appendChild(el);
+    return el;
+})();
+
+function cancelSleepState() {
+    sleepState.active = false;
+    sleepState.elapsed = 0;
+    sleepState.bedInfo = null;
+    if (_sleepFadeOverlayEl.style.display !== "none") {
+        _sleepFadeOverlayEl.style.display = "none";
+        _sleepFadeOverlayEl.style.opacity = "0";
+    }
+}
+
+function isSafeStandPos(wx, wy, wz) {
+    if (wy < 1 || wy + 1 >= CHUNK_HEIGHT) return false;
+    const floorId = getVoxelAtWorld(wx, wy - 1, wz, false);
+    const floorCfg = _blockConfigFastArray[floorId];
+    if (!floorCfg || floorCfg.collision === false) return false;
+    if (floorId === BLOCK_TYPES.LAVA || (BLOCK_TYPES.CACTUS && floorId === BLOCK_TYPES.CACTUS)) return false;
+
+    for (let dy = 0; dy <= 1; dy++) {
+        const bid = getVoxelAtWorld(wx, wy + dy, wz, false);
+        if (bid === BLOCK_TYPES.SKY) continue;
+        if (bid === BLOCK_TYPES.LAVA || (BLOCK_TYPES.FIRE && bid === BLOCK_TYPES.FIRE) || (BLOCK_TYPES.CACTUS && bid === BLOCK_TYPES.CACTUS)) {
+            return false;
+        }
+        const cfg = _blockConfigFastArray[bid];
+        if (cfg && cfg.collision !== false) return false;
+    }
+    return true;
+}
+
+function findSafeBedWakePos(bx, by, bz) {
+    const ring = [
+        [1, 0], [-1, 0], [0, 1], [0, -1],
+        [1, 1], [1, -1], [-1, 1], [-1, -1],
+        [2, 0], [-2, 0], [0, 2], [0, -2]
+    ];
+    for (let i = 0; i < ring.length; i++) {
+        const tx = bx + ring[i][0];
+        const tz = bz + ring[i][1];
+        if (isSafeStandPos(tx, by, tz)) return { x: tx + 0.5, y: by + 0.05, z: tz + 0.5 };
+        if (isSafeStandPos(tx, by + 1, tz)) return { x: tx + 0.5, y: by + 1.05, z: tz + 0.5 };
+        if (isSafeStandPos(tx, by - 1, tz)) return { x: tx + 0.5, y: by - 0.95, z: tz + 0.5 };
+    }
+    return { x: bx + 0.5, y: by + 0.65, z: bz + 0.5 };
+}
+
+function trySleepAtBed(bedInfo) {
+    if (!bedInfo || sleepState.active) return;
+
+    // 1. Beta 1.8 準拠: 夜間のみ就寝可能 (12542..23460 ticks)
+    const t = ((gameTime % TICKS_PER_DAY) + TICKS_PER_DAY) % TICKS_PER_DAY;
+    if (t < 12542 || t > 23460) {
+        addChatMessage("夜しか眠れません", "#ffff55");
+        return;
+    }
+
+    // 2. 距離チェック（ベッドから約4m以内）
+    const dBed = Math.hypot(
+        player.position.x - (bedInfo.headX + 0.5),
+        player.position.y - bedInfo.headY,
+        player.position.z - (bedInfo.headZ + 0.5)
+    );
+    if (dBed > 4.2) {
+        addChatMessage("ベッドから離れすぎています", "#ffaa55");
+        return;
+    }
+
+    // 3. Java Edition 準拠: 周囲 8m (高さ ±5m) 以内に敵対モブがいる場合は就寝不可
+    const ents = EntityManager.entities;
+    for (let i = 0; i < ents.length; i++) {
+        const e = ents[i];
+        if (!e || e.deathTime > 0 || !e.def || e.def.category !== "monster") continue;
+        if (
+            Math.abs(e.x - (bedInfo.headX + 0.5)) <= 8.0 &&
+            Math.abs(e.z - (bedInfo.headZ + 0.5)) <= 8.0 &&
+            Math.abs(e.y - bedInfo.headY) <= 5.0
+        ) {
+            addChatMessage("近くにモンスターがいるため眠れません", "#ffaa55");
+            return;
+        }
+    }
+
+    // 4. 就寝開始＆リスポーン地点を設定
+    PlayerData.data.spawnPoint = {
+        x: bedInfo.headX | 0,
+        y: bedInfo.headY | 0,
+        z: bedInfo.headZ | 0,
+        dimension: "minecraft:overworld"
+    };
+
+    cancelBowCharge();
+    cancelEatState();
+    resetMiningState();
+    releaseAllActiveInputs();
+
+    sleepState.active = true;
+    sleepState.elapsed = 0;
+    sleepState.bedInfo = bedInfo;
+    _sleepFadeOverlayEl.style.display = "flex";
+    _sleepFadeOverlayEl.style.opacity = "0";
+}
+
+function updateSleeping(delta) {
+    if (!sleepState.active) return;
+    sleepState.elapsed += delta;
+
+    const half = sleepState.duration * 0.65;
+    const alpha = Math.min(0.92, (sleepState.elapsed / half) * 0.92);
+    _sleepFadeOverlayEl.style.opacity = alpha.toFixed(3);
+
+    if (sleepState.elapsed >= sleepState.duration) {
+        const info = sleepState.bedInfo;
+        // 朝 (06:00 = 0 ticks) へスキップし、全チャンクの天空光へ即時反映
+        gameTime = 0;
+        updateGlobalSkyLight(gameTime);
+        SkySystem.update(gameTime);
+
+        if (info) {
+            const wake = findSafeBedWakePos(info.headX, info.headY, info.headZ);
+            player.position.set(wake.x, wake.y, wake.z);
+            player.prevPosition.copy(player.position);
+            player.velocity.set(0, 0, 0);
+        }
+
+        cancelSleepState();
+        addChatMessage("朝になりました（リスポーン地点を設定しました）", "#88ff88");
+    }
+}
+
+/**
+ * サバイバル死亡時の統一リスポーン処理（ベッド有効チェック＋初期スポーンフォールバック）
+ */
+function respawnPlayer() {
+    PlayerData.data.health = PlayerData.data.maxHealth;
+    resetPlayerHungerState();
+    PlayerData.data.fireTicks = 0;
+    PlayerData.data.air = PlayerData.data.maxAir;
+    PlayerData.data.fallDistance = 0;
+    envHurtInvulnTicks = 20;
+    cancelBowCharge();
+    cancelEatState();
+    cancelSleepState();
+
+    const sp = PlayerData.data.spawnPoint;
+    if (sp && BLOCK_TYPES.RED_BED) {
+        const bedId = getVoxelAtWorld(sp.x, sp.y, sp.z, false);
+        if (bedId === BLOCK_TYPES.RED_BED) {
+            const wake = findSafeBedWakePos(sp.x, sp.y, sp.z);
+            player.position.set(wake.x, wake.y, wake.z);
+            player.prevPosition.copy(player.position);
+            player.velocity.set(0, 0, 0);
+            addChatMessage("ベッドでリスポーンしました", "#ffff55");
+            return;
+        }
+        PlayerData.data.spawnPoint = null;
+        addChatMessage("リスポーン用のベッドが見つかりませんでした", "#ffaa55");
+    }
+
+    player.position.set(spawnX, Math.max(getTerrainHeight(spawnX, spawnZ), SEA_LEVEL + 2) + 2, spawnZ);
+    player.prevPosition.copy(player.position);
+    player.velocity.set(0, 0, 0);
+    addChatMessage("リスポーンしました", "#ffff55");
+}
+
 /**
  * Java Edition BlockBehaviour / BlockTags 準拠の適正ツール・必要ティア判定
  * requiresTool=true のブロックは必要ティアの適正ツールが無いと時間 5.0倍 ＆ ドロップ無し
@@ -3811,8 +4203,8 @@ function getBlockHarvestRule(bCfg) {
     if (n === "dirt" || n === "grass_block" || n === "sand" || n === "gravel" || n === "snow") {
         return { tool: "shovel", requiresTool: false, minTier: 0 };
     }
-    if (n.includes("leaves") || n === "white_wool" || n === "white_wool_carpet") {
-        return { tool: "hoe", requiresTool: false, minTier: 0 };
+    if (n.includes("leaves") || n.includes("wool") || n === "vine") {
+        return { tool: "shears", requiresTool: false, minTier: 0 };
     }
     return { tool: null, requiresTool: false, minTier: 0 };
 }
@@ -3848,9 +4240,10 @@ function breakBlockAt(bx, by, bz) {
     FirstPersonHand.triggerSwing();
 
     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        addPlayerExhaustion(0.005);
         const heldCfg = _blockConfigFastArray[activeBlockType];
         if (canHarvestBlockWithTool(cfg, heldCfg)) {
-            const drops = LootTableEngine.resolveBlockDrops(voxelIdOnly, voxelMeta);
+            const drops = LootTableEngine.resolveBlockDrops(voxelIdOnly, voxelMeta, heldCfg);
             for (let i = 0; i < drops.length; i++) {
                 ItemEntityManager.spawnBlockDrop(drops[i].blockId, bx, by, bz, drops[i].count);
             }
@@ -3904,6 +4297,7 @@ function breakBlockAt(bx, by, bz) {
         RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
         FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
         FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
+        checkFallingBlocksNear(pos.x, pos.y, pos.z);
         updateAffectedChunks(pos, false, null);
     }
 
@@ -3997,7 +4391,11 @@ function updateSurvivalMining(delta) {
     const canHarvest = canHarvestBlockWithTool(cfg, heldCfg);
 
     let speedMult = 1.0;
-    if (rule.tool && heldCfg && heldCfg.toolType === rule.tool) {
+    if (heldCfg && heldCfg.isShears === true) {
+        if (cfg.geometryType === "leaves") speedMult = 15.0;
+        else if ((cfg.name || "").includes("wool")) speedMult = 5.0;
+        else if (cfg.name === "vine") speedMult = 2.0;
+    } else if (rule.tool && heldCfg && heldCfg.toolType === rule.tool) {
         speedMult = heldCfg.miningSpeed || 1.0;
     } else if (heldCfg && heldCfg.toolType === "sword" && cfg.geometryType === "leaves") {
         speedMult = 1.5;
@@ -4087,6 +4485,7 @@ function tryAttackEntity() {
     FirstPersonHand.triggerSwing();
 
     if (hitApplied && PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        addPlayerExhaustion(0.1);
         const heldCfg = _blockConfigFastArray[activeBlockType];
         if (heldCfg && heldCfg.isTool === true) {
             const wearCost = (heldCfg.toolType === "sword") ? 1 : 2;
@@ -4108,6 +4507,33 @@ function interactWithBlock(action) {
         stopInteraction("left");
         stopInteraction("touch");
         return;
+    }
+
+    if (action === "place") {
+        const heldCfg = _blockConfigFastArray[activeBlockType];
+        if (heldCfg && (heldCfg.isShears === true || heldCfg.isDye === true)) {
+            camera.getWorldDirection(_workVec3_CamDir);
+            const blockHitForMob = raycastVoxel(camera.position, _workVec3_CamDir, ENTITY_ATTACK_RANGE, false);
+            const maxEntDist = blockHitForMob ? blockHitForMob.distance : ENTITY_ATTACK_RANGE;
+            const res = EntityManager.interactWithEntity(camera.position, _workVec3_CamDir, maxEntDist, heldCfg);
+            if (res && res.handled) {
+                FirstPersonHand.triggerSwing();
+                if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                    if (res.toolWear > 0) {
+                        const wearRes = InventoryUI.damageSelectedTool(res.toolWear);
+                        if (wearRes && wearRes.broken) {
+                            addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
+                        }
+                    }
+                    if (res.consumeItem) {
+                        InventoryUI.consumeSelectedSlot(1);
+                    }
+                }
+                stopInteraction("right");
+                stopInteraction("touch");
+                return;
+            }
+        }
     }
 
     const EPS = 1e-6;
@@ -4230,6 +4656,7 @@ function interactWithBlock(action) {
                         InventoryUI.openCraftingTable();
                     }
                 },
+                trySleepAtBed,
                 getBlock: _getBlockIdForPlacement,
                 getRaw: _getRawForPlacement,
                 setBlock: setWorldBlock,
@@ -4253,6 +4680,7 @@ function interactWithBlock(action) {
                 notifyNeighborsPP(hit.x, hit.y, hit.z, hitRaw, updatedRaw);
                 notifyNeighborsNC(hit.x, hit.y, hit.z);
                 RedstoneEngine.onBlockChanged(hit.x, hit.y, hit.z);
+                checkFallingBlocksNear(hit.x, hit.y, hit.z);
                 updateAffectedChunks({ x: hit.x, y: hit.y, z: hit.z }, false, _lightDirtySet);
                 updateTargetBlockDisplay(true);
                 FirstPersonHand.triggerSwing();
@@ -4445,6 +4873,7 @@ function interactWithBlock(action) {
         RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
         FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
         FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
+        checkFallingBlocksNear(pos.x, pos.y, pos.z);
         updateAffectedChunks(pos, false, null);
     }
 
@@ -4532,6 +4961,7 @@ const InventoryUI = createInventoryUI({
         activeBlockType = blockId;
         selectedHotbarIndex = slotIdx;
         cancelBowCharge();
+        cancelEatState();
         FirstPersonHand.setHeldBlock(blockId);
     },
     onOpenChanged: (opened) => {
@@ -5176,6 +5606,7 @@ function damagePlayerFromMob(amount, knockbackX, knockbackZ, sourceName) {
 
     envHurtInvulnTicks = 10; // Java Edition 無敵時間 10 ticks
     PlayerData.data.health = Math.max(0, PlayerData.data.health - amount);
+    addPlayerExhaustion(0.1);
     addChatMessage(`${sourceName} に攻撃された -${amount} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
 
     const len = Math.hypot(knockbackX, knockbackZ);
@@ -5189,16 +5620,7 @@ function damagePlayerFromMob(amount, knockbackX, knockbackZ, sourceName) {
     }
 
     if (PlayerData.data.health <= 0) {
-        PlayerData.data.health = PlayerData.data.maxHealth;
-        PlayerData.data.foodLevel = 20;
-        PlayerData.data.fireTicks = 0;
-        PlayerData.data.air = PlayerData.data.maxAir;
-        PlayerData.data.fallDistance = 0;
-        envHurtInvulnTicks = 20;
-        player.position.set(spawnX, Math.max(getTerrainHeight(spawnX, spawnZ), SEA_LEVEL + 2) + 2, spawnZ);
-        player.prevPosition.copy(player.position);
-        player.velocity.set(0, 0, 0);
-        addChatMessage("リスポーンしました", "#ffff55");
+        respawnPlayer();
     }
 }
 
@@ -5388,15 +5810,30 @@ const EntityManager = createEntityManager({
         }
     },
     onMobDrop: (dropKey, wx, wy, wz, count) => {
-        const bid = keyToId(dropKey);
+        let bid = keyToId(dropKey);
+        // 16色羊毛ブロック追加前の段階では白色羊毛へ安全フォールバック
+        if (bid <= 0 && typeof dropKey === "string" && dropKey.endsWith("_WOOL") && BLOCK_TYPES.WHITE_WOOL) {
+            bid = BLOCK_TYPES.WHITE_WOOL;
+        }
         if (bid > 0) {
             ItemEntityManager.spawnBlockDrop(bid, wx, wy, wz, count);
+        }
+    },
+    onSheepEatGrass: (bx, by, bz) => {
+        if (_getWorldBlockIdLoaded(bx, by, bz) === BLOCK_TYPES.GRASS && BLOCK_TYPES.DIRT) {
+            _particleCenterTmp.set(bx + 0.5, by + 0.85, bz + 0.5);
+            createMinecraftBreakParticles(_particleCenterTmp, BLOCK_TYPES.GRASS, 0.7, 0);
+            setWorldBlock(bx, by, bz, BLOCK_TYPES.DIRT);
         }
     },
     onPickupArrow: () => {
         if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return false;
         if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL) return true;
         return InventoryUI.addPickedBlock(BLOCK_TYPES.ARROW, 1);
+    },
+    onProjectileTouchBlock: (bx, by, bz) => {
+        triggerArrowButtonAt(bx, by, bz);
+        triggerEntityStepAt(bx, by, bz);
     },
     getFireAnimationTexture: getSharedFireAnimationTexture,
     spawnEffectParticle
@@ -5413,6 +5850,11 @@ const FallingBlockManager = createFallingBlockManager({
     getWorldLightCell: _getWorldLightCell,
     lightLevelFactors: LIGHT_LEVEL_FACTORS,
     createBreakParticles: createMinecraftBreakParticles,
+    onBreakDrop: (blockId, bx, by, bz) => {
+        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+            ItemEntityManager.spawnBlockDrop(blockId, bx, by, bz, 1);
+        }
+    },
     tickScheduler: TickScheduler,
     isChunkLoaded: (cx, cz) => loadedChunks.has(encodeChunkKey(cx, cz))
 });
@@ -5420,6 +5862,11 @@ const FallingBlockManager = createFallingBlockManager({
 function checkFallingBlocksNear(wx, wy, wz) {
     FallingBlockManager.scheduleCheck(wx, wy, wz);
     FallingBlockManager.scheduleCheck(wx, wy + 1, wz);
+    FallingBlockManager.scheduleCheck(wx, wy - 1, wz);
+    FallingBlockManager.scheduleCheck(wx + 1, wy, wz);
+    FallingBlockManager.scheduleCheck(wx - 1, wy, wz);
+    FallingBlockManager.scheduleCheck(wx, wy, wz + 1);
+    FallingBlockManager.scheduleCheck(wx, wy, wz - 1);
 }
 
 const ItemEntityManager = createItemEntityManager({
@@ -5547,11 +5994,29 @@ function isPlayerSteppingOnBlock(wx, wy, wz) {
 }
 
 /**
- * プレイヤーまたはモブが感圧板検出領域に乗っているか判定（Java Edition 準拠）
+ * 感圧板検出領域に反応対象エンティティが乗っているか判定（Java Edition 準拠）
+ * - 石の感圧板: プレイヤー・モブのみ
+ * - 木の感圧板: プレイヤー・モブ・ドロップアイテム・矢
  */
 function isAnyEntityOnBlock(wx, wy, wz) {
     if (isPlayerSteppingOnBlock(wx, wy, wz)) return true;
-    return EntityManager.isAnyEntityInBox(wx + 0.125, wy, wz + 0.125, wx + 0.875, wy + 0.25, wz + 0.875);
+    const minX = wx + 0.125, minY = wy - 0.02, minZ = wz + 0.125;
+    const maxX = wx + 0.875, maxY = wy + 0.30, maxZ = wz + 0.875;
+    if (EntityManager.isAnyEntityInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
+
+    const bid = _getWorldBlockIdLoaded(wx, wy, wz);
+    if (bid === BLOCK_TYPES.STONE_PRESSURE_PLATE) return false;
+
+    if (ItemEntityManager.isAnyItemInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
+    if (EntityManager.isAnyProjectileInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
+    return false;
+}
+
+function isArrowPressingButtonAt(wx, wy, wz) {
+    return EntityManager.isAnyProjectileInBox(
+        wx - 0.05, wy - 0.05, wz - 0.05,
+        wx + 1.05, wy + 1.05, wz + 1.05
+    );
 }
 
 const _burnoutParticleVec = new THREE.Vector3();
@@ -5568,6 +6033,7 @@ const RedstoneEngine = createRedstoneEngine({
     tickScheduler: TickScheduler,
     getCurrentTick: () => worldTickCount,
     isEntityOnBlock: isAnyEntityOnBlock,
+    isArrowPressingButton: isArrowPressingButtonAt,
     getBlockEntity: (wx, wy, wz) => BlockEntityManager.get(wx, wy, wz),
     ensureBlockEntity: (wx, wy, wz, typeId) => BlockEntityManager.get(wx, wy, wz) || BlockEntityManager.create(wx, wy, wz, typeId),
     getContainerAnalogSignal: (wx, wy, wz) => BlockEntityManager.getAnalogSignal(wx, wy, wz),
@@ -5697,6 +6163,9 @@ function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP 
     if (emitPP) {
         notifyNeighborsPP(wx, wy, wz, oldRaw, packed);
     }
+    if (getRawBlockId(oldRaw) !== getRawBlockId(packed)) {
+        checkFallingBlocksNear(wx, wy, wz);
+    }
     return true;
 }
 
@@ -5801,6 +6270,10 @@ function processRandomTicks(pCx, pCz) {
  */
 function runPhysicsStep() {
     player.prevPosition.copy(player.position);
+    if (sleepState.active) {
+        player.velocity.set(0, 0, 0);
+        return;
+    }
 
     const isSpectator = (PlayerData.data.gameMode === GAME_MODES.SPECTATOR);
     if (isSpectator) {
@@ -5859,7 +6332,13 @@ function runPhysicsStep() {
         }
     }
 
-    if (!flightMode && keys[" "] && player.onGround && !wasUnderwater && !wasInLava) {
+    // Java Edition 準拠: 満腹度 6 (肉3個) 以下または食事中・弓引き絞り中はダッシュ不可
+    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && (PlayerData.data.foodLevel <= 6 || eatState.active || bowChargeState.active)) {
+        dashActive = false;
+    }
+
+    const jumpedThisStep = (!flightMode && keys[" "] && player.onGround && !wasUnderwater && !wasInLava);
+    if (jumpedThisStep) {
         jumpRequest = true;
     }
 
@@ -5878,6 +6357,21 @@ function runPhysicsStep() {
     updateOnGround();
     applyPostMovePhysics();
 
+    // Java Edition Player#checkMovementStatistics 準拠の移動＆ジャンプ満腹消耗
+    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && !flightMode) {
+        if (jumpedThisStep) {
+            addPlayerExhaustion(dashActive ? 0.2 : 0.05);
+        }
+        const moveDistXZ = Math.hypot(player.position.x - player.prevPosition.x, player.position.z - player.prevPosition.z);
+        if (moveDistXZ > 0.001) {
+            if (wasUnderwater) {
+                addPlayerExhaustion(0.01 * moveDistXZ);
+            } else if (player.onGround && dashActive) {
+                addPlayerExhaustion(0.1 * moveDistXZ);
+            }
+        }
+    }
+
     // サバイバルモード時の落下ダメージ計算（Java Edition 準拠: 3マス超で1ダメージ/マス、溶岩は落下距離半減）
     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && !flightMode && !wasUnderwater) {
         if (wasInLava) {
@@ -5892,12 +6386,7 @@ function runPhysicsStep() {
                 PlayerData.data.health = Math.max(0, PlayerData.data.health - dmg);
                 addChatMessage(`落下ダメージ -${dmg} (HP: ${PlayerData.data.health}/20)`, "#ff5555");
                 if (PlayerData.data.health <= 0) {
-                    PlayerData.data.health = PlayerData.data.maxHealth;
-                    PlayerData.data.foodLevel = 20;
-                    player.position.set(spawnX, Math.max(getTerrainHeight(spawnX, spawnZ), SEA_LEVEL + 2) + 2, spawnZ);
-                    player.prevPosition.copy(player.position);
-                    player.velocity.set(0, 0, 0);
-                    addChatMessage("リスポーンしました", "#ffff55");
+                    respawnPlayer();
                 }
             }
             PlayerData.data.fallDistance = 0;
@@ -5967,16 +6456,7 @@ function runPhysicsStep() {
             PlayerData.data.health = Math.max(0, PlayerData.data.health - amount);
             addChatMessage(`${message} -${amount} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
             if (PlayerData.data.health <= 0) {
-                PlayerData.data.health = PlayerData.data.maxHealth;
-                PlayerData.data.foodLevel = 20;
-                PlayerData.data.fireTicks = 0;
-                PlayerData.data.air = PlayerData.data.maxAir;
-                PlayerData.data.fallDistance = 0;
-                envHurtInvulnTicks = 20;
-                player.position.set(spawnX, Math.max(getTerrainHeight(spawnX, spawnZ), SEA_LEVEL + 2) + 2, spawnZ);
-                player.prevPosition.copy(player.position);
-                player.velocity.set(0, 0, 0);
-                addChatMessage("リスポーンしました", "#ffff55");
+                respawnPlayer();
             }
             return true;
         };
@@ -6156,6 +6636,45 @@ function processEntityBlockSteps() {
         const e = ents[i];
         triggerEntityStepAt(Math.floor(e.x), Math.floor(e.y), Math.floor(e.z));
     }
+
+    const droppedItems = ItemEntityManager.items;
+    for (let i = 0; i < droppedItems.length; i++) {
+        const it = droppedItems[i];
+        triggerEntityStepAt(Math.floor(it.x), Math.floor(it.y), Math.floor(it.z));
+    }
+
+    const arrows = EntityManager.projectiles;
+    for (let i = 0; i < arrows.length; i++) {
+        const pr = arrows[i];
+        const ax = Math.floor(pr.x), ay = Math.floor(pr.y), az = Math.floor(pr.z);
+        triggerArrowButtonAt(ax, ay, az);
+        triggerEntityStepAt(ax, ay, az);
+        triggerEntityStepAt(ax, ay + 1, az);
+    }
+}
+
+/**
+ * 矢が木のボタン (OAK_BUTTON) に触れた・刺さったときに ON にし、30 ticks 後の解放チェックを予約する
+ */
+function triggerArrowButtonAt(x, y, z) {
+    if (y < 0 || y >= CHUNK_HEIGHT) return;
+    const raw = _getWorldRawLoaded(x, y, z);
+    if (raw <= 0) return;
+    const id = getRawBlockId(raw);
+    const cfg = _blockConfigFastArray[id];
+    if (!cfg || cfg.redstoneRole !== "button") return;
+    if (id !== BLOCK_TYPES.OAK_BUTTON && cfg.arrowsCanPress !== true) return;
+    if (!hasBlockStateProp(id, "powered")) return;
+
+    const meta = getRawLocalState(raw);
+    const holdTicks = cfg.buttonHoldTicks ?? 30;
+    if (!getBlockStateProp(id, meta, "powered")) {
+        const nextMeta = setBlockStateProp(id, meta, "powered", true);
+        if (setBlockFromWorldTick(x, y, z, packRawBlock(id, nextMeta), true)) {
+            RedstoneEngine.onBlockChanged(x, y, z, raw);
+        }
+    }
+    TickScheduler.schedule(x, y, z, holdTicks, "redstone_device", -1, 0);
 }
 
 /**
@@ -6277,6 +6796,7 @@ function runWorldTick(pCx, pCz) {
         }
         PistonEngine.runBlockEvents(worldTickCount);    // Phase 2: ピストン BlockEvent 実行
         PistonEngine.tickMovingBlocks(worldTickCount);  // Phase 3: 移動中ブロック(2gt)の到着確定
+        stepPlayerHungerAndRegen();
         processRandomTicks(pCx, pCz);
         spawnAmbientBlockParticles();
         ContainerUI.refreshIfOpen();
@@ -6399,9 +6919,13 @@ function animate() {
         ChestAnimator.update(delta);
         updateSurvivalMining(delta);
         updateBowCharge(delta);
+        updateEating(delta);
+        updateSleeping(delta);
     } else {
         resetMiningState();
         cancelBowCharge();
+        cancelEatState();
+        cancelSleepState();
         // ポーズ中は残余アキュムレータを破棄し、再開時のワープを防止
         physicsAccumulator = 0;
         worldTickAccumulator = 0;
@@ -7180,9 +7704,12 @@ async function startGame(
     FirstPersonHand.reset();
     resetMiningState();
     cancelBowCharge();
+    cancelEatState();
+    cancelSleepState();
     isMiningHeld = false;
     miningCooldown = 0;
     PlayerData.reset();
+    resetPlayerHungerState();
     PhysicsEngine.reset();
     wasUnderwater = false;
     wasInLava = false;
@@ -7532,8 +8059,31 @@ const InputController = createInputController({
     },
     onInteractBlock: (action) => interactWithBlock(action),
     onPlaceRelease: () => { lastPlacedKey = null; },
-    isRightHoldUseMode: canStartBowCharge,
-    onRightHoldStateChange: setBowChargeHeld,
+    onTapAttackEntity: () => {
+        if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return false;
+        const heldCfg = _blockConfigFastArray[activeBlockType];
+        // ハサミ・染料を持っているときは羊への毛刈り/染色を優先
+        if (heldCfg && (heldCfg.isShears === true || heldCfg.isDye === true)) {
+            camera.getWorldDirection(_workVec3_CamDir);
+            const blockHit = raycastVoxel(camera.position, _workVec3_CamDir, ENTITY_ATTACK_RANGE, false);
+            const maxDist = blockHit ? blockHit.distance : ENTITY_ATTACK_RANGE;
+            const res = EntityManager.interactWithEntity(camera.position, _workVec3_CamDir, maxDist, heldCfg);
+            if (res && res.handled) {
+                FirstPersonHand.triggerSwing();
+                if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                    if (res.toolWear > 0) {
+                        const wearRes = InventoryUI.damageSelectedTool(res.toolWear);
+                        if (wearRes && wearRes.broken) addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
+                    }
+                    if (res.consumeItem) InventoryUI.consumeSelectedSlot(1);
+                }
+                return true;
+            }
+        }
+        return tryAttackEntity();
+    },
+    isRightHoldUseMode: canStartRightHoldUse,
+    onRightHoldStateChange: setRightHoldUse,
     isHoldMiningMode: () => PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
     onMiningStateChange: (active) => {
         if (active && tryAttackEntity()) {
@@ -7606,6 +8156,8 @@ const InputController = createInputController({
             : (cur === GAME_MODES.SURVIVAL ? GAME_MODES.SPECTATOR : GAME_MODES.CREATIVE);
         PlayerData.setGameMode(nextMode);
         resetMiningState();
+        cancelBowCharge();
+        cancelEatState();
         isMiningHeld = false;
         if (nextMode === GAME_MODES.SURVIVAL) {
             flightMode = false;

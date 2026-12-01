@@ -887,6 +887,208 @@ const GEOMETRY_BUILDERS = {
         lock.dispose();
         return merged;
     },
+    bed: (config, meta = 0) => {
+        const hasId = !!(config && typeof config.id === "number");
+        const dirName = hasId ? getBlockStateProp(config.id, meta, "bedDir") : "north";
+        const isHead = hasId ? (getBlockStateProp(config.id, meta, "part") === "head") : true;
+
+        // 6方向ごとにグループ分離（getBakedCustomTemplate の面別シェーディング＆ライト参照を正確に適用）
+        // dir: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z
+        const dirNormals = [
+            [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]
+        ];
+        const buckets = Array.from({ length: 6 }, () => ({ pos: [], norm: [], uv: [], idx: [], vCount: 0 }));
+
+        const addQuad = (dir, c0, c1, c2, c3, u0, v0, u1, v1, u2, v2, u3, v3) => {
+            const b = buckets[dir];
+            const n = dirNormals[dir];
+            const base = b.vCount;
+            b.pos.push(
+                c0[0], c0[1], c0[2],
+                c1[0], c1[1], c1[2],
+                c2[0], c2[1], c2[2],
+                c3[0], c3[1], c3[2]
+            );
+            for (let k = 0; k < 4; k++) b.norm.push(n[0], n[1], n[2]);
+            b.uv.push(
+                u0 / 64, 1.0 - v0 / 64,
+                u1 / 64, 1.0 - v1 / 64,
+                u2 / 64, 1.0 - v2 / 64,
+                u3 / 64, 1.0 - v3 / 64
+            );
+            b.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+            b.vCount += 4;
+        };
+
+        // マットレス本体（高さ y = 3/16 .. 9/16、基準向き: north = -Z が頭端, +Z が足端）
+        const y0 = 3 / 16;
+        const y1 = 9 / 16;
+
+        if (isHead) {
+            // +Y (上面: 枕が -Z 側、赤毛布が +Z 側)
+            addQuad(2, [0, y1, 0], [0, y1, 1], [1, y1, 1], [1, y1, 0], 6, 6, 6, 22, 22, 22, 22, 6);
+            // -Y (底面: 木目)
+            addQuad(3, [0, y0, 1], [0, y0, 0], [1, y0, 0], [1, y0, 1], 28, 22, 28, 6, 44, 6, 44, 22);
+            // -Z (頭端側面: 上辺 y1 が py=6 で上面の白枕へ接続、下辺 y0 が py=0 で木枠)
+            addQuad(5, [1, y1, 0], [1, y0, 0], [0, y0, 0], [0, y1, 0], 22, 6, 22, 0, 6, 0, 6, 6);
+            // +Z (足パーツとの接続面: プレビュー時にも赤く表示)
+            addQuad(4, [0, y1, 1], [0, y0, 1], [1, y0, 1], [1, y1, 1], 6, 22, 6, 16, 22, 16, 22, 22);
+            // -X (西側面: 展開図 [0..6, 6..22] を 90° 回転して上面左辺 px=6 へ接続)
+            addQuad(1, [0, y1, 0], [0, y0, 0], [0, y0, 1], [0, y1, 1], 6, 6, 0, 6, 0, 22, 6, 22);
+            // +X (東側面: 展開図 [22..28, 6..22] を 90° 回転して上面右辺 px=22 へ接続)
+            addQuad(0, [1, y1, 1], [1, y0, 1], [1, y0, 0], [1, y1, 0], 22, 22, 28, 22, 28, 6, 22, 6);
+        } else {
+            // +Y (上面: 赤い掛け布団)
+            addQuad(2, [0, y1, 0], [0, y1, 1], [1, y1, 1], [1, y1, 0], 6, 28, 6, 44, 22, 44, 22, 28);
+            // -Y (底面: 木目)
+            addQuad(3, [0, y0, 1], [0, y0, 0], [1, y0, 0], [1, y0, 1], 28, 44, 28, 28, 44, 28, 44, 44);
+            // +Z (足端側面: [22..38, 22..28] ※上辺 y1 が py=28 で赤毛布側、下辺 y0 が py=22 で木枠側)
+            addQuad(4, [0, y1, 1], [0, y0, 1], [1, y0, 1], [1, y1, 1], 22, 28, 22, 22, 38, 22, 38, 28);
+            // -Z (頭パーツとの接続面)
+            addQuad(5, [1, y1, 0], [1, y0, 0], [0, y0, 0], [0, y1, 0], 22, 28, 22, 34, 6, 34, 6, 28);
+            // -X (西側面: [0..6, 28..44])
+            addQuad(1, [0, y1, 0], [0, y0, 0], [0, y0, 1], [0, y1, 1], 6, 28, 0, 28, 0, 44, 6, 44);
+            // +X (東側面: [22..28, 28..44])
+            addQuad(0, [1, y1, 1], [1, y0, 1], [1, y0, 0], [1, y1, 0], 22, 44, 28, 44, 28, 28, 22, 28);
+        }
+
+        // 木製の脚 (3x3x3 px、高さ y = 0 .. 3/16)
+        const addLeg = (lx0, lz0, lu, lv) => {
+            const lx1 = lx0 + 3 / 16;
+            const lz1 = lz0 + 3 / 16;
+            const ly0 = 0;
+            const ly1 = 3 / 16;
+            addQuad(5, [lx1, ly1, lz0], [lx1, ly0, lz0], [lx0, ly0, lz0], [lx0, ly1, lz0], lu + 3, lv + 3, lu + 3, lv + 6, lu + 6, lv + 6, lu + 6, lv + 3);
+            addQuad(4, [lx0, ly1, lz1], [lx0, ly0, lz1], [lx1, ly0, lz1], [lx1, ly1, lz1], lu + 9, lv + 3, lu + 9, lv + 6, lu + 12, lv + 6, lu + 12, lv + 3);
+            addQuad(1, [lx0, ly1, lz0], [lx0, ly0, lz0], [lx0, ly0, lz1], [lx0, ly1, lz1], lu, lv + 3, lu, lv + 6, lu + 3, lv + 6, lu + 3, lv + 3);
+            addQuad(0, [lx1, ly1, lz1], [lx1, ly0, lz1], [lx1, ly0, lz0], [lx1, ly1, lz0], lu + 6, lv + 3, lu + 6, lv + 6, lu + 9, lv + 6, lu + 9, lv + 3);
+            addQuad(3, [lx0, ly0, lz1], [lx0, ly0, lz0], [lx1, ly0, lz0], [lx1, ly0, lz1], lu + 6, lv, lu + 6, lv + 3, lu + 9, lv + 3, lu + 9, lv);
+        };
+
+        if (isHead) {
+            addLeg(0, 0, 50, 0);
+            addLeg(13 / 16, 0, 50, 6);
+        } else {
+            addLeg(0, 13 / 16, 50, 12);
+            addLeg(13 / 16, 13 / 16, 50, 18);
+        }
+
+        let totalVerts = 0;
+        let totalIndices = 0;
+        for (let d = 0; d < 6; d++) {
+            totalVerts += buckets[d].vCount;
+            totalIndices += buckets[d].idx.length;
+        }
+
+        const posArr = new Float32Array(totalVerts * 3);
+        const normArr = new Float32Array(totalVerts * 3);
+        const uvArr = new Float32Array(totalVerts * 2);
+        const idxArr = new Uint16Array(totalIndices);
+        const geom = new THREE.BufferGeometry();
+
+        let vOff = 0;
+        let iOff = 0;
+        for (let d = 0; d < 6; d++) {
+            const b = buckets[d];
+            if (b.vCount === 0) continue;
+            posArr.set(b.pos, vOff * 3);
+            normArr.set(b.norm, vOff * 3);
+            uvArr.set(b.uv, vOff * 2);
+            const ic = b.idx.length;
+            for (let k = 0; k < ic; k++) idxArr[iOff + k] = b.idx[k] + vOff;
+            geom.addGroup(iOff, ic, 0);
+            vOff += b.vCount;
+            iOff += ic;
+        }
+
+        geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+        geom.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+        geom.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+        geom.setIndex(new THREE.BufferAttribute(idxArr, 1));
+
+        // ブロック中心 (0.5, 0, 0.5) 基準で bedDir 方向へ回転（法線も自動で回転）
+        let rotY = 0;
+        if (dirName === "east") rotY = -Math.PI / 2;
+        else if (dirName === "south") rotY = Math.PI;
+        else if (dirName === "west") rotY = Math.PI / 2;
+
+        if (rotY !== 0) {
+            geom.translate(-0.5, 0, -0.5);
+            geom.rotateY(rotY);
+            geom.translate(0.5, 0, 0.5);
+        }
+        return geom;
+    },
+    bed_item: () => {
+        // インベントリ・ホットバー・手持ち・ドロップ専用の 2マス長フルベッドモデル (1.0 x 9/16 x 2.0)
+        const pos = [];
+        const norm = [];
+        const uv = [];
+        const idx = [];
+        let vBase = 0;
+
+        const addQuad = (c0, c1, c2, c3, n, u0, v0, u1, v1, u2, v2, u3, v3) => {
+            pos.push(
+                c0[0], c0[1], c0[2],
+                c1[0], c1[1], c1[2],
+                c2[0], c2[1], c2[2],
+                c3[0], c3[1], c3[2]
+            );
+            for (let k = 0; k < 4; k++) norm.push(n[0], n[1], n[2]);
+            uv.push(
+                u0 / 64, 1.0 - v0 / 64,
+                u1 / 64, 1.0 - v1 / 64,
+                u2 / 64, 1.0 - v2 / 64,
+                u3 / 64, 1.0 - v3 / 64
+            );
+            idx.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
+            vBase += 4;
+        };
+
+        const y0 = 3 / 16;
+        const y1 = 9 / 16;
+
+        // 1. 頭側半分 (z = 0 .. 1、継ぎ目の +Z 内面は省略)
+        addQuad([0, y1, 0], [0, y1, 1], [1, y1, 1], [1, y1, 0], [0, 1, 0], 6, 6, 6, 22, 22, 22, 22, 6);
+        addQuad([0, y0, 1], [0, y0, 0], [1, y0, 0], [1, y0, 1], [0, -1, 0], 28, 22, 28, 6, 44, 6, 44, 22);
+        addQuad([1, y1, 0], [1, y0, 0], [0, y0, 0], [0, y1, 0], [0, 0, -1], 22, 6, 22, 0, 6, 0, 6, 6);
+        addQuad([0, y1, 0], [0, y0, 0], [0, y0, 1], [0, y1, 1], [-1, 0, 0], 6, 6, 0, 6, 0, 22, 6, 22);
+        addQuad([1, y1, 1], [1, y0, 1], [1, y0, 0], [1, y1, 0], [1, 0, 0], 22, 22, 28, 22, 28, 6, 22, 6);
+
+        // 2. 足側半分 (z = 1 .. 2、継ぎ目の -Z 内面は省略)
+        addQuad([0, y1, 1], [0, y1, 2], [1, y1, 2], [1, y1, 1], [0, 1, 0], 6, 28, 6, 44, 22, 44, 22, 28);
+        addQuad([0, y0, 2], [0, y0, 1], [1, y0, 1], [1, y0, 2], [0, -1, 0], 28, 44, 28, 28, 44, 28, 44, 44);
+        addQuad([0, y1, 2], [0, y0, 2], [1, y0, 2], [1, y1, 2], [0, 0, 1], 22, 28, 22, 22, 38, 22, 38, 28);
+        addQuad([0, y1, 1], [0, y0, 1], [0, y0, 2], [0, y1, 2], [-1, 0, 0], 6, 28, 0, 28, 0, 44, 6, 44);
+        addQuad([1, y1, 2], [1, y0, 2], [1, y0, 1], [1, y1, 1], [1, 0, 0], 22, 44, 28, 44, 28, 28, 22, 28);
+
+        // 3. 四隅の木製脚 4本
+        const addLeg = (lx0, lz0, lu, lv) => {
+            const lx1 = lx0 + 3 / 16;
+            const lz1 = lz0 + 3 / 16;
+            const ly0 = 0;
+            const ly1 = 3 / 16;
+            addQuad([lx1, ly1, lz0], [lx1, ly0, lz0], [lx0, ly0, lz0], [lx0, ly1, lz0], [0, 0, -1], lu + 3, lv + 3, lu + 3, lv + 6, lu + 6, lv + 6, lu + 6, lv + 3);
+            addQuad([lx0, ly1, lz1], [lx0, ly0, lz1], [lx1, ly0, lz1], [lx1, ly1, lz1], [0, 0, 1], lu + 9, lv + 3, lu + 9, lv + 6, lu + 12, lv + 6, lu + 12, lv + 3);
+            addQuad([lx0, ly1, lz0], [lx0, ly0, lz0], [lx0, ly0, lz1], [lx0, ly1, lz1], [-1, 0, 0], lu, lv + 3, lu, lv + 6, lu + 3, lv + 6, lu + 3, lv + 3);
+            addQuad([lx1, ly1, lz1], [lx1, ly0, lz1], [lx1, ly0, lz0], [lx1, ly1, lz0], [1, 0, 0], lu + 6, lv + 3, lu + 6, lv + 6, lu + 9, lv + 6, lu + 9, lv + 3);
+            addQuad([lx0, ly0, lz1], [lx0, ly0, lz0], [lx1, ly0, lz0], [lx1, ly0, lz1], [0, -1, 0], lu + 6, lv, lu + 6, lv + 3, lu + 9, lv + 3, lu + 9, lv);
+        };
+
+        addLeg(0, 0, 50, 0);
+        addLeg(13 / 16, 0, 50, 6);
+        addLeg(0, 29 / 16, 50, 12);
+        addLeg(13 / 16, 29 / 16, 50, 18);
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+        geom.setIndex(idx);
+        geom.clearGroups();
+        geom.addGroup(0, idx.length, 0);
+        return geom;
+    },
     fire: (config, meta = 1) => {
         // Minecraft Java Edition blockstates/fire.json + template_fire_side / template_fire_floor / template_fire_up 完全準拠
         // meta bit0:床(1), bit1:+X(2), bit2:-X(4), bit3:+Z(8), bit4:-Z(16), bit5:+Y天井(32)

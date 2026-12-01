@@ -28,6 +28,7 @@ export function createFallingBlockManager(deps) {
         getWorldLightCell,
         lightLevelFactors,
         createBreakParticles,
+        onBreakDrop = null,
         tickScheduler,
         isChunkLoaded
     } = deps;
@@ -74,27 +75,38 @@ export function createFallingBlockManager(deps) {
         return resolvedCell;
     }
 
+    function isFallingBlockId(id, cfg) {
+        if (cfg && cfg.isFallingBlock === true) return true;
+        return id === blockTypes.SAND || id === blockTypes.GRAVEL;
+    }
+
     /**
      * 下のブロックが落下通過可能か判定（Java Edition FallingBlock.isFree 準拠）
      */
     function canFallThrough(blockId) {
         if (blockId === blockTypes.SKY) return true;
+        if (blockId === blockTypes.WATER || blockId === blockTypes.LAVA || (blockTypes.FIRE && blockId === blockTypes.FIRE)) {
+            return true;
+        }
         const cfg = blockConfigFastArray[blockId];
         if (!cfg) return true;
-        if (cfg.geometryType === "water") return true;
+        if (cfg.geometryType === "water" || cfg.geometryType === "fire") return true;
         if (cfg.overwrite === true) return true;
         if (cfg.collision === false) return true;
         return false;
     }
 
     /**
-     * 着地先のマスをブロックとして置き換え可能か判定（空気・水・草花など overwrite 対象のみ）
+     * 着地先のマスをブロックとして置き換え可能か判定（空気・水・溶岩・炎・草花など overwrite 対象のみ）
      */
     function canReplaceOnLand(blockId) {
         if (blockId === blockTypes.SKY) return true;
+        if (blockId === blockTypes.WATER || blockId === blockTypes.LAVA || (blockTypes.FIRE && blockId === blockTypes.FIRE)) {
+            return true;
+        }
         const cfg = blockConfigFastArray[blockId];
         if (!cfg) return true;
-        if (cfg.geometryType === "water") return true;
+        if (cfg.geometryType === "water" || cfg.geometryType === "fire") return true;
         if (cfg.overwrite === true) return true;
         return false;
     }
@@ -112,7 +124,7 @@ export function createFallingBlockManager(deps) {
         if (raw <= 0) return false;
         const id = getRawBlockId(raw);
         const cfg = blockConfigFastArray[id];
-        if (!cfg || cfg.isFallingBlock !== true) return false;
+        if (!isFallingBlockId(id, cfg)) return false;
 
         const belowRaw = getWorldRawLoaded(x, y - 1, z);
         if (belowRaw < 0) return false;
@@ -177,9 +189,12 @@ export function createFallingBlockManager(deps) {
                 if (canReplaceOnLand(existingId)) {
                     setWorldBlock(bx, landY, bz, ent.rawVoxel);
                 } else {
-                    // 松明・スラブ・感圧板等の上へ着地した場合は本家同様に砕ける
+                    // 松明・スラブ・感圧板等の上へ着地した場合は本家同様に砕けてアイテム化
                     _particlePos.set(bx + 0.5, landY + 0.5, bz + 0.5);
                     createBreakParticles(_particlePos, ent.blockId, 0.9);
+                    if (typeof onBreakDrop === "function") {
+                        onBreakDrop(ent.blockId, bx, landY, bz);
+                    }
                 }
             }
         }
@@ -198,7 +213,7 @@ export function createFallingBlockManager(deps) {
 
         const id = getRawBlockId(raw);
         const cfg = blockConfigFastArray[id];
-        if (!cfg || cfg.isFallingBlock !== true) return;
+        if (!isFallingBlockId(id, cfg)) return;
 
         const belowRaw = getWorldRawLoaded(x, y - 1, z);
         if (belowRaw < 0) return;
