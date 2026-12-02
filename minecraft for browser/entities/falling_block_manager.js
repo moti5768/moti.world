@@ -29,13 +29,17 @@ export function createFallingBlockManager(deps) {
         lightLevelFactors,
         createBreakParticles,
         onBreakDrop = null,
+        onTntExplode = null,
+        spawnEffectParticle = null,
         tickScheduler,
         isChunkLoaded
     } = deps;
 
     const entities = [];
+    const primedTnts = [];
     const geomPool = [];
     const _particlePos = new THREE.Vector3();
+    const _tntWhiteMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
 
     function acquireBoxGeometry() {
         if (geomPool.length > 0) return geomPool.pop();
@@ -224,6 +228,191 @@ export function createFallingBlockManager(deps) {
         spawn(x, y, z, raw);
     });
 
+    function removePrimedTntAt(index) {
+        const t = primedTnts[index];
+        if (!t) return;
+        if (t.mesh) {
+            scene.remove(t.mesh);
+            releaseBoxGeometry(t.mesh.geometry);
+            t.mesh.geometry = null;
+            t.mesh.material = null;
+            t.mesh = null;
+        }
+        primedTnts.splice(index, 1);
+    }
+
+    function isSolidTntCollider(bx, by, bz) {
+        if (by < 0) return true;
+        if (by >= chunkHeight) return false;
+        const raw = getWorldRawLoaded(bx, by, bz);
+        if (raw <= 0) return false;
+        return !canFallThrough(getRawBlockId(raw));
+    }
+
+    function tntCollidesAt(cx, botY, cz) {
+        const hw = 0.49;
+        const ix0 = Math.floor(cx - hw) | 0;
+        const ix1 = Math.floor(cx + hw) | 0;
+        const iy0 = Math.floor(botY) | 0;
+        const iy1 = Math.floor(botY + 0.98) | 0;
+        const iz0 = Math.floor(cz - hw) | 0;
+        const iz1 = Math.floor(cz + hw) | 0;
+        for (let y = iy0; y <= iy1; y++) {
+            for (let x = ix0; x <= ix1; x++) {
+                for (let z = iz0; z <= iz1; z++) {
+                    if (isSolidTntCollider(x, y, z)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Java Edition PrimedTnt.java 準拠の着火済み TNT エンティティを生成する
+     */
+    function spawnPrimedTnt(wx, wy, wz, fuseTicks = 80) {
+        if (!blockTypes.TNT) return null;
+        const mats = getBlockMaterialsFast(blockTypes.TNT, 0);
+        if (!mats) return null;
+
+        if (primedTnts.length >= 64) {
+            removePrimedTntAt(0);
+        }
+
+        const geom = acquireBoxGeometry();
+        const lightCell = applyLightToGeometry(geom, wx, wy, wz, -1);
+
+        const mesh = new THREE.Mesh(geom, mats);
+        mesh.position.set(wx + 0.5, wy + 0.5, wz + 0.5);
+        mesh.frustumCulled = true;
+        scene.add(mesh);
+
+        // Java Edition 準拠: 着火直後にランダムな微小水平速度(0.02)＋上向き跳ね(0.2)
+        const angle = Math.random() * Math.PI * 2;
+        const tnt = {
+            x: wx + 0.5,
+            y: wy,
+            z: wz + 0.5,
+            prevX: wx + 0.5,
+            prevY: wy,
+            prevZ: wz + 0.5,
+            vx: -Math.sin(angle) * 0.02,
+            vy: 0.2,
+            vz: -Math.cos(angle) * 0.02,
+            onGround: false,
+            fuse: Math.max(1, fuseTicks | 0),
+            prevFuse: Math.max(1, fuseTicks | 0),
+            baseMats: mats,
+            isWhite: false,
+            lastLightCell: lightCell,
+            mesh
+        };
+        primedTnts.push(tnt);
+        return tnt;
+    }
+
+    /**
+     * 周囲の爆発から着火済み TNT へ爆風推進力を加える（TNTキャノン・連鎖飛び散り再現）
+     */
+    function applyExplosionImpulse(ex, ey, ez, radius) {
+        const blastR = Math.max(1.0, radius * 2.0);
+        for (let i = 0; i < primedTnts.length; i++) {
+            const t = primedTnts[i];
+            const dx = t.x - ex;
+            const dy = (t.y + 0.5) - ey;
+            const dz = t.z - ez;
+            const dist = Math.hypot(dx, dy, dz);
+            if (dist >= blastR || dist < 1e-4) continue;
+            const exposure = 1.0 - (dist / blastR);
+            const push = exposure * 1.15;
+            t.vx += (dx / dist) * push;
+            t.vy += (dy / dist) * push + 0.15 * exposure;
+            t.vz += (dz / dist) * push;
+            t.onGround = false;
+        }
+    }
+
+    function stepPrimedTnts() {
+        for (let i = primedTnts.length - 1; i >= 0; i--) {
+            const t = primedTnts[i];
+            const bx = Math.floor(t.x) | 0;
+            const bz = Math.floor(t.z) | 0;
+            if (!isChunkLoaded(bx >> 4, bz >> 4)) continue;
+
+            t.prevX = t.x;
+            t.prevY = t.y;
+            t.prevZ = t.z;
+            t.prevFuse = t.fuse;
+
+            t.vy -= FALL_GRAVITY;
+
+            // Y軸移動・着地
+            const nextY = t.y + t.vy;
+            if (!tntCollidesAt(t.x, nextY, t.z)) {
+                t.y = nextY;
+                t.onGround = false;
+            } else {
+                if (t.vy < 0) {
+                    t.y = Math.floor(t.y);
+                    t.onGround = true;
+                }
+                t.vy = 0;
+            }
+
+            // X軸移動
+            const nextX = t.x + t.vx;
+            if (!tntCollidesAt(nextX, t.y + 0.01, t.z)) {
+                t.x = nextX;
+            } else {
+                t.vx = 0;
+            }
+
+            // Z軸移動
+            const nextZ = t.z + t.vz;
+            if (!tntCollidesAt(t.x, t.y + 0.01, nextZ)) {
+                t.z = nextZ;
+            } else {
+                t.vz = 0;
+            }
+
+            t.vx *= FALL_DRAG;
+            t.vy *= FALL_DRAG;
+            t.vz *= FALL_DRAG;
+            if (t.onGround) {
+                t.vx *= 0.7;
+                t.vz *= 0.7;
+                t.vy *= -0.5;
+            }
+
+            t.fuse--;
+            if (t.fuse <= 0 || t.y < -32) {
+                const ex = t.x;
+                const ey = t.y + 0.0625;
+                const ez = t.z;
+                const shouldBoom = (t.fuse <= 0);
+                removePrimedTntAt(i);
+                if (shouldBoom && typeof onTntExplode === "function") {
+                    onTntExplode(ex, ey, ez, 4.0);
+                }
+                continue;
+            }
+
+            if (typeof spawnEffectParticle === "function" && (t.fuse & 1) === 0) {
+                spawnEffectParticle("smoke", t.x, t.y + 1.0, t.z, 0, 0.04, 0, 0.8);
+            }
+
+            // Java Edition TntRenderer 準拠: 5 ticks 周期で白フラッシュ点滅
+            const wantWhite = ((Math.floor(t.fuse / 5) & 1) === 0);
+            if (wantWhite !== t.isWhite) {
+                t.isWhite = wantWhite;
+                t.mesh.material = wantWhite ? _tntWhiteMat : t.baseMats;
+            }
+
+            const lightY = Math.max(0, Math.min(chunkHeight - 1, Math.floor(t.y + 0.5)));
+            t.lastLightCell = applyLightToGeometry(t.mesh.geometry, Math.floor(t.x) | 0, lightY, Math.floor(t.z) | 0, t.lastLightCell);
+        }
+    }
+
     function tick() {
         for (let i = entities.length - 1; i >= 0; i--) {
             const ent = entities[i];
@@ -269,14 +458,38 @@ export function createFallingBlockManager(deps) {
             const lightY = Math.max(0, Math.min(chunkHeight - 1, Math.floor(ent.y + 0.5)));
             ent.lastLightCell = applyLightToGeometry(ent.mesh.geometry, bx, lightY, bz, ent.lastLightCell);
         }
+        stepPrimedTnts();
     }
 
     function updateRenderInterpolation(alpha) {
+        const a = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
         for (let i = 0; i < entities.length; i++) {
             const ent = entities[i];
             if (!ent.mesh) continue;
-            const renderY = ent.prevY + (ent.y - ent.prevY) * alpha;
+            const renderY = ent.prevY + (ent.y - ent.prevY) * a;
             ent.mesh.position.set(ent.x, renderY + 0.5, ent.z);
+        }
+        for (let i = 0; i < primedTnts.length; i++) {
+            const t = primedTnts[i];
+            if (!t.mesh) continue;
+            const rx = t.prevX + (t.x - t.prevX) * a;
+            const ry = t.prevY + (t.y - t.prevY) * a;
+            const rz = t.prevZ + (t.z - t.prevZ) * a;
+            t.mesh.position.set(rx, ry + 0.5, rz);
+
+            // Java Edition TntRenderer 準拠: 残り 10 ticks 以下で爆発直前に膨張
+            const remFuse = t.prevFuse + (t.fuse - t.prevFuse) * a;
+            if (remFuse < 10.0) {
+                let f = 1.0 - (remFuse / 10.0);
+                if (f < 0) f = 0;
+                if (f > 1) f = 1;
+                f *= f;
+                f *= f;
+                const sc = 1.0 + f * 0.3;
+                t.mesh.scale.set(sc, sc, sc);
+            } else {
+                t.mesh.scale.set(1, 1, 1);
+            }
         }
     }
 
@@ -284,13 +497,18 @@ export function createFallingBlockManager(deps) {
         for (let i = entities.length - 1; i >= 0; i--) {
             removeEntityAt(i);
         }
+        for (let i = primedTnts.length - 1; i >= 0; i--) {
+            removePrimedTntAt(i);
+        }
     }
 
     return {
-        get count() { return entities.length; },
+        get count() { return entities.length + primedTnts.length; },
         canFallThrough,
         scheduleCheck,
         spawn,
+        spawnPrimedTnt,
+        applyExplosionImpulse,
         tick,
         updateRenderInterpolation,
         clear

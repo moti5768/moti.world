@@ -1434,3 +1434,41 @@ canvas,
         font-size: 10px;
     }
 }
+
+/* ======================================================
+   【死亡画面オーバーレイ (Java Edition 準拠)】
+   ====================================================== */
+.death-overlay {
+    background-color: rgba(115, 14, 14, 0.68);
+    backdrop-filter: blur(1px);
+    padding: 16px;
+    box-sizing: border-box;
+    text-align: center;
+}
+
+.mc-death-title {
+    margin: 0 0 10px 0;
+    color: #ffffff;
+    font-size: clamp(26px, 6vw, 44px);
+    text-shadow: 3px 3px 0px #3f1010;
+}
+
+.mc-death-cause {
+    margin: 0 0 28px 0;
+    color: #ffd8d8;
+    font-size: clamp(14px, 3.2vw, 18px);
+    text-shadow: 2px 2px 0px #000000;
+    min-height: 22px;
+}
+
+.death-buttons {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    align-items: center;
+    width: min(88vw, 360px);
+}
+
+.death-buttons .mc-button {
+    width: 100%;
+}

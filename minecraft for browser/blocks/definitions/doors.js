@@ -333,7 +333,7 @@ defineBlocks({
         previewOptions: { scale: 1.65 },
         handScale: 0.56,
         dropScale: 0.36,
-        previewState: 4, // part="head"(枕＋赤毛布＋木脚) をインベントリ＆ホットバーの3Dプレビューに使用
+        previewState: 4,
         placementRule: "bed",
         collision: true,
         customCollision: () => getCustomCollision("bed"),

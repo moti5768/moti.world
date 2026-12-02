@@ -333,3 +333,20 @@ for (let i = 0; i < EXTRA_WOOL_SPECS.length; i++) {
 }
 defineBlocks(EXTRA_WOOL_DEFS);
 defineBlocks(EXTRA_CARPET_DEFS);
+
+defineBlocks({
+    TNT: {
+        name: "tnt",
+        creativeTab: "redstone",
+        hardness: 0.0,
+        blastResistance: 0.0,
+        redstoneDevice: true,
+        redstoneRole: "tnt",
+        redstoneConductive: true,
+        textures: {
+            top: "textures/blocks/tnt_top.png",
+            bottom: "textures/blocks/tnt_bottom.png",
+            side: "textures/blocks/tnt_side.png"
+        }
+    }
+});

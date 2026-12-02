@@ -216,4 +216,39 @@ for (let i = 0; i < DYE_SPECS.length; i++) {
     });
 }
 
+TOOL_AND_MATERIAL_DEFS.FLINT_AND_STEEL = {
+    name: "flint_and_steel",
+    creativeTab: "tools",
+    isItemOnly: true,
+    isTool: true,
+    isHandheld: true,
+    isFlintAndSteel: true,
+    maxDurability: 64,
+    maxStackSize: 1,
+    geometryType: "none",
+    collision: false,
+    transparent: true,
+    previewType: "2D",
+    itemIcon: "textures/items/flint_and_steel.png",
+    textures: {}
+};
+
+TOOL_AND_MATERIAL_DEFS.BUCKET = makeMaterialItem("bucket", "textures/items/bucket_empty.png", {
+    isBucket: true,
+    bucketFluid: null,
+    maxStackSize: 16
+});
+
+TOOL_AND_MATERIAL_DEFS.WATER_BUCKET = makeMaterialItem("water_bucket", "textures/items/bucket_water.png", {
+    isBucket: true,
+    bucketFluid: "WATER",
+    maxStackSize: 1
+});
+
+TOOL_AND_MATERIAL_DEFS.LAVA_BUCKET = makeMaterialItem("lava_bucket", "textures/items/bucket_lava.png", {
+    isBucket: true,
+    bucketFluid: "LAVA",
+    maxStackSize: 1
+});
+
 defineBlocks(TOOL_AND_MATERIAL_DEFS);

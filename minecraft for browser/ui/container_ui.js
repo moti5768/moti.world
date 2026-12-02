@@ -289,6 +289,7 @@ export function createContainerUI(deps) {
     document.body.appendChild(fireVignetteEl);
 
     let activeBE = null;
+    let activePartnerBE = null;
     let isOpen = false;
     let cursorItem = null; // { key, count } | null
     let lastMouseX = 0;
@@ -665,23 +666,60 @@ export function createContainerUI(deps) {
         }
     }
 
-    function syncChestDOM(be) {
+    function syncChestDOM(be, partnerBE = null) {
         if (!chestRefs) return;
-        const slots = be.data.slots;
-        for (let i = 0; i < 27; i++) {
-            const item = slots[i];
+        const slotsA = be.data.slots;
+        const slotsB = partnerBE ? partnerBE.data.slots : null;
+        const total = slotsB ? 54 : 27;
+
+        for (let i = 0; i < total; i++) {
+            const item = (i < 27) ? slotsA[i] : slotsB[i - 27];
             if (item && item.key && item.count > 0) renderSlotIcon(chestRefs.slotEls[i], item.key, item.count, true, item.durability ?? null);
             else renderSlotIcon(chestRefs.slotEls[i], "", 0, true, null);
         }
         syncPlayerSlotsDOM();
     }
 
-    function buildChestUI(be) {
+    function insertIntoChestSlots(slotsA, slotsB, key, count, durability = null) {
+        const maxStack = getMaxStackForKey(key);
+        let rem = count | 0;
+        const lists = slotsB ? [slotsA, slotsB] : [slotsA];
+
+        // Pass 1: 既存の同種スタックへ優先合体
+        for (let l = 0; l < lists.length && rem > 0; l++) {
+            const arr = lists[l];
+            for (let i = 0; i < arr.length && rem > 0; i++) {
+                const dst = arr[i];
+                if (dst && dst.key === key && dst.count < maxStack) {
+                    const put = Math.min(maxStack - dst.count, rem);
+                    dst.count += put;
+                    rem -= put;
+                }
+            }
+        }
+        // Pass 2: 空きスロットへ配置
+        for (let l = 0; l < lists.length && rem > 0; l++) {
+            const arr = lists[l];
+            for (let i = 0; i < arr.length && rem > 0; i++) {
+                if (!arr[i]) {
+                    const put = Math.min(maxStack, rem);
+                    const next = { key, count: put };
+                    if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
+                    arr[i] = next;
+                    rem -= put;
+                }
+            }
+        }
+        return rem;
+    }
+
+    function buildChestUI(be, partnerBE = null) {
         furnaceRefs = null;
         lastPlayerInvHash = "";
+        const isLarge = !!partnerBE;
         panel.innerHTML = `
             <div class="mc-ui-header">
-                <span>チェスト</span>
+                <span>${isLarge ? "大きなチェスト" : "チェスト"}</span>
                 <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
             </div>
             <div class="mc-slot-grid" id="mc-chest-grid"></div>
@@ -693,22 +731,26 @@ export function createContainerUI(deps) {
         panel.querySelector("#mc-ui-close-btn").onclick = close;
 
         const chestGrid = panel.querySelector("#mc-chest-grid");
-        const slots = be.data.slots;
-        const slotEls = new Array(27);
+        const slotsA = be.data.slots;
+        const slotsB = partnerBE ? partnerBE.data.slots : null;
+        const total = isLarge ? 54 : 27;
+        const slotEls = new Array(total);
 
-        for (let i = 0; i < 27; i++) {
+        for (let i = 0; i < total; i++) {
+            const targetArr = (i < 27) ? slotsA : slotsB;
+            const localIdx = (i < 27) ? i : (i - 27);
             const slotEl = document.createElement("div");
             slotEl.className = "mc-slot";
             slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
             slotEl.addEventListener("mousedown", (e) => {
                 handleSlotMouseDown(
                     e,
-                    () => slots[i],
-                    (next) => { slots[i] = next; },
+                    () => targetArr[localIdx],
+                    (next) => { targetArr[localIdx] = next; },
                     {
                         onShiftClick: (cur) => {
                             const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
-                            slots[i] = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
+                            targetArr[localIdx] = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
                         }
                     }
                 );
@@ -718,12 +760,12 @@ export function createContainerUI(deps) {
         }
 
         buildPlayerInventorySection((idx, cur) => {
-            const rem = insertIntoSlotArray(slots, cur.key, cur.count, cur.durability ?? null);
+            const rem = insertIntoChestSlots(slotsA, slotsB, cur.key, cur.count, cur.durability ?? null);
             setPlayerSlot(idx, rem > 0 ? cloneItemWithDurability(cur, rem) : null);
         });
 
         chestRefs = { slotEls };
-        syncChestDOM(be);
+        syncChestDOM(be, partnerBE);
     }
 
     function syncFurnaceProgressDOM(be) {
@@ -886,13 +928,16 @@ export function createContainerUI(deps) {
         syncFurnaceProgressDOM(be);
     }
 
-    function computeItemsHash(be) {
+    function computeItemsHash(be, partnerBE = null) {
         if (!be) return "";
         if (be.type === "minecraft:furnace") {
             const d = be.data;
             return `f|${d.input?.key}:${d.input?.count}|${d.fuel?.key}:${d.fuel?.count}|${d.output?.key}:${d.output?.count}`;
         }
-        return `c|${be.key}|${be.data.slots.map(s => s ? `${s.key}:${s.count}` : "").join(",")}`;
+        const h1 = be.data.slots.map(s => s ? `${s.key}:${s.count}:${s.durability ?? -1}` : "").join(",");
+        if (!partnerBE) return `c|${be.key}|${h1}`;
+        const h2 = partnerBE.data.slots.map(s => s ? `${s.key}:${s.count}:${s.durability ?? -1}` : "").join(",");
+        return `c2|${be.key}|${partnerBE.key}|${h1}|${h2}`;
     }
 
     function computeProgressHash(be) {
@@ -903,12 +948,12 @@ export function createContainerUI(deps) {
 
     function afterInteraction() {
         if (!isOpen || !activeBE) return;
-        const nextItemsHash = computeItemsHash(activeBE);
+        const nextItemsHash = computeItemsHash(activeBE, activePartnerBE);
         const changed = nextItemsHash !== lastItemsHash;
         lastItemsHash = nextItemsHash;
         lastProgressHash = computeProgressHash(activeBE);
 
-        if (activeBE.type === "minecraft:chest") syncChestDOM(activeBE);
+        if (activeBE.type === "minecraft:chest") syncChestDOM(activeBE, activePartnerBE);
         else if (activeBE.type === "minecraft:furnace") {
             syncFurnaceSlotsDOM(activeBE);
             syncFurnaceProgressDOM(activeBE);
@@ -916,23 +961,24 @@ export function createContainerUI(deps) {
         renderCursor();
 
         if (typeof onSyncInventoryUI === "function") onSyncInventoryUI();
-        if (changed && typeof onContainerModified === "function") onContainerModified(activeBE);
+        if (changed && typeof onContainerModified === "function") onContainerModified(activeBE, activePartnerBE);
     }
 
-    function open(be) {
+    function open(be, partnerBE = null) {
         if (!be) return;
-        if (isOpen && activeBE && activeBE !== be && typeof onOpenChanged === "function") {
-            onOpenChanged(false, activeBE);
+        if (isOpen && activeBE && typeof onOpenChanged === "function") {
+            onOpenChanged(false, activeBE, activePartnerBE);
         }
         activeBE = be;
+        activePartnerBE = (partnerBE && partnerBE !== be) ? partnerBE : null;
         isOpen = true;
         backdrop.style.display = "flex";
-        lastItemsHash = computeItemsHash(be);
-        lastProgressHash = computeProgressHash(be);
-        if (be.type === "minecraft:chest") buildChestUI(be);
-        else if (be.type === "minecraft:furnace") buildFurnaceUI(be);
+        lastItemsHash = computeItemsHash(activeBE, activePartnerBE);
+        lastProgressHash = computeProgressHash(activeBE);
+        if (activeBE.type === "minecraft:chest") buildChestUI(activeBE, activePartnerBE);
+        else if (activeBE.type === "minecraft:furnace") buildFurnaceUI(activeBE);
         renderCursor();
-        if (typeof onOpenChanged === "function") onOpenChanged(true, activeBE);
+        if (typeof onOpenChanged === "function") onOpenChanged(true, activeBE, activePartnerBE);
     }
 
     function close() {
@@ -949,8 +995,10 @@ export function createContainerUI(deps) {
         renderCursor();
 
         const closedBE = activeBE;
+        const closedPartnerBE = activePartnerBE;
         isOpen = false;
         activeBE = null;
+        activePartnerBE = null;
         chestRefs = null;
         furnaceRefs = null;
         playerSlotEls = [];
@@ -960,7 +1008,7 @@ export function createContainerUI(deps) {
         backdrop.style.display = "none";
 
         if (typeof onSyncInventoryUI === "function") onSyncInventoryUI();
-        if (typeof onOpenChanged === "function") onOpenChanged(false, closedBE);
+        if (typeof onOpenChanged === "function") onOpenChanged(false, closedBE, closedPartnerBE);
     }
 
     function refreshIfOpen() {
@@ -981,10 +1029,10 @@ export function createContainerUI(deps) {
             return;
         }
 
-        const iHash = computeItemsHash(activeBE);
+        const iHash = computeItemsHash(activeBE, activePartnerBE);
         if (iHash !== lastItemsHash) {
             lastItemsHash = iHash;
-            syncChestDOM(activeBE);
+            syncChestDOM(activeBE, activePartnerBE);
         }
         syncPlayerSlotsDOM();
     }
@@ -1022,6 +1070,7 @@ export function createContainerUI(deps) {
     return {
         get isOpen() { return isOpen; },
         get activeBlockEntity() { return activeBE; },
+        get activePartnerBlockEntity() { return activePartnerBE; },
         open,
         close,
         refreshIfOpen,

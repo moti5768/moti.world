@@ -39,7 +39,8 @@ const DEFAULT_FLAMMABLES = {
     TALLGRASS: { ignite: 60, burn: 100 },
     FLOWER: { ignite: 60, burn: 100 },
     FLOWER_ROSE: { ignite: 60, burn: 100 },
-    DEADBUSH: { ignite: 60, burn: 100 }
+    DEADBUSH: { ignite: 60, burn: 100 },
+    TNT: { ignite: 15, burn: 100 }
 };
 
 // 将来のネザー実装でも自動で無限燃焼が効くよう標準登録
@@ -54,6 +55,7 @@ export function createFlameEngine(deps) {
         getWorldRawLoaded,
         setWorldBlock,
         setBlockSilent = null,
+        onIgniteTnt = null,
         tickScheduler,
         difficulty = 2 // 0:Peaceful, 1:Easy, 2:Normal, 3:Hard
     } = deps;
@@ -216,7 +218,12 @@ export function createFlameEngine(deps) {
         if (burnOdds <= 0) return;
 
         if (nextInt(chanceBound) < burnOdds) {
-            // Java Edition FireBlock#checkBurnOut: 一定確率で炎が燃え移り、残りは燃え尽きて消滅
+            // Java Edition FireBlock#checkBurnOut: TNT が燃え尽きた場合は即座に着火させる
+            if (blockTypes.TNT && id === blockTypes.TNT && typeof onIgniteTnt === "function") {
+                onIgniteTnt(nx, ny, nz, 80);
+                return;
+            }
+            // 一定確率で炎が燃え移り、残りは燃え尽きて消滅
             if (nextInt(fireAge + 10) < 5) {
                 const spreadAge = Math.min(15, fireAge + Math.floor(nextInt(5) / 4));
                 if (setWorldBlock(nx, ny, nz, makeFireRaw(spreadAge))) {

@@ -136,6 +136,8 @@ export function createEntityManager(deps) {
     const projectiles = [];
     let monsterSpawnTimer = 20;
     let creatureSpawnTimer = 40;
+    let pathExpandBudgetUsed = 0;
+    const MAX_PATH_EXPAND_PER_TICK = 1200;
 
     // ======================================================
     // Java Edition ArrowRenderer.java 準拠 矢エンティティモデル＆テクスチャ
@@ -903,6 +905,7 @@ export function createEntityManager(deps) {
             horizontalCollision: false,
             inWater: false,
             inLava: false,
+            inFire: false,
             fallDistance: 0,
             jumpCooldown: 0,
             health: (saved && Number.isFinite(saved.health)) ? saved.health : def.maxHealth,
@@ -926,16 +929,18 @@ export function createEntityManager(deps) {
             pathStuckTicks: 0,
             pathRepathCooldown: 0,
             pathAllowsWater: false,
+            pathTargetIsWater: false,
             strollCooldown: 20 + ((Math.random() * 60) | 0),
             lookMode: "none",         // "none" | "player" | "random"
             lookTimer: 0,
             lookTargetYaw: yaw,
             lookTargetPitch: 0,
             wantsJump: false,
-            // クリーパー起爆状態 (Java Edition Creeper#swell)
+            // クリーパー起爆状態 (Java Edition Creeper#swell / ignited)
             swell: 0,
             prevSwell: 0,
             swelling: false,
+            ignited: false,
             pendingExplode: false,
             // ニワトリ羽ばたき状態 (Java Edition Chicken#flap / flapSpeed)
             flap: 0,
@@ -1151,13 +1156,21 @@ export function createEntityManager(deps) {
     }
 
     /**
-      * プレイヤーのモブ右クリック操作（ハサミによる羊の毛刈り / 染料による16色染色）
-      */
+     * プレイヤーのモブ右クリック操作（火打石でクリーパー起爆 / ハサミで羊の毛刈り / 染料で16色染色）
+     */
     function interactWithEntity(origin, dir, maxDistance, heldCfg) {
-        if (!heldCfg || (heldCfg.isShears !== true && heldCfg.isDye !== true)) return null;
+        if (!heldCfg || (heldCfg.isShears !== true && heldCfg.isDye !== true && heldCfg.isFlintAndSteel !== true)) return null;
         const hit = raycastEntity(origin, dir, maxDistance);
         if (!hit || !hit.entity) return null;
         const ent = hit.entity;
+
+        // Java Edition Creeper#mobInteract 準拠: 火打石と打ち金で強制起爆（キャンセル不可・耐久1消費）
+        if (ent.type === MOB_TYPES.CREEPER && ent.deathTime === 0 && heldCfg.isFlintAndSteel === true && !ent.ignited) {
+            ent.ignited = true;
+            ent.swelling = true;
+            ent.path = null;
+            return { handled: true, action: "ignite_creeper", toolWear: 1, consumeItem: false };
+        }
 
         if (ent.type === MOB_TYPES.SHEEP && ent.deathTime === 0) {
             // 1. ハサミによる毛刈り (Java Edition Sheep#shear: 1〜3個ドロップ・耐久1消費)
@@ -1358,24 +1371,189 @@ export function createEntityManager(deps) {
     }
 
     /**
-     * 延焼中のパニックモブが消火用の最寄り水源を探す (Java Edition PanicGoal#lookForWater)
+      * 指定ブロックの実衝突ボックス最大 Y 座標（ワールド座標）を返す
+      * ハーフブロック(0.5)・ベッド(9/16)・耕地(15/16)・フェンス(1.5)を正確に反映
+      */
+    function getBlockTopY(bx, by, bz) {
+        if (by < 0) return by + 1.0;
+        if (by >= chunkHeight) return -Infinity;
+        const raw = getWorldRawLoaded ? getWorldRawLoaded(bx, by, bz) : getWorldBlockIdLoaded(bx, by, bz);
+        if (raw <= 0) return -Infinity;
+
+        const id = getWorldRawLoaded ? getRawBlockId(raw) : raw;
+        const cfg = blockConfigFastArray[id];
+        if (!cfg || cfg.collision === false) return -Infinity;
+
+        const gType = cfg.geometryType;
+        if (!getWorldRawLoaded || !gType || gType === "cube" || gType === "leaves") {
+            return by + 1.0;
+        }
+
+        const meta = getRawLocalState(raw);
+        const relBoxes = getCollisionBoxesReadOnly(gType, meta);
+        const tMeta = getTransformMeta(id, meta);
+        let maxY = -Infinity;
+        for (let j = 0, len = relBoxes.length; j < len; j++) {
+            let src = relBoxes[j];
+            if (tMeta !== 0) {
+                applyRotationToCollisionBox(src, tMeta, _collRotBox);
+                src = _collRotBox;
+            }
+            const top = by + src.max.y;
+            if (top > maxY) maxY = top;
+        }
+        return maxY;
+    }
+
+    /**
+     * 指定足元座標が昼間の直射日光（天空光15）に晒されているか判定 (Java Edition FleeSunGoal 準拠)
      */
-    function findNearbyWaterTarget(ent, radius = 5) {
+    function isExposedToSun(bx, feetY, bz, height) {
+        if (getSkyLightFactor() < 0.72 || typeof getWorldLightCell !== "function") return false;
+        const headY = Math.min(chunkHeight - 1, Math.floor(feetY + height - 0.1));
+        const cell = getWorldLightCell(bx, headY, bz);
+        return cell >= 0 && ((cell >> 4) & 15) === 15;
+    }
+
+    /**
+     * 延焼中のモブが消火用の最寄り水源を探す (Java Edition PanicGoal#lookForWater)
+     * モブの背丈が確実に入れる水ブロックのみを候補にする
+     */
+    function findNearbyWaterTarget(ent, radius = 6) {
         if (!blockTypes || !blockTypes.WATER) return null;
         const sx = Math.floor(ent.x);
         const sy = Math.floor(ent.y + 0.5);
         const sz = Math.floor(ent.z);
+        const needH = Math.max(1, Math.ceil(ent.def.height));
+        const isWide = ent.def.width > 1.0;
         let best = null;
-        let bestDistSq = Infinity;
+        let bestScore = Infinity;
 
         for (let dx = -radius; dx <= radius; dx++) {
             for (let dz = -radius; dz <= radius; dz++) {
                 for (let dy = -2; dy <= 2; dy++) {
-                    const dSq = dx * dx + dy * dy + dz * dz;
-                    if (dSq >= bestDistSq) continue;
-                    if (getWorldBlockIdLoaded(sx + dx, sy + dy, sz + dz) === blockTypes.WATER) {
+                    const wx = sx + dx, wy = sy + dy, wz = sz + dz;
+                    if (getWorldBlockIdLoaded(wx, wy, wz) !== blockTypes.WATER) continue;
+                    if (evaluateNodeType(wx, wy, wz, needH, isWide) !== NODE_WATER) continue;
+
+                    // 複数マスの池では角の縁より周囲が水のマスをわずかに優先して落ちやすくする
+                    let waterAdj = 0;
+                    if (getWorldBlockIdLoaded(wx + 1, wy, wz) === blockTypes.WATER) waterAdj++;
+                    if (getWorldBlockIdLoaded(wx - 1, wy, wz) === blockTypes.WATER) waterAdj++;
+                    if (getWorldBlockIdLoaded(wx, wy, wz + 1) === blockTypes.WATER) waterAdj++;
+                    if (getWorldBlockIdLoaded(wx, wy, wz - 1) === blockTypes.WATER) waterAdj++;
+
+                    const score = Math.hypot(dx, dz) + Math.abs(dy) * 0.7 - waterAdj * 0.18;
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = { x: wx, y: wy, z: wz, isWater: true };
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Java Edition FleeSunGoal 準拠:
+     * 昼間に燃えている・日光下のアンデッド用に最寄りの日陰または水ブロックを探索する
+     */
+    function findShadeOrWaterTarget(ent, radiusXZ = 12, radiusY = 4) {
+        const sx = Math.floor(ent.x);
+        const sy = Math.floor(ent.y + 0.5);
+        const sz = Math.floor(ent.z);
+        const needH = Math.max(1, Math.ceil(ent.def.height));
+        const isWide = ent.def.width > 1.0;
+
+        let best = null;
+        let bestScore = Infinity;
+
+        // 1. 周囲6マス以内を網羅スキャン（すぐ近くの木陰・軒下・池を確実に見つける）
+        const nearR = 6;
+        for (let dx = -nearR; dx <= nearR; dx++) {
+            for (let dz = -nearR; dz <= nearR; dz++) {
+                const tx = sx + dx;
+                const tz = sz + dz;
+                for (let dy = 2; dy >= -2; dy--) {
+                    const ty = sy + dy;
+                    const t = evaluateNodeType(tx, ty, tz, needH, isWide);
+                    if (t === NODE_WATER && blockTypes && getWorldBlockIdLoaded(tx, ty, tz) === blockTypes.WATER) {
+                        const score = Math.hypot(dx, dz) + Math.abs(dy) - (ent.fireTicks > 0 ? 2.5 : 0.0);
+                        if (score < bestScore) {
+                            bestScore = score;
+                            best = { x: tx, y: ty, z: tz, isWater: true };
+                        }
+                        break;
+                    }
+                    if ((t === NODE_WALKABLE || t === NODE_LEAVES) && !isExposedToSun(tx, ty, tz, ent.def.height)) {
+                        const score = Math.hypot(dx, dz) + Math.abs(dy);
+                        if (score < bestScore) {
+                            bestScore = score;
+                            best = { x: tx, y: ty, z: tz, isWater: false };
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (best) return best;
+
+        // 2. 近傍に無ければ半径 radiusXZ 内をランダムサンプリング（Java版 FleeSunGoal 準拠）
+        for (let attempt = 0; attempt < 24; attempt++) {
+            const dx = ((Math.random() * (radiusXZ * 2 + 1)) | 0) - radiusXZ;
+            const dz = ((Math.random() * (radiusXZ * 2 + 1)) | 0) - radiusXZ;
+            const tx = sx + dx;
+            const tz = sz + dz;
+            for (let dy = radiusY; dy >= -radiusY; dy--) {
+                const ty = sy + dy;
+                const t = evaluateNodeType(tx, ty, tz, needH, isWide);
+                if (t === NODE_WATER && blockTypes && getWorldBlockIdLoaded(tx, ty, tz) === blockTypes.WATER) {
+                    const score = Math.hypot(dx, dz) + Math.abs(dy) - (ent.fireTicks > 0 ? 2.5 : 0.0);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = { x: tx, y: ty, z: tz, isWater: true };
+                    }
+                    break;
+                }
+                if ((t === NODE_WALKABLE || t === NODE_LEAVES) && !isExposedToSun(tx, ty, tz, ent.def.height)) {
+                    const score = Math.hypot(dx, dz) + Math.abs(dy);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = { x: tx, y: ty, z: tz, isWater: false };
+                    }
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 炎・溶岩の中に閉じ込められたモブ向けの最寄り安全マス探索（水優先、なければ炎外の陸地）
+     */
+    function findEscapeFromFireTarget(ent, radius = 6) {
+        const water = findNearbyWaterTarget(ent, radius);
+        if (water) return water;
+
+        const sx = Math.floor(ent.x);
+        const sy = Math.floor(ent.y + 0.5);
+        const sz = Math.floor(ent.z);
+        const needH = Math.max(1, Math.ceil(ent.def.height));
+        const isWide = ent.def.width > 1.0;
+
+        let best = null;
+        let bestDistSq = Infinity;
+        for (let dx = -radius; dx <= radius; dx++) {
+            for (let dz = -radius; dz <= radius; dz++) {
+                const dSq = dx * dx + dz * dz;
+                if (dSq === 0 || dSq >= bestDistSq) continue;
+                for (let dy = 1; dy >= -2; dy--) {
+                    const ty = sy + dy;
+                    const t = evaluateNodeType(sx + dx, ty, sz + dz, needH, isWide);
+                    if (t === NODE_WALKABLE || t === NODE_LEAVES || t === NODE_DANGER) {
                         bestDistSq = dSq;
-                        best = { x: sx + dx, y: sy + dy, z: sz + dz };
+                        best = { x: sx + dx, y: ty, z: sz + dz, isWater: false };
+                        break;
                     }
                 }
             }
@@ -1394,9 +1572,10 @@ export function createEntityManager(deps) {
 
         const dirX = dx / dist;
         const dirZ = dz / dist;
-        const sideX = -dirZ * (halfW * 0.85);
-        const sideZ = dirX * (halfW * 0.85);
-        const steps = Math.ceil(dist * 2.5);
+        const sideMargin = halfW + 0.14;
+        const sideX = -dirZ * sideMargin;
+        const sideZ = dirX * sideMargin;
+        const steps = Math.ceil(dist * 3.0);
 
         for (let s = 1; s <= steps; s++) {
             const f = s / steps;
@@ -1455,9 +1634,12 @@ export function createEntityManager(deps) {
 
     /**
      * 軽量グリッド 8方向 A* 経路探索 (Java Edition WalkNodeEvaluator 準拠:
-     * 斜め移動＋角抜け防止 / 水+8 / 危険ブロック隣接+16 / 葉+1.5 / 最大安全落下3マス / パス直線平滑化)
+     * 斜め移動＋角抜け防止 / 水+8(消火時は0) / 危険隣接+16 / 葉+1.5 / 最大安全落下3マス / パス直線平滑化)
      */
-    function computeGridPath(ent, goalX, goalY, goalZ, allowWater) {
+    function computeGridPath(ent, goalX, goalY, goalZ, allowWater, options = null) {
+        const exactGoal = !!(options && options.exactGoal);
+        const preferWater = !!(options && options.preferWater);
+        const allowFire = !!(options && options.allowFire);
         const sx = Math.floor(ent.x);
         const sy = Math.floor(ent.y + 0.5);
         const sz = Math.floor(ent.z);
@@ -1467,9 +1649,41 @@ export function createEntityManager(deps) {
         const keyOf = (x, y, z) => `${x},${y},${z}`;
         const heuristic = (x, y, z) => Math.hypot(goalX - x, goalZ - z) + Math.abs(goalY - y);
 
+        // すでに目標マスの真上・縁に引っかかっている場合も、中心まで踏み込んで確実に水へ落とす
+        if (exactGoal && sx === goalX && sz === goalZ && Math.abs(goalY - sy) <= 1) {
+            if (preferWater && !ent.inWater) {
+                return [{ x: goalX + 0.5, y: goalY, z: goalZ + 0.5 }];
+            }
+            const remDistSq = (goalX + 0.5 - ent.x) ** 2 + (goalZ + 0.5 - ent.z) ** 2;
+            if (remDistSq > 0.04) {
+                return [{ x: goalX + 0.5, y: goalY, z: goalZ + 0.5 }];
+            }
+            return null;
+        }
+
         const startKey = keyOf(sx, sy, sz);
         const startH = heuristic(sx, sy, sz);
         if (startH < 0.5) return null;
+
+        const evalNodeForPath = (bx, by, bz) => {
+            const baseType = evaluateNodeType(bx, by, bz, needH, isWide);
+            if (baseType !== NODE_BLOCKED || !allowFire || !blockTypes || !blockTypes.FIRE) return baseType;
+            // 炎の中から脱出中のみ、溶岩・サボテン・壁を除いた炎セルを一時通過可能にする
+            if (by <= 0 || by + needH >= chunkHeight || !isChunkLoaded(bx >> 4, bz >> 4)) return NODE_BLOCKED;
+            const floorId = getWorldBlockIdLoaded(bx, by - 1, bz);
+            if (floorId <= 0 || (blockTypes.LAVA && floorId === blockTypes.LAVA) || (blockTypes.CACTUS && floorId === blockTypes.CACTUS)) return NODE_BLOCKED;
+            const floorCfg = blockConfigFastArray[floorId];
+            if (!floorCfg || floorCfg.collision === false || isFenceOrWallGeometry(floorCfg.geometryType)) return NODE_BLOCKED;
+            for (let dy = 0; dy < needH; dy++) {
+                const id = getWorldBlockIdLoaded(bx, by + dy, bz);
+                if (id <= 0 || id === blockTypes.FIRE) continue;
+                if (id === blockTypes.WATER) return NODE_WATER;
+                if (id === blockTypes.LAVA || (blockTypes.CACTUS && id === blockTypes.CACTUS)) return NODE_BLOCKED;
+                const cfg = blockConfigFastArray[id];
+                if (cfg && cfg.collision !== false) return NODE_BLOCKED;
+            }
+            return NODE_DANGER;
+        };
 
         const canUseNode = (t) => (
             t === NODE_WALKABLE ||
@@ -1478,6 +1692,11 @@ export function createEntityManager(deps) {
             (allowWater && t === NODE_WATER)
         );
 
+        const getNodeFloorY = (bx, by, bz) => {
+            const top = getBlockTopY(bx, by - 1, bz);
+            return Number.isFinite(top) ? top : by;
+        };
+
         const open = [{ x: sx, y: sy, z: sz, g: 0, f: startH, parent: null }];
         const gScores = new Map([[startKey, 0]]);
         const closed = new Set();
@@ -1485,7 +1704,8 @@ export function createEntityManager(deps) {
         let bestNode = open[0];
         let bestH = startH;
         let expanded = 0;
-        const MAX_EXPAND = 56;
+        const baseMaxExpand = exactGoal ? 380 : 260;
+        const MAX_EXPAND = (pathExpandBudgetUsed >= MAX_PATH_EXPAND_PER_TICK) ? 64 : baseMaxExpand;
 
         while (open.length > 0 && expanded < MAX_EXPAND) {
             let bestIdx = 0;
@@ -1499,51 +1719,65 @@ export function createEntityManager(deps) {
             if (closed.has(ck)) continue;
             closed.add(ck);
             expanded++;
+            pathExpandBudgetUsed++;
 
             const ch = heuristic(cur.x, cur.y, cur.z);
             if (ch < bestH) {
                 bestH = ch;
                 bestNode = cur;
             }
-            if (Math.abs(goalX - cur.x) <= 1 && Math.abs(goalZ - cur.z) <= 1 && Math.abs(goalY - cur.y) <= 1) {
+            const reached = exactGoal
+                ? (cur.x === goalX && cur.z === goalZ && Math.abs(goalY - cur.y) <= 1)
+                : (Math.abs(goalX - cur.x) <= 1 && Math.abs(goalZ - cur.z) <= 1 && Math.abs(goalY - cur.y) <= 1);
+            if (reached) {
                 bestNode = cur;
                 break;
             }
+
+            const curFloorTop = getNodeFloorY(cur.x, cur.y, cur.z);
 
             for (let d = 0; d < 8; d++) {
                 const ddx = PATH_DIR_DX[d];
                 const ddz = PATH_DIR_DZ[d];
                 const nx = cur.x + ddx;
                 const nz = cur.z + ddz;
-                if (Math.abs(nx - sx) > 16 || Math.abs(nz - sz) > 16) continue;
+                if (Math.abs(nx - sx) > 22 || Math.abs(nz - sz) > 22) continue;
 
                 const isDiag = d >= 4;
-                // Java Edition WalkNodeEvaluator#isDiagonalValid 準拠:
-                // 斜め移動は隣接2辺が両方とも安全に通行可能な場合のみ許可（角抜け・壁擦り・サボテン接触防止）
                 if (isDiag) {
-                    const sideA = evaluateNodeType(cur.x + ddx, cur.y, cur.z, needH, isWide);
-                    const sideB = evaluateNodeType(cur.x, cur.y, cur.z + ddz, needH, isWide);
-                    if (!canUseNode(sideA) || !canUseNode(sideB) || sideA === NODE_DANGER || sideB === NODE_DANGER) {
+                    const sideA = evalNodeForPath(cur.x + ddx, cur.y, cur.z);
+                    const sideB = evalNodeForPath(cur.x, cur.y, cur.z + ddz);
+                    if (!canUseNode(sideA) || !canUseNode(sideB) || (!allowFire && (sideA === NODE_DANGER || sideB === NODE_DANGER))) {
+                        continue;
+                    }
+                    // 斜め角のどちらかに実段差0.6m超のブロックがある場合は角擦り防止で禁止
+                    if (
+                        (getNodeFloorY(cur.x + ddx, cur.y, cur.z) - curFloorTop) > ENTITY_STEP_HEIGHT + 0.02 ||
+                        (getNodeFloorY(cur.x, cur.y, cur.z + ddz) - curFloorTop) > ENTITY_STEP_HEIGHT + 0.02
+                    ) {
                         continue;
                     }
                 }
 
-                // 同じ高さ -> 1段登り -> 1〜3段降り（4段以上の崖落下は禁止）
+                // 同じ高さ -> 1段登り(実段差<=1.25mのみ) -> 1〜3段降り（4段以上の崖落下は禁止）
                 let ny = -1;
                 let nType = NODE_BLOCKED;
 
-                const sameType = evaluateNodeType(nx, cur.y, nz, needH, isWide);
-                if (canUseNode(sameType)) {
+                const sameType = evalNodeForPath(nx, cur.y, nz);
+                if (canUseNode(sameType) && (getNodeFloorY(nx, cur.y, nz) - curFloorTop) <= 1.25) {
                     ny = cur.y;
                     nType = sameType;
                 } else {
                     const headClear = !isSolidBlockAt(cur.x, cur.y + needH, cur.z);
                     if (headClear) {
-                        const upType = evaluateNodeType(nx, cur.y + 1, nz, needH, isWide);
+                        const upType = evalNodeForPath(nx, cur.y + 1, nz);
                         if (canUseNode(upType)) {
-                            if (!isDiag || (!isSolidBlockAt(cur.x + ddx, cur.y + 1, cur.z) && !isSolidBlockAt(cur.x, cur.y + 1, cur.z + ddz))) {
-                                ny = cur.y + 1;
-                                nType = upType;
+                            const upFloorTop = getNodeFloorY(nx, cur.y + 1, nz);
+                            if ((upFloorTop - curFloorTop) <= 1.25) {
+                                if (!isDiag || (!isSolidBlockAt(cur.x + ddx, cur.y + 1, cur.z) && !isSolidBlockAt(cur.x, cur.y + 1, cur.z + ddz))) {
+                                    ny = cur.y + 1;
+                                    nType = upType;
+                                }
                             }
                         }
                     }
@@ -1551,7 +1785,7 @@ export function createEntityManager(deps) {
                     if (ny < 0 && !isSolidBlockAt(nx, cur.y, nz)) {
                         for (let drop = 1; drop <= 3; drop++) {
                             const dy = cur.y - drop;
-                            const dropType = evaluateNodeType(nx, dy, nz, needH, isWide);
+                            const dropType = evalNodeForPath(nx, dy, nz);
                             if (canUseNode(dropType)) {
                                 ny = dy;
                                 nType = dropType;
@@ -1567,7 +1801,7 @@ export function createEntityManager(deps) {
                 if (closed.has(nk)) continue;
 
                 let stepCost = PATH_DIR_COST[d] + (ny > cur.y ? 0.3 : 0.0);
-                if (nType === NODE_WATER) stepCost += 8.0;
+                if (nType === NODE_WATER) stepCost += (preferWater ? 0.0 : 8.0);
                 else if (nType === NODE_DANGER) stepCost += 16.0;
                 else if (nType === NODE_LEAVES) stepCost += 1.5;
 
@@ -1576,7 +1810,7 @@ export function createEntityManager(deps) {
                 if (prevG !== undefined && tentativeG >= prevG) continue;
 
                 gScores.set(nk, tentativeG);
-                const nh = heuristic(nx, ny, nz);
+                const nh = heuristic(nx, ny, nz) * 1.001;
                 open.push({ x: nx, y: ny, z: nz, g: tentativeG, f: tentativeG + nh, parent: cur });
             }
         }
@@ -1593,9 +1827,9 @@ export function createEntityManager(deps) {
     }
 
     /**
-     * 移動直前のリアルタイム危険回避（Java Edition 準拠:
-     * 溶岩・炎・サボテン・4マス超の崖は追跡中でも肩幅3点で常に回避、水のみ allowWater で許可）
-     */
+      * 移動直前のリアルタイム危険回避（Java Edition 準拠:
+      * 溶岩・炎・サボテン・4マス超の崖は肩幅3点で常に回避、ただし既に炎/溶岩の中にいる場合は脱出移動を妨げない）
+      */
     function isHazardousAhead(ent, moveDirX, moveDirZ) {
         if (ent.inLava) return false;
         const halfW = ent.def.width * 0.5;
@@ -1606,8 +1840,19 @@ export function createEntityManager(deps) {
         const curBZ = Math.floor(ent.z);
         const fy = Math.floor(ent.y + 0.5);
         const needH = Math.max(1, Math.ceil(ent.def.height));
-        const avoidWater = (!ent.inWater && !ent.pathAllowsWater);
+        const avoidWater = (!ent.inWater && !ent.pathAllowsWater && ent.fireTicks <= 0);
         const alreadyNearHazard = hasAdjacentDirectHazard(curBX, fy, curBZ, needH);
+
+        // 既に炎の中にいる場合は、溶岩へ飛び込む方向だけブロックして炎の外への脱出を全面許可
+        if (ent.inFire) {
+            const fxFire = Math.floor(ent.x + moveDirX * probeDist);
+            const fzFire = Math.floor(ent.z + moveDirZ * probeDist);
+            for (let dy = -1; dy < needH; dy++) {
+                const bid = getWorldBlockIdLoaded(fxFire, fy + dy, fzFire);
+                if (blockTypes && bid === blockTypes.LAVA) return true;
+            }
+            return false;
+        }
 
         // 1. 肩幅3点(中央・右・左)に溶岩・炎・サボテンが直接あるか即判定（追跡中でも絶対回避）
         const lateralOffsets = [0, 1, -1];
@@ -1658,35 +1903,41 @@ export function createEntityManager(deps) {
     }
 
     /**
-     * 前方肩幅3点で1マス段差（乗り越え可能か）を検知する
+     * 前方肩幅3点で実衝突ボックス高さを計測し、
+     * stepHeight(0.6m)超〜ジャンプ到達高(1.25m)以内の段差があるときだけ true を返す
+     * （ハーフブロック・ベッド・耕地・カーペット上での無駄ジャンプを完全防止）
      */
-    function hasJumpableStepAhead(ent, moveDirX, moveDirZ) {
+    function hasJumpableStepAhead(ent, moveDirX, moveDirZ, customProbeDist = null) {
         const halfW = ent.def.width * 0.5;
-        const probeDist = halfW + 0.35;
+        const probeDist = customProbeDist !== null ? customProbeDist : (halfW + 0.35);
         const sideX = -moveDirZ * (halfW * 0.7);
         const sideZ = moveDirX * (halfW * 0.7);
-        const feetY = Math.floor(ent.y + 0.05);
-        const needAirLayers = Math.ceil(ent.def.height);
-
+        const baseY = Math.floor(ent.y);
         const offsets = [0, 1, -1];
+
         for (let i = 0; i < 3; i++) {
             const s = offsets[i];
-            const fx = Math.floor(ent.x + moveDirX * probeDist + sideX * s);
-            const fz = Math.floor(ent.z + moveDirZ * probeDist + sideZ * s);
-            if (!isSolidBlockAt(fx, feetY, fz)) continue;
+            const px = ent.x + moveDirX * probeDist + sideX * s;
+            const pz = ent.z + moveDirZ * probeDist + sideZ * s;
+            const fx = Math.floor(px);
+            const fz = Math.floor(pz);
 
-            const floorId = getWorldBlockIdLoaded(fx, feetY, fz);
-            const floorCfg = blockConfigFastArray[floorId];
-            if (floorCfg && floorCfg.geometryType === "fence") continue;
+            // 現在セルと1つ上のセルの実衝突上端を比較（耕地0.9375やスラブ0.5の上でも正確に計測）
+            const top0 = getBlockTopY(fx, baseY, fz);
+            const top1 = getBlockTopY(fx, baseY + 1, fz);
+            const stepTop = (top1 > top0) ? top1 : top0;
+            if (!Number.isFinite(stepTop)) continue;
 
-            let clear = true;
-            for (let dy = 1; dy <= needAirLayers; dy++) {
-                if (isSolidBlockAt(fx, feetY + dy, fz)) {
-                    clear = false;
-                    break;
-                }
+            const deltaH = stepTop - ent.y;
+            // 0.6m 以下はステップアップで自然に登れる（同じ高さのハーフブロック・耕地も含む）
+            // 1.25m 超はフェンス(1.5m)や2段壁のためジャンプ不可
+            if (deltaH <= ENTITY_STEP_HEIGHT + 0.02 || deltaH > 1.25) continue;
+
+            // 飛び乗った先にモブ本体の背丈ぶんの空間があるか厳密確認
+            if (hasSolidCollisionAt(fx + 0.5, stepTop + 0.02, fz + 0.5, Math.min(0.35, halfW * 0.8), ent.def.height - 0.05)) {
+                continue;
             }
-            if (clear) return true;
+            return true;
         }
         return false;
     }
@@ -1727,32 +1978,114 @@ export function createEntityManager(deps) {
         let skeletonStrafeMove = false;
         let skeletonMoveX = 0;
         let skeletonMoveZ = 0;
+        let directEscapeDirX = 0;
+        let directEscapeDirZ = 0;
+        let useDirectEscape = false;
 
-        if (ent.inWater && ent.panicTicks <= 0 && !(isHostileAI && targetable)) {
-            // 水中に入った場合は最寄りの乾いた岸辺へ脱出する
+        const isDaylight = getSkyLightFactor() >= 0.72;
+        const inSunNow = !!(def.burnsInSunlight && isDaylight && !ent.inWater && isExposedToSun(Math.floor(ent.x), ent.y, Math.floor(ent.z), def.height));
+        const needsSunShelter = !!(def.burnsInSunlight && isDaylight && !ent.inWater && (inSunNow || ent.fireTicks > 0));
+        const isSeekingFireEscape = !!(ent.inFire || ent.inLava) && !ent.swelling;
+
+        if (isSeekingFireEscape) {
+            // 1. 最優先: 炎・溶岩の中に完全にいる場合は種別問わず即座に外（または水）へ脱出
+            speedModifier = 1.25;
+            if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
+                const esc = findEscapeFromFireTarget(ent, 6);
+                if (esc) {
+                    ent.path = computeGridPath(ent, esc.x, esc.y, esc.z, true, {
+                        exactGoal: true,
+                        preferWater: !!esc.isWater,
+                        allowFire: true
+                    });
+                    ent.pathIndex = 0;
+                    ent.pathAllowsWater = true;
+                    ent.pathTargetIsWater = !!esc.isWater;
+                }
+                ent.pathRepathCooldown = 6;
+            }
+            // A* 経路が取れないほど広く燃えている場合でも、直接ステアリングで炎の外へ押し出す
+            if (!ent.path || ent.pathIndex >= ent.path.length) {
+                const sx = Math.floor(ent.x), sy = Math.floor(ent.y + 0.5), sz = Math.floor(ent.z);
+                let bestScore = -Infinity;
+                for (let d = 0; d < 8; d++) {
+                    const nx = sx + PATH_DIR_DX[d];
+                    const nz = sz + PATH_DIR_DZ[d];
+                    if (isSolidBlockAt(nx, sy, nz) && isSolidBlockAt(nx, sy + 1, nz)) continue;
+                    const nid = getWorldBlockIdLoaded(nx, sy, nz);
+                    if (blockTypes && nid === blockTypes.LAVA) continue;
+                    let sc = 0;
+                    if (blockTypes && nid === blockTypes.WATER) sc += 20;
+                    else if (!isDirectHazardBlockId(nid)) sc += 10;
+                    if (!isSolidBlockAt(nx, sy, nz)) sc += 4;
+                    sc += Math.random() * 0.5;
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        const len = PATH_DIR_COST[d];
+                        directEscapeDirX = PATH_DIR_DX[d] / len;
+                        directEscapeDirZ = PATH_DIR_DZ[d] / len;
+                        useDirectEscape = true;
+                    }
+                }
+            }
+        } else if (ent.inWater && ent.panicTicks <= 0 && !(isHostileAI && targetable) && !(def.burnsInSunlight && isDaylight)) {
+            // 水中に入った場合は最寄りの乾いた岸辺へ脱出（ただし昼に避難中のアンデッドは水に留まる）
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
                 const shore = findDryShoreTarget(ent, 8);
                 if (shore) {
-                    ent.path = computeGridPath(ent, shore.x, shore.y, shore.z, true);
+                    ent.path = computeGridPath(ent, shore.x, shore.y, shore.z, true, { exactGoal: true });
                     ent.pathIndex = 0;
                     ent.pathAllowsWater = true;
+                    ent.pathTargetIsWater = false;
                 }
                 ent.pathRepathCooldown = 15;
             }
-        } else if (ent.panicTicks > 0) {
-            ent.panicTicks--;
+        } else if (ent.panicTicks > 0 || (ent.fireTicks > 0 && def.fleeOnHurt && !ent.inWater)) {
+            if (ent.panicTicks > 0) ent.panicTicks--;
             speedModifier = 1.25; // Java Edition PanicGoal 準拠
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
-                const target = (ent.fireTicks > 0)
-                    ? (findNearbyWaterTarget(ent, 5) || findRandomLandTarget(ent, 7, 3))
-                    : findRandomLandTarget(ent, 7, 3);
+                const waterTarget = (ent.fireTicks > 0) ? findNearbyWaterTarget(ent, 6) : null;
+                const target = waterTarget || findRandomLandTarget(ent, 7, 3);
                 if (target) {
-                    const allowW = ent.fireTicks > 0 || ent.inWater;
-                    ent.path = computeGridPath(ent, target.x, target.y, target.z, allowW);
+                    const allowW = !!(waterTarget || ent.fireTicks > 0 || ent.inWater);
+                    ent.path = computeGridPath(ent, target.x, target.y, target.z, allowW, {
+                        exactGoal: !!waterTarget,
+                        preferWater: !!waterTarget,
+                        allowFire: ent.inFire
+                    });
                     ent.pathIndex = 0;
                     ent.pathAllowsWater = allowW;
+                    ent.pathTargetIsWater = !!waterTarget;
+                }
+                ent.pathRepathCooldown = 10;
+            }
+        } else if (needsSunShelter) {
+            // Java Edition FleeSunGoal 準拠: 昼間の直射日光下または炎上中のアンデッドは日陰・水へ最優先避難
+            speedModifier = 1.15;
+            if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
+                const shelter = findShadeOrWaterTarget(ent, 12, 4);
+                if (shelter) {
+                    ent.path = computeGridPath(ent, shelter.x, shelter.y, shelter.z, true, {
+                        exactGoal: true,
+                        preferWater: !!shelter.isWater,
+                        allowFire: ent.inFire
+                    });
+                    ent.pathIndex = 0;
+                    ent.pathAllowsWater = true;
+                    ent.pathTargetIsWater = !!shelter.isWater;
                 }
                 ent.pathRepathCooldown = 12;
+            }
+            // 避難中でもプレイヤーが至近距離に来たら反撃（ゾンビの接触攻撃）
+            if (isHostileAI && targetable && playerPos && def.attackDamage > 0 && ent.attackCooldown <= 0) {
+                const dx = playerPos.x - ent.x;
+                const dy = playerPos.y - ent.y;
+                const dz = playerPos.z - ent.z;
+                const reach = def.attackRange + 0.3;
+                if ((dx * dx + dy * dy + dz * dz) <= reach * reach && Math.abs(dy) <= 1.8 && typeof onDamagePlayer === "function") {
+                    ent.attackCooldown = def.attackCooldown;
+                    onDamagePlayer(def.attackDamage, dx, dz, def.name);
+                }
             }
         } else if (isHostileAI && targetable && playerPos) {
             const dx = playerPos.x - ent.x;
@@ -1765,8 +2098,10 @@ export function createEntityManager(deps) {
                 isChasingPlayer = true;
 
                 if (def.aiType === "creeper") {
-                    // Java Edition SwellGoal 準拠: 3.0m 以内で起爆開始、7.0m 超で解除
-                    if (!ent.swelling && distSq <= 9.0) {
+                    // Java Edition SwellGoal 準拠: 火打石で着火済みなら解除不可、通常は 3.0m 以内で起爆・7.0m 超で解除
+                    if (ent.ignited) {
+                        ent.swelling = true;
+                    } else if (!ent.swelling && distSq <= 9.0) {
                         ent.swelling = true;
                     } else if (ent.swelling && distSq > 49.0) {
                         ent.swelling = false;
@@ -1782,6 +2117,7 @@ export function createEntityManager(deps) {
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
                         ent.pathAllowsWater = true;
+                        ent.pathTargetIsWater = false;
                         ent.pathRepathCooldown = 12;
                     }
                 } else if (def.aiType === "skeleton") {
@@ -1798,7 +2134,6 @@ export function createEntityManager(deps) {
                         const aimYaw = Math.atan2(dx, dz);
                         ent.yaw = rotlerp(ent.yaw, aimYaw, 0.3);
 
-                        // 横移動（ストレイフ）＋近すぎる場合は後退
                         ent.strafeTimer--;
                         if (ent.strafeTimer <= 0) {
                             ent.strafeTimer = 20 + ((Math.random() * 20) | 0);
@@ -1814,9 +2149,16 @@ export function createEntityManager(deps) {
                         const mz = sideZ * 0.65 + fwdZ * backMult;
                         const mLen = Math.hypot(mx, mz);
                         if (mLen > 0.05) {
-                            skeletonStrafeMove = true;
-                            skeletonMoveX = mx / mLen;
-                            skeletonMoveZ = mz / mLen;
+                            // 昼間に日陰から直射日光へ踏み出さないようストレイフ先をチェック
+                            const candX = mx / mLen;
+                            const candZ = mz / mLen;
+                            const stepIntoSun = def.burnsInSunlight && isDaylight && !ent.inWater &&
+                                isExposedToSun(Math.floor(ent.x + candX * 0.8), ent.y, Math.floor(ent.z + candZ * 0.8), def.height);
+                            if (!stepIntoSun) {
+                                skeletonStrafeMove = true;
+                                skeletonMoveX = candX;
+                                skeletonMoveZ = candZ;
+                            }
                         }
 
                         if (ent.rangedCooldown <= 0) {
@@ -1830,6 +2172,7 @@ export function createEntityManager(deps) {
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
                         ent.pathAllowsWater = true;
+                        ent.pathTargetIsWater = false;
                         ent.pathRepathCooldown = 12;
                     }
                 } else {
@@ -1840,6 +2183,7 @@ export function createEntityManager(deps) {
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
                         ent.pathAllowsWater = true;
+                        ent.pathTargetIsWater = false;
                         ent.pathRepathCooldown = 12;
                     }
 
@@ -1874,18 +2218,18 @@ export function createEntityManager(deps) {
                     }
                 }
             } else {
-                ent.swelling = false;
+                if (!ent.ignited) ent.swelling = false;
                 if (ent.pathAllowsWater && !ent.inWater) {
                     ent.path = null;
                     ent.pathAllowsWater = false;
                 }
             }
-        } else if (ent.swelling) {
+        } else if (ent.swelling && !ent.ignited) {
             ent.swelling = false;
         }
 
         // 羊の草食い＆羊毛再生 (Java Edition EatBlockGoal 準拠: 40 ticksかけて草を食べて毛が再生)
-        if (ent.type === MOB_TYPES.SHEEP && ent.panicTicks <= 0 && !ent.inWater && ent.onGround && blockTypes && blockTypes.GRASS) {
+        if (ent.type === MOB_TYPES.SHEEP && ent.panicTicks <= 0 && !ent.inWater && !ent.inFire && ent.onGround && blockTypes && blockTypes.GRASS) {
             const gx = Math.floor(ent.x);
             const gy = Math.floor(ent.y - 0.1);
             const gz = Math.floor(ent.z);
@@ -1917,15 +2261,19 @@ export function createEntityManager(deps) {
         }
 
         // 平常時の WaterAvoidingRandomStrollGoal（Java Edition: 平均120 ticks間隔で乾燥地面へ散歩）
-        if (!isChasingPlayer && ent.panicTicks <= 0 && !ent.inWater && ent.eatGrassTicks <= 0) {
+        if (!isSeekingFireEscape && !needsSunShelter && !isChasingPlayer && ent.panicTicks <= 0 && !ent.inWater && ent.eatGrassTicks <= 0 && !ent.ignited) {
             const isStaringAtPlayer = (ent.lookMode === "player");
             if ((!ent.path || ent.pathIndex >= ent.path.length) && !isStaringAtPlayer && ent.strollCooldown <= 0) {
                 if (Math.random() < (1 / 120)) {
-                    const target = findRandomLandTarget(ent, 10, 4);
+                    // 昼間のアンデッドは日陰に留まる (RestrictSunGoal 準拠)
+                    const target = (def.burnsInSunlight && isDaylight)
+                        ? null
+                        : findRandomLandTarget(ent, 10, 4);
                     if (target) {
                         ent.path = computeGridPath(ent, target.x, target.y, target.z, false);
                         ent.pathIndex = 0;
                         ent.pathAllowsWater = false;
+                        ent.pathTargetIsWater = false;
                         ent.pathStuckTicks = 0;
                     }
                     ent.strollCooldown = 25;
@@ -1941,28 +2289,48 @@ export function createEntityManager(deps) {
         let moveDirZ = 0;
         let turnAlignFactor = 1.0;
         let moveTargetYaw = null;
+        let isFinalWaterPlunge = false;
 
         if (ent.path && ent.pathIndex < ent.path.length) {
             const wp = ent.path[ent.pathIndex];
             const wdx = wp.x - ent.x;
             const wdz = wp.z - ent.z;
             const wpDistSq = wdx * wdx + wdz * wdz;
+            const isFinalWp = (ent.pathIndex === ent.path.length - 1);
+            isFinalWaterPlunge = !!(isFinalWp && ent.pathTargetIsWater);
 
-            if (wpDistSq < 0.22 && Math.abs(wp.y - ent.y) <= 1.1) {
-                ent.pathIndex++;
-                ent.pathStuckTicks = 0;
-                if (ent.pathIndex >= ent.path.length) {
+            // マスの中心付近(0.24m以内)まで進んでから曲がることで1マス幅の角引っかかりを防止
+            const arriveDistSq = 0.06;
+            const reachedWaterNow = !!(ent.pathTargetIsWater && ent.inWater);
+            const arrivedAtWp = isFinalWaterPlunge
+                ? reachedWaterNow
+                : (reachedWaterNow || (wpDistSq < arriveDistSq && Math.abs(wp.y - ent.y) <= 1.1));
+
+            if (arrivedAtWp) {
+                if (reachedWaterNow) {
                     ent.path = null;
                     ent.pathAllowsWater = false;
-                    ent.strollCooldown = 40 + ((Math.random() * 80) | 0);
+                    ent.pathTargetIsWater = false;
+                    ent.pathStuckTicks = 0;
+                } else {
+                    ent.pathIndex++;
+                    ent.pathStuckTicks = 0;
+                    if (ent.pathIndex >= ent.path.length) {
+                        ent.path = null;
+                        ent.pathAllowsWater = false;
+                        ent.pathTargetIsWater = false;
+                        ent.strollCooldown = 40 + ((Math.random() * 80) | 0);
+                    }
                 }
             } else {
                 const targetMoveYaw = Math.atan2(wdx, wdz);
                 const probeDirX = Math.sin(targetMoveYaw);
                 const probeDirZ = Math.cos(targetMoveYaw);
 
-                if (isHazardousAhead(ent, probeDirX, probeDirZ)) {
+                // 入水直前(1m以内)は対岸の障害物や崖を誤検知してブレーキをかけない
+                if (!(isFinalWaterPlunge && wpDistSq < 1.0) && isHazardousAhead(ent, probeDirX, probeDirZ)) {
                     ent.path = null;
+                    ent.pathTargetIsWater = false;
                     ent.pathStuckTicks = 0;
                     ent.strollCooldown = 30 + ((Math.random() * 40) | 0);
                 } else {
@@ -1972,21 +2340,29 @@ export function createEntityManager(deps) {
                     moveDirX = Math.sin(ent.yaw);
                     moveDirZ = Math.cos(ent.yaw);
 
-                    // 正面との角度差に応じて滑らかに減速し、急旋回時の横滑り・大回りを防ぐ
                     const yawErr = Math.abs(wrapAngle(targetMoveYaw - ent.yaw));
                     const cosAlign = Math.cos(yawErr);
-                    turnAlignFactor = cosAlign > 0.25 ? cosAlign : 0.15;
+                    // 40°以上向きがズレている間はその場で旋回優先し、狭い迷路の角擦りを防ぐ
+                    turnAlignFactor = yawErr > 0.7 ? 0.05 : (cosAlign > 0.25 ? cosAlign : 0.15);
 
-                    // ウェイポイントが段差上にある場合は向きが合ってからジャンプ予約
-                    if (ent.onGround && !ent.inWater && !ent.inLava && ent.jumpCooldown === 0 && wp.y > ent.y + 0.5 && yawErr <= 0.6) {
-                        ent.wantsJump = true;
+                    // ウェイポイントの実衝突上端高が stepHeight(0.6m) 超のときだけジャンプ予約
+                    if (ent.onGround && !ent.inWater && !ent.inLava && ent.jumpCooldown === 0 && yawErr <= 0.6 && !isFinalWaterPlunge) {
+                        const wbx = Math.floor(wp.x);
+                        const wbz = Math.floor(wp.z);
+                        const wpFloorTop = Math.max(
+                            getBlockTopY(wbx, wp.y - 1, wbz),
+                            getBlockTopY(wbx, wp.y, wbz)
+                        );
+                        if (Number.isFinite(wpFloorTop) && wpFloorTop > ent.y + ENTITY_STEP_HEIGHT + 0.02 && wpFloorTop <= ent.y + 1.25) {
+                            ent.wantsJump = true;
+                        }
                     }
 
-                    // 詰まり検出（旋回途中の減速中は誤判定しないよう除外）
                     if (yawErr <= 0.6 && Math.hypot(ent.x - ent.prevX, ent.z - ent.prevZ) < 0.01) {
                         ent.pathStuckTicks++;
                         if (ent.pathStuckTicks >= 20) {
                             ent.path = null;
+                            ent.pathTargetIsWater = false;
                             ent.pathStuckTicks = 0;
                             ent.strollCooldown = 20;
                         }
@@ -1995,6 +2371,13 @@ export function createEntityManager(deps) {
                     }
                 }
             }
+        } else if (useDirectEscape) {
+            const targetMoveYaw = Math.atan2(directEscapeDirX, directEscapeDirZ);
+            moveTargetYaw = targetMoveYaw;
+            ent.yaw = rotlerp(ent.yaw, targetMoveYaw, MOVE_YAW_TURN_SPEED);
+            moveDirX = directEscapeDirX;
+            moveDirZ = directEscapeDirZ;
+            wantsMove = true;
         } else if (skeletonStrafeMove) {
             if (!isHazardousAhead(ent, skeletonMoveX, skeletonMoveZ)) {
                 moveDirX = skeletonMoveX;
@@ -2006,7 +2389,11 @@ export function createEntityManager(deps) {
             const dx = playerPos.x - ent.x;
             const dz = playerPos.z - ent.z;
             const horizDistSq = dx * dx + dz * dz;
-            if (horizDistSq > 0.85 && horizDistSq < 9.0) {
+            if (
+                horizDistSq > 0.85 &&
+                horizDistSq < 9.0 &&
+                hasLineOfSight(ent.x, ent.y + def.eyeHeight, ent.z, playerPos.x, playerPos.y + getPlayerHeight() * 0.5, playerPos.z)
+            ) {
                 const targetMoveYaw = Math.atan2(dx, dz);
                 if (!isHazardousAhead(ent, Math.sin(targetMoveYaw), Math.cos(targetMoveYaw))) {
                     moveTargetYaw = targetMoveYaw;
@@ -2034,9 +2421,10 @@ export function createEntityManager(deps) {
             ent.vx += moveDirX * accel;
             ent.vz += moveDirZ * accel;
 
-            if (ent.onGround && !ent.inWater && !ent.inLava && ent.jumpCooldown === 0) {
+            if (ent.onGround && !ent.inWater && !ent.inLava && ent.jumpCooldown === 0 && !isFinalWaterPlunge) {
                 const stepAhead = hasJumpableStepAhead(ent, moveDirX, moveDirZ);
-                if (stepAhead || (ent.horizontalCollision && !isSolidBlockAt(Math.floor(ent.x), Math.floor(ent.y + ent.def.height + 0.5), Math.floor(ent.z)))) {
+                const closeStep = ent.horizontalCollision && hasJumpableStepAhead(ent, moveDirX, moveDirZ, ent.def.width * 0.5 + 0.18);
+                if (stepAhead || closeStep) {
                     ent.wantsJump = true;
                 }
             }
@@ -2065,7 +2453,7 @@ export function createEntityManager(deps) {
             desiredHeadYaw = Math.atan2(playerDx, playerDz);
             desiredHeadPitch = -Math.atan2(playerDyEye, Math.max(0.1, playerHorizDist));
             ent.lookMode = "none";
-        } else if (ent.panicTicks > 0) {
+        } else if (ent.panicTicks > 0 || ent.fireTicks > 0 || isSeekingFireEscape || needsSunShelter) {
             ent.lookMode = "none";
         } else {
             if (ent.lookMode === "player") {
@@ -2194,6 +2582,7 @@ export function createEntityManager(deps) {
 
         ent.inWater = inWater;
         ent.inLava = inLava;
+        ent.inFire = inFire;
 
         // 2. ジャンプ発火（LivingEntity#jumpFromGround: 移動前に vy = 0.42 を適用）
         if (ent.deathTime === 0 && ent.wantsJump && ent.onGround && !inWater && !inLava) {
@@ -2711,6 +3100,7 @@ export function createEntityManager(deps) {
      * 固定 20 TPS エンティティ更新
      */
     function tick() {
+        pathExpandBudgetUsed = 0;
         const playerPos = getPlayerPosition();
         const targetable = isPlayerTargetable();
 

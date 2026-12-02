@@ -30,6 +30,7 @@ const CUSTOM_COLLISION_CACHE = {
     comparator: Object.freeze([createBox(0, 0, 0, 1, 0.125, 1)]),
     chest: Object.freeze([createBox(0.0625, 0, 0.0625, 0.9375, 0.875, 0.9375)]),
     bed: Object.freeze([createBox(0, 0, 0, 1, 9 / 16, 1)]),
+    farmland: Object.freeze([createBox(0, 0, 0, 1, 15 / 16, 1)]),
     // Java Edition CactusBlock.COLLISION_SHAPE: Block.box(1, 0, 1, 15, 15, 15)
     cactus: Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)])
 };
@@ -38,6 +39,20 @@ const CUSTOM_COLLISION_CACHE = {
 const CACTUS_SELECTION_BOXES = Object.freeze([
     createBox(1 / 16, 0, 1 / 16, 15 / 16, 1, 15 / 16)
 ]);
+
+// チェスト type別ボックス (0:single, 1:left[+Z連結], 2:right[-Z連結])
+const CHEST_BOXES_BY_TYPE = Object.freeze([
+    Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 14 / 16, 15 / 16)]),
+    Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 14 / 16, 1.0)]),
+    Object.freeze([createBox(1 / 16, 0, 0.0, 15 / 16, 14 / 16, 15 / 16)])
+]);
+
+// Java Edition CropBlock.SHAPE_BY_AGE 準拠: age(0..7) ごとの選択枠
+const CROP_SELECTION_BOXES = Object.freeze(
+    Array.from({ length: 8 }, (_, age) =>
+        Object.freeze([createBox(0, -1 / 16, 0, 1, ((age + 1) * 2 - 1) / 16, 1)])
+    )
+);
 
 // meta別(長さ16配列)衝突判定キャッシュ（Java JSONモデル自動導出・ボタン/ドア等用）
 const CUSTOM_COLLISION_BY_META = {};
@@ -190,6 +205,7 @@ const VINE_SELECTION_BOXES = Object.freeze(
 export function getCollisionBoxesReadOnly(type, meta = 0) {
     if (type === "fence") return FENCE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "pane") return PANE_BOXES_PRECOMPUTED[meta & 15];
+    if (type === "chest") return CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0];
     const byMeta = CUSTOM_COLLISION_BY_META[type];
     if (byMeta) {
         const idx = (meta >= 0 && meta < byMeta.length) ? meta : 0;
@@ -210,8 +226,10 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "torch" || preset === "redstone_torch") return TORCH_SELECTION_BOXES[Math.min(meta & 7, 4)];
     if (preset === "lever") return LEVER_SELECTION_BOXES[Math.min(meta & 7, 5)];
     if (preset === "stairs") return CUSTOM_COLLISION_CACHE.stairs;
-    if (preset === "chest") return CUSTOM_COLLISION_CACHE.chest;
+    if (preset === "chest") return CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0];
     if (preset === "bed") return CUSTOM_COLLISION_CACHE.bed;
+    if (preset === "farmland") return CUSTOM_COLLISION_CACHE.farmland;
+    if (preset === "crop") return CROP_SELECTION_BOXES[meta & 7];
     if (preset === "cactus") return CACTUS_SELECTION_BOXES;
     if (preset === "vine") return VINE_SELECTION_BOXES[meta & 31];
     if (preset === "water") return WATER_SELECTION_BOXES_BY_LEVEL[meta & 15];
@@ -233,6 +251,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
 export function getCollisionBoxes(type, meta = 0) {
     if (type === "fence") return getFenceCollisionBoxes(meta);
     if (type === "pane") return getPaneCollisionBoxes(meta);
+    if (type === "chest") return cloneCollisionArray(CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0]);
 
     const byMeta = CUSTOM_COLLISION_BY_META[type];
     const byMetaBoxes = byMeta

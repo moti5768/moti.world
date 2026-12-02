@@ -301,7 +301,8 @@ export function createItemEntityManager(deps) {
         keyToId,
         getPlayerPosition,
         getPlayerHeight,
-        onPickupItem
+        onPickupItem,
+        spawnEffectParticle = null
     } = deps;
 
     const items = [];
@@ -489,8 +490,90 @@ export function createItemEntityManager(deps) {
         if (by < 0 || by >= chunkHeight) return false;
         const raw = getWorldRawLoaded(Math.floor(x) | 0, by, Math.floor(z) | 0);
         if (raw <= 0) return false;
-        const id = getRawBlockId(raw);
-        return id === blockTypes.WATER || id === blockTypes.LAVA;
+        return getRawBlockId(raw) === blockTypes.WATER;
+    }
+
+    function emitBurnSmoke(ent, count = 3) {
+        if (typeof spawnEffectParticle !== "function") return;
+        for (let k = 0; k < count; k++) {
+            spawnEffectParticle(
+                "smoke",
+                ent.x + (Math.random() - 0.5) * 0.25,
+                ent.y + 0.15 + Math.random() * 0.2,
+                ent.z + (Math.random() - 0.5) * 0.25,
+                (Math.random() - 0.5) * 0.04,
+                0.05 + Math.random() * 0.04,
+                (Math.random() - 0.5) * 0.04,
+                0.75
+            );
+        }
+    }
+
+    /**
+     * Java Edition ItemEntity 準拠の環境消滅判定（溶岩即焼失・炎/延焼ダメージ消滅・サボテン接触消滅）
+     * @returns {boolean} 消滅した場合は true
+     */
+    function checkItemHazards(ent) {
+        const minX = Math.floor(ent.x - 0.16);
+        const maxX = Math.floor(ent.x + 0.16);
+        const minY = Math.floor(ent.y - 0.02);
+        const maxY = Math.floor(ent.y + ITEM_HEIGHT);
+        const minZ = Math.floor(ent.z - 0.16);
+        const maxZ = Math.floor(ent.z + 0.16);
+
+        let inWater = false;
+        let inLava = false;
+        let inFire = false;
+        let hitCactus = false;
+
+        for (let y = minY; y <= maxY; y++) {
+            if (y < 0 || y >= chunkHeight) continue;
+            for (let x = minX; x <= maxX; x++) {
+                for (let z = minZ; z <= maxZ; z++) {
+                    const raw = getWorldRawLoaded(x, y, z);
+                    if (raw <= 0) continue;
+                    const id = getRawBlockId(raw);
+                    if (id === blockTypes.WATER) inWater = true;
+                    else if (id === blockTypes.LAVA) inLava = true;
+                    else if (blockTypes.FIRE && id === blockTypes.FIRE) inFire = true;
+                    else if (blockTypes.CACTUS && id === blockTypes.CACTUS) hitCactus = true;
+                }
+            }
+        }
+
+        if (inWater) {
+            ent.fireTicks = 0;
+        }
+        if (inLava) {
+            emitBurnSmoke(ent, 5);
+            return true;
+        }
+        if (hitCactus) {
+            emitBurnSmoke(ent, 2);
+            return true;
+        }
+        if (inFire) {
+            ent.fireTicks = 60;
+            if ((ent.age & 1) === 0) {
+                ent.health -= 1;
+                emitBurnSmoke(ent, 1);
+            }
+            if (ent.health <= 0) {
+                emitBurnSmoke(ent, 4);
+                return true;
+            }
+        } else if (ent.fireTicks > 0) {
+            ent.fireTicks--;
+            if ((ent.fireTicks % 6) === 0) {
+                ent.health -= 1;
+                emitBurnSmoke(ent, 1);
+                if (ent.health <= 0) {
+                    emitBurnSmoke(ent, 3);
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     function collidesSolid(cx, botY, cz) {
@@ -587,6 +670,8 @@ export function createItemEntityManager(deps) {
             onGround: false,
             age,
             pickupDelay,
+            health: 5,
+            fireTicks: 0,
             bobOffset: Math.random() * Math.PI * 2,
             disposed: false,
             mesh: null,
@@ -784,6 +869,10 @@ export function createItemEntityManager(deps) {
             }
 
             stepItemPhysics(ent);
+            if (checkItemHazards(ent)) {
+                removeAtIndex(i);
+                continue;
+            }
             applyLightToItem(ent);
         }
 

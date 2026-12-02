@@ -218,7 +218,18 @@ const ITEM_NAME_ALIASES = Object.freeze({
     black_carpet: "BLACK_WOOL_CARPET",
     black_wool_carpet: "BLACK_WOOL_CARPET",
     bed: "RED_BED",
-    red_bed: "RED_BED"
+    red_bed: "RED_BED",
+    tnt: "TNT",
+    flint_and_steel: "FLINT_AND_STEEL",
+    bucket: "BUCKET",
+    water_bucket: "WATER_BUCKET",
+    lava_bucket: "LAVA_BUCKET",
+    farmland: "FARMLAND",
+    wheat_crops: "WHEAT_CROPS",
+    wheat_seeds: "WHEAT_SEEDS",
+    seeds: "WHEAT_SEEDS",
+    wheat: "WHEAT",
+    bread: "BREAD"
 });
 function stripNamespace(str) {
     if (typeof str !== "string") return "";
@@ -472,7 +483,14 @@ export function createLootTableEngine(deps) {
         ) {
             return [];
         }
-        if (bid === BLOCK_TYPES.TALLGRASS || bid === BLOCK_TYPES.DEADBUSH || (BLOCK_TYPES.VINE && bid === BLOCK_TYPES.VINE)) {
+        if (bid === BLOCK_TYPES.TALLGRASS) {
+            if (withShears) return [{ blockId: bid, key: idToKey(bid), count: 1 }];
+            if (BLOCK_TYPES.WHEAT_SEEDS && Math.random() < 0.125) {
+                return [{ blockId: BLOCK_TYPES.WHEAT_SEEDS, key: "WHEAT_SEEDS", count: 1 }];
+            }
+            return [];
+        }
+        if (bid === BLOCK_TYPES.DEADBUSH || (BLOCK_TYPES.VINE && bid === BLOCK_TYPES.VINE)) {
             return withShears ? [{ blockId: bid, key: idToKey(bid), count: 1 }] : [];
         }
 
@@ -521,6 +539,29 @@ export function createLootTableEngine(deps) {
                 return [{ blockId: sapling, key: idToKey(sapling), count: 1 }];
             }
             return [];
+        }
+
+        if (BLOCK_TYPES.FARMLAND && bid === BLOCK_TYPES.FARMLAND && BLOCK_TYPES.DIRT) {
+            return [{ blockId: BLOCK_TYPES.DIRT, key: "DIRT", count: 1 }];
+        }
+
+        if (BLOCK_TYPES.WHEAT_CROPS && bid === BLOCK_TYPES.WHEAT_CROPS) {
+            const age = hasBlockStateProp(bid, "age") ? (getBlockStateProp(bid, meta, "age") | 0) : 0;
+            const out = [];
+            if (age >= 7) {
+                if (BLOCK_TYPES.WHEAT) out.push({ blockId: BLOCK_TYPES.WHEAT, key: "WHEAT", count: 1 });
+                if (BLOCK_TYPES.WHEAT_SEEDS) {
+                    // Java Edition 準拠: 完熟小麦は種を二項分布(n=3, p=0.57)で0〜3個ドロップ
+                    let seeds = 0;
+                    for (let k = 0; k < 3; k++) {
+                        if (Math.random() < 0.57) seeds++;
+                    }
+                    if (seeds > 0) out.push({ blockId: BLOCK_TYPES.WHEAT_SEEDS, key: "WHEAT_SEEDS", count: seeds });
+                }
+            } else if (BLOCK_TYPES.WHEAT_SEEDS) {
+                out.push({ blockId: BLOCK_TYPES.WHEAT_SEEDS, key: "WHEAT_SEEDS", count: 1 });
+            }
+            return out;
         }
         if (bid === BLOCK_TYPES.MUSHROOM_STEM) {
             return [];

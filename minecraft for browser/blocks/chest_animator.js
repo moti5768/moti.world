@@ -38,13 +38,14 @@ export function createChestAnimator(deps) {
     scene.add(animGroup);
 
     const activeChests = new Map(); // Map<coordKey, ChestAnimRecord>
-    let sharedParts = null;
+    const sharedPartsByType = [null, null, null]; // 0:single, 1:left, 2:right
 
-    function getSharedParts() {
-        if (!sharedParts) {
-            sharedParts = buildChestPartGeometries();
+    function getSharedParts(chestType = 0) {
+        const idx = (chestType === 1 || chestType === 2) ? chestType : 0;
+        if (!sharedPartsByType[idx]) {
+            sharedPartsByType[idx] = buildChestPartGeometries(idx);
         }
-        return sharedParts;
+        return sharedPartsByType[idx];
     }
 
     function createColoredPartMesh(srcGeom, wx, wy, wz, rotIdx, mat) {
@@ -124,11 +125,12 @@ export function createChestAnimator(deps) {
 
         const meta = getRawLocalState(raw);
         const rotIdx = getTransformMeta(blockTypes.CHEST, meta) & 3;
+        const chestType = (meta >> 2) & 3;
         const mats = getBlockMaterialsFast(blockTypes.CHEST, meta);
         const mat = Array.isArray(mats) ? mats[0] : mats;
         if (!mat) return;
 
-        const { baseGeom, lidGeom } = getSharedParts();
+        const { baseGeom, lidGeom } = getSharedParts(chestType);
         const root = new THREE.Group();
         root.position.set(x + 0.5, y, z + 0.5);
         root.rotation.y = ROT_Y_TABLE[rotIdx];

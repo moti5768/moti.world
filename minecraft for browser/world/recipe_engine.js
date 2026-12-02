@@ -484,6 +484,46 @@ export function createRecipeEngine(deps) {
             result: { key: "RED_BED", count: 1 }
         })) added++;
 
+        // 12. バケツ (鉄インゴット×3)
+        if (registerRecipe({
+            id: "builtin_bucket",
+            type: "crafting_shaped",
+            pattern: ["I I", " I "],
+            key: { I: "IRON_INGOT" },
+            result: { key: "BUCKET", count: 1 }
+        })) added++;
+
+        // 13. 火打石と打ち金 (不定形: 鉄インゴット + 火打石)
+        if (registerRecipe({
+            id: "builtin_flint_and_steel",
+            type: "crafting_shapeless",
+            ingredients: ["IRON_INGOT", "FLINT"],
+            result: { key: "FLINT_AND_STEEL", count: 1 }
+        })) added++;
+
+        // 14. TNT (火薬×5 + 砂×4)
+        if (registerRecipe({
+            id: "builtin_tnt",
+            type: "crafting_shaped",
+            pattern: ["GSG", "SGS", "GSG"],
+            key: { G: "GUNPOWDER", S: "SAND" },
+            result: { key: "TNT", count: 1 }
+        })) added++;
+
+        // 15. 溶岩バケツの燃料登録 (Java Edition 準拠: 20,000 ticks = 100個分)
+        if (!fuelBurnTicks.has("LAVA_BUCKET")) {
+            registerFuel("LAVA_BUCKET", 20000);
+        }
+
+        // 16. パン (小麦×3 横一列 -> パン×1)
+        if (registerRecipe({
+            id: "builtin_bread",
+            type: "crafting_shaped",
+            pattern: ["WWW"],
+            key: { W: "WHEAT" },
+            result: { key: "BREAD", count: 1 }
+        })) added++;
+
         return added;
     }
 

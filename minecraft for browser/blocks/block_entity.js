@@ -162,8 +162,12 @@ registerBlockEntityType("minecraft:furnace", {
             if (fuelTicks > 0) {
                 d.burnTime = fuelTicks;
                 d.burnDuration = fuelTicks;
+                const usedFuelKey = d.fuel.key;
                 d.fuel.count--;
-                if (d.fuel.count <= 0) d.fuel = null;
+                if (d.fuel.count <= 0) {
+                    // Java Edition 準拠: 溶岩バケツ消費後は燃料スロットへ空バケツを残す
+                    d.fuel = (usedFuelKey === "LAVA_BUCKET") ? { key: "BUCKET", count: 1 } : null;
+                }
                 invChanged = true;
             }
         }
@@ -214,6 +218,7 @@ export function createBlockEntityManager(deps) {
         recipeEngine = null,
         getMaxStackSize = null,
         onDropItem = null,
+        onRemovedEntity = null,
         onMessage = null,
         onInventoryChanged = null
     } = deps;
@@ -334,6 +339,9 @@ export function createBlockEntityManager(deps) {
         tickingSet.delete(be);
         if (be.spec.onRemoved) {
             be.spec.onRemoved(be, tickCtx);
+        }
+        if (typeof onRemovedEntity === "function") {
+            onRemovedEntity(be);
         }
         return true;
     }

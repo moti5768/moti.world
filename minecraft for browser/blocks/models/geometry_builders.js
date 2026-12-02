@@ -472,6 +472,99 @@ const GEOMETRY_BUILDERS = {
         adjustSideUVsForCarpet(geom, 0.0625);
         return geom;
     },
+    farmland: () => {
+        // Java Edition template_farmland.json 準拠: 高さ 15/16 ブロック
+        const h = 15 / 16;
+        const geom = new THREE.BoxGeometry(1, h, 1);
+        geom.translate(0.5, h * 0.5, 0.5);
+        const posAttr = geom.getAttribute('position');
+        const normAttr = geom.getAttribute('normal');
+        const uvAttr = geom.getAttribute('uv');
+        const indexAttr = geom.index;
+
+        geom.clearGroups();
+        for (let i = 0; i < indexAttr.count; i += 6) {
+            const vi = indexAttr.array[i] * 3;
+            const nx = normAttr.array[vi];
+            const ny = normAttr.array[vi + 1];
+            const nz = normAttr.array[vi + 2];
+
+            let matIdx = 0;
+            if (nx > 0.5) matIdx = 0;
+            else if (nx < -0.5) matIdx = 1;
+            else if (ny > 0.5) matIdx = 2;
+            else if (ny < -0.5) matIdx = 3;
+            else if (nz > 0.5) matIdx = 4;
+            else if (nz < -0.5) matIdx = 5;
+
+            geom.addGroup(i, 6, matIdx);
+
+            for (let f = 0; f < 6; f++) {
+                const idx = indexAttr.array[i + f];
+                const vx = posAttr.array[idx * 3];
+                const vy = posAttr.array[idx * 3 + 1];
+                const vz = posAttr.array[idx * 3 + 2];
+                let u = 0, v = 0;
+                switch (matIdx) {
+                    case 0: u = 1.0 - vz; v = vy; break;
+                    case 1: u = vz; v = vy; break;
+                    case 2: u = vx; v = 1.0 - vz; break;
+                    case 3: u = vx; v = vz; break;
+                    case 4: u = vx; v = vy; break;
+                    case 5: u = 1.0 - vx; v = vy; break;
+                }
+                uvAttr.array[idx * 2] = u;
+                uvAttr.array[idx * 2 + 1] = v;
+            }
+        }
+        uvAttr.needsUpdate = true;
+        return geom;
+    },
+    crop: () => {
+        // Java Edition block/crop.json 完全準拠: 井桁状(#)の4枚板 (y = -1/16 .. 15/16) を表裏ペアで出力
+        const y0 = -1 / 16;
+        const y1 = 15 / 16;
+        const p1 = 4 / 16;
+        const p2 = 12 / 16;
+
+        const pos = [];
+        const norm = [];
+        const uv = [];
+        const idx = [];
+        let vBase = 0;
+
+        const addDoubleSidedQuad = (c0, c1, c2, c3, n) => {
+            // 表面
+            pos.push(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0], c3[1], c3[2]);
+            for (let k = 0; k < 4; k++) norm.push(n[0], n[1], n[2]);
+            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+            idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
+            vBase += 4;
+
+            // 裏面
+            pos.push(c1[0], c1[1], c1[2], c0[0], c0[1], c0[2], c3[0], c3[1], c3[2], c2[0], c2[1], c2[2]);
+            for (let k = 0; k < 4; k++) norm.push(-n[0], -n[1], -n[2]);
+            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+            idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
+            vBase += 4;
+        };
+
+        // X = 4/16, 12/16 の2枚
+        addDoubleSidedQuad([p1, y1, 0], [p1, y1, 1], [p1, y0, 1], [p1, y0, 0], [1, 0, 0]);
+        addDoubleSidedQuad([p2, y1, 1], [p2, y1, 0], [p2, y0, 0], [p2, y0, 1], [-1, 0, 0]);
+        // Z = 4/16, 12/16 の2枚
+        addDoubleSidedQuad([0, y1, p1], [1, y1, p1], [1, y0, p1], [0, y0, p1], [0, 0, 1]);
+        addDoubleSidedQuad([1, y1, p2], [0, y1, p2], [0, y0, p2], [1, y0, p2], [0, 0, -1]);
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+        geom.setIndex(idx);
+        geom.clearGroups();
+        geom.addGroup(0, idx.length, 0);
+        return geom;
+    },
     ladder: () => {
         const geom = new THREE.PlaneGeometry(1, 1);
         geom.translate(0.5, 0.5, 0.05);
@@ -879,8 +972,9 @@ const GEOMETRY_BUILDERS = {
         for (let i = 0; i < parts.length; i++) parts[i].dispose();
         return merged;
     },
-    chest: () => {
-        const { base, lid, lock } = createRawChestParts();
+    chest: (config, meta = 0) => {
+        const chestType = meta & 3; // 0:single, 1:left(+Z連結), 2:right(-Z連結)
+        const { base, lid, lock } = createRawChestParts(chestType);
         const merged = mergeGeometriesPreservingGroups([base, lid, lock]);
         base.dispose();
         lid.dispose();
@@ -1216,23 +1310,31 @@ const GEOMETRY_BUILDERS = {
 };
 
 /**
- * 64x64 エンティティチェストテクスチャ (textures/entity/chest/normal.png) 専用 Box 生成
+ * エンティティチェストテクスチャ専用 Box 生成 (normal.png: 64x64 / double_normal.png: 128x64)
  * faceUvs 順: [0:+X(背面), 1:-X(正面), 2:+Y(上面), 3:-Y(底面), 4:+Z(右側面), 5:-Z(左側面)]
  */
-function createChestUVBox(x1, y1, z1, x2, y2, z2, faceUvs) {
+function createChestUVBox(x1, y1, z1, x2, y2, z2, faceUvs, texW = 64, texH = 64, rotateTopBottom = false) {
     const geom = new THREE.BoxGeometry(x2 - x1, y2 - y1, z2 - z1);
     const uv = geom.attributes.uv;
     for (let f = 0; f < 6; f++) {
         const [px0, py0, px1, py1] = faceUvs[f];
-        const u0 = px0 / 64;
-        const u1 = px1 / 64;
-        const vTop = 1.0 - (py0 / 64);
-        const vBot = 1.0 - (py1 / 64);
+        const u0 = px0 / texW;
+        const u1 = px1 / texW;
+        const vTop = 1.0 - (py0 / texH);
+        const vBot = 1.0 - (py1 / texH);
         const baseV = f * 4;
         for (let k = 0; k < 4; k++) {
             const su = uv.getX(baseV + k);
             const sv = uv.getY(baseV + k);
-            uv.setXY(baseV + k, u0 + su * (u1 - u0), vBot + sv * (vTop - vBot));
+            if (rotateTopBottom && f === 2) {
+                // +Y: Z軸(1-sv)を横UV(30px辺)、X軸(su)を縦UV(14px辺)へマッピング
+                uv.setXY(baseV + k, u0 + (1.0 - sv) * (u1 - u0), vTop - su * (vTop - vBot));
+            } else if (rotateTopBottom && f === 3) {
+                // -Y: Z軸(sv)を横UV(30px辺)、X軸(su)を縦UV(14px辺)へマッピング
+                uv.setXY(baseV + k, u0 + sv * (u1 - u0), vTop - su * (vTop - vBot));
+            } else {
+                uv.setXY(baseV + k, u0 + su * (u1 - u0), vBot + sv * (vTop - vBot));
+            }
         }
     }
     uv.needsUpdate = true;
@@ -1244,54 +1346,142 @@ function createChestUVBox(x1, y1, z1, x2, y2, z2, faceUvs) {
     return geom;
 }
 
-function createRawChestParts() {
-    // 1. 本体 (14x10x14): Zファイティング防止のため X/Z を 0.0005 だけ内側へ
+function createRawChestParts(chestType = 0) {
+    // 1 = left (プレイヤーから見て左半分: +Z側が接続面), 2 = right (右半分: -Z側が接続面)
+    if (chestType === 1) {
+        const base = createChestUVBox(
+            1 / 16 + 0.0005, 0, 1 / 16 + 0.0005,
+            15 / 16 - 0.0005, 10 / 16, 1.0,
+            [
+                [73, 33, 88, 43], // +X (背面左半分)
+                [14, 33, 29, 43], // -X (正面左半分)
+                [14, 19, 29, 33], // +Y (上面左半分)
+                [44, 19, 59, 33], // -Y (底面左半分)
+                [0, 33, 14, 43],  // +Z (接続面)
+                [44, 33, 58, 43]  // -Z (左外側面)
+            ],
+            128, 64, true
+        );
+        const lid = createChestUVBox(
+            1 / 16, 9 / 16, 1 / 16,
+            15 / 16, 14 / 16, 1.0,
+            [
+                [73, 14, 88, 19],
+                [14, 14, 29, 19],
+                [14, 0, 29, 14],
+                [44, 0, 59, 14],
+                [0, 14, 14, 19],
+                [44, 14, 58, 19]
+            ],
+            128, 64, true
+        );
+        const lock = createChestUVBox(
+            0, 7 / 16, 15 / 16,
+            1 / 16, 11 / 16, 1.0,
+            [
+                [5, 1, 6, 5],
+                [1, 1, 2, 5],
+                [1, 0, 2, 1],
+                [3, 0, 4, 1],
+                [0, 1, 1, 5],
+                [3, 1, 4, 5]
+            ],
+            128, 64, true
+        );
+        return { base, lid, lock };
+    }
+
+    if (chestType === 2) {
+        const base = createChestUVBox(
+            1 / 16 + 0.0005, 0, 0.0,
+            15 / 16 - 0.0005, 10 / 16, 15 / 16 - 0.0005,
+            [
+                [58, 33, 73, 43], // +X (背面右半分)
+                [29, 33, 44, 43], // -X (正面右半分)
+                [29, 19, 44, 33], // +Y (上面右半分)
+                [59, 19, 74, 33], // -Y (底面右半分)
+                [0, 33, 14, 43],  // +Z (右外側面)
+                [44, 33, 58, 43]  // -Z (接続面)
+            ],
+            128, 64, true
+        );
+        const lid = createChestUVBox(
+            1 / 16, 9 / 16, 0.0,
+            15 / 16, 14 / 16, 15 / 16,
+            [
+                [58, 14, 73, 19],
+                [29, 14, 44, 19],
+                [29, 0, 44, 14],
+                [59, 0, 74, 14],
+                [0, 14, 14, 19],
+                [44, 14, 58, 19]
+            ],
+            128, 64, true
+        );
+        const lock = createChestUVBox(
+            0, 7 / 16, 0.0,
+            1 / 16, 11 / 16, 1 / 16,
+            [
+                [4, 1, 5, 5],
+                [2, 1, 3, 5],
+                [2, 0, 3, 1],
+                [4, 0, 5, 1],
+                [0, 1, 1, 5],
+                [3, 1, 4, 5]
+            ],
+            128, 64, true
+        );
+        return { base, lid, lock };
+    }
+
+    // 0 = single (64x64 normal.png)
     const base = createChestUVBox(
         1 / 16 + 0.0005, 0, 1 / 16 + 0.0005,
         15 / 16 - 0.0005, 10 / 16, 15 / 16 - 0.0005,
         [
-            [42, 33, 56, 43], // +X (背面)
-            [14, 33, 28, 43], // -X (正面)
-            [14, 19, 28, 33], // +Y (内底/上面)
-            [28, 19, 42, 33], // -Y (底面)
-            [0, 33, 14, 43],  // +Z (側面)
-            [28, 33, 42, 43]  // -Z (側面)
-        ]
+            [42, 33, 56, 43],
+            [14, 33, 28, 43],
+            [14, 19, 28, 33],
+            [28, 19, 42, 33],
+            [0, 33, 14, 43],
+            [28, 33, 42, 43]
+        ],
+        64, 64, false
     );
-    // 2. 蓋 (14x5x14): y = 9/16..14/16
     const lid = createChestUVBox(
         1 / 16, 9 / 16, 1 / 16,
         15 / 16, 14 / 16, 15 / 16,
         [
-            [42, 14, 56, 19], // +X (背面)
-            [14, 14, 28, 19], // -X (正面)
-            [14, 0, 28, 14],  // +Y (天面)
-            [28, 0, 42, 14],  // -Y (蓋裏)
-            [0, 14, 14, 19],  // +Z (側面)
-            [28, 14, 42, 19]  // -Z (側面)
-        ]
+            [42, 14, 56, 19],
+            [14, 14, 28, 19],
+            [14, 0, 28, 14],
+            [28, 0, 42, 14],
+            [0, 14, 14, 19],
+            [28, 14, 42, 19]
+        ],
+        64, 64, false
     );
-    // 3. 留め金 (1x4x2): 正面 -X 側へ 1px 突出
     const lock = createChestUVBox(
         0, 7 / 16, 7 / 16,
         1 / 16, 11 / 16, 9 / 16,
         [
-            [4, 1, 6, 5], // +X
-            [1, 1, 3, 5], // -X (正面)
-            [1, 0, 3, 1], // +Y
-            [3, 0, 5, 1], // -Y
-            [0, 1, 1, 5], // +Z
-            [3, 1, 4, 5]  // -Z
-        ]
+            [4, 1, 6, 5],
+            [1, 1, 3, 5],
+            [1, 0, 3, 1],
+            [3, 0, 5, 1],
+            [0, 1, 1, 5],
+            [3, 1, 4, 5]
+        ],
+        64, 64, false
     );
     return { base, lid, lock };
 }
 
 /**
- * チェスト開閉アニメーション用パーツジオメトリ（本体はXZ中央原点、蓋＋留め金は背面ヒンジ原点）
+ * チェスト開閉アニメーション用パーツジオメトリ（chestType: 0=single, 1=left, 2=right）
  */
-export function buildChestPartGeometries() {
-    const { base, lid, lock } = createRawChestParts();
+export function buildChestPartGeometries(chestType = 0) {
+    const { base, lid, lock } = createRawChestParts(chestType & 3);
     base.translate(-0.5, 0, -0.5);
 
     const lidCombined = mergeGeometriesPreservingGroups([lid, lock]);

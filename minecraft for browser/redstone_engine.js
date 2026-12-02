@@ -55,6 +55,7 @@ export function createRedstoneEngine(deps) {
         onTorchBurnout = null,
         isEntityOnBlock = () => false,
         isArrowPressingButton = () => false,
+        onIgniteTnt = null,
         getBlockEntity = null,
         ensureBlockEntity = null,
         getContainerAnalogSignal = null
@@ -711,6 +712,13 @@ export function createRedstoneEngine(deps) {
                         tickScheduler.schedule(wx, wy, wz, 4, "redstone_device", 0, 0);
                     }
                 }
+            }
+            return;
+        }
+
+        if (role === "tnt") {
+            if (getTotalPowerAt(wx, wy, wz) > 0 && typeof onIgniteTnt === "function") {
+                onIgniteTnt(wx, wy, wz, 80);
             }
             return;
         }

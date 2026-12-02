@@ -1,0 +1,723 @@
+"use strict";
+import * as THREE from '../build/three.module.js';
+
+/* ======================================================
+   【プレイヤーサバイバル行動システム】(core/player_survival_system.js)
+   - 弓の引き絞りチャージ＆発射 (Java Edition BowItem.java 準拠)
+   - 食事＆Beta 1.8 満腹度・隠し満腹度・体力自然回復・空腹ダメージ
+   - ベッド就寝・朝スキップ・安全起床・統一リスポーン
+   ====================================================== */
+
+export function createPlayerSurvivalSystem(deps) {
+    const {
+        chunkHeight = 256,
+        blockTypes,
+        blockInteractRange = 9,
+        ticksPerDay = 24000,
+        seaLevel = 62,
+        spawnX = 0,
+        spawnZ = 0,
+        survivalMode,
+        spectatorMode,
+        blockConfigFastArray,
+        player,
+        camera,
+        getActiveBlockType,
+        getSneakActive,
+        getIsPaused,
+        getIsInventoryOpen,
+        getIsContainerOpen,
+        getIsEyeInWater,
+        getGameTime,
+        setGameTime,
+        updateGlobalSkyLight,
+        syncSkySystem,
+        getPlayerData,
+        getFirstPersonHand,
+        getInventoryUI,
+        getContainerUI,
+        getEntityManager,
+        raycastVoxel,
+        getVoxelAtWorld,
+        getTerrainHeight,
+        spawnEffectParticle,
+        addChatMessage,
+        resetMiningState,
+        releaseAllActiveInputs,
+        setEnvHurtInvulnTicks,
+        keyToId = null,
+        resolveItemNameToBlockId = null,
+        getItemEntityManager = null,
+        getRenderer = null
+    } = deps;
+
+    const _camDir = new THREE.Vector3();
+
+    // ======================================================
+    // 1. 弓の引き絞りチャージ＆発射
+    // ======================================================
+    const bowChargeState = {
+        active: false,
+        elapsed: 0,
+        pullStage: -1
+    };
+
+    const _bowChargeBarWrap = (() => {
+        const wrap = document.createElement("div");
+        wrap.id = "mc-bow-charge-bar";
+        wrap.style.cssText =
+            "position:fixed;left:50%;top:calc(50% + 20px);transform:translateX(-50%);" +
+            "width:52px;height:6px;background:rgba(0,0,0,0.65);border:1px solid rgba(255,255,255,0.45);" +
+            "pointer-events:none;z-index:1600;display:none;";
+        const fill = document.createElement("div");
+        fill.style.cssText = "height:100%;width:0%;background:#e0e0e0;transition:none;";
+        wrap.appendChild(fill);
+        document.body.appendChild(wrap);
+        return { wrap, fill };
+    })();
+
+    function computeJavaBowPower(chargeSeconds) {
+        let f = Math.max(0, chargeSeconds);
+        f = (f * f + f * 2.0) / 3.0;
+        return f > 1.0 ? 1.0 : f;
+    }
+
+    function updateBowChargeUI() {
+        const hand = getFirstPersonHand();
+        if (hand) hand.setBowPullState(bowChargeState.active, bowChargeState.elapsed, bowChargeState.pullStage);
+        if (!bowChargeState.active) {
+            if (_bowChargeBarWrap.wrap.style.display !== "none") {
+                _bowChargeBarWrap.wrap.style.display = "none";
+            }
+            return;
+        }
+        const power = computeJavaBowPower(bowChargeState.elapsed);
+        _bowChargeBarWrap.wrap.style.display = "block";
+        _bowChargeBarWrap.fill.style.width = `${Math.round(power * 100)}%`;
+        _bowChargeBarWrap.fill.style.background = (power >= 0.98) ? "#ffff55" : "#e8e8e8";
+    }
+
+    function cancelBowCharge() {
+        if (!bowChargeState.active && bowChargeState.elapsed === 0) return;
+        bowChargeState.active = false;
+        bowChargeState.elapsed = 0;
+        bowChargeState.pullStage = -1;
+        updateBowChargeUI();
+    }
+
+    function canStartBowCharge() {
+        const pd = getPlayerData();
+        if (!pd || pd.data.gameMode === spectatorMode) return false;
+        const cfg = blockConfigFastArray[getActiveBlockType()];
+        if (!cfg || cfg.isBow !== true) return false;
+
+        if (!getSneakActive()) {
+            camera.getWorldDirection(_camDir);
+            const hit = raycastVoxel(camera.position, _camDir, blockInteractRange, false);
+            if (hit) {
+                const hitCfg = blockConfigFastArray[hit.blockId];
+                if (hitCfg && typeof hitCfg.onInteract === "function") return false;
+            }
+        }
+        return true;
+    }
+
+    function setBowChargeHeld(active, cancelled = false) {
+        const pd = getPlayerData();
+        const invUI = getInventoryUI();
+        if (active) {
+            if (!canStartBowCharge()) return;
+            if (pd.data.gameMode === survivalMode && invUI && !invUI.hasItemKey("ARROW", 1)) {
+                addChatMessage("矢がありません", "#ffaa55");
+                return;
+            }
+            bowChargeState.active = true;
+            bowChargeState.elapsed = 0;
+            bowChargeState.pullStage = 0;
+            updateBowChargeUI();
+            return;
+        }
+
+        if (!bowChargeState.active) return;
+
+        const heldSeconds = bowChargeState.elapsed;
+        bowChargeState.active = false;
+        bowChargeState.elapsed = 0;
+        bowChargeState.pullStage = -1;
+        updateBowChargeUI();
+
+        if (cancelled || getIsPaused() || getIsInventoryOpen() || getIsContainerOpen()) return;
+        const cfg = blockConfigFastArray[getActiveBlockType()];
+        if (!cfg || cfg.isBow !== true) return;
+
+        const power = computeJavaBowPower(heldSeconds);
+        if (power < 0.1) return;
+
+        if (pd.data.gameMode === survivalMode) {
+            if (!invUI || !invUI.consumeItemKey("ARROW", 1)) return;
+        }
+
+        camera.getWorldDirection(_camDir);
+        const entMgr = getEntityManager();
+        const fired = entMgr && entMgr.spawnPlayerArrow(
+            camera.position.x,
+            camera.position.y,
+            camera.position.z,
+            _camDir.x,
+            _camDir.y,
+            _camDir.z,
+            power
+        );
+        if (fired) {
+            const hand = getFirstPersonHand();
+            if (hand) hand.triggerSwing();
+            if (pd.data.gameMode === survivalMode && invUI) {
+                const wearRes = invUI.damageSelectedTool(1);
+                if (wearRes && wearRes.broken) {
+                    addChatMessage("bow が壊れました", "#ffaa55");
+                }
+            }
+        }
+    }
+
+    function updateBowCharge(delta) {
+        if (!bowChargeState.active) return;
+        const cfg = blockConfigFastArray[getActiveBlockType()];
+        if (!cfg || cfg.isBow !== true || getIsPaused() || getIsInventoryOpen() || getIsContainerOpen()) {
+            cancelBowCharge();
+            return;
+        }
+        bowChargeState.elapsed = Math.min(1.5, bowChargeState.elapsed + delta);
+        const ratio = Math.min(1.0, bowChargeState.elapsed);
+        bowChargeState.pullStage = (ratio >= 0.9) ? 2 : (ratio >= 0.65 ? 1 : 0);
+        updateBowChargeUI();
+    }
+
+    // ======================================================
+    // 2. 食事＆Beta 1.8 満腹度・体力自然回復
+    // ======================================================
+    const eatState = {
+        active: false,
+        elapsed: 0,
+        duration: 1.6,
+        particleTimer: 0
+    };
+
+    function ensureHungerState() {
+        const d = getPlayerData().data;
+        if (!Number.isFinite(d.foodSaturationLevel)) d.foodSaturationLevel = 5.0;
+        if (!Number.isFinite(d.foodExhaustion)) d.foodExhaustion = 0.0;
+        if (!Number.isFinite(d.foodTickTimer)) d.foodTickTimer = 0;
+        if (!Number.isFinite(d.hungerEffectTicks)) d.hungerEffectTicks = 0;
+        return d;
+    }
+
+    function resetPlayerHungerState() {
+        const d = getPlayerData().data;
+        d.foodLevel = 20;
+        d.foodSaturationLevel = 5.0;
+        d.foodExhaustion = 0.0;
+        d.foodTickTimer = 0;
+        d.hungerEffectTicks = 0;
+    }
+
+    function addPlayerExhaustion(amount) {
+        const pd = getPlayerData();
+        if (!pd || pd.data.gameMode !== survivalMode || amount <= 0) return;
+        const d = ensureHungerState();
+        d.foodExhaustion = Math.min(40.0, d.foodExhaustion + amount);
+    }
+
+    function cancelEatState() {
+        if (!eatState.active && eatState.elapsed === 0) return;
+        eatState.active = false;
+        eatState.elapsed = 0;
+        eatState.particleTimer = 0;
+        const hand = getFirstPersonHand();
+        if (hand) hand.setEatState(false, 0, eatState.duration);
+    }
+
+    function canStartEating() {
+        const pd = getPlayerData();
+        if (!pd || pd.data.gameMode === spectatorMode) return false;
+        const cfg = blockConfigFastArray[getActiveBlockType()];
+        if (!cfg || cfg.isFood !== true) return false;
+
+        if (pd.data.gameMode === survivalMode) {
+            if (pd.data.foodLevel >= 20 && cfg.alwaysEdible !== true) return false;
+            const invUI = getInventoryUI();
+            const heldSlot = invUI && invUI.getSelectedSlotItem();
+            if (!heldSlot || heldSlot.count <= 0) return false;
+        }
+
+        if (!getSneakActive()) {
+            camera.getWorldDirection(_camDir);
+            const hit = raycastVoxel(camera.position, _camDir, blockInteractRange, false);
+            if (hit) {
+                const hitCfg = blockConfigFastArray[hit.blockId];
+                if (hitCfg && typeof hitCfg.onInteract === "function") return false;
+            }
+        }
+        return true;
+    }
+
+    function canStartRightHoldUse() {
+        return canStartBowCharge() || canStartEating();
+    }
+
+    function setRightHoldUse(active, cancelled = false) {
+        if (active) {
+            if (canStartBowCharge()) {
+                cancelEatState();
+                setBowChargeHeld(true, false);
+                return;
+            }
+            if (canStartEating()) {
+                cancelBowCharge();
+                const cfg = blockConfigFastArray[getActiveBlockType()];
+                eatState.active = true;
+                eatState.elapsed = 0;
+                eatState.duration = (cfg && Number.isFinite(cfg.eatDuration)) ? cfg.eatDuration : 1.6;
+                eatState.particleTimer = 0.25;
+                const hand = getFirstPersonHand();
+                if (hand) hand.setEatState(true, 0, eatState.duration);
+            }
+            return;
+        }
+
+        if (bowChargeState.active) {
+            setBowChargeHeld(false, cancelled);
+        }
+        if (eatState.active) {
+            cancelEatState();
+        }
+    }
+
+    function finishEatingHeldFood(cfg) {
+        const pd = getPlayerData();
+        const d = ensureHungerState();
+        const nutrition = cfg.foodNutrition ?? 2;
+        const satAdd = cfg.foodSaturation ?? (nutrition * 0.6);
+
+        if (pd.data.gameMode === survivalMode) {
+            const invUI = getInventoryUI();
+            if (!invUI || !invUI.consumeSelectedSlot(1)) return;
+        }
+
+        d.foodLevel = Math.min(20, (d.foodLevel | 0) + nutrition);
+        d.foodSaturationLevel = Math.min(d.foodLevel, d.foodSaturationLevel + satAdd);
+
+        if (cfg.hungerEffectChance && Math.random() < cfg.hungerEffectChance) {
+            d.hungerEffectTicks = Math.max(d.hungerEffectTicks, 600);
+            addChatMessage(`${cfg.name} を食べてお腹を壊した... (30秒)`, "#a3d955");
+        } else {
+            addChatMessage(`${cfg.name} を食べた (満腹度: ${d.foodLevel}/20)`, "#88ff88");
+        }
+        const cUI = getContainerUI();
+        if (cUI) cUI.updateSurvivalHUD(pd.data, getIsEyeInWater());
+    }
+
+    function updateEating(delta) {
+        if (!eatState.active) return;
+        const pd = getPlayerData();
+        const cfg = blockConfigFastArray[getActiveBlockType()];
+        if (
+            !cfg ||
+            cfg.isFood !== true ||
+            getIsPaused() ||
+            getIsInventoryOpen() ||
+            getIsContainerOpen() ||
+            (pd.data.gameMode === survivalMode && pd.data.foodLevel >= 20 && cfg.alwaysEdible !== true)
+        ) {
+            cancelEatState();
+            return;
+        }
+
+        eatState.elapsed += delta;
+        const hand = getFirstPersonHand();
+        if (hand) hand.setEatState(true, eatState.elapsed, eatState.duration);
+
+        eatState.particleTimer -= delta;
+        if (eatState.particleTimer <= 0) {
+            eatState.particleTimer = 0.22;
+            camera.getWorldDirection(_camDir);
+            spawnEffectParticle(
+                "smoke",
+                camera.position.x + _camDir.x * 0.55 + (Math.random() - 0.5) * 0.14,
+                camera.position.y - 0.22 + _camDir.y * 0.45,
+                camera.position.z + _camDir.z * 0.55 + (Math.random() - 0.5) * 0.14,
+                (Math.random() - 0.5) * 0.04,
+                0.03,
+                (Math.random() - 0.5) * 0.04,
+                0.5
+            );
+        }
+
+        if (eatState.elapsed >= eatState.duration) {
+            finishEatingHeldFood(cfg);
+            cancelEatState();
+        }
+    }
+
+    function stepPlayerHungerAndRegen() {
+        const pd = getPlayerData();
+        if (!pd || pd.data.gameMode !== survivalMode) return;
+        const d = ensureHungerState();
+
+        if (d.hungerEffectTicks > 0) {
+            d.hungerEffectTicks--;
+            d.foodExhaustion += 0.005;
+        }
+
+        if (d.foodExhaustion >= 4.0) {
+            d.foodExhaustion -= 4.0;
+            if (d.foodSaturationLevel > 0) {
+                d.foodSaturationLevel = Math.max(0.0, d.foodSaturationLevel - 1.0);
+            } else if (d.foodLevel > 0) {
+                d.foodLevel = Math.max(0, (d.foodLevel | 0) - 1);
+            }
+        }
+
+        if (d.foodLevel >= 18 && d.health > 0 && d.health < d.maxHealth) {
+            d.foodTickTimer++;
+            if (d.foodTickTimer >= 80) {
+                d.health = Math.min(d.maxHealth, d.health + 1);
+                d.foodExhaustion += 3.0;
+                d.foodTickTimer = 0;
+            }
+        } else if (d.foodLevel <= 0) {
+            d.foodTickTimer++;
+            if (d.foodTickTimer >= 80) {
+                if (d.health > 1) {
+                    d.health = Math.max(1, d.health - 1);
+                    addChatMessage(`空腹でダメージ -1 (HP: ${Math.ceil(d.health)}/20)`, "#ff8855");
+                }
+                d.foodTickTimer = 0;
+            }
+        } else {
+            d.foodTickTimer = 0;
+        }
+    }
+
+    // ======================================================
+    // 3. Beta 1.8 ベッド就寝・朝スキップ＆統一リスポーン
+    // ======================================================
+    const sleepState = {
+        active: false,
+        elapsed: 0,
+        duration: 1.4,
+        bedInfo: null
+    };
+
+    const _sleepFadeOverlayEl = (() => {
+        const el = document.createElement("div");
+        el.id = "mc-sleep-fade-overlay";
+        el.style.cssText =
+            "position:fixed;inset:0;background:#000;opacity:0;pointer-events:none;" +
+            "z-index:2200;display:none;align-items:center;justify-content:center;" +
+            "color:#fff;font-family:monospace,sans-serif;font-size:18px;text-shadow:2px 2px 0 #000;";
+        el.textContent = "おやすみなさい...";
+        document.body.appendChild(el);
+        return el;
+    })();
+
+    function cancelSleepState() {
+        sleepState.active = false;
+        sleepState.elapsed = 0;
+        sleepState.bedInfo = null;
+        if (_sleepFadeOverlayEl.style.display !== "none") {
+            _sleepFadeOverlayEl.style.display = "none";
+            _sleepFadeOverlayEl.style.opacity = "0";
+        }
+    }
+
+    function isSafeStandPos(wx, wy, wz) {
+        if (wy < 1 || wy + 1 >= chunkHeight) return false;
+        const floorId = getVoxelAtWorld(wx, wy - 1, wz, false);
+        const floorCfg = blockConfigFastArray[floorId];
+        if (!floorCfg || floorCfg.collision === false) return false;
+        if (floorId === blockTypes.LAVA || (blockTypes.CACTUS && floorId === blockTypes.CACTUS)) return false;
+
+        for (let dy = 0; dy <= 1; dy++) {
+            const bid = getVoxelAtWorld(wx, wy + dy, wz, false);
+            if (bid === blockTypes.SKY) continue;
+            if (bid === blockTypes.LAVA || (blockTypes.FIRE && bid === blockTypes.FIRE) || (blockTypes.CACTUS && bid === blockTypes.CACTUS)) {
+                return false;
+            }
+            const cfg = blockConfigFastArray[bid];
+            if (cfg && cfg.collision !== false) return false;
+        }
+        return true;
+    }
+
+    function findSafeBedWakePos(bx, by, bz) {
+        const ring = [
+            [1, 0], [-1, 0], [0, 1], [0, -1],
+            [1, 1], [1, -1], [-1, 1], [-1, -1],
+            [2, 0], [-2, 0], [0, 2], [0, -2]
+        ];
+        for (let i = 0; i < ring.length; i++) {
+            const tx = bx + ring[i][0];
+            const tz = bz + ring[i][1];
+            if (isSafeStandPos(tx, by, tz)) return { x: tx + 0.5, y: by + 0.05, z: tz + 0.5 };
+            if (isSafeStandPos(tx, by + 1, tz)) return { x: tx + 0.5, y: by + 1.05, z: tz + 0.5 };
+            if (isSafeStandPos(tx, by - 1, tz)) return { x: tx + 0.5, y: by - 0.95, z: tz + 0.5 };
+        }
+        return { x: bx + 0.5, y: by + 0.65, z: bz + 0.5 };
+    }
+
+    function trySleepAtBed(bedInfo) {
+        if (!bedInfo || sleepState.active) return;
+
+        const t = ((getGameTime() % ticksPerDay) + ticksPerDay) % ticksPerDay;
+        if (t < 12542 || t > 23460) {
+            addChatMessage("夜しか眠れません", "#ffff55");
+            return;
+        }
+
+        const dBed = Math.hypot(
+            player.position.x - (bedInfo.headX + 0.5),
+            player.position.y - bedInfo.headY,
+            player.position.z - (bedInfo.headZ + 0.5)
+        );
+        if (dBed > 4.2) {
+            addChatMessage("ベッドから離れすぎています", "#ffaa55");
+            return;
+        }
+
+        const entMgr = getEntityManager();
+        const ents = entMgr ? entMgr.entities : [];
+        for (let i = 0; i < ents.length; i++) {
+            const e = ents[i];
+            if (!e || e.deathTime > 0 || !e.def || e.def.category !== "monster") continue;
+            if (
+                Math.abs(e.x - (bedInfo.headX + 0.5)) <= 8.0 &&
+                Math.abs(e.z - (bedInfo.headZ + 0.5)) <= 8.0 &&
+                Math.abs(e.y - bedInfo.headY) <= 5.0
+            ) {
+                addChatMessage("近くにモンスターがいるため眠れません", "#ffaa55");
+                return;
+            }
+        }
+
+        getPlayerData().data.spawnPoint = {
+            x: bedInfo.headX | 0,
+            y: bedInfo.headY | 0,
+            z: bedInfo.headZ | 0,
+            dimension: "minecraft:overworld"
+        };
+
+        cancelBowCharge();
+        cancelEatState();
+        resetMiningState();
+        releaseAllActiveInputs();
+
+        sleepState.active = true;
+        sleepState.elapsed = 0;
+        sleepState.bedInfo = bedInfo;
+        _sleepFadeOverlayEl.style.display = "flex";
+        _sleepFadeOverlayEl.style.opacity = "0";
+    }
+
+    function updateSleeping(delta) {
+        if (!sleepState.active) return;
+        sleepState.elapsed += delta;
+
+        const half = sleepState.duration * 0.65;
+        const alpha = Math.min(0.92, (sleepState.elapsed / half) * 0.92);
+        _sleepFadeOverlayEl.style.opacity = alpha.toFixed(3);
+
+        if (sleepState.elapsed >= sleepState.duration) {
+            const info = sleepState.bedInfo;
+            setGameTime(0);
+            updateGlobalSkyLight(0);
+            syncSkySystem(0);
+
+            if (info) {
+                const wake = findSafeBedWakePos(info.headX, info.headY, info.headZ);
+                player.position.set(wake.x, wake.y, wake.z);
+                player.prevPosition.copy(player.position);
+                player.velocity.set(0, 0, 0);
+            }
+
+            cancelSleepState();
+            addChatMessage("朝になりました（リスポーン地点を設定しました）", "#88ff88");
+        }
+    }
+
+    // ======================================================
+    // 4. サバイバル死亡画面 ＆ 持ち物36スロット全ドロップ
+    // ======================================================
+    const deathState = {
+        active: false,
+        cause: ""
+    };
+
+    const _deathScreenEl = document.getElementById("death-screen");
+    const _deathCauseEl = document.getElementById("death-cause-text");
+    const _btnDeathRespawn = document.getElementById("btn-death-respawn");
+    const _btnDeathTitle = document.getElementById("btn-death-title");
+
+    function hideDeathScreen() {
+        deathState.active = false;
+        deathState.cause = "";
+        if (_deathScreenEl && _deathScreenEl.style.display !== "none") {
+            _deathScreenEl.style.display = "none";
+        }
+    }
+
+    function dropAllInventoryOnDeath() {
+        const pd = getPlayerData();
+        const itemMgr = typeof getItemEntityManager === "function" ? getItemEntityManager() : null;
+        if (!pd || !pd.data || !Array.isArray(pd.data.inventory)) return;
+
+        const bx = Math.floor(player.position.x);
+        const by = Math.max(1, Math.min(chunkHeight - 2, Math.floor(player.position.y + 0.4)));
+        const bz = Math.floor(player.position.z);
+
+        for (let i = 0; i < pd.data.inventory.length; i++) {
+            const slot = pd.data.inventory[i];
+            if (!slot || !slot.key || slot.count <= 0) continue;
+
+            let bid = typeof keyToId === "function" ? keyToId(slot.key) : 0;
+            if (bid <= 0 && typeof resolveItemNameToBlockId === "function") {
+                bid = resolveItemNameToBlockId(slot.key);
+            }
+            if (bid > 0 && itemMgr) {
+                itemMgr.spawnBlockDrop(bid, bx, by, bz, slot.count);
+            }
+            pd.clearSlot(i);
+        }
+
+        const invUI = getInventoryUI();
+        if (invUI && typeof invUI.syncFromPlayerData === "function") {
+            invUI.syncFromPlayerData();
+        }
+    }
+
+    function handlePlayerDeath(causeMessage = "力尽きた") {
+        if (deathState.active) return;
+
+        const pd = getPlayerData();
+        deathState.active = true;
+        deathState.cause = causeMessage || "力尽きた";
+        pd.data.health = 0;
+        pd.data.fireTicks = 0;
+        pd.data.fallDistance = 0;
+        player.velocity.set(0, 0, 0);
+
+        cancelBowCharge();
+        cancelEatState();
+        cancelSleepState();
+        resetMiningState();
+        releaseAllActiveInputs();
+
+        const invUI = getInventoryUI();
+        if (invUI && typeof invUI.close === "function") invUI.close();
+        const cUI = getContainerUI();
+        if (cUI && typeof cUI.close === "function") cUI.close();
+
+        if (document.pointerLockElement && document.exitPointerLock) {
+            document.exitPointerLock();
+        }
+
+        // Java Edition 準拠: サバイバル死亡時に所持アイテムをすべてその場へドロップ
+        if (pd.data.gameMode === survivalMode) {
+            dropAllInventoryOnDeath();
+        }
+
+        if (cUI) cUI.updateSurvivalHUD(pd.data, false);
+        addChatMessage(`死亡: ${deathState.cause}`, "#ff5555");
+
+        if (_deathCauseEl) _deathCauseEl.textContent = deathState.cause;
+        if (_deathScreenEl) _deathScreenEl.style.display = "flex";
+    }
+
+    function respawnPlayer() {
+        hideDeathScreen();
+        const pd = getPlayerData();
+        pd.data.health = pd.data.maxHealth;
+        resetPlayerHungerState();
+        pd.data.fireTicks = 0;
+        pd.data.air = pd.data.maxAir;
+        pd.data.fallDistance = 0;
+        setEnvHurtInvulnTicks(20);
+        cancelBowCharge();
+        cancelEatState();
+        cancelSleepState();
+
+        const cUI = getContainerUI();
+        if (cUI) cUI.updateSurvivalHUD(pd.data, false);
+
+        const sp = pd.data.spawnPoint;
+        if (sp && blockTypes.RED_BED) {
+            const bedId = getVoxelAtWorld(sp.x, sp.y, sp.z, false);
+            if (bedId === blockTypes.RED_BED) {
+                const wake = findSafeBedWakePos(sp.x, sp.y, sp.z);
+                player.position.set(wake.x, wake.y, wake.z);
+                player.prevPosition.copy(player.position);
+                player.velocity.set(0, 0, 0);
+                addChatMessage("ベッドでリスポーンしました", "#ffff55");
+                return;
+            }
+            pd.data.spawnPoint = null;
+            addChatMessage("リスポーン用のベッドが見つかりませんでした", "#ffaa55");
+        }
+
+        player.position.set(spawnX, Math.max(getTerrainHeight(spawnX, spawnZ), seaLevel + 2) + 2, spawnZ);
+        player.prevPosition.copy(player.position);
+        player.velocity.set(0, 0, 0);
+        addChatMessage("リスポーンしました", "#ffff55");
+    }
+
+    if (_btnDeathRespawn) {
+        _btnDeathRespawn.onclick = () => {
+            if (!deathState.active) return;
+            respawnPlayer();
+            const r = typeof getRenderer === "function" ? getRenderer() : null;
+            if (r && r.domElement && !("ontouchstart" in window) && r.domElement.requestPointerLock) {
+                r.domElement.requestPointerLock();
+            }
+        };
+    }
+
+    if (_btnDeathTitle) {
+        _btnDeathTitle.onclick = () => {
+            window.location.reload();
+        };
+    }
+
+    return {
+        isBowCharging: () => bowChargeState.active,
+        getBowFovMultiplier: () => {
+            if (!bowChargeState.active) return 1.0;
+            const pullT = Math.min(1.0, bowChargeState.elapsed);
+            return 1.0 - (pullT * pullT) * 0.15;
+        },
+        isActionBlockingSprint: () => eatState.active || bowChargeState.active,
+        isSleeping: () => sleepState.active,
+        isDead: () => deathState.active,
+        cancelBowCharge,
+        cancelEatState,
+        cancelSleepState,
+        hideDeathScreen,
+        cancelAll() {
+            cancelBowCharge();
+            cancelEatState();
+            cancelSleepState();
+        },
+        canStartRightHoldUse,
+        setRightHoldUse,
+        resetPlayerHungerState,
+        addPlayerExhaustion,
+        stepPlayerHungerAndRegen,
+        trySleepAtBed,
+        handlePlayerDeath,
+        respawnPlayer,
+        update(delta) {
+            updateBowCharge(delta);
+            updateEating(delta);
+            updateSleeping(delta);
+        }
+    };
+}
