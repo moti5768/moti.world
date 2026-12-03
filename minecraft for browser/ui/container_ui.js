@@ -20,32 +20,69 @@ function injectContainerStyles() {
         #mc-container-backdrop {
             position: fixed;
             inset: 0;
+            padding: calc(6px + env(safe-area-inset-top)) calc(6px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) calc(6px + env(safe-area-inset-left));
             background: rgba(0, 0, 0, 0.55);
             display: none;
             align-items: center;
             justify-content: center;
             z-index: 5050;
             user-select: none;
+            touch-action: auto;
+            box-sizing: border-box;
             font-family: monospace, sans-serif;
         }
         #mc-container-panel {
             background: #c6c6c6;
             border: 3px solid #373737;
             box-shadow: inset 3px 3px 0 #ffffff, inset -3px -3px 0 #555555, 0 12px 32px rgba(0,0,0,0.6);
-            padding: 12px 14px 14px;
+            padding: 10px 12px 12px;
             color: #222;
-            width: min(94vw, 464px);
-            max-height: calc(100vh - 32px);
-            overflow-y: auto;
+            width: min(100%, 464px);
+            max-height: 100%;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
             box-sizing: border-box;
         }
         .mc-ui-header {
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 8px;
+            gap: 6px;
+            margin-bottom: 6px;
             font-weight: bold;
             font-size: 14px;
+            flex-shrink: 0;
+        }
+        .mc-ui-header-right {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            flex-wrap: nowrap;
+        }
+        .mc-touch-modes {
+            display: flex;
+            align-items: center;
+            gap: 3px;
+        }
+        .mc-mode-btn {
+            background: #9c9c9c;
+            border: 2px solid #373737;
+            box-shadow: inset 1px 1px 0 #dcdcdc, inset -1px -1px 0 #666;
+            color: #111;
+            font-family: monospace, sans-serif;
+            font-size: 11px;
+            font-weight: bold;
+            padding: 3px 7px;
+            cursor: pointer;
+            white-space: nowrap;
+            touch-action: manipulation;
+        }
+        .mc-mode-btn.active {
+            background: #3d8b3d;
+            color: #ffffff;
+            border-color: #1d4d1d;
+            box-shadow: inset 1px 1px 0 #70c970, inset -1px -1px 0 #235823;
         }
         .mc-ui-close {
             background: #8b8b8b;
@@ -53,19 +90,39 @@ function injectContainerStyles() {
             color: #fff;
             cursor: pointer;
             padding: 2px 8px;
+            min-width: 28px;
+            min-height: 28px;
             font-weight: bold;
+            touch-action: manipulation;
         }
         .mc-ui-close:hover { background: #a85555; }
+        .mc-container-body {
+            flex: 1;
+            min-height: 0;
+            overflow-y: auto;
+            overflow-x: hidden;
+            -webkit-overflow-scrolling: touch;
+            overscroll-behavior: contain;
+            touch-action: pan-y;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+        .mc-pane {
+            min-width: 0;
+            display: flex;
+            flex-direction: column;
+        }
         .mc-slot-grid {
             display: grid;
-            grid-template-columns: repeat(9, 1fr);
+            grid-template-columns: repeat(9, minmax(0, 1fr));
             gap: 3px;
-            margin-bottom: 8px;
+            margin-bottom: 6px;
         }
         .mc-slot {
             width: 100%;
             aspect-ratio: 1 / 1;
-            min-width: 36px;
+            min-width: 0;
             background: #8b8b8b;
             border-top: 2px solid #373737;
             border-left: 2px solid #373737;
@@ -77,6 +134,7 @@ function injectContainerStyles() {
             justify-content: center;
             cursor: pointer;
             box-sizing: border-box;
+            touch-action: pan-y;
         }
         .mc-slot.fixed-slot {
             width: 44px;
@@ -87,6 +145,12 @@ function injectContainerStyles() {
             height: 50px;
         }
         .mc-slot:hover { background: #a4a4a4; }
+        .mc-slot.touch-selected {
+            background: #6f946f;
+            outline: 2.5px solid #66ff66;
+            outline-offset: -2px;
+            z-index: 2;
+        }
         .mc-slot canvas {
             width: 80% !important;
             height: 80% !important;
@@ -122,14 +186,14 @@ function injectContainerStyles() {
             font-size: 11px;
             color: #333;
             font-weight: bold;
-            margin: 4px 0 3px;
+            margin: 2px 0 3px;
         }
         .mc-furnace-layout {
             display: flex;
             align-items: center;
             justify-content: center;
-            gap: 24px;
-            margin: 8px 0 12px;
+            gap: 20px;
+            margin: 4px 0 6px;
             padding: 8px;
             background: rgba(0, 0, 0, 0.08);
             border: 2px solid #8b8b8b;
@@ -138,11 +202,11 @@ function injectContainerStyles() {
             display: flex;
             flex-direction: column;
             align-items: center;
-            gap: 6px;
+            gap: 5px;
         }
         .mc-flame-bar {
-            width: 26px;
-            height: 26px;
+            width: 24px;
+            height: 24px;
             background: #444;
             border: 2px solid #222;
             position: relative;
@@ -157,8 +221,8 @@ function injectContainerStyles() {
             background: linear-gradient(to top, #ff4500, #ffcc00);
         }
         .mc-arrow-bar {
-            width: 64px;
-            height: 18px;
+            width: 56px;
+            height: 16px;
             background: #444;
             border: 2px solid #222;
             position: relative;
@@ -173,9 +237,104 @@ function injectContainerStyles() {
             background: #ffffff;
         }
         .mc-ui-hint {
-            font-size: 11px;
+            font-size: 10px;
             color: #444;
-            margin-top: 4px;
+            margin-top: 3px;
+            flex-shrink: 0;
+        }
+        /* スマホ縦画面向けコンパクト収容 */
+        @media (max-width: 600px) {
+            #mc-container-panel {
+                padding: 7px 8px 8px;
+            }
+            .mc-ui-header {
+                font-size: 12px;
+                margin-bottom: 4px;
+            }
+            .mc-mode-btn {
+                font-size: 10px;
+                padding: 3px 5px;
+            }
+            .mc-slot-grid {
+                gap: 2px;
+                margin-bottom: 4px;
+            }
+            .mc-slot-count {
+                font-size: 10px;
+            }
+            .mc-slot.fixed-slot {
+                width: 38px;
+                height: 38px;
+            }
+            .mc-slot.output-slot {
+                width: 44px;
+                height: 44px;
+            }
+            .mc-furnace-layout {
+                gap: 14px;
+                padding: 6px;
+            }
+            .mc-ui-hint {
+                display: none;
+            }
+        }
+        /* スマホ横画面向け: 統合版 Pocket UI 風の左右2カラム（ラージチェスト54枠も1画面収容） */
+        @media (max-height: 540px) and (min-width: 540px) {
+            #mc-container-panel {
+                width: min(100%, 780px);
+                padding: 6px 10px 8px;
+            }
+            .mc-ui-header {
+                font-size: 12px;
+                margin-bottom: 4px;
+            }
+            .mc-ui-close {
+                min-width: 24px;
+                min-height: 24px;
+                padding: 1px 6px;
+                font-size: 12px;
+            }
+            .mc-container-body {
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 10px;
+                align-items: start;
+            }
+            .mc-container-body.mc-body-furnace {
+                grid-template-columns: 0.78fr 1.22fr;
+                align-items: center;
+            }
+            .mc-slot-grid {
+                gap: 2px;
+                margin-bottom: 4px;
+            }
+            .mc-slot-label {
+                font-size: 10px;
+                margin: 0 0 2px;
+            }
+            .mc-slot-count {
+                font-size: 10px;
+            }
+            .mc-slot.fixed-slot {
+                width: 38px;
+                height: 38px;
+            }
+            .mc-slot.output-slot {
+                width: 42px;
+                height: 42px;
+            }
+            .mc-furnace-layout {
+                gap: 12px;
+                padding: 6px;
+                margin: 0;
+            }
+            .mc-arrow-bar {
+                width: 44px;
+                height: 14px;
+            }
+            .mc-ui-hint {
+                display: none;
+            }
         }
         #mc-container-cursor {
             position: fixed;
@@ -197,9 +356,9 @@ function injectContainerStyles() {
         #mc-survival-hud {
             position: fixed;
             left: 50%;
-            bottom: 84px;
+            bottom: calc(84px + env(safe-area-inset-bottom));
             transform: translateX(-50%);
-            width: 460px;
+            width: min(460px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
             display: none;
             justify-content: space-between;
             pointer-events: none;
@@ -218,9 +377,9 @@ function injectContainerStyles() {
         #mc-hud-extra {
             position: fixed;
             left: 50%;
-            bottom: 112px;
+            bottom: calc(112px + env(safe-area-inset-bottom));
             transform: translateX(-50%);
-            width: 460px;
+            width: min(460px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
             display: none;
             justify-content: flex-end;
             pointer-events: none;
@@ -288,10 +447,17 @@ export function createContainerUI(deps) {
     fireVignetteEl.id = "mc-fire-vignette";
     document.body.appendChild(fireVignetteEl);
 
+    const isTouchPrimary = !!(
+        (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) ||
+        ("ontouchstart" in window && !window.matchMedia?.("(pointer: fine)").matches)
+    );
     let activeBE = null;
     let activePartnerBE = null;
     let isOpen = false;
     let cursorItem = null; // { key, count } | null
+    let touchMode = isTouchPrimary ? "quick" : "normal"; // "normal" | "quick" | "one" | "half" | "swap"
+    let selectedSlot = null; // { el, getFn, setFn, options }
+    let lastTouchTapTime = 0;
     let lastMouseX = 0;
     let lastMouseY = 0;
     let lastItemsHash = "";
@@ -310,10 +476,111 @@ export function createContainerUI(deps) {
         }
     });
 
+    function handleBackdropDropOrClose(isRightClick) {
+        // 1. PC: カーソル保持中のアイテムを UI 外クリックで投げ捨て (左=全数 / 右=1個)
+        if (cursorItem && cursorItem.key && cursorItem.count > 0) {
+            const bid = keyToId(cursorItem.key);
+            const dropQty = isRightClick ? 1 : cursorItem.count;
+            if (bid > 0 && typeof onDropOverflow === "function") {
+                onDropOverflow(bid, dropQty);
+            }
+            cursorItem.count -= dropQty;
+            if (cursorItem.count <= 0) cursorItem = null;
+            afterInteraction();
+            return;
+        }
+
+        // 2. スマホ: 入替モードで選択中のスロットを UI 外タップで投げ捨て
+        if (selectedSlot && typeof selectedSlot.getFn === "function" && typeof selectedSlot.setFn === "function") {
+            const src = selectedSlot.getFn();
+            if (src && src.key && src.count > 0) {
+                const bid = keyToId(src.key);
+                const dropQty = (touchMode === "one") ? 1 : src.count;
+                if (bid > 0 && typeof onDropOverflow === "function") {
+                    onDropOverflow(bid, dropQty);
+                }
+                const left = src.count - dropQty;
+                selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
+                if (left <= 0) clearTouchSelection();
+                afterInteraction();
+                return;
+            }
+            clearTouchSelection();
+        }
+
+        // 3. 何も持っていない場合はコンテナを閉じる
+        close();
+    }
+
     backdrop.addEventListener("mousedown", (e) => {
-        if (e.target === backdrop) close();
+        if (e.target !== backdrop) return;
+        if ((performance.now() - lastTouchTapTime) < 500) {
+            e.preventDefault();
+            return;
+        }
+        if (e.button !== 0 && e.button !== 2) return;
+        e.preventDefault();
+        e.stopPropagation();
+        handleBackdropDropOrClose(e.button === 2);
     });
+    backdrop.addEventListener("touchend", (e) => {
+        if (e.target !== backdrop) return;
+        e.preventDefault();
+        e.stopPropagation();
+        lastTouchTapTime = performance.now();
+        handleBackdropDropOrClose(false);
+    }, { passive: false });
     backdrop.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    function clearTouchSelection() {
+        if (selectedSlot && selectedSlot.el) {
+            selectedSlot.el.classList.remove("touch-selected");
+        }
+        selectedSlot = null;
+    }
+
+    function buildTouchModeBarHTML() {
+        const modes = isTouchPrimary
+            ? [
+                ["quick", "即移動"],
+                ["one", "1個"],
+                ["half", "半分"],
+                ["swap", "入替"]
+            ]
+            : [
+                ["normal", "通常"],
+                ["quick", "即移動"],
+                ["one", "1個"],
+                ["half", "半分"]
+            ];
+        return `<div class="mc-touch-modes">${modes.map(([id, label]) =>
+            `<button type="button" class="mc-mode-btn${touchMode === id ? " active" : ""}" data-mc-mode="${id}">${label}</button>`
+        ).join("")}</div>`;
+    }
+
+    function bindTouchModeButtons() {
+        const btns = panel.querySelectorAll(".mc-mode-btn");
+        btns.forEach((btn) => {
+            btn.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const nextMode = btn.dataset.mcMode;
+                if (!nextMode || nextMode === touchMode) return;
+                if (cursorItem && cursorItem.key && cursorItem.count > 0) {
+                    const rem = insertIntoPlayerInventory(cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null);
+                    if (rem > 0 && typeof onDropOverflow === "function") {
+                        const bid = keyToId(cursorItem.key);
+                        if (bid > 0) onDropOverflow(bid, rem);
+                    }
+                    cursorItem = null;
+                    afterInteraction();
+                }
+                touchMode = nextMode;
+                clearTouchSelection();
+                btns.forEach((b) => b.classList.toggle("active", b.dataset.mcMode === touchMode));
+            });
+        });
+    }
 
     function getMaxStackForKey(key) {
         if (!key) return 64;
@@ -619,7 +886,135 @@ export function createContainerUI(deps) {
         afterInteraction();
     }
 
-    function buildPlayerInventorySection(onShiftFromPlayerSlot) {
+    /**
+     * 統合版 (Bedrock Pocket UI) 風ワンタップ / 2タップ入替ハンドラ
+     */
+    function handlePocketSlotTap(slotEl, getFn, setFn, options = null) {
+        const cur = getFn();
+
+        // 1. 即移動 / 1個 / 半分モード: ワンタップで反対側へ転送
+        if (touchMode === "quick" || touchMode === "one" || touchMode === "half") {
+            clearTouchSelection();
+            if (!cur || !options || typeof options.onQuickTransfer !== "function") return;
+            const moveCount = (touchMode === "one")
+                ? 1
+                : (touchMode === "half" ? Math.ceil(cur.count / 2) : cur.count);
+            options.onQuickTransfer(cur, Math.max(1, Math.min(cur.count, moveCount)));
+            afterInteraction();
+            return;
+        }
+
+        // 2. 入替モード: 1回目タップで選択(緑枠) -> 2回目タップで移動・合体・入れ替え
+        if (touchMode === "swap") {
+            if (!selectedSlot) {
+                if (!cur) return;
+                selectedSlot = { el: slotEl, getFn, setFn, options };
+                slotEl.classList.add("touch-selected");
+                return;
+            }
+
+            if (selectedSlot.el === slotEl) {
+                clearTouchSelection();
+                return;
+            }
+
+            const src = selectedSlot.getFn();
+            if (!src) {
+                clearTouchSelection();
+                return;
+            }
+
+            // 移動先が完成品専用スロットの場合は投入不可
+            if (options && options.outputOnly) {
+                clearTouchSelection();
+                if (cur) {
+                    selectedSlot = { el: slotEl, getFn, setFn, options };
+                    slotEl.classList.add("touch-selected");
+                }
+                return;
+            }
+
+            const canPlaceDst = !options || typeof options.canPlace !== "function" || options.canPlace(src.key);
+            if (!canPlaceDst) {
+                clearTouchSelection();
+                return;
+            }
+
+            const maxStack = getMaxStackForKey(src.key);
+            const srcIsOutput = !!(selectedSlot.options && selectedSlot.options.outputOnly);
+
+            if (!cur) {
+                setFn(cloneItemWithDurability(src, src.count));
+                selectedSlot.setFn(null);
+            } else if (cur.key === src.key && cur.count < maxStack) {
+                const put = Math.min(maxStack - cur.count, src.count);
+                setFn({ key: cur.key, count: cur.count + put });
+                const left = src.count - put;
+                selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
+            } else if (!srcIsOutput) {
+                const canPlaceSrc = !selectedSlot.options || typeof selectedSlot.options.canPlace !== "function" || selectedSlot.options.canPlace(cur.key);
+                if (canPlaceSrc) {
+                    const dstCopy = cloneItemWithDurability(cur, cur.count);
+                    setFn(cloneItemWithDurability(src, src.count));
+                    selectedSlot.setFn(dstCopy);
+                }
+            }
+
+            clearTouchSelection();
+            afterInteraction();
+        }
+    }
+
+    /**
+     * PC マウス操作とスマホタッチ操作（スクロール誤爆防止つき）を統一バインド
+     */
+    function bindSlotEvents(slotEl, getFn, setFn, options = null) {
+        slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
+
+        let touchStartX = 0;
+        let touchStartY = 0;
+        let touchMoved = false;
+
+        slotEl.addEventListener("touchstart", (e) => {
+            if (e.touches.length !== 1) return;
+            touchStartX = e.touches[0].clientX;
+            touchStartY = e.touches[0].clientY;
+            touchMoved = false;
+        }, { passive: true });
+
+        slotEl.addEventListener("touchmove", (e) => {
+            if (touchMoved || e.touches.length !== 1) return;
+            const dx = e.touches[0].clientX - touchStartX;
+            const dy = e.touches[0].clientY - touchStartY;
+            if ((dx * dx + dy * dy) > 144) touchMoved = true; // 12px超はスクロール扱い
+        }, { passive: true });
+
+        slotEl.addEventListener("touchend", (e) => {
+            if (touchMoved) return;
+            e.preventDefault();
+            e.stopPropagation();
+            lastTouchTapTime = performance.now();
+            if (touchMode === "normal") touchMode = "quick";
+            handlePocketSlotTap(slotEl, getFn, setFn, options);
+        }, { passive: false });
+
+        slotEl.addEventListener("mousedown", (e) => {
+            // タッチ直後のブラウザ疑似 mousedown を完全抑止
+            if ((performance.now() - lastTouchTapTime) < 500) {
+                e.preventDefault();
+                return;
+            }
+            if (e.button === 0 && !e.shiftKey && !cursorItem && touchMode !== "normal") {
+                e.preventDefault();
+                e.stopPropagation();
+                handlePocketSlotTap(slotEl, getFn, setFn, options);
+                return;
+            }
+            handleSlotMouseDown(e, getFn, setFn, options);
+        });
+    }
+
+    function buildPlayerInventorySection(onTransferFromPlayerSlot) {
         const mainGrid = panel.querySelector("#mc-player-main-grid");
         const hotbarGrid = panel.querySelector("#mc-player-hotbar-grid");
         playerSlotEls = new Array(36);
@@ -627,15 +1022,15 @@ export function createContainerUI(deps) {
         const makePlayerSlot = (idx) => {
             const slotEl = document.createElement("div");
             slotEl.className = "mc-slot";
-            slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
-            slotEl.addEventListener("mousedown", (e) => {
-                handleSlotMouseDown(
-                    e,
-                    () => getPlayerSlot(idx),
-                    (next) => setPlayerSlot(idx, next),
-                    { onShiftClick: (cur) => onShiftFromPlayerSlot(idx, cur) }
-                );
-            });
+            bindSlotEvents(
+                slotEl,
+                () => getPlayerSlot(idx),
+                (next) => setPlayerSlot(idx, next),
+                {
+                    onShiftClick: (cur) => onTransferFromPlayerSlot(idx, cur, cur.count),
+                    onQuickTransfer: (cur, moveCount) => onTransferFromPlayerSlot(idx, cur, moveCount)
+                }
+            );
             playerSlotEls[idx] = slotEl;
             return slotEl;
         };
@@ -714,21 +1109,33 @@ export function createContainerUI(deps) {
     }
 
     function buildChestUI(be, partnerBE = null) {
+        clearTouchSelection();
         furnaceRefs = null;
         lastPlayerInvHash = "";
         const isLarge = !!partnerBE;
         panel.innerHTML = `
             <div class="mc-ui-header">
                 <span>${isLarge ? "大きなチェスト" : "チェスト"}</span>
-                <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
+                <div class="mc-ui-header-right">
+                    ${buildTouchModeBarHTML()}
+                    <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
+                </div>
             </div>
-            <div class="mc-slot-grid" id="mc-chest-grid"></div>
-            <div class="mc-slot-label">持ち物</div>
-            <div class="mc-slot-grid" id="mc-player-main-grid"></div>
-            <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
+            <div class="mc-container-body">
+                <div class="mc-pane">
+                    <div class="mc-slot-label">${isLarge ? "大きなチェスト（54）" : "チェスト（27）"}</div>
+                    <div class="mc-slot-grid" id="mc-chest-grid"></div>
+                </div>
+                <div class="mc-pane">
+                    <div class="mc-slot-label">持ち物</div>
+                    <div class="mc-slot-grid" id="mc-player-main-grid"></div>
+                    <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
+                </div>
+            </div>
             <div class="mc-ui-hint">左クリック: 全移動 / 右クリック: 半分・1個 / Shift+左: 一括移動</div>
         `;
         panel.querySelector("#mc-ui-close-btn").onclick = close;
+        bindTouchModeButtons();
 
         const chestGrid = panel.querySelector("#mc-chest-grid");
         const slotsA = be.data.slots;
@@ -741,27 +1148,28 @@ export function createContainerUI(deps) {
             const localIdx = (i < 27) ? i : (i - 27);
             const slotEl = document.createElement("div");
             slotEl.className = "mc-slot";
-            slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
-            slotEl.addEventListener("mousedown", (e) => {
-                handleSlotMouseDown(
-                    e,
-                    () => targetArr[localIdx],
-                    (next) => { targetArr[localIdx] = next; },
-                    {
-                        onShiftClick: (cur) => {
-                            const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
-                            targetArr[localIdx] = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
-                        }
-                    }
-                );
-            });
+            const transferToPlayer = (cur, moveCount) => {
+                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null);
+                const left = (cur.count - moveCount) + rem;
+                targetArr[localIdx] = left > 0 ? cloneItemWithDurability(cur, left) : null;
+            };
+            bindSlotEvents(
+                slotEl,
+                () => targetArr[localIdx],
+                (next) => { targetArr[localIdx] = next; },
+                {
+                    onShiftClick: (cur) => transferToPlayer(cur, cur.count),
+                    onQuickTransfer: transferToPlayer
+                }
+            );
             chestGrid.appendChild(slotEl);
             slotEls[i] = slotEl;
         }
 
-        buildPlayerInventorySection((idx, cur) => {
-            const rem = insertIntoChestSlots(slotsA, slotsB, cur.key, cur.count, cur.durability ?? null);
-            setPlayerSlot(idx, rem > 0 ? cloneItemWithDurability(cur, rem) : null);
+        buildPlayerInventorySection((idx, cur, moveCount) => {
+            const rem = insertIntoChestSlots(slotsA, slotsB, cur.key, moveCount, cur.durability ?? null);
+            const left = (cur.count - moveCount) + rem;
+            setPlayerSlot(idx, left > 0 ? cloneItemWithDurability(cur, left) : null);
         });
 
         chestRefs = { slotEls };
@@ -797,6 +1205,7 @@ export function createContainerUI(deps) {
     }
 
     function buildFurnaceUI(be) {
+        clearTouchSelection();
         chestRefs = null;
         lastPlayerInvHash = "";
         const d = be.data;
@@ -804,86 +1213,81 @@ export function createContainerUI(deps) {
         panel.innerHTML = `
             <div class="mc-ui-header">
                 <span>かまど</span>
-                <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
-            </div>
-            <div class="mc-furnace-layout">
-                <div class="mc-furnace-col">
-                    <div class="mc-slot-label">原料</div>
-                    <div class="mc-slot fixed-slot" id="mc-furnace-input"></div>
-                    <div class="mc-flame-bar" id="mc-furnace-flame-bar"><div class="mc-flame-fill" id="mc-furnace-flame-fill"></div></div>
-                    <div class="mc-slot fixed-slot" id="mc-furnace-fuel"></div>
-                    <div class="mc-slot-label">燃料</div>
-                </div>
-                <div class="mc-furnace-col">
-                    <div class="mc-arrow-bar" id="mc-furnace-arrow-bar"><div class="mc-arrow-fill" id="mc-furnace-arrow-fill"></div></div>
-                    <div class="mc-slot-label" id="mc-furnace-cook-label">0%</div>
-                </div>
-                <div class="mc-furnace-col">
-                    <div class="mc-slot-label">完成品</div>
-                    <div class="mc-slot output-slot" id="mc-furnace-output"></div>
+                <div class="mc-ui-header-right">
+                    ${buildTouchModeBarHTML()}
+                    <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
                 </div>
             </div>
-            <div class="mc-slot-label">持ち物</div>
-            <div class="mc-slot-grid" id="mc-player-main-grid"></div>
-            <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
+            <div class="mc-container-body mc-body-furnace">
+                <div class="mc-pane">
+                    <div class="mc-furnace-layout">
+                        <div class="mc-furnace-col">
+                            <div class="mc-slot-label">原料</div>
+                            <div class="mc-slot fixed-slot" id="mc-furnace-input"></div>
+                            <div class="mc-flame-bar" id="mc-furnace-flame-bar"><div class="mc-flame-fill" id="mc-furnace-flame-fill"></div></div>
+                            <div class="mc-slot fixed-slot" id="mc-furnace-fuel"></div>
+                            <div class="mc-slot-label">燃料</div>
+                        </div>
+                        <div class="mc-furnace-col">
+                            <div class="mc-arrow-bar" id="mc-furnace-arrow-bar"><div class="mc-arrow-fill" id="mc-furnace-arrow-fill"></div></div>
+                            <div class="mc-slot-label" id="mc-furnace-cook-label">0%</div>
+                        </div>
+                        <div class="mc-furnace-col">
+                            <div class="mc-slot-label">完成品</div>
+                            <div class="mc-slot output-slot" id="mc-furnace-output"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="mc-pane">
+                    <div class="mc-slot-label">持ち物</div>
+                    <div class="mc-slot-grid" id="mc-player-main-grid"></div>
+                    <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
+                </div>
+            </div>
             <div class="mc-ui-hint">精錬: 丸石→石 / 砂→ガラス / 鉄・金鉱石→インゴット / 原木→木炭 / 生肉→焼き肉</div>
         `;
         panel.querySelector("#mc-ui-close-btn").onclick = close;
+        bindTouchModeButtons();
 
         const inSlot = panel.querySelector("#mc-furnace-input");
         const fuelSlot = panel.querySelector("#mc-furnace-fuel");
         const outSlot = panel.querySelector("#mc-furnace-output");
 
-        inSlot.addEventListener("contextmenu", (e) => e.preventDefault());
-        inSlot.addEventListener("mousedown", (e) => {
-            handleSlotMouseDown(
-                e,
-                () => d.input,
-                (next) => { d.input = next; },
-                {
-                    onShiftClick: (cur) => {
-                        const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
-                        d.input = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
-                    }
-                }
-            );
+        const transferInputToPlayer = (cur, moveCount) => {
+            const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null);
+            const left = (cur.count - moveCount) + rem;
+            d.input = left > 0 ? cloneItemWithDurability(cur, left) : null;
+        };
+        bindSlotEvents(inSlot, () => d.input, (next) => { d.input = next; }, {
+            onShiftClick: (cur) => transferInputToPlayer(cur, cur.count),
+            onQuickTransfer: transferInputToPlayer
         });
 
-        fuelSlot.addEventListener("contextmenu", (e) => e.preventDefault());
-        fuelSlot.addEventListener("mousedown", (e) => {
-            handleSlotMouseDown(
-                e,
-                () => d.fuel,
-                (next) => { d.fuel = next; },
-                {
-                    canPlace: (key) => isFuelKey(key),
-                    onShiftClick: (cur) => {
-                        const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
-                        d.fuel = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
-                    }
-                }
-            );
+        const transferFuelToPlayer = (cur, moveCount) => {
+            const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null);
+            const left = (cur.count - moveCount) + rem;
+            d.fuel = left > 0 ? cloneItemWithDurability(cur, left) : null;
+        };
+        bindSlotEvents(fuelSlot, () => d.fuel, (next) => { d.fuel = next; }, {
+            canPlace: (key) => isFuelKey(key),
+            onShiftClick: (cur) => transferFuelToPlayer(cur, cur.count),
+            onQuickTransfer: transferFuelToPlayer
         });
 
-        outSlot.addEventListener("contextmenu", (e) => e.preventDefault());
-        outSlot.addEventListener("mousedown", (e) => {
-            handleSlotMouseDown(
-                e,
-                () => d.output,
-                (next) => { d.output = next; },
-                {
-                    outputOnly: true,
-                    onShiftClick: (cur) => {
-                        const rem = insertIntoPlayerInventory(cur.key, cur.count, true, cur.durability ?? null);
-                        d.output = rem > 0 ? cloneItemWithDurability(cur, rem) : null;
-                    }
-                }
-            );
+        const transferOutputToPlayer = (cur, moveCount) => {
+            const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null);
+            const left = (cur.count - moveCount) + rem;
+            d.output = left > 0 ? cloneItemWithDurability(cur, left) : null;
+        };
+        bindSlotEvents(outSlot, () => d.output, (next) => { d.output = next; }, {
+            outputOnly: true,
+            onShiftClick: (cur) => transferOutputToPlayer(cur, cur.count),
+            onQuickTransfer: transferOutputToPlayer
         });
 
-        // Java Edition AbstractFurnaceMenu#quickMoveStack 準拠の Shift+クリック自動振り分け
-        buildPlayerInventorySection((idx, cur) => {
-            let rem = cur.count;
+        // Java Edition AbstractFurnaceMenu#quickMoveStack 準拠の自動振り分け（全量 / 1個 / 半分対応）
+        buildPlayerInventorySection((idx, cur, moveCount) => {
+            let rem = moveCount;
             if (isSmeltableKey(cur.key)) {
                 rem = insertIntoSingleSlot(() => d.input, (n) => { d.input = n; }, cur.key, rem, cur.durability ?? null);
             } else if (isFuelKey(cur.key)) {
@@ -910,7 +1314,8 @@ export function createContainerUI(deps) {
                     }
                 }
             }
-            setPlayerSlot(idx, rem > 0 ? cloneItemWithDurability(cur, rem) : null);
+            const left = (cur.count - moveCount) + rem;
+            setPlayerSlot(idx, left > 0 ? cloneItemWithDurability(cur, left) : null);
         });
 
         furnaceRefs = {
@@ -983,6 +1388,7 @@ export function createContainerUI(deps) {
 
     function close() {
         if (!isOpen) return;
+        clearTouchSelection();
         // カーソルにアイテムを持ったまま閉じたら紛失せず持ち物へ返却（溢れたらドロップ）
         if (cursorItem && cursorItem.key && cursorItem.count > 0) {
             const rem = insertIntoPlayerInventory(cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null);
