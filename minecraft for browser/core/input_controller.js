@@ -117,6 +117,7 @@ export function createInputController(deps) {
     let isOpenedFromPause = false;
     let renderDistanceTimeout = null;
     let touchInitialized = false;
+    let onReleaseTouchState = null;
 
     const interactIntervalIds = { left: null, right: null, touch: null };
 
@@ -193,6 +194,9 @@ export function createInputController(deps) {
         setSneakActive(false);
         setJumpRequest(false);
         f3Pressed = false;
+        if (typeof onReleaseTouchState === "function") {
+            onReleaseTouchState();
+        }
         if (typeof onMiningStateChange === "function") {
             onMiningStateChange(false);
         }
@@ -482,6 +486,23 @@ export function createInputController(deps) {
         let hasMovedSinceTouchStart = false;
         let longPressTimer = null;
 
+        let moveTouchId = null;
+        let moveMouseActive = false;
+
+        const clearMoveDirections = () => {
+            keys["w"] = false;
+            keys["s"] = false;
+            keys["a"] = false;
+            keys["d"] = false;
+            setDashActive(false);
+        };
+
+        const resetMoveTouchState = () => {
+            moveTouchId = null;
+            moveMouseActive = false;
+            clearMoveDirections();
+        };
+
         const resetLookTouchState = (cancelled = true) => {
             lookTouchId = null;
             isLongPress = false;
@@ -496,35 +517,113 @@ export function createInputController(deps) {
             stopInteraction("touch", !!cancelled);
         };
 
-        const bindButton = (id, key, onStart, onEnd) => {
-            const btn = document.getElementById(id);
-            if (!btn) return;
-            const start = (e) => {
-                e.preventDefault(); e.stopPropagation();
-                if (!isGameplayInputActive()) return;
-                if (onStart) onStart();
-                keys[key] = true;
-            };
-            const end = (e) => {
-                e.preventDefault(); e.stopPropagation();
-                if (onEnd) onEnd();
-                keys[key] = false;
-            };
-            btn.addEventListener("touchstart", start, { passive: false });
-            btn.addEventListener("touchend", end, { passive: false });
-            btn.addEventListener("touchcancel", end, { passive: false });
-            btn.addEventListener("mousedown", start);
-            btn.addEventListener("mouseup", end);
+        onReleaseTouchState = () => {
+            sneakToggled = false;
+            resetLookTouchState(true);
+            resetMoveTouchState();
         };
 
-        bindButton("dpad-up", "w", () => {
-            const now = performance.now();
-            if (now - lastForwardTapTime < TAP_THRESHOLD) setDashActive(true);
-            lastForwardTapTime = now;
-        }, () => setDashActive(false));
-        bindButton("dpad-down", "s");
-        bindButton("dpad-left", "a");
-        bindButton("dpad-right", "d");
+        // 十字キー全体で1本指スライド＆斜め移動を処理（隙間タップの貫通・押し直し誤爆を防止）
+        const updateDpadDirectionFromPoint = (clientX, clientY, isStart) => {
+            const centerEl = document.getElementById("btn-sneak") || leftControls;
+            if (!centerEl) return;
+            const rect = centerEl.getBoundingClientRect();
+            const cx = rect.left + rect.width * 0.5;
+            const cy = rect.top + rect.height * 0.5;
+            const dx = clientX - cx;
+            const dy = clientY - cy;
+            const absX = Math.abs(dx);
+            const absY = Math.abs(dy);
+            const dist = Math.hypot(dx, dy);
+
+            if (dist < 14) {
+                clearMoveDirections();
+                return;
+            }
+
+            const nextW = (dy < -14) && (-dy >= absX * 0.42);
+            const nextS = (dy > 14) && (dy >= absX * 0.42);
+            const nextA = (dx < -14) && (-dx >= absY * 0.42);
+            const nextD = (dx > 14) && (dx >= absY * 0.42);
+
+            if (isStart && nextW) {
+                const now = performance.now();
+                if (now - lastForwardTapTime < TAP_THRESHOLD) setDashActive(true);
+                lastForwardTapTime = now;
+            } else if (!nextW) {
+                setDashActive(false);
+            }
+
+            keys["w"] = nextW;
+            keys["s"] = nextS;
+            keys["a"] = nextA;
+            keys["d"] = nextD;
+        };
+
+        if (leftControls) {
+            leftControls.addEventListener("touchstart", (e) => {
+                if (e.target && e.target.closest && e.target.closest("#btn-sneak")) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (!isGameplayInputActive()) return;
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    const t = e.changedTouches[i];
+                    if (moveTouchId === null) {
+                        moveTouchId = t.identifier;
+                        updateDpadDirectionFromPoint(t.clientX, t.clientY, true);
+                        break;
+                    }
+                }
+            }, { passive: false });
+
+            leftControls.addEventListener("touchmove", (e) => {
+                if (moveTouchId === null) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (!isGameplayInputActive()) {
+                    resetMoveTouchState();
+                    return;
+                }
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    const t = e.changedTouches[i];
+                    if (t.identifier === moveTouchId) {
+                        updateDpadDirectionFromPoint(t.clientX, t.clientY, false);
+                        break;
+                    }
+                }
+            }, { passive: false });
+
+            const onDpadTouchEnd = (e) => {
+                if (moveTouchId === null) return;
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    if (e.changedTouches[i].identifier === moveTouchId) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        resetMoveTouchState();
+                        break;
+                    }
+                }
+            };
+            leftControls.addEventListener("touchend", onDpadTouchEnd, { passive: false });
+            leftControls.addEventListener("touchcancel", onDpadTouchEnd, { passive: false });
+
+            leftControls.addEventListener("mousedown", (e) => {
+                if (e.target && e.target.closest && e.target.closest("#btn-sneak")) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (!isGameplayInputActive()) return;
+                moveMouseActive = true;
+                updateDpadDirectionFromPoint(e.clientX, e.clientY, true);
+            });
+            window.addEventListener("mousemove", (e) => {
+                if (!moveMouseActive) return;
+                if (!isGameplayInputActive()) { resetMoveTouchState(); return; }
+                updateDpadDirectionFromPoint(e.clientX, e.clientY, false);
+            });
+            window.addEventListener("mouseup", () => {
+                if (moveMouseActive) resetMoveTouchState();
+            });
+        }
 
         const btnJump = document.getElementById("btn-jump");
         if (btnJump) {
@@ -627,10 +726,60 @@ export function createInputController(deps) {
             btnPause.addEventListener("mousedown", togglePause);
         }
 
+        const hotbarEl = document.getElementById("hotbar");
+        const touchControlsTopEl = document.getElementById("touch-controls-top");
+        const dpadChildBtns = [
+            document.getElementById("dpad-up"),
+            document.getElementById("dpad-down"),
+            document.getElementById("dpad-left"),
+            document.getElementById("dpad-right"),
+            document.getElementById("btn-sneak")
+        ];
+
+        const isPointInRectPad = (el, x, y, pad) => {
+            if (!el || el.style.display === "none") return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            return (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad);
+        };
+
+        const isPointInTouchControlGuardZone = (x, y) => {
+            // 十字キーははみ出しボタンを含めた外接矩形＋14pxを完全保護（斜め四隅の隙間誤爆をゼロ化）
+            if (leftControls && leftControls.style.display !== "none") {
+                const lr = leftControls.getBoundingClientRect();
+                if (lr.width > 0 && lr.height > 0) {
+                    let minX = lr.left, maxX = lr.right, minY = lr.top, maxY = lr.bottom;
+                    for (let i = 0; i < dpadChildBtns.length; i++) {
+                        const b = dpadChildBtns[i];
+                        if (!b) continue;
+                        const br = b.getBoundingClientRect();
+                        if (br.width <= 0 || br.height <= 0) continue;
+                        if (br.left < minX) minX = br.left;
+                        if (br.right > maxX) maxX = br.right;
+                        if (br.top < minY) minY = br.top;
+                        if (br.bottom > maxY) maxY = br.bottom;
+                    }
+                    if (x >= minX - 14 && x <= maxX + 14 && y >= minY - 14 && y <= maxY + 14) {
+                        return true;
+                    }
+                }
+            }
+            if (isPointInRectPad(rightControls, x, y, 16)) return true;
+            if (isPointInRectPad(hotbarEl, x, y, 10)) return true;
+            if (isPointInRectPad(btnInvOpen, x, y, 12)) return true;
+            if (isPointInRectPad(touchControlsTopEl, x, y, 12)) return true;
+            return false;
+        };
+
         canvas.addEventListener("touchstart", (e) => {
             if (!isGameplayInputActive()) return;
+            e.preventDefault();
             for (let i = 0; i < e.changedTouches.length; i++) {
                 const touch = e.changedTouches[i];
+                // 移動用の指や各UIボタン周辺・十字キーの隙間に触れた指は視点・攻撃・破壊に絶対使わない
+                if (touch.identifier === moveTouchId) continue;
+                if (isPointInTouchControlGuardZone(touch.clientX, touch.clientY)) continue;
+
                 if (lookTouchId === null) {
                     lookTouchId = touch.identifier;
                     lastTouchX = touch.clientX;
@@ -665,6 +814,7 @@ export function createInputController(deps) {
 
         canvas.addEventListener("touchmove", (e) => {
             if (!isGameplayInputActive()) return;
+            e.preventDefault();
             for (let i = 0; i < e.changedTouches.length; i++) {
                 const touch = e.changedTouches[i];
                 if (touch.identifier === lookTouchId) {
@@ -694,6 +844,7 @@ export function createInputController(deps) {
             for (let i = 0; i < e.changedTouches.length; i++) {
                 const touch = e.changedTouches[i];
                 if (touch.identifier === lookTouchId) {
+                    e.preventDefault();
                     const wasLong = isLongPress;
                     const wasRightHold = isTouchRightHold;
                     const moved = hasMovedSinceTouchStart;

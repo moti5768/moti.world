@@ -1587,6 +1587,55 @@ canvas,
     #hotbar {
         bottom: calc(4px + env(safe-area-inset-bottom));
     }
+
+    /* スマホ横画面: 十字キーを左下へ下げて操作しやすくする */
+    #left-controls {
+        bottom: calc(42px + env(safe-area-inset-bottom));
+        left: calc(28px + env(safe-area-inset-left));
+        width: 132px;
+        height: 132px;
+        touch-action: none;
+    }
+
+    .dpad-btn,
+    #btn-sneak {
+        width: 58px;
+        height: 58px;
+        font-size: 20px;
+    }
+
+    #dpad-up {
+        top: -22px;
+        left: 50%;
+    }
+
+    #dpad-down {
+        bottom: -22px;
+        left: 50%;
+    }
+
+    #dpad-left {
+        left: -22px;
+    }
+
+    #dpad-right {
+        right: -22px;
+    }
+
+    #btn-sneak {
+        left: 50%;
+    }
+
+    /* ジャンプボタンも十字キーの高さと揃えて少し下げる */
+    #right-controls {
+        bottom: calc(76px + env(safe-area-inset-bottom));
+        right: calc(28px + env(safe-area-inset-right));
+    }
+
+    #btn-jump {
+        width: 62px;
+        height: 62px;
+    }
 }
 
 /* ======================================================
