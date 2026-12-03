@@ -13,6 +13,8 @@ body {
     -ms-user-select: none;
     user-select: none;
     touch-action: none;
+    overscroll-behavior: none;
+    -webkit-touch-callout: none;
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
 }
@@ -63,8 +65,7 @@ canvas {
 
 body>canvas {
     position: fixed;
-    top: 0;
-    left: 0;
+    inset: 0;
     width: 100%;
     height: 100%;
 }
@@ -290,14 +291,15 @@ body>canvas {
     touch-action: auto;
 }
 
-/* ホットバー上の空間に常に収まるレスポンシブパネル（Java Edition クラシックGUI統一） */
+/* 統合版 (Bedrock) 風レスポンシブパネル（上部ヘッダー ＋ 左サイドタブ ＋ 右コンテンツ） */
 #inventory-panel {
     position: fixed;
     left: 50%;
     top: calc((100vh - 64px) / 2);
     top: calc((100dvh - 64px) / 2);
     transform: translate(-50%, -50%);
-    width: min(94vw, 680px);
+    width: min(94vw, 720px);
+    height: min(calc(100dvh - 84px), 520px);
     max-height: calc(100vh - 84px);
     max-height: calc(100dvh - 84px);
     display: flex;
@@ -312,72 +314,109 @@ body>canvas {
     touch-action: auto;
 }
 
-/* 持ち物・クラフト表示時は Java 版準拠の見やすいコンパクト幅に引き締める */
+/* 持ち物・作業台表示時（HUDホットバー非表示）は画面中央へ綺麗に収める */
+#inventory-panel.no-hud-hotbar {
+    top: 50%;
+    height: auto;
+    max-height: calc(100vh - 28px);
+    max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+}
+
+/* サバイバル単体・作業台単体（サイドタブ無し）はコンパクト幅 */
 #inventory-panel.survival-compact {
     width: min(94vw, 468px);
 }
 
 #inventory-header {
     display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    padding: 8px 10px 0 10px;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
     background: #b5b5b5;
     border-bottom: 2px solid #555555;
     flex-shrink: 0;
 }
 
-#inventory-tabs {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 3px;
+#inventory-body {
     flex: 1;
-    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+    overflow: hidden;
+}
+
+#inventory-tabs {
+    width: 132px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 0 8px 8px;
+    background: #a8a8a8;
+    border-right: 2px solid #555555;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    box-sizing: border-box;
 }
 
 .inv-tab {
     flex-shrink: 0;
-    min-height: 30px;
-    padding: 5px 10px;
-    background: #9f9f9f;
+    min-height: 32px;
+    padding: 6px 10px;
+    background: #929292;
     color: #222;
     border: 2px solid #373737;
-    border-bottom: none;
-    box-shadow: inset 2px 2px 0px #dcdcdc, inset -2px 0px 0px #6b6b6b;
+    border-right: none;
+    box-shadow: inset 2px 2px 0px #cecece, inset 0px -2px 0px #666666;
     font-family: monospace, sans-serif;
     font-size: 12px;
     font-weight: bold;
+    text-align: left;
     text-shadow: none;
     cursor: pointer;
     white-space: nowrap;
     touch-action: manipulation;
 }
 
+.inv-tab[data-tab="survival"] {
+    margin-top: auto;
+}
+
 .inv-tab:hover {
-    background: #b8b8b8;
+    background: #b2b2b2;
     color: #000;
 }
 
 .inv-tab.active {
     background: #c6c6c6;
     color: #111;
-    box-shadow: inset 2px 2px 0px #ffffff, inset -2px 0px 0px #777777;
+    box-shadow: inset 2px 2px 0px #ffffff, inset 0px -2px 0px #777777;
     position: relative;
-    top: 2px;
-    padding-bottom: 7px;
+    right: -2px;
+    padding-right: 12px;
+    z-index: 2;
+}
+
+#inventory-main-content {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
 }
 
 #btn-inventory-close {
     flex-shrink: 0;
-    width: 30px;
-    height: 30px;
-    margin-bottom: 6px;
+    width: 28px;
+    height: 28px;
+    margin: 0;
     background: #8b8b8b;
     color: #ffffff;
     border: 2px solid #373737;
     box-shadow: inset 2px 2px 0px #bdbdbd, inset -2px -2px 0px #555555;
-    font-size: 18px;
+    font-size: 16px;
     font-weight: bold;
     line-height: 1;
     display: flex;
@@ -1319,7 +1358,7 @@ canvas,
     #hotbar {
         gap: 2px;
         padding: 3px;
-        max-width: calc(100vw - 84px);
+        max-width: calc(100vw - 84px - env(safe-area-inset-left) - env(safe-area-inset-right));
     }
 
     .hotbar-item {
@@ -1332,18 +1371,21 @@ canvas,
         height: 82% !important;
     }
 
+    #inventory-panel,
     #inventory-panel.survival-compact {
-        width: 96vw;
+        width: calc(100vw - 12px - env(safe-area-inset-left) - env(safe-area-inset-right));
+        top: calc((100dvh - 58px + env(safe-area-inset-top) - env(safe-area-inset-bottom)) / 2);
+        max-height: calc(100dvh - 70px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     }
 
     #survival-inventory-view {
-        padding: 6px 8px 8px;
+        padding: 6px 6px 8px;
         gap: 4px;
     }
 
     #crafting-area {
         padding: 6px;
-        gap: 8px;
+        gap: 6px;
     }
 
     .inv-slot-grid {
@@ -1353,18 +1395,18 @@ canvas,
     }
 
     .crafting-grid.grid-2x2 {
-        grid-template-columns: repeat(2, 36px);
-        grid-auto-rows: 36px;
-    }
-
-    .crafting-grid.grid-3x3 {
-        grid-template-columns: repeat(3, 34px);
+        grid-template-columns: repeat(2, 34px);
         grid-auto-rows: 34px;
     }
 
+    .crafting-grid.grid-3x3 {
+        grid-template-columns: repeat(3, 32px);
+        grid-auto-rows: 32px;
+    }
+
     .inv-slot.output-slot {
-        width: 40px;
-        height: 40px;
+        width: 38px;
+        height: 38px;
     }
 
     .slot-count {
@@ -1372,10 +1414,10 @@ canvas,
     }
 }
 
-/* スマホ横画面など高さが狭い端末向け（全枠を画面内にスッキリ収める） */
-@media (max-height: 500px) {
+/* スマホ横画面など高さが狭い端末向け（統合版 Pocket UI 風の横並び 2 カラムで1画面に収容） */
+@media (max-height: 540px) {
     #hotbar {
-        bottom: 4px;
+        bottom: calc(4px + env(safe-area-inset-bottom));
         padding: 2px;
         gap: 2px;
     }
@@ -1390,10 +1432,30 @@ canvas,
         height: 28px !important;
     }
 
+    #inventory-panel {
+        width: min(calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right)), 720px);
+        top: calc((100dvh - 48px + env(safe-area-inset-top) - env(safe-area-inset-bottom)) / 2);
+        max-height: calc(100dvh - 58px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    }
+
     #inventory-panel.survival-compact {
-        width: min(94vw, 404px);
-        top: calc((100dvh - 48px) / 2);
-        max-height: calc(100dvh - 56px);
+        width: min(calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right)), 740px);
+    }
+
+    #inventory-header {
+        padding: 4px 8px;
+    }
+
+    #inventory-mode-title {
+        font-size: 12px;
+        padding: 0 4px 0 2px;
+    }
+
+    #btn-inventory-close {
+        width: 26px;
+        height: 26px;
+        margin: 0;
+        font-size: 15px;
     }
 
     #survival-inventory-view {
@@ -1433,6 +1495,98 @@ canvas,
     .inv-section-label {
         font-size: 10px;
     }
+
+    .slot-count {
+        font-size: 10px;
+    }
+}
+
+/* スマホ横画面（幅540px以上）では作業台・クラフトと持ち物を左右2カラムに並べてスクロール不要にする */
+@media (max-height: 540px) and (min-width: 540px) {
+    #inventory-panel.no-hud-hotbar #survival-inventory-view {
+        display: grid !important;
+        grid-template-columns: minmax(176px, 0.88fr) minmax(0, 1.32fr);
+        grid-template-rows: auto auto auto 1fr;
+        column-gap: 10px;
+        row-gap: 3px;
+        align-content: start;
+        overflow-y: auto;
+    }
+
+    #crafting-area {
+        grid-column: 1;
+        grid-row: 1 / span 4;
+        flex-direction: column;
+        flex-wrap: nowrap;
+        align-items: stretch;
+        max-height: 100%;
+        overflow-y: auto;
+    }
+
+    #survival-inventory-view>.inv-section-label,
+    #player-main-inventory,
+    #player-hotbar-inventory {
+        grid-column: 2;
+    }
+
+    .inv-slot-grid {
+        grid-template-columns: repeat(9, minmax(0, 1fr));
+        max-width: 360px;
+        margin: 0;
+    }
+
+    #recipe-book-panel {
+        min-width: 0;
+        max-height: 120px;
+    }
+
+    #recipe-book-list {
+        max-height: 100px;
+    }
+}
+
+/* ======================================================
+   【iPhone X 以降 エッジツーエッジ全画面・セーフエリア対応】
+   ====================================================== */
+#fpsCounter {
+    top: calc(5px + env(safe-area-inset-top));
+    left: calc(5px + env(safe-area-inset-left));
+    max-width: calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right));
+}
+
+#touch-controls-top {
+    top: calc(10px + env(safe-area-inset-top));
+    right: calc(10px + env(safe-area-inset-right));
+}
+
+#left-controls {
+    bottom: calc(115px + env(safe-area-inset-bottom));
+    left: calc(40px + env(safe-area-inset-left));
+}
+
+#right-controls {
+    bottom: calc(115px + env(safe-area-inset-bottom));
+    right: calc(40px + env(safe-area-inset-right));
+}
+
+#hotbar {
+    bottom: calc(8px + env(safe-area-inset-bottom));
+}
+
+#btn-inventory {
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    right: calc(10px + env(safe-area-inset-right));
+}
+
+#chat-container {
+    bottom: calc(72px + env(safe-area-inset-bottom));
+    left: calc(10px + env(safe-area-inset-left));
+}
+
+@media (max-height: 540px) {
+    #hotbar {
+        bottom: calc(4px + env(safe-area-inset-bottom));
+    }
 }
 
 /* ======================================================
@@ -1471,4 +1625,176 @@ canvas,
 
 .death-buttons .mc-button {
     width: 100%;
+}
+
+/* ======================================================
+   【インベントリ・作業台 統合版風タッチモード＆選択枠】
+   ====================================================== */
+.inv-action-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 6px;
+    flex-shrink: 0;
+}
+
+.inv-touch-modes {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+}
+
+.inv-mode-btn,
+.inv-trash-btn {
+    background: #9c9c9c;
+    border: 2px solid #373737;
+    box-shadow: inset 1px 1px 0 #dcdcdc, inset -1px -1px 0 #666;
+    color: #111;
+    font-family: monospace, sans-serif;
+    font-size: 11px;
+    font-weight: bold;
+    padding: 3px 6px;
+    min-height: 28px;
+    cursor: pointer;
+    white-space: nowrap;
+    touch-action: manipulation;
+}
+
+.inv-mode-btn.active {
+    background: #3d8b3d;
+    color: #ffffff;
+    border-color: #1d4d1d;
+    box-shadow: inset 1px 1px 0 #70c970, inset -1px -1px 0 #235823;
+}
+
+.inv-trash-btn {
+    background: #a45454;
+    color: #ffffff;
+    border-color: #4d1f1f;
+    box-shadow: inset 1px 1px 0 #d68585, inset -1px -1px 0 #6b2b2b;
+}
+
+.inv-trash-btn:hover {
+    background: #bf5c5c;
+}
+
+.inv-slot.touch-selected,
+.hotbar-item.touch-selected {
+    background: #6f946f;
+    outline: 2.5px solid #66ff66;
+    outline-offset: -2px;
+    z-index: 3;
+}
+
+@media (max-width: 600px),
+(max-height: 540px) {
+    .inv-action-controls {
+        margin-bottom: 4px;
+    }
+
+    .inv-mode-btn,
+    .inv-trash-btn {
+        font-size: 10px;
+        padding: 2px 5px;
+        min-height: 24px;
+    }
+}
+
+/* ======================================================
+   【統合版風サイドタブ：ヘッダー整列＆スマホ縦／横レスポンシブ】
+   ====================================================== */
+#inventory-mode-title {
+    padding: 0 4px 0 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.inv-action-controls {
+    margin-bottom: 0;
+}
+
+/* スマホ縦画面: 左サイドタブを上部の1行横スクロールタブバーへ自動切替（折り返しゼロ） */
+@media (max-width: 600px) {
+    #inventory-panel {
+        height: min(calc(100dvh - 70px - env(safe-area-inset-top) - env(safe-area-inset-bottom)), 560px);
+    }
+
+    #inventory-panel.no-hud-hotbar {
+        top: 50%;
+        height: auto;
+        max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    }
+
+    #inventory-header {
+        padding: 5px 8px;
+        gap: 4px;
+    }
+
+    #inventory-body {
+        flex-direction: column;
+    }
+
+    #inventory-tabs {
+        width: 100%;
+        flex-direction: row;
+        flex-wrap: nowrap;
+        gap: 3px;
+        padding: 5px 6px 0 6px;
+        border-right: none;
+        border-bottom: 2px solid #555555;
+        overflow-x: auto;
+        overflow-y: hidden;
+    }
+
+    .inv-tab {
+        min-height: 28px;
+        padding: 4px 9px;
+        font-size: 11px;
+        text-align: center;
+        border: 2px solid #373737;
+        border-bottom: none;
+        box-shadow: inset 2px 2px 0px #cecece, inset -2px 0px 0px #666666;
+    }
+
+    .inv-tab[data-tab="survival"] {
+        margin-top: 0;
+    }
+
+    .inv-tab.active {
+        right: 0;
+        top: 2px;
+        padding-right: 9px;
+        padding-bottom: 6px;
+        box-shadow: inset 2px 2px 0px #ffffff, inset -2px 0px 0px #777777;
+    }
+}
+
+/* スマホ横画面: スリムな左サイドタブ＋右側コンテンツで1画面収容 */
+@media (max-height: 540px) and (min-width: 540px) {
+    #inventory-panel {
+        height: calc(100dvh - 58px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    }
+
+    #inventory-panel.no-hud-hotbar {
+        top: 50%;
+        height: auto;
+        max-height: calc(100dvh - 14px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    }
+
+    #inventory-tabs {
+        width: 110px;
+        padding: 5px 0 5px 5px;
+        gap: 3px;
+    }
+
+    .inv-tab {
+        min-height: 26px;
+        padding: 4px 7px;
+        font-size: 11px;
+    }
+
+    .inv-tab.active {
+        padding-right: 9px;
+    }
 }

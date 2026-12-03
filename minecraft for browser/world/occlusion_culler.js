@@ -256,6 +256,7 @@ export function createOcclusionCuller(deps) {
     let _lastAspect = NaN;
     let _lastRenderDist = -1;
     let _lastDisableOcclusion = false;
+    let _usingFallback = true;
 
     const _prevVisibleChunks = [];
     const _prevVisibleSections = [];
@@ -270,6 +271,7 @@ export function createOcclusionCuller(deps) {
         _lastGridVersion = -1;
         _lastChunkCount = -1;
         _lastDisableOcclusion = false;
+        _usingFallback = true;
         _cachedTotalSections = 0;
         _prevVisibleChunks.length = 0;
         _prevVisibleSections.length = 0;
@@ -375,6 +377,7 @@ export function createOcclusionCuller(deps) {
         // VisGraph カリングを解除し、地中の洞窟や周囲空間をフラスタムカリングのみで描画する
         if (skipOcclusion) {
             _lastGridVersion = -1;
+            _usingFallback = true;
             _prevVisibleChunks.length = 0;
             _prevVisibleSections.length = 0;
             fallbackFrustumOnly(loadedChunks, startCx, startCz);
@@ -399,6 +402,7 @@ export function createOcclusionCuller(deps) {
             _lastSceneVersion = -1;
             _lastGridVersion = -1;
             _lastDisableOcclusion = false;
+            _usingFallback = true;
             _prevVisibleChunks.length = 0;
             _prevVisibleSections.length = 0;
             fallbackFrustumOnly(loadedChunks, startCx, startCz);
@@ -638,6 +642,7 @@ export function createOcclusionCuller(deps) {
         _lastChunkCount = chunkCount;
         _lastRenderDist = renderDistance;
         _lastDisableOcclusion = false;
+        _usingFallback = false;
         _lastCamX = camPos.x;
         _lastCamY = camPos.y;
         _lastCamZ = camPos.z;
@@ -653,10 +658,37 @@ export function createOcclusionCuller(deps) {
         return stats;
     }
 
+    /**
+     * エンティティの垂直範囲 (minY..maxY) がオクルージョン可視セクションに1つでも重なるか O(1) 判定
+     */
+    function isBoxSectionVisible(wx, minY, maxY, wz) {
+        if (_usingFallback || _gridSpan <= 0) return true;
+
+        const cx = Math.floor(wx) >> 4;
+        const cz = Math.floor(wz) >> 4;
+        const gx = cx - _lastGridStartCx + _gridRadius;
+        const gz = cz - _lastGridStartCz + _gridRadius;
+        if (gx < 0 || gx >= _gridSpan || gz < 0 || gz >= _gridSpan) return false;
+
+        let sy0 = Math.floor((minY - BEDROCK_LEVEL) / SECTION_HEIGHT);
+        let sy1 = Math.floor((maxY - BEDROCK_LEVEL) / SECTION_HEIGHT);
+        if (sy1 < 0 || sy0 >= SECTIONS_PER_CHUNK) return true;
+        if (sy0 < 0) sy0 = 0;
+        if (sy1 >= SECTIONS_PER_CHUNK) sy1 = SECTIONS_PER_CHUNK - 1;
+
+        const cellShift = (gx * _gridSpan + gz) << 4;
+        const stamp = _gridStamp;
+        for (let sy = sy0; sy <= sy1; sy++) {
+            if (_nodeStamp[cellShift | sy] === stamp) return true;
+        }
+        return false;
+    }
+
     return {
         update,
         invalidate,
         reset,
+        isBoxSectionVisible,
         get stats() { return stats; }
     };
 }

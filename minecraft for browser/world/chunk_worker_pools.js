@@ -43,11 +43,23 @@ export function createChunkWorkerPools(deps) {
     // ------------------------------------------------------
     const TerrainWorkerPool = (() => {
         const workers = [];
+        const workerLoads = [];
         const inFlight = new Set();
-        let nextWorkerIdx = 0;
         let generation = 0;
         let initialized = false;
         let available = false;
+
+        function pickLeastBusyIdx() {
+            let best = 0;
+            let minLoad = workerLoads[0] || 0;
+            for (let i = 1; i < workers.length; i++) {
+                if (workerLoads[i] < minLoad) {
+                    minLoad = workerLoads[i];
+                    best = i;
+                }
+            }
+            return best;
+        }
 
         function buildInitPayload(seed) {
             const biomes = [];
@@ -90,9 +102,10 @@ export function createChunkWorkerPools(deps) {
             };
         }
 
-        function onWorkerMessage(e) {
+        function onWorkerMessage(e, wIdx) {
             const msg = e.data;
             if (!msg || msg.gen !== generation) return;
+            if (workerLoads[wIdx] > 0) workerLoads[wIdx]--;
             if (msg.type === "cancelled") {
                 inFlight.delete(msg.key);
                 return;
@@ -135,17 +148,20 @@ export function createChunkWorkerPools(deps) {
             initialized = true;
             if (typeof Worker === "undefined") return;
 
-            const count = Math.min(6, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+            const hwCores = navigator.hardwareConcurrency || 4;
+            const count = Math.min(3, Math.max(1, Math.floor(hwCores * 0.35)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./terrain_worker.js", { type: "module" });
-                    w.onmessage = onWorkerMessage;
+                    const wIdx = i;
+                    w.onmessage = (e) => onWorkerMessage(e, wIdx);
                     w.onerror = (err) => {
                         console.warn("[TerrainWorker] エラー発生のため同期フォールバックへ切替:", err.message || err);
                         available = false;
                         inFlight.clear();
                     };
                     workers.push(w);
+                    workerLoads.push(0);
                 }
                 available = workers.length > 0;
             } catch (err) {
@@ -164,9 +180,9 @@ export function createChunkWorkerPools(deps) {
                 return false;
             }
             inFlight.add(key);
-            const w = workers[nextWorkerIdx];
-            nextWorkerIdx = (nextWorkerIdx + 1) % workers.length;
-            w.postMessage({ type: "generate", gen: generation, key, cx, cz, isPrimary });
+            const wIdx = pickLeastBusyIdx();
+            workerLoads[wIdx]++;
+            workers[wIdx].postMessage({ type: "generate", gen: generation, key, cx, cz, isPrimary });
             return true;
         }
 
@@ -174,6 +190,7 @@ export function createChunkWorkerPools(deps) {
             reset(seed) {
                 generation++;
                 inFlight.clear();
+                workerLoads.fill(0);
                 ChunkSaveManager.workerBaseCache.clear();
                 ensureWorkers();
                 if (!available) return;
@@ -203,7 +220,7 @@ export function createChunkWorkerPools(deps) {
             request(cx, cz) {
                 if (!available) return false;
                 dispatchOne(cx, cz, true);
-                if (inFlight.size < 96) {
+                if (inFlight.size < 32) {
                     for (let dx = -1; dx <= 1; dx++) {
                         for (let dz = -1; dz <= 1; dz++) {
                             if (dx === 0 && dz === 0) continue;
@@ -233,13 +250,25 @@ export function createChunkWorkerPools(deps) {
     // ------------------------------------------------------
     const LightWorkerPool = (() => {
         const workers = [];
+        const workerLoads = [];
         const inFlight = new Map(); // key -> { forceRecompute, editVer }
         const _workerLightDirtySet = new Map();
-        let nextWorkerIdx = 0;
         let generation = 0;
         let reqSeq = 0;
         let initialized = false;
         let available = false;
+
+        function pickLeastBusyIdx() {
+            let best = 0;
+            let minLoad = workerLoads[0] || 0;
+            for (let i = 1; i < workers.length; i++) {
+                if (workerLoads[i] < minLoad) {
+                    minLoad = workerLoads[i];
+                    best = i;
+                }
+            }
+            return best;
+        }
 
         function buildOpticalTables() {
             const opacityByRaw = new Uint8Array(65536);
@@ -255,10 +284,11 @@ export function createChunkWorkerPools(deps) {
             return { opacityByRaw, emissionByRaw };
         }
 
-        function onWorkerMessage(e) {
+        function onWorkerMessage(e, wIdx) {
             const msg = e.data;
             if (!msg || msg.type !== "light") return;
             if (msg.gen !== generation) return;
+            if (workerLoads[wIdx] > 0) workerLoads[wIdx]--;
 
             const key = msg.key;
             const job = inFlight.get(key);
@@ -319,17 +349,20 @@ export function createChunkWorkerPools(deps) {
             initialized = true;
             if (typeof Worker === "undefined") return;
 
-            const count = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+            const hwCores = navigator.hardwareConcurrency || 4;
+            const count = Math.min(2, Math.max(1, Math.floor(hwCores * 0.2)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./world/light_worker.js");
-                    w.onmessage = onWorkerMessage;
+                    const wIdx = i;
+                    w.onmessage = (e) => onWorkerMessage(e, wIdx);
                     w.onerror = (err) => {
                         console.warn("[LightWorker] エラー発生のため同期フォールバックへ切替:", err.message || err);
                         available = false;
                         inFlight.clear();
                     };
                     workers.push(w);
+                    workerLoads.push(0);
                 }
                 available = workers.length > 0;
             } catch (err) {
@@ -342,6 +375,7 @@ export function createChunkWorkerPools(deps) {
             reset() {
                 generation++;
                 inFlight.clear();
+                workerLoads.fill(0);
                 ensureWorkers();
                 if (!available) return;
 
@@ -360,6 +394,10 @@ export function createChunkWorkerPools(deps) {
                 return available;
             },
 
+            hasCapacity() {
+                return available && inFlight.size < 12;
+            },
+
             isPending(key) {
                 return inFlight.has(key);
             },
@@ -374,7 +412,7 @@ export function createChunkWorkerPools(deps) {
                 const chunkLightCache = getChunkLightCache();
                 if (inFlight.has(key)) return false;
                 if (!forceRecompute && chunkLightCache.has(key)) return false;
-                if (inFlight.size >= 24) return false;
+                if (inFlight.size >= 12) return false;
 
                 const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
@@ -384,9 +422,9 @@ export function createChunkWorkerPools(deps) {
                     editVer: chunkEditVersions.get(key) || 0
                 });
                 const copy = new Uint16Array(voxelData);
-                const w = workers[nextWorkerIdx];
-                nextWorkerIdx = (nextWorkerIdx + 1) % workers.length;
-                w.postMessage(
+                const wIdx = pickLeastBusyIdx();
+                workerLoads[wIdx]++;
+                workers[wIdx].postMessage(
                     { type: "compute", gen: generation, reqId: ++reqSeq, key, cx, cz, voxelBuffer: copy.buffer },
                     [copy.buffer]
                 );
@@ -400,18 +438,31 @@ export function createChunkWorkerPools(deps) {
     // ------------------------------------------------------
     const MeshWorkerPool = (() => {
         const workers = [];
+        const workerLoads = [];
         const inFlight = new Map(); // key -> { isRebuild, editVer }
         const readyQueue = [];
         const readyKeys = new Set();
-        let nextWorkerIdx = 0;
         let generation = 0;
         let initialized = false;
         let available = false;
 
-        function onWorkerMessage(e) {
+        function pickLeastBusyIdx() {
+            let best = 0;
+            let minLoad = workerLoads[0] || 0;
+            for (let i = 1; i < workers.length; i++) {
+                if (workerLoads[i] < minLoad) {
+                    minLoad = workerLoads[i];
+                    best = i;
+                }
+            }
+            return best;
+        }
+
+        function onWorkerMessage(e, wIdx) {
             const msg = e.data;
             if (!msg || msg.type !== "mesh") return;
             if (msg.gen !== generation) return;
+            if (workerLoads[wIdx] > 0) workerLoads[wIdx]--;
 
             const key = msg.key;
             const job = inFlight.get(key);
@@ -443,11 +494,13 @@ export function createChunkWorkerPools(deps) {
             initialized = true;
             if (typeof Worker === "undefined") return;
 
-            const count = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+            const hwCores = navigator.hardwareConcurrency || 4;
+            const count = Math.min(2, Math.max(1, Math.floor(hwCores * 0.2)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./world/mesh_worker.js");
-                    w.onmessage = onWorkerMessage;
+                    const wIdx = i;
+                    w.onmessage = (e) => onWorkerMessage(e, wIdx);
                     w.onerror = (err) => {
                         console.warn("[MeshWorker] エラー発生のため同期メッシュ生成へフォールバック:", err.message || err);
                         available = false;
@@ -456,6 +509,7 @@ export function createChunkWorkerPools(deps) {
                         readyKeys.clear();
                     };
                     workers.push(w);
+                    workerLoads.push(0);
                 }
                 available = workers.length > 0;
             } catch (err) {
@@ -514,6 +568,7 @@ export function createChunkWorkerPools(deps) {
             reset() {
                 generation++;
                 inFlight.clear();
+                workerLoads.fill(0);
                 readyQueue.length = 0;
                 readyKeys.clear();
                 ensureWorkers();
@@ -522,6 +577,10 @@ export function createChunkWorkerPools(deps) {
 
             isAvailable() {
                 return available;
+            },
+
+            hasCapacity() {
+                return available && inFlight.size < 16;
             },
 
             isPending(key) {
@@ -566,7 +625,7 @@ export function createChunkWorkerPools(deps) {
                 const loadedChunks = getLoadedChunks();
                 if (inFlight.has(key) || readyKeys.has(key)) return false;
                 if (!isRebuild && loadedChunks.has(key)) return false;
-                if (inFlight.size >= 36) return false;
+                if (inFlight.size >= 16) return false;
 
                 const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
@@ -581,9 +640,9 @@ export function createChunkWorkerPools(deps) {
                     isRebuild: !!isRebuild,
                     editVer: chunkEditVersions.get(key) || 0
                 });
-                const w = workers[nextWorkerIdx];
-                nextWorkerIdx = (nextWorkerIdx + 1) % workers.length;
-                w.postMessage(
+                const wIdx = pickLeastBusyIdx();
+                workerLoads[wIdx]++;
+                workers[wIdx].postMessage(
                     { type: "mesh", gen: generation, key, cx, cz, ...payload },
                     transferables
                 );

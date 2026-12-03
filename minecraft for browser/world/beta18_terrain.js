@@ -46,48 +46,56 @@ const ORE_VEIN_SPECS = [
 
 const INV_2_32 = 1.0 / 4294967296.0;
 
-function makeVeinRng(cx, cz, seedMix, salt) {
-    let s = (Math.imul(cx | 0, 374761393) ^ Math.imul(cz | 0, 668265263) ^ (seedMix | 0) ^ (salt | 0)) | 0;
-    return () => {
-        s = (s + 0x6D2B79F5) | 0;
-        let t = Math.imul(s ^ (s >>> 15), 1 | s);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0);
-    };
+let _veinRngState = 0;
+
+function seedVeinRng(cx, cz, seedMix, salt) {
+    _veinRngState = (Math.imul(cx | 0, 374761393) ^ Math.imul(cz | 0, 668265263) ^ (seedMix | 0) ^ (salt | 0)) | 0;
+}
+
+function nextVeinRng() {
+    _veinRngState = (_veinRngState + 0x6D2B79F5) | 0;
+    let t = Math.imul(_veinRngState ^ (_veinRngState >>> 15), 1 | _veinRngState);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0);
+}
+
+// 鉱脈サイズ別 sin((l / size) * PI) 事前計算キャッシュ（ゼロ再計算・元式とビット一致）
+const _oreSinCache = new Map();
+function getOreSinTable(size) {
+    let tbl = _oreSinCache.get(size);
+    if (tbl !== undefined) return tbl;
+    tbl = new Float64Array(size + 1);
+    for (let l = 0; l <= size; l++) {
+        tbl[l] = Math.sin((l / size) * Math.PI);
+    }
+    _oreSinCache.set(size, tbl);
+    return tbl;
 }
 
 /**
  * Java Edition WorldGenMinable#generate 準拠の楕円体スイープ鉱脈を outData（自チャンク範囲）へ書き込む
  */
-function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size, oreId, stoneId, rng) {
-    // 自チャンク(16x16)と交差しない隣接チャンクの鉱脈を事前スキップ
-    const margin = (size >> 2) + 3;
-    if (
-        startX + margin < baseX ||
-        startX - margin > baseX + 15 ||
-        startZ + margin < baseZ ||
-        startZ - margin > baseZ + 15
-    ) {
-        return;
-    }
-
-    const angle = (rng() * INV_2_32) * Math.PI;
+function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size, oreId, stoneId) {
+    const angle = (nextVeinRng() * INV_2_32) * Math.PI;
     const dxSpan = Math.sin(angle) * size * 0.125;
     const dzSpan = Math.cos(angle) * size * 0.125;
     const x1 = startX + 0.5 + dxSpan;
     const x2 = startX + 0.5 - dxSpan;
     const z1 = startZ + 0.5 + dzSpan;
     const z2 = startZ + 0.5 - dzSpan;
-    const y1 = startY + ((rng() % 3) | 0) - 2;
-    const y2 = startY + ((rng() % 3) | 0) - 2;
+    const y1 = startY + ((nextVeinRng() % 3) | 0) - 2;
+    const y2 = startY + ((nextVeinRng() % 3) | 0) - 2;
+    const sinTbl = getOreSinTable(size);
+    const invSize = 1.0 / size;
+    const scaleBase = size * 0.0625;
 
     for (let l = 0; l <= size; l++) {
-        const t = l / size;
+        const t = l * invSize;
         const vx = x1 + (x2 - x1) * t;
         const vy = y1 + (y2 - y1) * t;
         const vz = z1 + (z2 - z1) * t;
-        const scale = (rng() * INV_2_32) * size * 0.0625;
-        const rad = ((Math.sin(t * Math.PI) + 1.0) * scale + 1.0) * 0.5;
+        const scale = (nextVeinRng() * INV_2_32) * scaleBase;
+        const rad = ((sinTbl[l] + 1.0) * scale + 1.0) * 0.5;
         if (rad <= 0) continue;
 
         const minBx = Math.max(baseX, Math.floor(vx - rad));
@@ -100,6 +108,8 @@ function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size
 
         const minBy = Math.max(1, Math.floor(vy - rad));
         const maxBy = Math.min(126, Math.floor(vy + rad));
+        if (minBy > maxBy) continue;
+
         const invRad = 1.0 / rad;
 
         for (let bx = minBx; bx <= maxBx; bx++) {
@@ -159,7 +169,10 @@ export function createBeta18TerrainEngine() {
     const densityGrid = new Float32Array(D_SX * D_SY * D_SZ);
     const caveN1Grid = new Float32Array(C_SX * C_SY * C_SZ);
     const caveN2Grid = new Float32Array(C_SX * C_SY * C_SZ);
+    const caveN2Stamp = new Uint32Array(C_SX * C_SY * C_SZ);
+    let caveN2StampVal = 1;
     const colTopYMap = new Int16Array(256);
+    const colCaveMaxYMap = new Int16Array(256);
     let currentSeed = 0;
 
     function perlin2D(x, y) {
@@ -400,7 +413,7 @@ export function createBeta18TerrainEngine() {
             }
         }
 
-        // 3. 4x8x4 トリリニア補間による STONE / WATER / SKY の一括充填
+        // 3. 4x8x4 トリリニア補間による STONE / WATER / SKY の一括充填（凸包早期スキップ＋fill一括書き込み）
         const invX = 0.25;
         const invY = 0.125;
         const invZ = 0.25;
@@ -420,11 +433,43 @@ export function createBeta18TerrainEngine() {
                     let d01 = densityGrid[c01 + gy];
                     let d10 = densityGrid[c10 + gy];
                     let d11 = densityGrid[c11 + gy];
+                    const u00 = densityGrid[c00 + gy + 1];
+                    const u01 = densityGrid[c01 + gy + 1];
+                    const u10 = densityGrid[c10 + gy + 1];
+                    const u11 = densityGrid[c11 + gy + 1];
 
-                    const stepY00 = (densityGrid[c00 + gy + 1] - d00) * invY;
-                    const stepY01 = (densityGrid[c01 + gy + 1] - d01) * invY;
-                    const stepY10 = (densityGrid[c10 + gy + 1] - d10) * invY;
-                    const stepY11 = (densityGrid[c11 + gy + 1] - d11) * invY;
+                    // 8隅すべてが > 0 なら内部 128 ブロックすべて STONE で確定
+                    if (d00 > 0.0 && d01 > 0.0 && d10 > 0.0 && d11 > 0.0 && u00 > 0.0 && u01 > 0.0 && u10 > 0.0 && u11 > 0.0) {
+                        const yEndFill = yBase + 8;
+                        for (let lx = 0; lx < 4; lx++) {
+                            const xShift = (xBase + lx) << 12;
+                            for (let lz = 0; lz < 4; lz++) {
+                                const colStart = xShift | ((zBase + lz) << 8);
+                                outData.fill(STONE, colStart + yBase, colStart + yEndFill);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 8隅すべてが <= 0 なら内部 128 ブロックすべて非固体（海面超は完全スキップ、海面以下は WATER 一括充填）
+                    if (d00 <= 0.0 && d01 <= 0.0 && d10 <= 0.0 && d11 <= 0.0 && u00 <= 0.0 && u01 <= 0.0 && u10 <= 0.0 && u11 <= 0.0) {
+                        if (yBase <= seaLevel) {
+                            const yEndWater = (yBase + 8 <= seaLevel + 1) ? (yBase + 8) : (seaLevel + 1);
+                            for (let lx = 0; lx < 4; lx++) {
+                                const xShift = (xBase + lx) << 12;
+                                for (let lz = 0; lz < 4; lz++) {
+                                    const colStart = xShift | ((zBase + lz) << 8);
+                                    outData.fill(WATER, colStart + yBase, colStart + yEndWater);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    const stepY00 = (u00 - d00) * invY;
+                    const stepY01 = (u01 - d01) * invY;
+                    const stepY10 = (u10 - d10) * invY;
+                    const stepY11 = (u11 - d11) * invY;
 
                     for (let ly = 0; ly < 8; ly++) {
                         const y = yBase + ly;
@@ -459,11 +504,12 @@ export function createBeta18TerrainEngine() {
             }
         }
 
-        // 4. Beta 1.8 準拠 replaceBlocksForBiome（表土・海底置換 ＋ 岩盤層 Y=0..4）
+        // 4. Beta 1.8 準拠 replaceBlocksForBiome（上空スキップ ＋ 表土・海底置換 ＋ 岩盤層 Y=0..4）
         const seedMix = currentSeed | 0;
         const scaleXZ = CAVE_SCALE_XZ;
         const scaleY = CAVE_SCALE_Y;
         let chunkMaxCaveY = 0;
+        let hasExtremeHills = false;
 
         for (let x = 0; x < 16; x = (x + 1) | 0) {
             const worldX = (baseX + x) | 0;
@@ -475,6 +521,7 @@ export function createBeta18TerrainEngine() {
                 const xzOff = (xOff | (z << 8)) | 0;
 
                 const bId = areaBiomes[(z + 8) * 33 + (x + 8)];
+                if (bId === BETA18_IDS.EXTREME_HILLS) hasExtremeHills = true;
                 const biome = biomeList[bId] || biomeList[0];
                 const isDesert = (bId === BETA18_IDS.DESERT);
                 const isOceanOrRiver = (bId === BETA18_IDS.OCEAN || bId === BETA18_IDS.RIVER);
@@ -487,11 +534,15 @@ export function createBeta18TerrainEngine() {
                 const topBlock = biome.topBlock | 0;
                 const fillerBlock = biome.fillerBlock | 0;
 
+                // 上空の完全空気帯を一気にスキップ
+                let y = 127;
+                while (y >= 1 && outData[xzOff | y] === SKY) y = (y - 1) | 0;
+
                 let runDepth = -1;
                 let sandstoneRemain = 0;
                 let topSolidY = 0;
 
-                for (let y = 127; y >= 1; y = (y - 1) | 0) {
+                for (; y >= 1; y = (y - 1) | 0) {
                     const idx = (xzOff | y) | 0;
                     const cur = outData[idx];
 
@@ -525,33 +576,52 @@ export function createBeta18TerrainEngine() {
                     }
                 }
 
-                colTopYMap[xMap | z] = topSolidY;
+                const colIdx = xMap | z;
+                colTopYMap[colIdx] = topSolidY;
                 const caveMaxY = (topSolidY <= seaLevel) ? (topSolidY - 3) : topSolidY;
+                colCaveMaxYMap[colIdx] = caveMaxY;
                 if (caveMaxY > chunkMaxCaveY) chunkMaxCaveY = caveMaxY;
 
                 // 岩盤層 (Y=0..bedrockTopY)
-                for (let y = 0; y <= bedrockTopY; y = (y + 1) | 0) {
-                    outData[xzOff | y] = BEDROCK;
+                for (let by = 0; by <= bedrockTopY; by = (by + 1) | 0) {
+                    outData[xzOff | by] = BEDROCK;
                 }
             }
         }
 
-        // 5. 高速 4x4x4 粗グリッド補間 ＋ 凸包早期スキップによる洞窟カービング（境界シームレス）
+        // 5. 高速 4x4x4 粗グリッド補間 ＋ 凸包早期スキップ ＋ n2 遅延評価による洞窟カービング（境界シームレス）
         if (chunkMaxCaveY > 5) {
             const maxGy = Math.min(32, (chunkMaxCaveY + 3) >> 2);
 
+            // n1 のみ先行計算し、n2 は n1 凸包チェックを通過したセルの頂点だけオンデマンド計算
             for (let gx = 0; gx < C_SX; gx++) {
                 const nx = (baseX + (gx << 2)) * scaleXZ;
                 for (let gz = 0; gz < C_SZ; gz++) {
                     const nz = (baseZ + (gz << 2)) * scaleXZ;
                     const colBase = (gx * C_SZ + gz) * C_SY;
                     for (let gy = 1; gy <= maxGy; gy++) {
-                        const ny = (gy << 2) * scaleY;
-                        caveN1Grid[colBase + gy] = perlin3D(nx, ny, nz);
-                        caveN2Grid[colBase + gy] = perlin3D(nx + OFF_X, ny + OFF_Y, nz + OFF_Z);
+                        caveN1Grid[colBase + gy] = perlin3D(nx, (gy << 2) * scaleY, nz);
                     }
                 }
             }
+
+            if (++caveN2StampVal >= 0x7FFFFFF0) {
+                caveN2Stamp.fill(0);
+                caveN2StampVal = 1;
+            }
+            const n2Stamp = caveN2StampVal;
+
+            const getCaveN2 = (ix, iy, iz, flatIdx) => {
+                if (caveN2Stamp[flatIdx] !== n2Stamp) {
+                    caveN2Stamp[flatIdx] = n2Stamp;
+                    caveN2Grid[flatIdx] = perlin3D(
+                        (baseX + (ix << 2)) * scaleXZ + OFF_X,
+                        (iy << 2) * scaleY + OFF_Y,
+                        (baseZ + (iz << 2)) * scaleXZ + OFF_Z
+                    );
+                }
+                return caveN2Grid[flatIdx];
+            };
 
             const posThr = CAVE_THRESHOLD;
             const negThr = -CAVE_THRESHOLD;
@@ -560,12 +630,25 @@ export function createBeta18TerrainEngine() {
                 const xBase = gx << 2;
                 for (let gz = 0; gz < 4; gz++) {
                     const zBase = gz << 2;
+
+                    // この 4x4 列の最大 caveMaxY を求め、地表より上のセルを丸ごとスキップ
+                    let cellMaxCaveY = 0;
+                    for (let lx = 0; lx < 4; lx++) {
+                        const xMap = (xBase + lx) << 4;
+                        for (let lz = 0; lz < 4; lz++) {
+                            const cm = colCaveMaxYMap[xMap | (zBase + lz)];
+                            if (cm > cellMaxCaveY) cellMaxCaveY = cm;
+                        }
+                    }
+                    if (cellMaxCaveY <= 5) continue;
+                    const cellMaxGy = Math.min(maxGy, (cellMaxCaveY + 3) >> 2);
+
                     const c00 = (gx * C_SZ + gz) * C_SY;
                     const c01 = (gx * C_SZ + (gz + 1)) * C_SY;
                     const c10 = ((gx + 1) * C_SZ + gz) * C_SY;
                     const c11 = ((gx + 1) * C_SZ + (gz + 1)) * C_SY;
 
-                    for (let gy = 1; gy < maxGy; gy++) {
+                    for (let gy = 1; gy < cellMaxGy; gy++) {
                         const n1_000 = caveN1Grid[c00 + gy];
                         const n1_001 = caveN1Grid[c01 + gy];
                         const n1_100 = caveN1Grid[c10 + gy];
@@ -575,7 +658,7 @@ export function createBeta18TerrainEngine() {
                         const n1_110 = caveN1Grid[c10 + gy + 1];
                         const n1_111 = caveN1Grid[c11 + gy + 1];
 
-                        // 8隅すべてが閾値外なら、補間結果も必ず閾値外のため 64 ブロックを一括スキップ
+                        // 8隅すべてが閾値外なら、補間結果も必ず閾値外のため 64 ブロックを一括スキップ（n2 計算も回避）
                         if (
                             (n1_000 >= posThr && n1_001 >= posThr && n1_100 >= posThr && n1_101 >= posThr &&
                                 n1_010 >= posThr && n1_011 >= posThr && n1_110 >= posThr && n1_111 >= posThr) ||
@@ -585,14 +668,14 @@ export function createBeta18TerrainEngine() {
                             continue;
                         }
 
-                        const n2_000 = caveN2Grid[c00 + gy];
-                        const n2_001 = caveN2Grid[c01 + gy];
-                        const n2_100 = caveN2Grid[c10 + gy];
-                        const n2_101 = caveN2Grid[c11 + gy];
-                        const n2_010 = caveN2Grid[c00 + gy + 1];
-                        const n2_011 = caveN2Grid[c01 + gy + 1];
-                        const n2_110 = caveN2Grid[c10 + gy + 1];
-                        const n2_111 = caveN2Grid[c11 + gy + 1];
+                        const n2_000 = getCaveN2(gx, gy, gz, c00 + gy);
+                        const n2_001 = getCaveN2(gx, gy, gz + 1, c01 + gy);
+                        const n2_100 = getCaveN2(gx + 1, gy, gz, c10 + gy);
+                        const n2_101 = getCaveN2(gx + 1, gy, gz + 1, c11 + gy);
+                        const n2_010 = getCaveN2(gx, gy + 1, gz, c00 + gy + 1);
+                        const n2_011 = getCaveN2(gx, gy + 1, gz + 1, c01 + gy + 1);
+                        const n2_110 = getCaveN2(gx + 1, gy + 1, gz, c10 + gy + 1);
+                        const n2_111 = getCaveN2(gx + 1, gy + 1, gz + 1, c11 + gy + 1);
 
                         if (
                             (n2_000 >= posThr && n2_001 >= posThr && n2_100 >= posThr && n2_101 >= posThr &&
@@ -639,10 +722,9 @@ export function createBeta18TerrainEngine() {
 
                                     for (let lz = 0; lz < 4; lz++) {
                                         const z = zBase + lz;
-                                        const topSolidY = colTopYMap[xMap | z];
-                                        const caveMaxY = (topSolidY <= seaLevel) ? (topSolidY - 3) : topSolidY;
-                                        if (y < caveMaxY) {
-                                            const depth = topSolidY - y;
+                                        const colIdx = xMap | z;
+                                        if (y < colCaveMaxYMap[colIdx]) {
+                                            const depth = colTopYMap[colIdx] - y;
                                             const thresh = (depth < 5) ? (posThr * (depth * 0.16 + 0.6)) : posThr;
                                             const absN1 = val1 < 0 ? -val1 : val1;
                                             if (absN1 < thresh) {
@@ -669,7 +751,9 @@ export function createBeta18TerrainEngine() {
             }
         }
 
-        // 6. Java Edition WorldGenMinable 準拠の鉱脈＆地下ポケット生成（3x3チャンク参照で境界をシームレス接続）
+        // 6. Java Edition WorldGenMinable 準拠の鉱脈＆地下ポケット生成（クロージャゼロ・事前境界スキップ）
+        const baseXMax = baseX + 15;
+        const baseZMax = baseZ + 15;
         for (let ox = -1; ox <= 1; ox++) {
             const ncx = cx + ox;
             const nBaseX = ncx << 4;
@@ -682,30 +766,39 @@ export function createBeta18TerrainEngine() {
                     const oreId = blockIds[spec.key];
                     if (!oreId) continue;
 
+                    const margin = (spec.size >> 2) + 3;
+                    const minReachX = baseX - margin;
+                    const maxReachX = baseXMax + margin;
+                    const minReachZ = baseZ - margin;
+                    const maxReachZ = baseZMax + margin;
                     const spanY = spec.maxY - spec.minY;
-                    for (let v = 0; v < spec.count; v++) {
-                        // 鉱脈ごとに独立シードを使うため、他チャンクのスキップ有無に関わらず境界で100%一致
-                        const rng = makeVeinRng(ncx, ncz, seedMix, spec.salt + Math.imul(v, 977));
-                        const startX = nBaseX + (rng() & 15);
-                        const startZ = nBaseZ + (rng() & 15);
-                        const startY = spec.triangular
-                            ? (spec.minY + ((rng() % 16) | 0) + ((rng() % 16) | 0))
-                            : (spec.minY + ((rng() % spanY) | 0));
 
-                        carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, spec.size, oreId, STONE, rng);
+                    for (let v = 0; v < spec.count; v++) {
+                        // 鉱脈ごとに独立シードを使うため、範囲外スキップしても境界で100%一致
+                        seedVeinRng(ncx, ncz, seedMix, spec.salt + Math.imul(v, 977));
+                        const startX = nBaseX + (nextVeinRng() & 15);
+                        const startZ = nBaseZ + (nextVeinRng() & 15);
+                        if (startX < minReachX || startX > maxReachX || startZ < minReachZ || startZ > maxReachZ) {
+                            continue;
+                        }
+                        const startY = spec.triangular
+                            ? (spec.minY + ((nextVeinRng() % 16) | 0) + ((nextVeinRng() % 16) | 0))
+                            : (spec.minY + ((nextVeinRng() % spanY) | 0));
+
+                        carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, spec.size, oreId, STONE);
                     }
                 }
             }
         }
 
-        // 7. 山岳 (Extreme Hills) 専用: エメラルド鉱石の単発生成（Java Edition 準拠: 3〜8回 / Y=4..31）
-        if (EMERALD_ORE) {
-            const emRng = makeVeinRng(cx, cz, seedMix, 0x80817);
-            const emCount = 3 + ((emRng() % 6) | 0);
+        // 7. 山岳 (Extreme Hills) 専用: エメラルド鉱石の単発生成（山岳を含まないチャンクは即スキップ）
+        if (EMERALD_ORE && hasExtremeHills) {
+            seedVeinRng(cx, cz, seedMix, 0x80817);
+            const emCount = 3 + ((nextVeinRng() % 6) | 0);
             for (let i = 0; i < emCount; i++) {
-                const lx = emRng() & 15;
-                const lz = emRng() & 15;
-                const ly = 4 + ((emRng() % 28) | 0);
+                const lx = nextVeinRng() & 15;
+                const lz = nextVeinRng() & 15;
+                const ly = 4 + ((nextVeinRng() % 28) | 0);
                 if (areaBiomes[(lz + 8) * 33 + (lx + 8)] !== BETA18_IDS.EXTREME_HILLS) continue;
                 const idx = (lx << 12) | (lz << 8) | ly;
                 if (outData[idx] === STONE) {

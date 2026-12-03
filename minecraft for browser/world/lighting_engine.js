@@ -533,12 +533,18 @@ export function createLightingEngine(deps) {
 
         let skyTail = 0;
         let blkTail = 0;
+        const my32 = (lightData.byteOffset === 0 && (lightData.byteLength & 3) === 0)
+            ? new Uint32Array(lightData.buffer, 0, lightData.byteLength >>> 2)
+            : null;
 
-        // 1パス統合: 上空(0xF0===0xF0)・地下(0x00===0x00)を一発スキップし SkyLight / BlockLight を同時収集
+        // 1パス統合: 上空(0xF0F0F0F0)・地下(0x00000000)を32bit単位で4ブロック一括スキップ
         for (let i = 0; i < 6; i++) {
             const nm = nMaps[i];
             const nv = nVoxels[i];
             if (!nm) continue;
+            const n32 = (my32 && nm.byteOffset === 0 && nm.byteLength === lightData.byteLength)
+                ? new Uint32Array(nm.buffer, 0, nm.byteLength >>> 2)
+                : null;
 
             for (let s = 0; s < 16; s++) {
                 let x = 0, z = 0, nLx = 0, nLz = 0;
@@ -549,12 +555,18 @@ export function createLightingEngine(deps) {
 
                 const myCol = (z << 8) | (x << 12);
                 const nCol = (nLz << 8) | (nLx << 12);
+                const myCol32 = myCol >>> 2;
+                const nCol32 = nCol >>> 2;
                 const myWx = baseX + x;
                 const myWz = baseZ + z;
                 const nWx = myWx + LIGHT_DIR_DX[i];
                 const nWz = myWz + LIGHT_DIR_DZ[i];
 
                 for (let y = 0; y < CH; y++) {
+                    if (n32 && (y & 3) === 0 && my32[myCol32 + (y >>> 2)] === n32[nCol32 + (y >>> 2)]) {
+                        y += 3;
+                        continue;
+                    }
                     const idx = myCol | y;
                     const nIdx = nCol | y;
                     let myCell = lightData[idx];
@@ -701,15 +713,50 @@ export function createLightingEngine(deps) {
             const xCol = x << 4;
             for (let z = 0; z < 16; z = (z + 1) | 0) {
                 const xzBase = (xBase | (z << 8)) | 0;
-                let directSun = true;
-                let topY = -1;
+                let y = 255;
+                while (y >= 0 && voxelData[xzBase | y] === 0) y = (y - 1) | 0;
+                if (y < 255) {
+                    lightData.fill(0xF0, xzBase + y + 1, xzBase + 256);
+                }
 
-                for (let y = 255; y >= 0; y = (y - 1) | 0) {
+                let topY = -1;
+                for (; y >= 0; y = (y - 1) | 0) {
                     const idx = (xzBase | y) | 0;
                     const raw = voxelData[idx];
+                    if (raw === 0) {
+                        lightData[idx] = 0xF0;
+                        continue;
+                    }
                     const type = getRawBlockId(raw);
+                    const emit = getBlockLightEmission(type, getRawLocalState(raw));
+                    if (emit > 0 && bSeedCount < 4096) {
+                        _blockSeedIndices[bSeedCount] = idx;
+                        _blockSeedLevels[bSeedCount] = emit;
+                        bSeedCount++;
+                    }
+                    const opacity = blockLightOpacity[type];
+                    if (opacity === 0) {
+                        lightData[idx] = 0xF0;
+                    } else {
+                        topY = y;
+                        if (opacity < 15) {
+                            const atten = 15 - opacity;
+                            if (atten > 0) {
+                                lightData[idx] = (atten << 4);
+                                pushLocal(idx);
+                            }
+                        }
+                        y = (y - 1) | 0;
+                        break;
+                    }
+                }
+                _colTopY[xCol | z] = topY;
 
-                    if (type !== 0) {
+                for (; y >= 0; y = (y - 1) | 0) {
+                    const idx = (xzBase | y) | 0;
+                    const raw = voxelData[idx];
+                    if (raw !== 0) {
+                        const type = getRawBlockId(raw);
                         const emit = getBlockLightEmission(type, getRawLocalState(raw));
                         if (emit > 0 && bSeedCount < 4096) {
                             _blockSeedIndices[bSeedCount] = idx;
@@ -717,25 +764,7 @@ export function createLightingEngine(deps) {
                             bSeedCount++;
                         }
                     }
-
-                    if (directSun) {
-                        const opacity = blockLightOpacity[type];
-                        if (opacity === 0) {
-                            lightData[idx] = 0xF0;
-                        } else {
-                            topY = y;
-                            directSun = false;
-                            if (opacity < 15) {
-                                const atten = 15 - opacity;
-                                if (atten > 0) {
-                                    lightData[idx] = (atten << 4);
-                                    pushLocal(idx);
-                                }
-                            }
-                        }
-                    }
                 }
-                _colTopY[xCol | z] = topY;
             }
         }
 

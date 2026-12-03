@@ -89,7 +89,8 @@ export function createBlockInteraction(deps) {
         getTickScheduler,
         getRedstoneEngine,
         getFluidEngine,
-        getFlameEngine
+        getFlameEngine,
+        growFeature = null
     } = deps;
 
     // ゼロGC用の再利用オブジェクト群
@@ -1080,34 +1081,50 @@ export function createBlockInteraction(deps) {
             return;
         }
 
-        // 骨粉 (WHITE_DYE) による小麦の成長促進 (+2〜+5段階)
-        if (
-            blockTypes.WHITE_DYE && placeBlockId === blockTypes.WHITE_DYE &&
-            blockTypes.WHEAT_CROPS && hit.blockId === blockTypes.WHEAT_CROPS
-        ) {
-            const curAge = getBlockStateProp(hit.blockId, hit.metadata, "age") | 0;
-            if (curAge < 7) {
-                const nextAge = Math.min(7, curAge + 2 + ((Math.random() * 4) | 0));
-                const nextMeta = setBlockStateProp(hit.blockId, hit.metadata, "age", nextAge);
-                if (setWorldBlock(hit.x, hit.y, hit.z, packRawBlock(hit.blockId, nextMeta))) {
-                    hand.triggerSwing();
-                    for (let i = 0; i < 8; i++) {
-                        spawnEffectParticle(
-                            "smoke",
-                            hit.x + 0.15 + Math.random() * 0.7,
-                            hit.y + 0.15 + Math.random() * 0.6,
-                            hit.z + 0.15 + Math.random() * 0.7,
-                            0, 0.04, 0, 0.75
-                        );
-                    }
-                    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-                        invUI.consumeSelectedSlot(1);
-                    }
+        // 骨粉 (WHITE_DYE) による小麦・苗木(onBoneMeal)の成長促進
+        if (blockTypes.WHITE_DYE && placeBlockId === blockTypes.WHITE_DYE) {
+            const hitCfgBone = blockConfigFastArray[hit.blockId];
+            let usedBoneMeal = false;
+
+            if (blockTypes.WHEAT_CROPS && hit.blockId === blockTypes.WHEAT_CROPS) {
+                const curAge = getBlockStateProp(hit.blockId, hit.metadata, "age") | 0;
+                if (curAge < 7) {
+                    const nextAge = Math.min(7, curAge + 2 + ((Math.random() * 4) | 0));
+                    const nextMeta = setBlockStateProp(hit.blockId, hit.metadata, "age", nextAge);
+                    usedBoneMeal = !!setWorldBlock(hit.x, hit.y, hit.z, packRawBlock(hit.blockId, nextMeta));
                 }
+            } else if (hitCfgBone && typeof hitCfgBone.onBoneMeal === "function") {
+                usedBoneMeal = !!hitCfgBone.onBoneMeal({
+                    x: hit.x,
+                    y: hit.y,
+                    z: hit.z,
+                    blockId: hit.blockId,
+                    state: hit.metadata,
+                    chunkHeight,
+                    getBlockId: getWorldBlockIdLoaded,
+                    setBlock: (wx, wy, wz, raw) => setWorldBlock(wx, wy, wz, raw, { notifyNC: false, notifyRedstone: false }),
+                    growFeature
+                });
             }
-            stopInteraction("right");
-            stopInteraction("touch");
-            return;
+
+            if (usedBoneMeal) {
+                hand.triggerSwing();
+                for (let i = 0; i < 8; i++) {
+                    spawnEffectParticle(
+                        "smoke",
+                        hit.x + 0.15 + Math.random() * 0.7,
+                        hit.y + 0.15 + Math.random() * 0.6,
+                        hit.z + 0.15 + Math.random() * 0.7,
+                        0, 0.04, 0, 0.75
+                    );
+                }
+                if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                    invUI.consumeSelectedSlot(1);
+                }
+                stopInteraction("right");
+                stopInteraction("touch");
+                return;
+            }
         }
 
         if (newBlockCfg.isItemOnly === true || by < 0 || by >= chunkHeight) return;

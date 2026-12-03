@@ -58,9 +58,18 @@ const DESPAWN_RANDOM_DIST_SQ = 32.0 * 32.0;
 const DESPAWN_INSTANT_DIST_SQ = 128.0 * 128.0;
 const DESPAWN_IDLE_THRESHOLD_TICKS = 600; // 30秒 (20TPS)
 const MOB_CAP_MONSTER = 32;
-const MOB_CAP_CREATURE = 12;
-const MONSTER_SPAWN_INTERVAL = 4;         // 4 ticks (0.2秒) ごとに敵湧き抽選
-const CREATURE_SPAWN_INTERVAL = 200;      // 200 ticks (10秒) ごとに動物湧き抽選
+const MOB_CAP_CREATURE = 24;
+const MOB_CAP_CREATURE_TOTAL = 40;          // ワールド全体で同時に保持する動物上限
+const CREATURE_CAP_RADIUS_SQ = 96.0 * 96.0; // プレイヤー周囲96m内の動物密度でキャップ判定
+const CREATURE_CLEANUP_DIST_SQ = 144.0 * 144.0; // 144m超の未保護野生動物を整理
+const ENTITY_RENDER_MAX_DIST = 64.0;        // Java Edition Entity Tracking / Render Distance 準拠 (64m)
+const MONSTER_SPAWN_INTERVAL = 4;           // 4 ticks (0.2秒) ごとに敵湧き抽選
+const CREATURE_SPAWN_INTERVAL = 40;         // 40 ticks (2秒) ごとに動物湧き抽選
+
+// エンティティ視錐台カリング用再利用オブジェクト（ゼロGC）
+const _entFrustum = new THREE.Frustum();
+const _entProjScreenMat = new THREE.Matrix4();
+const _entCullSphere = new THREE.Sphere();
 
 // Java Edition WalkNodeEvaluator / MoveControl / LookControl / BodyRotationControl 定数
 const NODE_BLOCKED = 0;
@@ -108,12 +117,14 @@ export function createEntityManager(deps) {
         chunkHeight = 256,
         blockTypes = null,
         isChunkLoaded,
+        isEntitySectionVisible = null,
         getWorldBlockIdLoaded,
         getWorldRawLoaded = null,
         blockConfigFastArray,
         getWorldLightCell = null,
         getSkyLightFactor = () => 1.0,
         getLightBrightnessAt = () => 1.0,
+        getLightColorAt = null,
         getPlayerPosition = () => null,
         getPlayerVelocity = () => null,
         getPlayerHeight = () => 1.8,
@@ -134,6 +145,18 @@ export function createEntityManager(deps) {
 
     const entities = [];
     const projectiles = [];
+    const _entLightRgb = { r: 1.0, g: 1.0, b: 1.0 };
+
+    function sampleEntityLightRgb(wx, wy, wz) {
+        if (typeof getLightColorAt === "function") {
+            return getLightColorAt(wx, wy, wz, _entLightRgb);
+        }
+        const lit = getLightBrightnessAt(wx, wy, wz) * 0.85;
+        _entLightRgb.r = lit;
+        _entLightRgb.g = lit;
+        _entLightRgb.b = lit;
+        return _entLightRgb;
+    }
     let monsterSpawnTimer = 20;
     let creatureSpawnTimer = 40;
     let pathExpandBudgetUsed = 0;
@@ -569,8 +592,8 @@ export function createEntityManager(deps) {
 
                 const mat = pr.mesh.userData && pr.mesh.userData.material;
                 if (mat) {
-                    const lit = getLightBrightnessAt(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
-                    mat.color.setRGB(lit, lit, lit);
+                    const lrgb = sampleEntityLightRgb(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
+                    mat.color.setRGB(lrgb.r, lrgb.g, lrgb.b);
                 }
                 continue;
             }
@@ -655,7 +678,7 @@ export function createEntityManager(deps) {
                     let hitMob = false;
                     for (let eIdx = 0; eIdx < entities.length; eIdx++) {
                         const ent = entities[eIdx];
-                        if (!ent.mesh.visible || ent.deathTime > 0 || ent.uuid === pr.ownerUuid) continue;
+                        if (!ent.chunkActive || ent.deathTime > 0 || ent.uuid === pr.ownerUuid) continue;
                         const hw = ent.def.width * 0.5 + 0.14;
                         if (
                             nx >= ent.x - hw && nx <= ent.x + hw &&
@@ -961,6 +984,7 @@ export function createEntityManager(deps) {
             sheared: (typeId === MOB_TYPES.SHEEP) ? !!(saved && saved.sheared) : false,
             eatGrassTicks: 0,
             noActionTime: 0,
+            chunkActive: true,
             persistent: !!(saved && saved.persistent),
             customName: (saved && typeof saved.customName === "string") ? saved.customName : "",
             mesh
@@ -1025,7 +1049,7 @@ export function createEntityManager(deps) {
 
         for (let i = 0; i < entities.length; i++) {
             const ent = entities[i];
-            if (!ent.mesh.visible || ent.deathTime > 0) continue;
+            if (!ent.chunkActive || ent.deathTime > 0) continue;
 
             const hw = ent.def.width * 0.5 + 0.1;
             const minX = ent.x - hw, maxX = ent.x + hw;
@@ -1136,7 +1160,7 @@ export function createEntityManager(deps) {
         const rSq = radius * radius;
         for (let i = entities.length - 1; i >= 0; i--) {
             const ent = entities[i];
-            if (!ent.mesh.visible || ent.deathTime > 0) continue;
+            if (!ent.chunkActive || ent.deathTime > 0) continue;
             const dx = ent.x - ex;
             const dy = (ent.y + ent.def.height * 0.5) - ey;
             const dz = ent.z - ez;
@@ -1176,6 +1200,7 @@ export function createEntityManager(deps) {
             // 1. ハサミによる毛刈り (Java Edition Sheep#shear: 1〜3個ドロップ・耐久1消費)
             if (heldCfg.isShears === true && !ent.sheared) {
                 ent.sheared = true;
+                ent.persistent = true;
                 if (typeof ent.mesh.userData.setSheepAppearance === "function") {
                     ent.mesh.userData.setSheepAppearance(ent.woolColor, true);
                 }
@@ -1192,6 +1217,7 @@ export function createEntityManager(deps) {
                 const nextColor = heldCfg.dyeColor & 15;
                 if (ent.woolColor !== nextColor) {
                     ent.woolColor = nextColor;
+                    ent.persistent = true;
                     if (typeof ent.mesh.userData.setSheepAppearance === "function") {
                         ent.mesh.userData.setSheepAppearance(ent.woolColor, ent.sheared);
                     }
@@ -2923,17 +2949,32 @@ export function createEntityManager(deps) {
         if (!def) return 0;
 
         const rdBlocks = Math.max(SPAWN_MIN_DIST + 8, (getRenderDistance() * 16) - 8);
-        const maxDist = Math.min(SPAWN_MAX_DIST, rdBlocks);
+        const maxDist = (category === "creature")
+            ? Math.min(72.0, rdBlocks)
+            : Math.min(SPAWN_MAX_DIST, rdBlocks);
         const minSq = SPAWN_MIN_DIST_SQ;
         const maxSq = maxDist * maxDist;
 
-        const angle = Math.random() * Math.PI * 2;
-        const radius = Math.sqrt(minSq + Math.random() * Math.max(1, maxSq - minSq));
-        const centerX = Math.floor(playerPos.x + Math.cos(angle) * radius);
-        const centerZ = Math.floor(playerPos.z + Math.sin(angle) * radius);
-        if (!isChunkLoaded(centerX >> 4, centerZ >> 4)) return 0;
+        const centerTries = (category === "creature") ? 6 : 1;
+        let centerX = 0;
+        let centerZ = 0;
+        let centerY = -1;
 
-        const centerY = findNaturalSpawnY(centerX, centerZ, playerPos.y, category);
+        for (let t = 0; t < centerTries; t++) {
+            const angle = Math.random() * Math.PI * 2;
+            const radius = Math.sqrt(minSq + Math.random() * Math.max(1, maxSq - minSq));
+            const cxCand = Math.floor(playerPos.x + Math.cos(angle) * radius);
+            const czCand = Math.floor(playerPos.z + Math.sin(angle) * radius);
+            if (!isChunkLoaded(cxCand >> 4, czCand >> 4)) continue;
+
+            const cyCand = findNaturalSpawnY(cxCand, czCand, playerPos.y, category);
+            if (cyCand >= 0) {
+                centerX = cxCand;
+                centerZ = czCand;
+                centerY = cyCand;
+                break;
+            }
+        }
         if (centerY < 0) return 0;
 
         const skyFactor = getSkyLightFactor();
@@ -2975,10 +3016,21 @@ export function createEntityManager(deps) {
     function stepNaturalSpawning(playerPos) {
         let monsterCount = 0;
         let creatureCount = 0;
+        let totalCreatureCount = 0;
         for (let i = 0; i < entities.length; i++) {
-            const cat = entities[i].def.category;
-            if (cat === "monster") monsterCount++;
-            else if (cat === "creature") creatureCount++;
+            const e = entities[i];
+            const cat = e.def.category;
+            if (cat === "creature") totalCreatureCount++;
+            if (!e.chunkActive) continue;
+            if (cat === "monster") {
+                monsterCount++;
+            } else if (cat === "creature") {
+                const dx = e.x - playerPos.x;
+                const dz = e.z - playerPos.z;
+                if ((dx * dx + dz * dz) <= CREATURE_CAP_RADIUS_SQ) {
+                    creatureCount++;
+                }
+            }
         }
 
         monsterSpawnTimer--;
@@ -2991,8 +3043,9 @@ export function createEntityManager(deps) {
 
         creatureSpawnTimer--;
         if (creatureSpawnTimer <= 0) {
-            creatureSpawnTimer = CREATURE_SPAWN_INTERVAL;
-            if (creatureCount < MOB_CAP_CREATURE && entities.length < MAX_ENTITIES) {
+            // 周囲に動物が少ない間はテンポよく補填する（全体上限も厳守）
+            creatureSpawnTimer = (creatureCount < 8) ? 20 : CREATURE_SPAWN_INTERVAL;
+            if (creatureCount < MOB_CAP_CREATURE && totalCreatureCount < MOB_CAP_CREATURE_TOTAL && entities.length < MAX_ENTITIES) {
                 trySpawnPack("creature", creatureCount, MOB_CAP_CREATURE, playerPos);
             }
         }
@@ -3010,14 +3063,14 @@ export function createEntityManager(deps) {
         // 1. モブ同士の相互押し出し
         for (let i = 0; i < count; i++) {
             const a = entities[i];
-            if (!a.mesh.visible || a.deathTime > 0) continue;
+            if (!a.chunkActive || a.deathTime > 0) continue;
             const aHalfW = a.def.width * 0.5;
             const aMinY = a.y;
             const aMaxY = a.y + a.def.height;
 
             for (let j = i + 1; j < count; j++) {
                 const b = entities[j];
-                if (!b.mesh.visible || b.deathTime > 0) continue;
+                if (!b.chunkActive || b.deathTime > 0) continue;
 
                 const sumHalfW = aHalfW + b.def.width * 0.5;
                 let dx = b.x - a.x;
@@ -3060,7 +3113,7 @@ export function createEntityManager(deps) {
 
         for (let i = 0; i < count; i++) {
             const ent = entities[i];
-            if (!ent.mesh.visible || ent.deathTime > 0) continue;
+            if (!ent.chunkActive || ent.deathTime > 0) continue;
 
             const sumHalfW = ent.def.width * 0.5 + PLAYER_COLLISION_RADIUS;
             let dx = ent.x - playerPos.x;
@@ -3120,34 +3173,43 @@ export function createEntityManager(deps) {
             ent.prevFlap = ent.flap;
             ent.prevFlapSpeed = ent.flapSpeed;
 
-            // Java Edition Mob#checkDespawn 準拠 (128m超で即消滅 / 32m超かつ30秒以上経過で毎tick 1/800確率消滅)
-            if (playerPos && ent.deathTime === 0 && ent.def.canDespawn && !ent.persistent && !ent.customName) {
+            // Java Edition Mob#checkDespawn 準拠 ＋ 144m超の未保護野生動物整理
+            let distSqFromPlayer = 0;
+            if (playerPos) {
                 const dpx = ent.x - playerPos.x;
                 const dpy = ent.y - playerPos.y;
                 const dpz = ent.z - playerPos.z;
-                const distSq = dpx * dpx + dpy * dpy + dpz * dpz;
-                if (distSq > DESPAWN_INSTANT_DIST_SQ) {
-                    removeAtIndex(i);
-                    continue;
-                }
-                if (distSq > DESPAWN_RANDOM_DIST_SQ) {
-                    ent.noActionTime++;
-                    if (ent.noActionTime > DESPAWN_IDLE_THRESHOLD_TICKS && Math.random() < (1 / 800)) {
+                distSqFromPlayer = dpx * dpx + dpy * dpy + dpz * dpz;
+                if (ent.deathTime === 0 && !ent.persistent && !ent.customName) {
+                    if (ent.def.canDespawn) {
+                        if (distSqFromPlayer > DESPAWN_INSTANT_DIST_SQ) {
+                            removeAtIndex(i);
+                            continue;
+                        }
+                        if (distSqFromPlayer > DESPAWN_RANDOM_DIST_SQ) {
+                            ent.noActionTime++;
+                            if (ent.noActionTime > DESPAWN_IDLE_THRESHOLD_TICKS && Math.random() < (1 / 800)) {
+                                removeAtIndex(i);
+                                continue;
+                            }
+                        } else {
+                            ent.noActionTime = 0;
+                        }
+                    } else if (ent.def.category === "creature" && distSqFromPlayer > CREATURE_CLEANUP_DIST_SQ) {
                         removeAtIndex(i);
                         continue;
                     }
-                } else {
-                    ent.noActionTime = 0;
                 }
             }
 
             const cx = Math.floor(ent.x) >> 4;
             const cz = Math.floor(ent.z) >> 4;
             if (!isChunkLoaded(cx, cz)) {
+                ent.chunkActive = false;
                 ent.mesh.visible = false;
                 continue;
             }
-            ent.mesh.visible = true;
+            ent.chunkActive = true;
             ent.age++;
 
             if (ent.hurtTime > 0) ent.hurtTime--;
@@ -3218,30 +3280,32 @@ export function createEntityManager(deps) {
                 ent.limbSwingAmount *= 0.6;
             }
 
-            // 周囲の天空光＋ブロック光＋被弾赤フラッシュ＋クリーパー白点滅を個体カラーへ反映
-            const lit = getLightBrightnessAt(Math.floor(ent.x), Math.floor(ent.y + ent.def.height * 0.5), Math.floor(ent.z));
-            const isHurtTint = (ent.hurtTime > 0 || ent.deathTime > 0);
-            const isCreeperFlash = (ent.swell > 0 && ((ent.swell >> 1) & 1) === 1);
-            const mats = ent.mesh.userData.partMaterials;
-            if (mats) {
-                for (let m = 0; m < mats.length; m++) {
-                    const bc = mats[m].userData.baseColor;
-                    if (mats[m].userData && mats[m].userData.emissive) {
-                        if (isHurtTint) {
-                            mats[m].color.setRGB(1.0, 0.45, 0.45);
+            // 周囲の天空光＋ブロック光（夜空青み・松明暖色）＋被弾赤フラッシュ＋クリーパー白点滅を反映（遠方はスキップ）
+            if (!playerPos || distSqFromPlayer <= (ENTITY_RENDER_MAX_DIST + 12.0) * (ENTITY_RENDER_MAX_DIST + 12.0)) {
+                const lrgb = sampleEntityLightRgb(Math.floor(ent.x), Math.floor(ent.y + ent.def.height * 0.5), Math.floor(ent.z));
+                const isHurtTint = (ent.hurtTime > 0 || ent.deathTime > 0);
+                const isCreeperFlash = (ent.swell > 0 && ((ent.swell >> 1) & 1) === 1);
+                const mats = ent.mesh.userData.partMaterials;
+                if (mats) {
+                    for (let m = 0; m < mats.length; m++) {
+                        const bc = mats[m].userData.baseColor;
+                        if (mats[m].userData && mats[m].userData.emissive) {
+                            if (isHurtTint) {
+                                mats[m].color.setRGB(1.0, 0.45, 0.45);
+                            } else {
+                                mats[m].color.setRGB(bc.r, bc.g, bc.b);
+                            }
+                        } else if (isCreeperFlash) {
+                            mats[m].color.setRGB(1.0, 1.0, 1.0);
+                        } else if (isHurtTint) {
+                            mats[m].color.setRGB(
+                                Math.min(1.0, bc.r * lrgb.r * 0.65 + 0.45),
+                                bc.g * lrgb.g * 0.45,
+                                bc.b * lrgb.b * 0.45
+                            );
                         } else {
-                            mats[m].color.setRGB(bc.r, bc.g, bc.b);
+                            mats[m].color.setRGB(bc.r * lrgb.r, bc.g * lrgb.g, bc.b * lrgb.b);
                         }
-                    } else if (isCreeperFlash) {
-                        mats[m].color.setRGB(1.0, 1.0, 1.0);
-                    } else if (isHurtTint) {
-                        mats[m].color.setRGB(
-                            Math.min(1.0, bc.r * lit * 0.65 + 0.45),
-                            bc.g * lit * 0.45,
-                            bc.b * lit * 0.45
-                        );
-                    } else {
-                        mats[m].color.setRGB(bc.r * lit, bc.g * lit, bc.b * lit);
                     }
                 }
             }
@@ -3258,16 +3322,57 @@ export function createEntityManager(deps) {
     /**
      * 毎フレームの高 FPS 補間描画（Java Edition QuadrupedModel / ZombieModel 完全準拠）
      */
-    function updateRenderInterpolation(alpha) {
+    function updateRenderInterpolation(alpha, camera = null) {
         const t = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
         const playerPos = getPlayerPosition();
+        const refPos = (camera && camera.position) ? camera.position : playerPos;
+        const maxRenderDist = Math.min(ENTITY_RENDER_MAX_DIST, Math.max(32.0, getRenderDistance() * 16.0 - 8.0));
+        const maxRenderDistSq = maxRenderDist * maxRenderDist;
+
+        let useFrustum = false;
+        if (camera && camera.projectionMatrix && camera.matrixWorldInverse) {
+            camera.updateMatrixWorld();
+            _entProjScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+            _entFrustum.setFromProjectionMatrix(_entProjScreenMat);
+            useFrustum = true;
+        }
+
         for (let i = 0; i < entities.length; i++) {
             const ent = entities[i];
-            if (!ent.mesh.visible) continue;
+            if (!ent.chunkActive) {
+                ent.mesh.visible = false;
+                continue;
+            }
+
+            if (refPos) {
+                const dx = ent.x - refPos.x;
+                const dy = (ent.y + ent.def.height * 0.5) - refPos.y;
+                const dz = ent.z - refPos.z;
+                if ((dx * dx + dy * dy + dz * dz) > maxRenderDistSq) {
+                    ent.mesh.visible = false;
+                    continue;
+                }
+            }
 
             const rx = ent.prevX + (ent.x - ent.prevX) * t;
             const ry = ent.prevY + (ent.y - ent.prevY) * t;
             const rz = ent.prevZ + (ent.z - ent.prevZ) * t;
+
+            if (useFrustum) {
+                _entCullSphere.center.set(rx, ry + ent.def.height * 0.5, rz);
+                _entCullSphere.radius = Math.max(ent.def.width, ent.def.height) + 0.65;
+                if (!_entFrustum.intersectsSphere(_entCullSphere)) {
+                    ent.mesh.visible = false;
+                    continue;
+                }
+            }
+
+            if (isEntitySectionVisible && !isEntitySectionVisible(rx, ry, ry + ent.def.height, rz)) {
+                ent.mesh.visible = false;
+                continue;
+            }
+
+            ent.mesh.visible = true;
             ent.mesh.position.set(rx, ry, rz);
 
             const interpBodyYaw = ent.prevBodyYaw + wrapAngle(ent.bodyYaw - ent.prevBodyYaw) * t;
@@ -3428,9 +3533,31 @@ export function createEntityManager(deps) {
         // 矢エンティティの滑らかな位置・角度補間 ＋ 着弾時プルプル振動 (ArrowRenderer.java 準拠)
         for (let i = 0; i < projectiles.length; i++) {
             const pr = projectiles[i];
+            if (refPos) {
+                const dx = pr.x - refPos.x;
+                const dy = pr.y - refPos.y;
+                const dz = pr.z - refPos.z;
+                if ((dx * dx + dy * dy + dz * dz) > maxRenderDistSq) {
+                    pr.mesh.visible = false;
+                    continue;
+                }
+            }
             const rx = pr.prevX + (pr.x - pr.prevX) * t;
             const ry = pr.prevY + (pr.y - pr.prevY) * t;
             const rz = pr.prevZ + (pr.z - pr.prevZ) * t;
+            if (useFrustum) {
+                _entCullSphere.center.set(rx, ry, rz);
+                _entCullSphere.radius = 0.75;
+                if (!_entFrustum.intersectsSphere(_entCullSphere)) {
+                    pr.mesh.visible = false;
+                    continue;
+                }
+            }
+            if (isEntitySectionVisible && !isEntitySectionVisible(rx, ry - 0.25, ry + 0.25, rz)) {
+                pr.mesh.visible = false;
+                continue;
+            }
+            pr.mesh.visible = true;
             pr.mesh.position.set(rx, ry, rz);
             if (!pr.inGround) {
                 const spdXZ = Math.hypot(pr.vx, pr.vz);
@@ -3454,7 +3581,7 @@ export function createEntityManager(deps) {
     function isAnyEntityInBox(minX, minY, minZ, maxX, maxY, maxZ) {
         for (let i = 0; i < entities.length; i++) {
             const ent = entities[i];
-            if (!ent.mesh.visible || ent.deathTime > 0) continue;
+            if (!ent.chunkActive || ent.deathTime > 0) continue;
             const hw = ent.def.width * 0.5;
             if (
                 ent.x + hw > minX && ent.x - hw < maxX &&

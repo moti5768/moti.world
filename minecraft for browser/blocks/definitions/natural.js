@@ -35,6 +35,53 @@ function plant(name, texture, size, offsetY, overwrite = false) {
     };
 }
 
+function saplingBlock(name, texture, featureName, extra = null) {
+    return {
+        ...plant(name, texture, 0.8, 0.4, false),
+        properties: { stage: { min: 0, max: 1, default: 0 } },
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
+            if (wy <= 0 || wy >= 255) return false;
+            const belowId = getBlockIdFn(wx, wy - 1, wz);
+            return (
+                belowId === BLOCK_TYPES.GRASS ||
+                belowId === BLOCK_TYPES.DIRT ||
+                (BLOCK_TYPES.FARMLAND && belowId === BLOCK_TYPES.FARMLAND)
+            );
+        },
+        onRandomTick: ({ x, y, z, blockId, state, getLightLevel, setBlock, nextRng, growFeature }) => {
+            const light = getLightLevel(x, y, z);
+            if (light < 0) return;
+            const sky = (light >> 4) & 15;
+            const blk = light & 15;
+            if ((sky > blk ? sky : blk) < 9) return;
+            if ((nextRng() % 3) !== 0) return;
+
+            const stage = getBlockStateProp(blockId, state, "stage") | 0;
+            if (stage === 0) {
+                const nextMeta = setBlockStateProp(blockId, state, "stage", 1);
+                setBlock(x, y, z, packRawBlock(blockId, nextMeta), true);
+            } else if (typeof growFeature === "function") {
+                growFeature(featureName, x, y, z);
+            }
+        },
+        onBoneMeal: ({ x, y, z, blockId, state, setBlock, growFeature }) => {
+            // Java Edition SaplingBlock#isBonemealSuccess 準拠: 45% の確率で成長段階が進行
+            if (Math.random() >= 0.45) return true;
+            const stage = getBlockStateProp(blockId, state, "stage") | 0;
+            if (stage === 0) {
+                const nextMeta = setBlockStateProp(blockId, state, "stage", 1);
+                setBlock(x, y, z, packRawBlock(blockId, nextMeta), true);
+                return true;
+            }
+            if (typeof growFeature === "function") {
+                growFeature(featureName, x, y, z);
+            }
+            return true;
+        },
+        ...extra
+    };
+}
+
 defineBlocks({
     SKY: {
         id: 0,
@@ -246,8 +293,8 @@ defineBlocks({
     TALLGRASS: { ...plant("tallgrass", "textures/blocks/tallgrass.png", 0.8, 0.4, true), biomeTint: "grass" },
     MUSHROOM_RED: plant("mushroom_red", "textures/blocks/mushroom_red.png", 0.5, 0.25, true),
     MUSHROOM_BROWN: plant("mushroom_brown", "textures/blocks/mushroom_brown.png", 0.5, 0.25, true),
-    SAPLING_OAK: plant("sapling_oak", "textures/blocks/sapling_oak.png", 0.8, 0.4, false),
-    SAPLING_BIRCH: { ...plant("sapling_birch", "textures/blocks/sapling_birch.png", 0.8, 0.4, false), creativeTab: "natural" },
+    SAPLING_OAK: saplingBlock("sapling_oak", "textures/blocks/sapling_oak.png", "OAK_TREE"),
+    SAPLING_BIRCH: saplingBlock("sapling_birch", "textures/blocks/sapling_birch.png", "BIRCH_TREE", { creativeTab: "natural" }),
     DEADBUSH: plant("deadbush", "textures/blocks/deadbush.png", 0.8, 0.4, false),
 
     CACTUS: {

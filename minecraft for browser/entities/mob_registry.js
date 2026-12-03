@@ -307,13 +307,71 @@ function loadEntityTexture(path, onLoaded, onError = null) {
 const _emissiveEyeTexCache = new Map();
 
 function buildEmissiveEyesTexture(cacheKey, img, mode) {
-    const cached = _emissiveEyeTexCache.get(cacheKey);
-    if (cached) return cached;
+    if (_emissiveEyeTexCache.has(cacheKey)) {
+        return _emissiveEyeTexCache.get(cacheKey);
+    }
 
     try {
         const w = (img && (img.naturalWidth || img.width)) || 0;
         const h = (img && (img.naturalHeight || img.height)) || 0;
         if (w <= 0 || h <= 0) return null;
+
+        // 1. TGA 等から生成された THREE.DataTexture (img.data が RGBA 配列) の直接処理
+        if (img.data && img.data.length >= w * h * 4) {
+            const src = img.data;
+            const out = new Uint8Array(w * h * 4);
+            let litPixels = 0;
+
+            for (let i = 0; i < out.length; i += 4) {
+                const r = src[i], g = src[i + 1], b = src[i + 2], a = src[i + 3];
+                if (mode === "extractRed") {
+                    // Bedrock TGA (目の alpha=0) と Java 形式 (alpha=255) の両方から赤い目ピクセルを抽出
+                    if (r >= 90 && r > g * 1.5 && r > b * 1.5) {
+                        out[i] = r;
+                        out[i + 1] = g;
+                        out[i + 2] = b;
+                        out[i + 3] = 255;
+                        litPixels++;
+                    }
+                } else {
+                    if (a >= 128 && (r + g + b) >= 18) {
+                        out[i] = r;
+                        out[i + 1] = g;
+                        out[i + 2] = b;
+                        out[i + 3] = 255;
+                        litPixels++;
+                    }
+                }
+            }
+
+            if (litPixels === 0) {
+                _emissiveEyeTexCache.set(cacheKey, null);
+                return null;
+            }
+
+            const tex = new THREE.DataTexture(out, w, h, THREE.RGBAFormat);
+            tex.magFilter = THREE.NearestFilter;
+            tex.minFilter = THREE.NearestFilter;
+            tex.generateMipmaps = false;
+            tex.wrapS = THREE.ClampToEdgeWrapping;
+            tex.wrapT = THREE.ClampToEdgeWrapping;
+            tex.flipY = false;
+            tex.needsUpdate = true;
+
+            const result = { tex, width: w, height: h };
+            _emissiveEyeTexCache.set(cacheKey, result);
+            return result;
+        }
+
+        // 2. 通常の HTMLImageElement / HTMLCanvasElement (PNG 等) の処理
+        const isDrawable =
+            (typeof HTMLImageElement !== "undefined" && img instanceof HTMLImageElement) ||
+            (typeof HTMLCanvasElement !== "undefined" && img instanceof HTMLCanvasElement) ||
+            (typeof ImageBitmap !== "undefined" && img instanceof ImageBitmap);
+        if (!isDrawable) {
+            _emissiveEyeTexCache.set(cacheKey, null);
+            return null;
+        }
 
         const canvas = document.createElement("canvas");
         canvas.width = w;
@@ -327,23 +385,28 @@ function buildEmissiveEyesTexture(cacheKey, img, mode) {
 
         const imgData = ctx.getImageData(0, 0, w, h);
         const d = imgData.data;
+        let litPixels = 0;
         for (let i = 0; i < d.length; i += 4) {
             const r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3];
             if (mode === "extractRed") {
-                // spider.png から赤い目ピクセルだけを抽出
-                if (a >= 128 && r >= 90 && r > g * 1.5 && r > b * 1.5) {
+                if (r >= 90 && r > g * 1.5 && r > b * 1.5) {
                     d[i + 3] = 255;
+                    litPixels++;
                 } else {
                     d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0;
                 }
             } else {
-                // spider_eyes.png (黒背景・透過背景の両方に対応)
                 if (a < 128 || (r + g + b) < 18) {
                     d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0;
                 } else {
                     d[i + 3] = 255;
+                    litPixels++;
                 }
             }
+        }
+        if (litPixels === 0) {
+            _emissiveEyeTexCache.set(cacheKey, null);
+            return null;
         }
         ctx.putImageData(imgData, 0, 0);
 
@@ -360,6 +423,7 @@ function buildEmissiveEyesTexture(cacheKey, img, mode) {
         return result;
     } catch (err) {
         console.warn("[MobRegistry] Emissive eye texture generation skipped:", err);
+        _emissiveEyeTexCache.set(cacheKey, null);
         return null;
     }
 }

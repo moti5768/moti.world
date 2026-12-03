@@ -1092,26 +1092,74 @@ export function createChunkMesher(deps) {
             col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = sh2;
             col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = sh3;
 
-            let br = 255, bg = 255, bb = 255;
-            if (biomeIdx > 0 && biomeTintTable) {
+            if (biomeIdx === 15 && biomeTintTable) {
                 const su = mat.userData && mat.userData.shaderUniforms;
                 const tintType = su && su.biomeTintType;
-                const palette = (tintType === "water" && biomeTintTable.waterPalette)
-                    ? biomeTintTable.waterPalette
+                const verts = (tintType === "water" && biomeTintTable.waterVerts)
+                    ? biomeTintTable.waterVerts
                     : ((tintType === "foliage" || (su && su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F))
-                        ? biomeTintTable.foliagePalette
-                        : biomeTintTable.grassPalette);
-                const pi = (biomeIdx - 1) * 3;
-                if (palette && pi + 2 < palette.length) {
-                    br = palette[pi];
-                    bg = palette[pi + 1];
-                    bb = palette[pi + 2];
+                        ? biomeTintTable.foliageVerts
+                        : biomeTintTable.grassVerts);
+                const lx = x0 - baseX;
+                const lz = z0 - baseZ;
+                let k0, k1, k2, k3;
+                if (faceIdx === 2) {
+                    k0 = ((lz + 1) * 17 + lx) * 3;
+                    k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                    k2 = (lz * 17 + (lx + 1)) * 3;
+                    k3 = (lz * 17 + lx) * 3;
+                } else if (faceIdx === 3) {
+                    k0 = (lz * 17 + lx) * 3;
+                    k1 = (lz * 17 + (lx + 1)) * 3;
+                    k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                    k3 = ((lz + 1) * 17 + lx) * 3;
+                } else if (faceIdx === 0) {
+                    k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                    k1 = (lz * 17 + (lx + 1)) * 3;
+                    k2 = k1;
+                    k3 = k0;
+                } else if (faceIdx === 1) {
+                    k0 = (lz * 17 + lx) * 3;
+                    k1 = ((lz + 1) * 17 + lx) * 3;
+                    k2 = k1;
+                    k3 = k0;
+                } else if (faceIdx === 4) {
+                    k0 = ((lz + 1) * 17 + lx) * 3;
+                    k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                    k2 = k1;
+                    k3 = k0;
+                } else {
+                    k0 = (lz * 17 + (lx + 1)) * 3;
+                    k1 = (lz * 17 + lx) * 3;
+                    k2 = k1;
+                    k3 = k0;
                 }
+                bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
+                bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
+                bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
+                bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
+            } else {
+                let br = 255, bg = 255, bb = 255;
+                if (biomeIdx > 0 && biomeTintTable) {
+                    const su = mat.userData && mat.userData.shaderUniforms;
+                    const tintType = su && su.biomeTintType;
+                    const palette = (tintType === "water" && biomeTintTable.waterPalette)
+                        ? biomeTintTable.waterPalette
+                        : ((tintType === "foliage" || (su && su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F))
+                            ? biomeTintTable.foliagePalette
+                            : biomeTintTable.grassPalette);
+                    const pi = (biomeIdx - 1) * 3;
+                    if (palette && pi + 2 < palette.length) {
+                        br = palette[pi];
+                        bg = palette[pi + 1];
+                        bb = palette[pi + 2];
+                    }
+                }
+                bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
+                bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
+                bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
+                bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
             }
-            bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
-            bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
-            bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
-            bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
 
             uv[u0] = 0; uv[u0 + 1] = 0;
             uv[u0 + 2] = w; uv[u0 + 3] = 0;
@@ -1146,14 +1194,15 @@ export function createChunkMesher(deps) {
                     const key = mask[rowOff + u];
                     if (key === 0) { u++; continue; }
 
-                    // 勾配方向に一様な辺のみ Greedy 結合を許可（角の影の引き伸ばしを完全防止）
+                    // 勾配方向に一様な辺のみ Greedy 結合を許可（バイオーム境界セルと角影の引き伸ばしを完全防止）
+                    const isBiomeGrad = (((key >>> 16) & 15) === 15);
                     const aoPack = (key >>> 8) & 0xFF;
                     const ao0 = aoPack & 3;
                     const ao1 = (aoPack >>> 2) & 3;
                     const ao2 = (aoPack >>> 4) & 3;
                     const ao3 = (aoPack >>> 6) & 3;
-                    const canExpandU = (ao0 === ao1 && ao3 === ao2);
-                    const canExpandV = (ao0 === ao3 && ao1 === ao2);
+                    const canExpandU = !isBiomeGrad && (ao0 === ao1 && ao3 === ao2);
+                    const canExpandV = !isBiomeGrad && (ao0 === ao3 && ao1 === ao2);
 
                     let w = 1;
                     if (canExpandU) {
@@ -1220,7 +1269,12 @@ export function createChunkMesher(deps) {
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
-                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 16) : 0;
+                        const bCellIdx = (z << 4) | x;
+                        const cellBiomeShift = biomeTintTable
+                            ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
+                                ? (15 << 16)
+                                : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
+                            : 0;
 
                         const upType = hasPistonAnim ? get(x, y + 1, z) : ((y < H_MAX) ? getRawBlockId(voxelData[vIdx + 1]) : 0);
                         if (shouldShowFace(type, myOp, myCs, upType, x, y + 1, z) && mats) {
@@ -1279,7 +1333,12 @@ export function createChunkMesher(deps) {
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
-                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 16) : 0;
+                        const bCellIdx = (z << 4) | x;
+                        const cellBiomeShift = biomeTintTable
+                            ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
+                                ? (15 << 16)
+                                : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
+                            : 0;
 
                         const pxType = hasPistonAnim ? get(x + 1, y, z) : ((x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z));
                         if (shouldShowFace(type, myOp, myCs, pxType, x + 1, y, z) && mats) {
@@ -1337,7 +1396,12 @@ export function createChunkMesher(deps) {
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
-                        const cellBiomeShift = biomeTintTable ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 16) : 0;
+                        const bCellIdx = (z << 4) | x;
+                        const cellBiomeShift = biomeTintTable
+                            ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
+                                ? (15 << 16)
+                                : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
+                            : 0;
 
                         const pzType = hasPistonAnim ? get(x, y, z + 1) : ((z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1));
                         if (shouldShowFace(type, myOp, myCs, pzType, x, y, z + 1) && mats) {
@@ -1477,8 +1541,11 @@ export function createChunkMesher(deps) {
                             bb = arr[ci + 2];
                         }
 
+                        const bLiqIdx = (z << 4) | x;
                         const liqBiomeShift = (biomeTintTable && cfg.biomeTint)
-                            ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 8)
+                            ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bLiqIdx] === 0)
+                                ? (15 << 8)
+                                : (((biomeTintTable.ids[bLiqIdx] + 1) & 15) << 8))
                             : 0;
 
                         for (let g = 0, gLen = bakedGroups.length; g < gLen; g++) {
@@ -1659,16 +1726,21 @@ export function createChunkMesher(deps) {
                         const key = maskBuf[rowOff | x];
                         if (key === 0) { x++; continue; }
 
+                        const isGradLiq = (((key >>> 8) & 15) === 15);
                         let w = 1;
-                        while (x + w < CH_S && maskBuf[rowOff | (x + w)] === key) w++;
+                        if (!isGradLiq) {
+                            while (x + w < CH_S && maskBuf[rowOff | (x + w)] === key) w++;
+                        }
 
                         let h = 1;
-                        outerLiq: while (z + h < CH_S) {
-                            const nextRow = layerOff | ((z + h) << 4);
-                            for (let k = 0; k < w; k++) {
-                                if (maskBuf[nextRow | (x + k)] !== key) break outerLiq;
+                        if (!isGradLiq) {
+                            outerLiq: while (z + h < CH_S) {
+                                const nextRow = layerOff | ((z + h) << 4);
+                                for (let k = 0; k < w; k++) {
+                                    if (maskBuf[nextRow | (x + k)] !== key) break outerLiq;
+                                }
+                                h++;
                             }
-                            h++;
                         }
 
                         // 使用済みセルを即座に 0 クリア（次セクションへの残留ゼロ）
@@ -1725,19 +1797,38 @@ export function createChunkMesher(deps) {
                             col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = fwByte;
                             col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = fwByte;
 
-                            let br = 255, bg = 255, bb = 255;
-                            if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
-                                const pi = (biomeIdx - 1) * 3;
-                                if (pi + 2 < biomeTintTable.waterPalette.length) {
-                                    br = biomeTintTable.waterPalette[pi];
-                                    bg = biomeTintTable.waterPalette[pi + 1];
-                                    bb = biomeTintTable.waterPalette[pi + 2];
+                            if (biomeIdx === 15 && biomeTintTable && biomeTintTable.waterVerts) {
+                                const wv = biomeTintTable.waterVerts;
+                                const k00 = (z * 17 + x) * 3;
+                                const k10 = k00 + 3;
+                                const k01 = ((z + 1) * 17 + x) * 3;
+                                const k11 = k01 + 3;
+                                if (isTop) {
+                                    bCol[p0] = wv[k01]; bCol[p0 + 1] = wv[k01 + 1]; bCol[p0 + 2] = wv[k01 + 2];
+                                    bCol[p0 + 3] = wv[k11]; bCol[p0 + 4] = wv[k11 + 1]; bCol[p0 + 5] = wv[k11 + 2];
+                                    bCol[p0 + 6] = wv[k10]; bCol[p0 + 7] = wv[k10 + 1]; bCol[p0 + 8] = wv[k10 + 2];
+                                    bCol[p0 + 9] = wv[k00]; bCol[p0 + 10] = wv[k00 + 1]; bCol[p0 + 11] = wv[k00 + 2];
+                                } else {
+                                    bCol[p0] = wv[k00]; bCol[p0 + 1] = wv[k00 + 1]; bCol[p0 + 2] = wv[k00 + 2];
+                                    bCol[p0 + 3] = wv[k10]; bCol[p0 + 4] = wv[k10 + 1]; bCol[p0 + 5] = wv[k10 + 2];
+                                    bCol[p0 + 6] = wv[k11]; bCol[p0 + 7] = wv[k11 + 1]; bCol[p0 + 8] = wv[k11 + 2];
+                                    bCol[p0 + 9] = wv[k01]; bCol[p0 + 10] = wv[k01 + 1]; bCol[p0 + 11] = wv[k01 + 2];
                                 }
+                            } else {
+                                let br = 255, bg = 255, bb = 255;
+                                if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
+                                    const pi = (biomeIdx - 1) * 3;
+                                    if (pi + 2 < biomeTintTable.waterPalette.length) {
+                                        br = biomeTintTable.waterPalette[pi];
+                                        bg = biomeTintTable.waterPalette[pi + 1];
+                                        bb = biomeTintTable.waterPalette[pi + 2];
+                                    }
+                                }
+                                bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
+                                bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
+                                bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
+                                bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
                             }
-                            bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
-                            bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
-                            bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
-                            bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
 
                             uv[u0] = 0; uv[u0 + 1] = 0;
                             uv[u0 + 2] = w; uv[u0 + 3] = 0;
@@ -1948,10 +2039,36 @@ export function createChunkMesher(deps) {
         transferables.push(voxelCopy.buffer, lightCopy.buffer);
 
         let biomeIdsBuf = null;
+        let biomePureBuf = null;
+        let grassVertsBuf = null;
+        let foliageVertsBuf = null;
+        let waterVertsBuf = null;
         if (chunkBiomeColors && chunkBiomeColors.ids) {
             const bCopy = new Uint8Array(chunkBiomeColors.ids);
             biomeIdsBuf = bCopy.buffer;
-            transferables.push(bCopy.buffer);
+            transferables.push(biomeIdsBuf);
+            if (!chunkBiomeColors.isUniform) {
+                if (chunkBiomeColors.pureFlags) {
+                    const pCopy = new Uint8Array(chunkBiomeColors.pureFlags);
+                    biomePureBuf = pCopy.buffer;
+                    transferables.push(biomePureBuf);
+                }
+                if (chunkBiomeColors.grassVerts) {
+                    const gCopy = new Uint8Array(chunkBiomeColors.grassVerts);
+                    grassVertsBuf = gCopy.buffer;
+                    transferables.push(grassVertsBuf);
+                }
+                if (chunkBiomeColors.foliageVerts) {
+                    const fCopy = new Uint8Array(chunkBiomeColors.foliageVerts);
+                    foliageVertsBuf = fCopy.buffer;
+                    transferables.push(foliageVertsBuf);
+                }
+                if (chunkBiomeColors.waterVerts) {
+                    const wCopy = new Uint8Array(chunkBiomeColors.waterVerts);
+                    waterVertsBuf = wCopy.buffer;
+                    transferables.push(waterVertsBuf);
+                }
+            }
         }
 
         // +X / -X 隣接（2マス幅 x 16 x 256 = 8192要素の連続コピー）
@@ -2055,6 +2172,10 @@ export function createChunkMesher(deps) {
                 voxelBuf: voxelCopy.buffer,
                 lightBuf: lightCopy.buffer,
                 biomeIdsBuf,
+                biomePureBuf,
+                grassVertsBuf,
+                foliageVertsBuf,
+                waterVertsBuf,
                 voxPX, voxNX, voxPZ, voxNZ,
                 voxCorners, cornerMask,
                 lightPX, lightNX, lightPZ, lightNZ,
@@ -2255,7 +2376,7 @@ export function createChunkMesher(deps) {
     /**
      * Worker が抽出したカスタム形状・横原木座標リストのみをピンポイント構築する（PASS 1 スキップ）
      */
-    function buildCustomOnlySectionMeshes(cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, biomeTintTable, minY, maxY) {
+    function buildCustomOnlySectionMeshes(cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, biomeTintTable, minY, maxY, skipFarPlants = false) {
         const baseX = cx * CH_S;
         const baseZ = cz * CH_S;
         const yStart = sy << 4;
@@ -2333,6 +2454,7 @@ export function createChunkMesher(deps) {
                 if (!cfg) continue;
 
                 const gType = cfg.geometryType;
+                if (skipFarPlants && (gType === "cross" || gType === "vine")) continue;
                 const isLiquid = (gType === "water");
                 const cullAdj = cfg.cullAdjacentFaces !== false;
                 const aboveType = (y < 255) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
@@ -2404,8 +2526,11 @@ export function createChunkMesher(deps) {
                     br = arr[bIdx3]; bg = arr[bIdx3 + 1]; bb = arr[bIdx3 + 2];
                 }
 
+                const bLiqIdx = (z << 4) | x;
                 const liqBiomeShift = (biomeTintTable && cfg.biomeTint)
-                    ? (((biomeTintTable.ids[(z << 4) | x] + 1) & 15) << 8)
+                    ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bLiqIdx] === 0)
+                        ? (15 << 8)
+                        : (((biomeTintTable.ids[bLiqIdx] + 1) & 15) << 8))
                     : 0;
 
                 for (let g = 0, gLen = bakedGroups.length; g < gLen; g++) {
@@ -2544,15 +2669,20 @@ export function createChunkMesher(deps) {
                     for (let x = 0; x < CH_S;) {
                         const key = maskBuf[rowOff | x];
                         if (key === 0) { x++; continue; }
+                        const isGradLiq = (((key >>> 8) & 15) === 15);
                         let w = 1;
-                        while (x + w < CH_S && maskBuf[rowOff | (x + w)] === key) w++;
+                        if (!isGradLiq) {
+                            while (x + w < CH_S && maskBuf[rowOff | (x + w)] === key) w++;
+                        }
                         let h = 1;
-                        outerL: while (z + h < CH_S) {
-                            const nextRow = layerOff | ((z + h) << 4);
-                            for (let k = 0; k < w; k++) {
-                                if (maskBuf[nextRow | (x + k)] !== key) break outerL;
+                        if (!isGradLiq) {
+                            outerL: while (z + h < CH_S) {
+                                const nextRow = layerOff | ((z + h) << 4);
+                                for (let k = 0; k < w; k++) {
+                                    if (maskBuf[nextRow | (x + k)] !== key) break outerL;
+                                }
+                                h++;
                             }
-                            h++;
                         }
                         for (let dz = 0; dz < h; dz++) {
                             const clrRow = layerOff | ((z + dz) << 4);
@@ -2584,18 +2714,39 @@ export function createChunkMesher(deps) {
                                 pos[p0 + 6] = x0 + w; pos[p0 + 7] = yPos; pos[p0 + 8] = z0 + h;
                                 pos[p0 + 9] = x0; pos[p0 + 10] = yPos; pos[p0 + 11] = z0 + h;
                             }
-                            let br = 255, bg = 255, bb = 255;
-                            if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
-                                const pi = (biomeIdx - 1) * 3;
-                                if (pi + 2 < biomeTintTable.waterPalette.length) {
-                                    br = biomeTintTable.waterPalette[pi];
-                                    bg = biomeTintTable.waterPalette[pi + 1];
-                                    bb = biomeTintTable.waterPalette[pi + 2];
-                                }
-                            }
                             for (let k = 0; k < 12; k += 3) {
                                 col[p0 + k] = sByte; col[p0 + k + 1] = bByte; col[p0 + k + 2] = fwByte;
-                                bCol[p0 + k] = br; bCol[p0 + k + 1] = bg; bCol[p0 + k + 2] = bb;
+                            }
+                            if (biomeIdx === 15 && biomeTintTable && biomeTintTable.waterVerts) {
+                                const wv = biomeTintTable.waterVerts;
+                                const k00 = (z * 17 + x) * 3;
+                                const k10 = k00 + 3;
+                                const k01 = ((z + 1) * 17 + x) * 3;
+                                const k11 = k01 + 3;
+                                if (isTop) {
+                                    bCol[p0] = wv[k01]; bCol[p0 + 1] = wv[k01 + 1]; bCol[p0 + 2] = wv[k01 + 2];
+                                    bCol[p0 + 3] = wv[k11]; bCol[p0 + 4] = wv[k11 + 1]; bCol[p0 + 5] = wv[k11 + 2];
+                                    bCol[p0 + 6] = wv[k10]; bCol[p0 + 7] = wv[k10 + 1]; bCol[p0 + 8] = wv[k10 + 2];
+                                    bCol[p0 + 9] = wv[k00]; bCol[p0 + 10] = wv[k00 + 1]; bCol[p0 + 11] = wv[k00 + 2];
+                                } else {
+                                    bCol[p0] = wv[k00]; bCol[p0 + 1] = wv[k00 + 1]; bCol[p0 + 2] = wv[k00 + 2];
+                                    bCol[p0 + 3] = wv[k10]; bCol[p0 + 4] = wv[k10 + 1]; bCol[p0 + 5] = wv[k10 + 2];
+                                    bCol[p0 + 6] = wv[k11]; bCol[p0 + 7] = wv[k11 + 1]; bCol[p0 + 8] = wv[k11 + 2];
+                                    bCol[p0 + 9] = wv[k01]; bCol[p0 + 10] = wv[k01 + 1]; bCol[p0 + 11] = wv[k01 + 2];
+                                }
+                            } else {
+                                let br = 255, bg = 255, bb = 255;
+                                if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
+                                    const pi = (biomeIdx - 1) * 3;
+                                    if (pi + 2 < biomeTintTable.waterPalette.length) {
+                                        br = biomeTintTable.waterPalette[pi];
+                                        bg = biomeTintTable.waterPalette[pi + 1];
+                                        bb = biomeTintTable.waterPalette[pi + 2];
+                                    }
+                                }
+                                for (let k = 0; k < 12; k += 3) {
+                                    bCol[p0 + k] = br; bCol[p0 + k + 1] = bg; bCol[p0 + k + 2] = bb;
+                                }
                             }
                             uv[u0] = 0; uv[u0 + 1] = 0; uv[u0 + 2] = w; uv[u0 + 3] = 0;
                             uv[u0 + 4] = w; uv[u0 + 5] = h; uv[u0 + 6] = 0; uv[u0 + 7] = h;
@@ -2750,7 +2901,7 @@ export function createChunkMesher(deps) {
                 }
                 const customCoords = new Uint16Array(ws.customBuf);
                 const built = buildCustomOnlySectionMeshes(
-                    cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, chunkBiomeColors, ws.minY, ws.maxY
+                    cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, chunkBiomeColors, ws.minY, ws.maxY, true
                 );
 
                 if (built.customOpaqueMesh) {

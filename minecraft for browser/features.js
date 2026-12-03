@@ -24,6 +24,54 @@ const ID_DEADBUSH = BLOCK_TYPES.DEADBUSH;
 const ID_CACTUS = BLOCK_TYPES.CACTUS;
 const ID_SUGAR_CANE = BLOCK_TYPES.SUGAR_CANE;
 const ID_VINE = BLOCK_TYPES.VINE;
+const ID_FARMLAND = BLOCK_TYPES.FARMLAND;
+const ID_SAPLING_OAK = BLOCK_TYPES.SAPLING_OAK;
+const ID_SAPLING_BIRCH = BLOCK_TYPES.SAPLING_BIRCH;
+
+function isPassableForSapling(id) {
+    return (
+        id === ID_SKY ||
+        id === ID_LEAVES ||
+        (ID_LEAVES_BIRCH && id === ID_LEAVES_BIRCH) ||
+        (ID_SAPLING_OAK && id === ID_SAPLING_OAK) ||
+        (ID_SAPLING_BIRCH && id === ID_SAPLING_BIRCH) ||
+        id === ID_TALLGRASS ||
+        id === ID_VINE
+    );
+}
+
+function canGrowSaplingSoil(baseX, baseY, baseZ, getBlock) {
+    if (!getBlock) return true;
+    const raw = getBlock(baseX, baseY - 1, baseZ);
+    if (raw < 0) return false;
+    const below = raw & 0xFFF;
+    return (
+        below === ID_GRASS ||
+        below === ID_DIRT ||
+        below === ID_SNOW ||
+        (ID_FARMLAND && below === ID_FARMLAND)
+    );
+}
+
+/**
+ * 苗木成長用の 3D クリアランス判定（未ロード・天井塞ぎ・壁めり込みを防止しつつ、隣の木の葉は許容）
+ */
+function hasSaplingTreeClearance(baseX, baseY, baseZ, height, getBlock) {
+    if (!getBlock) return true;
+    if (baseY < 1 || baseY + height + 1 >= 255) return false;
+
+    for (let dy = 1; dy <= height; dy++) {
+        const radius = (dy >= height - 2) ? 1 : 0;
+        for (let dx = -radius; dx <= radius; dx++) {
+            for (let dz = -radius; dz <= radius; dz++) {
+                const raw = getBlock(baseX + dx, baseY + dy, baseZ + dz);
+                if (raw < 0) return false;
+                if (!isPassableForSapling(raw & 0xFFF)) return false;
+            }
+        }
+    }
+    return true;
+}
 
 const TREE_OFFSETS = [
     [-1, -1], [0, -1], [1, -1],
@@ -126,26 +174,37 @@ function placePlantPatch(lx, ly, lz, setBlock, getBlock, blockId, tries, spreadX
 }
 
 export const Features = {
-    // 🌳 通常オークの木（本家 Beta 1.8 WorldGenTrees 準拠: 高さ 4〜6）
-    OAK_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0) => {
+    // 🌳 通常オークの木（本家 Beta 1.8 WorldGenTrees 準拠: 高さ 4〜6・ワールド生成＆苗木成長共通）
+    OAK_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0, options = null) => {
         const baseX = lx | 0;
         const baseY = ly | 0;
         const baseZ = lz | 0;
+        const fromSapling = !!(options && options.fromSapling);
 
-        if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return;
+        if (fromSapling) {
+            if (!canGrowSaplingSoil(baseX, baseY, baseZ, getBlock)) return false;
+        } else {
+            if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return false;
+        }
 
-        let treeHash = (Math.imul(worldX, 31) ^ Math.imul(worldZ, 16777619)) | 0;
+        const salt = (options && Number.isFinite(options.seedSalt)) ? (options.seedSalt | 0) : 0;
+        let treeHash = (Math.imul(worldX, 31) ^ Math.imul(worldZ, 16777619) ^ salt) | 0;
         treeHash = (Math.imul(treeHash ^ (treeHash >>> 16), 2246822507)) >>> 0;
         const treeRnd = treeHash * INV_2_32;
 
+        const height = 4 + ((treeRnd * 3) | 0);
+        if (fromSapling && !hasSaplingTreeClearance(baseX, baseY, baseZ, height, getBlock)) {
+            return false;
+        }
+
         if (getBlock) {
             const below = getBlock(baseX, baseY - 1, baseZ) & 0xFFF;
-            if (below === ID_GRASS || below === ID_SNOW) {
+            if (below === ID_GRASS || below === ID_SNOW || (ID_FARMLAND && below === ID_FARMLAND)) {
                 setBlock(baseX, baseY - 1, baseZ, ID_DIRT, true);
             }
         }
 
-        const height = 4 + ((treeRnd * 3) | 0);
+        const leafOverwrite = !fromSapling;
         let cornerIdx = 0;
 
         for (let y = height - 3; y <= height; y++) {
@@ -163,7 +222,7 @@ export const Features = {
                         cornerIdx = (cornerIdx + 1) & 31;
                         if (skipCorner) continue;
                     }
-                    setBlock(baseX + x, baseY + y, baseZ + z, ID_LEAVES, true);
+                    setBlock(baseX + x, baseY + y, baseZ + z, ID_LEAVES, leafOverwrite);
                 }
             }
         }
@@ -171,24 +230,36 @@ export const Features = {
         for (let y = 0; y < height; y++) {
             setBlock(baseX, baseY + y, baseZ, ID_LOG, true);
         }
+        return true;
     },
 
-    // 🌳 白樺の木（本家 Java Edition WorldGenForest 準拠: 高さ 5〜7）
-    BIRCH_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0) => {
-        if (!ID_LOG_BIRCH || !ID_LEAVES_BIRCH) return;
+    // 🌳 白樺の木（本家 Java Edition WorldGenForest 準拠: 高さ 5〜7・ワールド生成＆苗木成長共通）
+    BIRCH_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0, options = null) => {
+        if (!ID_LOG_BIRCH || !ID_LEAVES_BIRCH) return false;
         const baseX = lx | 0;
         const baseY = ly | 0;
         const baseZ = lz | 0;
+        const fromSapling = !!(options && options.fromSapling);
 
-        if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return;
+        if (fromSapling) {
+            if (!canGrowSaplingSoil(baseX, baseY, baseZ, getBlock)) return false;
+        } else {
+            if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return false;
+        }
 
-        const next = makeCoordRng(worldX, baseY, worldZ, 0xB18C4);
+        const salt = (options && Number.isFinite(options.seedSalt)) ? (options.seedSalt | 0) : 0;
+        const next = makeCoordRng(worldX, baseY, worldZ, 0xB18C4 ^ salt);
         const height = 5 + (next() % 3); // 5..7
-        if (!hasStructureClearance(baseX, baseY, baseZ, 2, height, getBlock)) return;
+
+        if (fromSapling) {
+            if (!hasSaplingTreeClearance(baseX, baseY, baseZ, height, getBlock)) return false;
+        } else {
+            if (!hasStructureClearance(baseX, baseY, baseZ, 2, height, getBlock)) return false;
+        }
 
         if (getBlock) {
             const below = getBlock(baseX, baseY - 1, baseZ) & 0xFFF;
-            if (below === ID_GRASS || below === ID_SNOW) {
+            if (below === ID_GRASS || below === ID_SNOW || (ID_FARMLAND && below === ID_FARMLAND)) {
                 setBlock(baseX, baseY - 1, baseZ, ID_DIRT, true);
             }
         }
@@ -212,6 +283,7 @@ export const Features = {
         for (let y = 0; y < height; y++) {
             setBlock(baseX, baseY + y, baseZ, ID_LOG_BIRCH, true);
         }
+        return true;
     },
 
     // 🌲 タイガ針葉樹（本家 Beta 1.8 WorldGenTaiga2 準拠: 高さ 6〜9、段々円錐の葉冠）

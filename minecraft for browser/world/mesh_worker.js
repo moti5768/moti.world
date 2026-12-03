@@ -292,6 +292,10 @@ function buildChunkInWorker(msg) {
     const voxelData = new Uint16Array(msg.voxelBuf);
     const lightMap = new Uint8Array(msg.lightBuf);
     const biomeIds = msg.biomeIdsBuf ? new Uint8Array(msg.biomeIdsBuf) : null;
+    const biomePure = msg.biomePureBuf ? new Uint8Array(msg.biomePureBuf) : null;
+    const grassVerts = msg.grassVertsBuf ? new Uint8Array(msg.grassVertsBuf) : null;
+    const foliageVerts = msg.foliageVertsBuf ? new Uint8Array(msg.foliageVertsBuf) : null;
+    const waterVerts = msg.waterVertsBuf ? new Uint8Array(msg.waterVertsBuf) : null;
 
     const voxPX = msg.voxPX ? new Uint16Array(msg.voxPX) : null;
     const voxNX = msg.voxNX ? new Uint16Array(msg.voxNX) : null;
@@ -614,21 +618,68 @@ function buildChunkInWorker(msg) {
                 col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = sh2;
                 col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = sh3;
 
-                let br = 255, bg = 255, bb = 255;
-                if (biomeIdx > 0) {
+                if (biomeIdx === 15) {
                     const bm = matBiomeMode[matId];
-                    const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
-                    const pi = (biomeIdx - 1) * 3;
-                    if (palette && pi + 2 < palette.length) {
-                        br = palette[pi];
-                        bg = palette[pi + 1];
-                        bb = palette[pi + 2];
+                    const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
+                    if (verts) {
+                        const lx = x0 - baseX;
+                        const lz = z0 - baseZ;
+                        let k0, k1, k2, k3;
+                        if (faceIdx === 2) {
+                            k0 = ((lz + 1) * 17 + lx) * 3;
+                            k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                            k2 = (lz * 17 + (lx + 1)) * 3;
+                            k3 = (lz * 17 + lx) * 3;
+                        } else if (faceIdx === 3) {
+                            k0 = (lz * 17 + lx) * 3;
+                            k1 = (lz * 17 + (lx + 1)) * 3;
+                            k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                            k3 = ((lz + 1) * 17 + lx) * 3;
+                        } else if (faceIdx === 0) {
+                            k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                            k1 = (lz * 17 + (lx + 1)) * 3;
+                            k2 = k1;
+                            k3 = k0;
+                        } else if (faceIdx === 1) {
+                            k0 = (lz * 17 + lx) * 3;
+                            k1 = ((lz + 1) * 17 + lx) * 3;
+                            k2 = k1;
+                            k3 = k0;
+                        } else if (faceIdx === 4) {
+                            k0 = ((lz + 1) * 17 + lx) * 3;
+                            k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                            k2 = k1;
+                            k3 = k0;
+                        } else {
+                            k0 = (lz * 17 + (lx + 1)) * 3;
+                            k1 = (lz * 17 + lx) * 3;
+                            k2 = k1;
+                            k3 = k0;
+                        }
+                        bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
+                        bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
+                        bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
+                        bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
+                    } else {
+                        for (let k = 0; k < 12; k++) bCol[p0 + k] = 255;
                     }
+                } else {
+                    let br = 255, bg = 255, bb = 255;
+                    if (biomeIdx > 0) {
+                        const bm = matBiomeMode[matId];
+                        const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
+                        const pi = (biomeIdx - 1) * 3;
+                        if (palette && pi + 2 < palette.length) {
+                            br = palette[pi];
+                            bg = palette[pi + 1];
+                            bb = palette[pi + 2];
+                        }
+                    }
+                    bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
+                    bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
+                    bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
+                    bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
                 }
-                bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
-                bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
-                bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
-                bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
 
                 uv[u0] = 0; uv[u0 + 1] = 0;
                 uv[u0 + 2] = w; uv[u0 + 3] = 0;
@@ -662,13 +713,14 @@ function buildChunkInWorker(msg) {
                         const key = mask[rowOff + u];
                         if (key === 0) { u++; continue; }
 
+                        const isBiomeGrad = (((key >>> 16) & 15) === 15);
                         const aoPack = (key >>> 8) & 0xFF;
                         const ao0 = aoPack & 3;
                         const ao1 = (aoPack >>> 2) & 3;
                         const ao2 = (aoPack >>> 4) & 3;
                         const ao3 = (aoPack >>> 6) & 3;
-                        const canExpandU = (ao0 === ao1 && ao3 === ao2);
-                        const canExpandV = (ao0 === ao3 && ao1 === ao2);
+                        const canExpandU = !isBiomeGrad && (ao0 === ao1 && ao3 === ao2);
+                        const canExpandV = !isBiomeGrad && (ao0 === ao3 && ao1 === ao2);
 
                         let w = 1;
                         if (canExpandU) {
@@ -706,8 +758,11 @@ function buildChunkInWorker(msg) {
                 }
             };
 
-            // 1-A. Y軸スライス
-            for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
+            const isFullOpaque = (opaqueCount === 4096);
+            const sliceStep = isFullOpaque ? 15 : 1;
+
+            // 1-A. Y軸スライス（完全不透明ブロック塊は上下の境界面2層のみ走査）
+            for (let y = secMinY; y <= secMaxY; y = (y + sliceStep) | 0) {
                 let hasPos = false;
                 let hasNeg = false;
 
@@ -739,7 +794,12 @@ function buildChunkInWorker(msg) {
                         const myCs = (fl & FLAG_CULL_SAME);
                         const matBase = styleId * 6;
                         const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
-                        const cellBiomeShift = biomeIds ? (((biomeIds[(z << 4) | x] + 1) & 15) << 16) : 0;
+                        const bCellIdx = (z << 4) | x;
+                        const cellBiomeShift = biomeIds
+                            ? ((biomePure && biomePure[bCellIdx] === 0)
+                                ? (15 << 16)
+                                : (((biomeIds[bCellIdx] + 1) & 15) << 16))
+                            : 0;
 
                         const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
                         if (shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z)) {
@@ -777,9 +837,9 @@ function buildChunkInWorker(msg) {
                 if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, CH_S, 3, y, 0);
             }
 
-            // 1-B. X軸スライス
+            // 1-B. X軸スライス（完全不透明ブロック塊は x=0, 15 の境界面のみ走査）
             const vSizeXZ = secMaxY - secMinY + 1;
-            for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+            for (let x = 0; x < CH_S; x = (x + sliceStep) | 0) {
                 let hasPos = false;
                 let hasNeg = false;
                 const xShift = x << 12;
@@ -812,7 +872,12 @@ function buildChunkInWorker(msg) {
                         const myCs = (fl & FLAG_CULL_SAME);
                         const matBase = styleId * 6;
                         const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
-                        const cellBiomeShift = biomeIds ? (((biomeIds[(z << 4) | x] + 1) & 15) << 16) : 0;
+                        const bCellIdx = (z << 4) | x;
+                        const cellBiomeShift = biomeIds
+                            ? ((biomePure && biomePure[bCellIdx] === 0)
+                                ? (15 << 16)
+                                : (((biomeIds[bCellIdx] + 1) & 15) << 16))
+                            : 0;
 
                         const pxRaw = (x < 15) ? voxelData[vIdx + STRIDE_X] : getRawPadded(16, y, z);
                         if (shouldShowFace(myType, myOp, myCs, pxRaw, x + 1, y, z)) {
@@ -850,8 +915,8 @@ function buildChunkInWorker(msg) {
                 if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 1, x, secMinY);
             }
 
-            // 1-C. Z軸スライス
-            for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+            // 1-C. Z軸スライス（完全不透明ブロック塊は z=0, 15 の境界面のみ走査）
+            for (let z = 0; z < CH_S; z = (z + sliceStep) | 0) {
                 let hasPos = false;
                 let hasNeg = false;
                 const zShift = z << 8;
@@ -884,7 +949,12 @@ function buildChunkInWorker(msg) {
                         const myCs = (fl & FLAG_CULL_SAME);
                         const matBase = styleId * 6;
                         const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
-                        const cellBiomeShift = biomeIds ? (((biomeIds[(z << 4) | x] + 1) & 15) << 16) : 0;
+                        const bCellIdx = (z << 4) | x;
+                        const cellBiomeShift = biomeIds
+                            ? ((biomePure && biomePure[bCellIdx] === 0)
+                                ? (15 << 16)
+                                : (((biomeIds[bCellIdx] + 1) & 15) << 16))
+                            : 0;
 
                         const pzRaw = (z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawPadded(x, y, 16);
                         if (shouldShowFace(myType, myOp, myCs, pzRaw, x, y, z + 1)) {

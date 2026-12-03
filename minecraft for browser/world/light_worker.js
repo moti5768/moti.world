@@ -44,19 +44,54 @@ function computeInitialLightMap(voxelData) {
     // ======================================================
     let bSeedCount = 0;
 
-    // 1-A: 直射日光 15 の垂直降下
+    // 1-A: 上空空気帯を fill(0xF0) で一括処理し、地表以深は発光スキャンのみ実行
     for (let x = 0; x < 16; x = (x + 1) | 0) {
         const xBase = (x << 12) | 0;
         const xCol = x << 4;
         for (let z = 0; z < 16; z = (z + 1) | 0) {
             const xzBase = (xBase | (z << 8)) | 0;
-            let directSun = true;
-            let topY = -1;
+            let y = 255;
+            while (y >= 0 && voxelData[xzBase | y] === 0) y = (y - 1) | 0;
+            if (y < 255) {
+                lightData.fill(0xF0, xzBase + y + 1, xzBase + 256);
+            }
 
-            for (let y = 255; y >= 0; y = (y - 1) | 0) {
+            let topY = -1;
+            for (; y >= 0; y = (y - 1) | 0) {
                 const idx = (xzBase | y) | 0;
                 const raw = voxelData[idx];
+                if (raw === 0) {
+                    lightData[idx] = 0xF0;
+                    continue;
+                }
+                const emit = emissionByRaw[raw];
+                if (emit > 0 && bSeedCount < 4096) {
+                    _blockSeedIndices[bSeedCount] = idx;
+                    _blockSeedLevels[bSeedCount] = emit;
+                    bSeedCount++;
+                }
+                const opacity = opacityByRaw[raw];
+                if (opacity === 0) {
+                    lightData[idx] = 0xF0;
+                } else {
+                    topY = y;
+                    if (opacity < 15) {
+                        const atten = 15 - opacity;
+                        if (atten > 0) {
+                            lightData[idx] = (atten << 4);
+                            pushLocal(idx);
+                        }
+                    }
+                    y = (y - 1) | 0;
+                    break;
+                }
+            }
+            _colTopY[xCol | z] = topY;
 
+            // 地表以深は日光判定を一切行わず発光ブロックのみ高速スキャン
+            for (; y >= 0; y = (y - 1) | 0) {
+                const idx = (xzBase | y) | 0;
+                const raw = voxelData[idx];
                 if (raw !== 0) {
                     const emit = emissionByRaw[raw];
                     if (emit > 0 && bSeedCount < 4096) {
@@ -65,25 +100,7 @@ function computeInitialLightMap(voxelData) {
                         bSeedCount++;
                     }
                 }
-
-                if (directSun) {
-                    const opacity = opacityByRaw[raw];
-                    if (opacity === 0) {
-                        lightData[idx] = 0xF0;
-                    } else {
-                        topY = y;
-                        directSun = false;
-                        if (opacity < 15) {
-                            const atten = 15 - opacity;
-                            if (atten > 0) {
-                                lightData[idx] = (atten << 4);
-                                pushLocal(idx);
-                            }
-                        }
-                    }
-                }
             }
-            _colTopY[xCol | z] = topY;
         }
     }
 
@@ -116,27 +133,79 @@ function computeInitialLightMap(voxelData) {
         }
     }
 
-    // 1-C: チャンク内部 天空光 BFS
+    // 1-C: チャンク内部 天空光 BFS（6方向アンロールでループ・分岐オーバーヘッドを削減）
     while (head < tail) {
         const idx = queue[head & LIGHT_RING_MASK] | 0;
         head++;
-        const skyLight = (lightData[idx] >> 4) & 15;
+        const skyLight = lightData[idx] >>> 4;
         if (skyLight <= 1) continue;
 
         const y = idx & 255;
         const z = (idx >> 8) & 15;
         const x = idx >> 12;
 
-        for (let i = 0; i < 6; i = (i + 1) | 0) {
-            if ((i === 2 && y === 255) || (i === 3 && y === 0)) continue;
-            if ((i === 0 && x === 15) || (i === 1 && x === 0) || (i === 4 && z === 15) || (i === 5 && z === 0)) continue;
-
-            const nIdx = (idx + MOVE_OFFSETS[i]) | 0;
+        if (x < 15) {
+            const nIdx = (idx + CS_CH) | 0;
             const nOp = opacityByRaw[voxelData[nIdx]];
             if (nOp < 15) {
-                const nextSky = (i === 3 && skyLight === 15) ? (15 - nOp) : (skyLight - (nOp > 1 ? nOp : 1));
-                if (nextSky > ((lightData[nIdx] >> 4) & 15)) {
-                    lightData[nIdx] = (nextSky << 4) | (lightData[nIdx] & 15);
+                const nextSky = skyLight - (nOp > 1 ? nOp : 1);
+                if (nextSky > (lightData[nIdx] >>> 4)) {
+                    lightData[nIdx] = nextSky << 4;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (x > 0) {
+            const nIdx = (idx - CS_CH) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextSky = skyLight - (nOp > 1 ? nOp : 1);
+                if (nextSky > (lightData[nIdx] >>> 4)) {
+                    lightData[nIdx] = nextSky << 4;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (y < 255) {
+            const nIdx = (idx + 1) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextSky = skyLight - (nOp > 1 ? nOp : 1);
+                if (nextSky > (lightData[nIdx] >>> 4)) {
+                    lightData[nIdx] = nextSky << 4;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (y > 0) {
+            const nIdx = (idx - 1) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextSky = (skyLight === 15) ? (15 - nOp) : (skyLight - (nOp > 1 ? nOp : 1));
+                if (nextSky > (lightData[nIdx] >>> 4)) {
+                    lightData[nIdx] = nextSky << 4;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (z < 15) {
+            const nIdx = (idx + CH) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextSky = skyLight - (nOp > 1 ? nOp : 1);
+                if (nextSky > (lightData[nIdx] >>> 4)) {
+                    lightData[nIdx] = nextSky << 4;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (z > 0) {
+            const nIdx = (idx - CH) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextSky = skyLight - (nOp > 1 ? nOp : 1);
+                if (nextSky > (lightData[nIdx] >>> 4)) {
+                    lightData[nIdx] = nextSky << 4;
                     pushLocal(nIdx);
                 }
             }
@@ -144,8 +213,10 @@ function computeInitialLightMap(voxelData) {
     }
 
     // ======================================================
-    // PHASE 2: ブロック光 (BlockLight)
+    // PHASE 2: ブロック光 (BlockLight) - 発光ブロック無しなら即終了
     // ======================================================
+    if (bSeedCount === 0) return lightData;
+
     head = 0;
     tail = 0;
 
@@ -166,11 +237,63 @@ function computeInitialLightMap(voxelData) {
         const z = (idx >> 8) & 15;
         const x = idx >> 12;
 
-        for (let i = 0; i < 6; i = (i + 1) | 0) {
-            if ((i === 2 && y === 255) || (i === 3 && y === 0)) continue;
-            if ((i === 0 && x === 15) || (i === 1 && x === 0) || (i === 4 && z === 15) || (i === 5 && z === 0)) continue;
-
-            const nIdx = (idx + MOVE_OFFSETS[i]) | 0;
+        if (x < 15) {
+            const nIdx = (idx + CS_CH) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextBlk = blockLight - (nOp > 1 ? nOp : 1);
+                if (nextBlk > (lightData[nIdx] & 15)) {
+                    lightData[nIdx] = (lightData[nIdx] & 0xF0) | nextBlk;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (x > 0) {
+            const nIdx = (idx - CS_CH) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextBlk = blockLight - (nOp > 1 ? nOp : 1);
+                if (nextBlk > (lightData[nIdx] & 15)) {
+                    lightData[nIdx] = (lightData[nIdx] & 0xF0) | nextBlk;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (y < 255) {
+            const nIdx = (idx + 1) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextBlk = blockLight - (nOp > 1 ? nOp : 1);
+                if (nextBlk > (lightData[nIdx] & 15)) {
+                    lightData[nIdx] = (lightData[nIdx] & 0xF0) | nextBlk;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (y > 0) {
+            const nIdx = (idx - 1) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextBlk = blockLight - (nOp > 1 ? nOp : 1);
+                if (nextBlk > (lightData[nIdx] & 15)) {
+                    lightData[nIdx] = (lightData[nIdx] & 0xF0) | nextBlk;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (z < 15) {
+            const nIdx = (idx + CH) | 0;
+            const nOp = opacityByRaw[voxelData[nIdx]];
+            if (nOp < 15) {
+                const nextBlk = blockLight - (nOp > 1 ? nOp : 1);
+                if (nextBlk > (lightData[nIdx] & 15)) {
+                    lightData[nIdx] = (lightData[nIdx] & 0xF0) | nextBlk;
+                    pushLocal(nIdx);
+                }
+            }
+        }
+        if (z > 0) {
+            const nIdx = (idx - CH) | 0;
             const nOp = opacityByRaw[voxelData[nIdx]];
             if (nOp < 15) {
                 const nextBlk = blockLight - (nOp > 1 ? nOp : 1);
