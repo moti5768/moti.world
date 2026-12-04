@@ -9,6 +9,8 @@
 
 const STORAGE_KEY = "minecraft_js_settings_v1";
 
+const CLOUD_MODES = Object.freeze(["fancy", "fast", "off"]);
+
 export const DEFAULT_SETTINGS = Object.freeze({
     renderDistance: 6,
     simulationDistance: 4,
@@ -16,7 +18,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     brightness: 50,
     mouseSensitivity: 100,
     viewBobbing: true,
-    cloudsEnabled: true,
+    cloudMode: "fancy",
     fovEffects: true,
     highDpi: true
 });
@@ -25,6 +27,12 @@ function clampInt(val, min, max, fallback) {
     const n = Number(val);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function sanitizeCloudMode(rawMode, legacyEnabled) {
+    if (rawMode === "fancy" || rawMode === "fast" || rawMode === "off") return rawMode;
+    if (typeof legacyEnabled === "boolean") return legacyEnabled ? "fancy" : "off";
+    return DEFAULT_SETTINGS.cloudMode;
 }
 
 function sanitizeSettings(raw) {
@@ -36,7 +44,7 @@ function sanitizeSettings(raw) {
         brightness: clampInt(src.brightness, 0, 100, DEFAULT_SETTINGS.brightness),
         mouseSensitivity: clampInt(src.mouseSensitivity, 20, 200, DEFAULT_SETTINGS.mouseSensitivity),
         viewBobbing: (typeof src.viewBobbing === "boolean") ? src.viewBobbing : DEFAULT_SETTINGS.viewBobbing,
-        cloudsEnabled: (typeof src.cloudsEnabled === "boolean") ? src.cloudsEnabled : DEFAULT_SETTINGS.cloudsEnabled,
+        cloudMode: sanitizeCloudMode(src.cloudMode, src.cloudsEnabled),
         fovEffects: (typeof src.fovEffects === "boolean") ? src.fovEffects : DEFAULT_SETTINGS.fovEffects,
         highDpi: (typeof src.highDpi === "boolean") ? src.highDpi : DEFAULT_SETTINGS.highDpi
     };
@@ -52,6 +60,12 @@ function formatBrightnessLabel(val) {
     if (val === 0) return "0% (暗い)";
     if (val === 100) return "100% (明るい)";
     return `${val}%`;
+}
+
+function formatCloudModeLabel(mode) {
+    if (mode === "fancy") return "3D (描画優先)";
+    if (mode === "fast") return "2D (処理優先)";
+    return "OFF";
 }
 
 export function createSettingsManager(callbacks = {}) {
@@ -83,7 +97,8 @@ export function createSettingsManager(callbacks = {}) {
         if (typeof callbacks.onBrightness === "function") callbacks.onBrightness(settings.brightness);
         if (typeof callbacks.onMouseSensitivity === "function") callbacks.onMouseSensitivity(settings.mouseSensitivity);
         if (typeof callbacks.onViewBobbing === "function") callbacks.onViewBobbing(settings.viewBobbing);
-        if (typeof callbacks.onCloudsEnabled === "function") callbacks.onCloudsEnabled(settings.cloudsEnabled);
+        if (typeof callbacks.onCloudMode === "function") callbacks.onCloudMode(settings.cloudMode);
+        if (typeof callbacks.onCloudsEnabled === "function") callbacks.onCloudsEnabled(settings.cloudMode !== "off");
         if (typeof callbacks.onFovEffects === "function") callbacks.onFovEffects(settings.fovEffects);
         if (typeof callbacks.onHighDpi === "function") callbacks.onHighDpi(settings.highDpi);
     }
@@ -118,7 +133,7 @@ export function createSettingsManager(callbacks = {}) {
         if (btnBob) btnBob.textContent = `画面の揺れ: ${settings.viewBobbing ? "ON" : "OFF"}`;
 
         const btnClouds = document.getElementById("btn-toggle-clouds");
-        if (btnClouds) btnClouds.textContent = `雲の表示: ${settings.cloudsEnabled ? "ON" : "OFF"}`;
+        if (btnClouds) btnClouds.textContent = `雲の表示: ${formatCloudModeLabel(settings.cloudMode)}`;
 
         const btnFovFx = document.getElementById("btn-toggle-fov-fx");
         if (btnFovFx) btnFovFx.textContent = `動的視野(ダッシュ): ${settings.fovEffects ? "ON" : "OFF"}`;
@@ -204,10 +219,12 @@ export function createSettingsManager(callbacks = {}) {
         const btnClouds = document.getElementById("btn-toggle-clouds");
         if (btnClouds) {
             btnClouds.addEventListener("click", () => {
-                settings.cloudsEnabled = !settings.cloudsEnabled;
+                const curIdx = CLOUD_MODES.indexOf(settings.cloudMode);
+                settings.cloudMode = CLOUD_MODES[(curIdx + 1) % CLOUD_MODES.length];
                 saveToStorage();
                 syncUI();
-                if (typeof callbacks.onCloudsEnabled === "function") callbacks.onCloudsEnabled(settings.cloudsEnabled);
+                if (typeof callbacks.onCloudMode === "function") callbacks.onCloudMode(settings.cloudMode);
+                if (typeof callbacks.onCloudsEnabled === "function") callbacks.onCloudsEnabled(settings.cloudMode !== "off");
             });
         }
 

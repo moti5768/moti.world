@@ -25,7 +25,7 @@ import { createPlayerData, GAME_MODES } from './entities/player_data.js';
 import { createEntityManager } from './entities/entity_manager.js';
 import { createFallingBlockManager } from './entities/falling_block_manager.js';
 import { createItemEntityManager } from './entities/item_entity_manager.js';
-import { MOB_TYPES } from './entities/mob_registry.js';
+import { MOB_TYPES, createPlayerMesh, loadPlayerHeldItemVisual } from './entities/mob_registry.js';
 
 import { createBlockEntityManager } from './blocks/block_entity.js';
 import { createPistonAnimator } from './blocks/piston_animator.js';
@@ -45,7 +45,7 @@ import {
     spawnEffectParticle,
     updateBlockParticles
 } from './particles.js';
-import { setMinecraftSky, loadCloudTexture, updateCloudGrid, updateCloudTiles, updateCloudOpacity, adjustCloudLayerDepth, setCloudsEnabled } from './cloudsky.js';
+import { setMinecraftSky, loadCloudTexture, updateCloudGrid, updateCloudTiles, updateCloudOpacity, adjustCloudLayerDepth, setCloudMode } from './cloudsky.js';
 
 import { BIOME_CONFIG, BIOME_COUNT } from './biomes/biomes.js';
 import { createBeta18TerrainEngine } from './world/beta18_terrain.js';
@@ -141,6 +141,38 @@ let currentSeed = 0;
 let globalBrightnessMultiplier = 1.0;
 let gameTime = 0;
 const TIME_SPEED = 1.0;
+
+// 疎結合な機能拡張用イベントバス（サウンドエンジン・実績・防具・プラグイン用）
+const EngineEvents = (() => {
+    const listeners = new Map();
+    return {
+        on(eventName, fn) {
+            if (!eventName || typeof fn !== "function") return () => { };
+            let set = listeners.get(eventName);
+            if (!set) {
+                set = new Set();
+                listeners.set(eventName, set);
+            }
+            set.add(fn);
+            return () => set.delete(fn);
+        },
+        off(eventName, fn) {
+            const set = listeners.get(eventName);
+            if (set) set.delete(fn);
+        },
+        emit(eventName, payload = null) {
+            const set = listeners.get(eventName);
+            if (!set || set.size === 0) return;
+            for (const fn of set) {
+                try {
+                    fn(payload);
+                } catch (err) {
+                    console.warn(`[EngineEvents] "${eventName}" handler error:`, err);
+                }
+            }
+        }
+    };
+})();
 
 function applySeed(seedInput) {
     if (typeof seedInput === 'number') {
@@ -720,6 +752,7 @@ const PhysicsEngine = createPhysicsEngine({
     getYaw: () => yaw,
     getSneakActive: () => sneakActive,
     getDashActive: () => dashActive,
+    getIsUsingItem: () => SurvivalSystem.isActionBlockingSprint(),
     getFlightMode: () => flightMode,
     getWasUnderwater: () => wasUnderwater,
     getWasInLava: () => wasInLava,
@@ -730,6 +763,7 @@ const PhysicsEngine = createPhysicsEngine({
 const getCurrentPlayerHeight = PhysicsEngine.getCurrentPlayerHeight;
 const getPlayerAABB = PhysicsEngine.getPlayerAABB;
 const resolvePlayerCollision = PhysicsEngine.resolvePlayerCollision;
+const pushPlayerByPiston = PhysicsEngine.pushPlayerByPiston;
 const updateNormalPhysics = PhysicsEngine.updateNormalPhysics;
 const updateFlightPhysics = PhysicsEngine.updateFlightPhysics;
 const updateOnGround = PhysicsEngine.updateOnGround;
@@ -2729,6 +2763,7 @@ function setWorldBlock(wx, wy, wz, newRaw, options = null) {
     // ブロック書き込み・光源更新・チャンク更新・BlockEntity破棄（PP通知は下の統一手順で1回だけ実行）
     const changed = setBlockFromWorldTick(bx, by, bz, packed, persist, false);
     if (!changed) return false;
+    EngineEvents.emit("blockChanged", { x: bx, y: by, z: bz, oldId, newId, oldRaw, newRaw: packed });
 
     if (oldId !== newId) {
         TickScheduler.cancelAt(bx, by, bz);
@@ -3119,7 +3154,620 @@ const FirstPersonHand = createFirstPersonHand({
     getFireAnimationTexture: getSharedFireAnimationTexture
 });
 
-const PlayerData = createPlayerData();
+// Java Edition CameraType 準拠 (0: 1人称 / 1: 3人称後方 / 2: 3人称前方)
+let cameraPerspective = 0;
+const THIRD_PERSON_MAX_DIST = 4.0;
+const _tpLookDir = new THREE.Vector3();
+const _tpRayDir = new THREE.Vector3();
+const _savedEyeCamPos = new THREE.Vector3();
+const _savedEyeCamRot = new THREE.Euler(0, 0, 0, "YXZ");
+
+const btnCameraToggle = document.getElementById("btn-camera");
+
+function syncCameraPerspectiveButton() {
+    if (!btnCameraToggle) return;
+    btnCameraToggle.classList.toggle("is-third-person", cameraPerspective !== 0);
+}
+
+function cycleCameraPerspective() {
+    cameraPerspective = (cameraPerspective + 1) % 3;
+    syncCameraPerspectiveButton();
+    const labels = ["一人称視点", "三人称視点 (後方)", "三人称視点 (前方)"];
+    addChatMessage(`視点切替: ${labels[cameraPerspective]}`, "#88ddff");
+}
+
+if (btnCameraToggle) {
+    let lastCamBtnTouchMs = 0;
+    const handleCamToggle = () => {
+        if (!renderer || isPaused || isInventoryOpen || isContainerOpen || SurvivalSystem.isDead()) return;
+        cycleCameraPerspective();
+    };
+    btnCameraToggle.addEventListener("touchstart", (e) => {
+        e.stopPropagation();
+    }, { passive: true });
+    btnCameraToggle.addEventListener("touchend", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        lastCamBtnTouchMs = performance.now();
+        handleCamToggle();
+    }, { passive: false });
+    btnCameraToggle.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
+    });
+    btnCameraToggle.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if ((performance.now() - lastCamBtnTouchMs) < 500) return;
+        handleCamToggle();
+    });
+}
+
+function wrapPlayerAngle(a) {
+    while (a > Math.PI) a -= Math.PI * 2;
+    while (a < -Math.PI) a += Math.PI * 2;
+    return a;
+}
+
+// Java Edition PlayerModel 準拠 プレイヤー全身アバター管理 (textures/entity/steve.png + 手持ちアイテム + 4部位防具)
+const PlayerAvatar = (() => {
+    const mesh = createPlayerMesh("textures/entity/steve.png");
+    mesh.visible = false;
+    scene.add(mesh);
+
+    // Java Edition ItemInHandLayer#renderArmWithItem 完全準拠:
+    // 拳の前面・底面 (0, -10/16, +2/16) を原点にし、Rx(+90°) * Ry(180°) で
+    // Java公式 thirdperson_righthand JSON 座標系と100%一致させる
+    const heldAnchor = new THREE.Group();
+    heldAnchor.position.set(0, -10 / 16, 2 / 16);
+    heldAnchor.rotation.order = "XYZ";
+    heldAnchor.rotation.set(Math.PI * 0.5, Math.PI, 0);
+    if (mesh.userData.partGroups) {
+        if (mesh.userData.partGroups.armR) {
+            mesh.userData.partGroups.armR.rotation.order = "YXZ";
+            mesh.userData.partGroups.armR.add(heldAnchor);
+        }
+        if (mesh.userData.partGroups.armL) {
+            mesh.userData.partGroups.armL.rotation.order = "YXZ";
+        }
+    }
+
+    const _heldBox = new THREE.Box3();
+    const _heldCenter = new THREE.Vector3();
+    const _heldSize = new THREE.Vector3();
+    const _armorKeysTmp = ["", "", "", ""];
+
+    let heldBlockId = -1;
+    let heldBuildToken = 0;
+    let heldMode = "none"; // "none" | "block3d" | "item2d"
+    let heldBlockGeom = null;
+    let heldBlockShades = null;
+    let heldLastLightCell = -1;
+    let held2DMat = null;
+    let held2DMesh = null;
+    let heldItemCfg = null;
+    let appliedAvatarBowTex = "";
+    let held2DIsLightSource = false;
+
+    let bodyYaw = Math.PI;
+    let prevBodyYaw = Math.PI;
+    let limbSwing = 0;
+    let prevLimbSwing = 0;
+    let limbSwingAmount = 0;
+    let prevLimbSwingAmount = 0;
+    let animAgeTicks = 0;
+
+    function clearHeldVisual() {
+        while (heldAnchor.children.length > 0) {
+            heldAnchor.remove(heldAnchor.children[0]);
+        }
+        if (heldBlockGeom) {
+            heldBlockGeom.dispose();
+            heldBlockGeom = null;
+        }
+        if (held2DMesh && held2DMesh.userData.ownsGeometry && held2DMesh.geometry) {
+            held2DMesh.geometry.dispose();
+        }
+        if (held2DMat) {
+            held2DMat.dispose();
+            held2DMat = null;
+        }
+        held2DMesh = null;
+        heldItemCfg = null;
+        appliedAvatarBowTex = "";
+        heldBlockShades = null;
+        heldMode = "none";
+        heldLastLightCell = -1;
+        held2DIsLightSource = false;
+    }
+
+    function cloneBlockGeomForAvatar(srcGeom) {
+        const geom = srcGeom.clone();
+        const posAttr = geom.getAttribute("position");
+        const normAttr = geom.getAttribute("normal");
+        const vCount = posAttr ? posAttr.count : 0;
+        const shades = new Float32Array(vCount);
+        const colors = new Float32Array(vCount * 3);
+        const biomeColors = new Uint8Array(vCount * 3);
+
+        for (let i = 0; i < vCount; i++) {
+            let fw = 1.0;
+            if (normAttr) {
+                const ny = normAttr.getY(i);
+                const nz = normAttr.getZ(i);
+                if (ny > 0.5) fw = 1.0;
+                else if (ny < -0.5) fw = 0.52;
+                else if (Math.abs(nz) > 0.5) fw = 0.68;
+                else fw = 0.84;
+            }
+            shades[i] = fw;
+            colors[i * 3] = fw;
+            colors[i * 3 + 1] = 0;
+            colors[i * 3 + 2] = 0;
+        }
+        geom.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+        geom.setAttribute("aBiomeColor", new THREE.BufferAttribute(biomeColors, 3, true));
+        return { geom, shades };
+    }
+
+    function resolveAvatar2DIconSpec(cfg) {
+        if (cfg.itemIcon) {
+            if (typeof cfg.itemIcon === "string") {
+                return { cacheKey: cfg.itemIcon, texture: cfg.itemIcon, color: null, overlay: null, overlayColor: null };
+            }
+            const tex = cfg.itemIcon.texture || null;
+            if (!tex) return null;
+            const color = (typeof cfg.itemIcon.color === "number") ? cfg.itemIcon.color : null;
+            const overlay = cfg.itemIcon.overlay || null;
+            const overlayColor = (typeof cfg.itemIcon.overlayColor === "number") ? cfg.itemIcon.overlayColor : null;
+            return {
+                cacheKey: `${tex}|${color ?? ""}|${overlay ?? ""}|${overlayColor ?? ""}`,
+                texture: tex,
+                color,
+                overlay,
+                overlayColor
+            };
+        }
+        if (cfg.previewType === "2D") {
+            const tex = cfg.previewTexture || cfg.textures?.all || cfg.textures?.side || cfg.textures?.top || null;
+            if (!tex) return null;
+            const tint = (cfg.biomeTint === "foliage")
+                ? 0x77AB2F
+                : (cfg.biomeTint === "grass" ? 0x91BD59 : null);
+            return { cacheKey: `${tex}|${tint ?? ""}`, texture: tex, color: tint, overlay: null, overlayColor: null };
+        }
+        return null;
+    }
+
+    function syncHeldItem(blockId) {
+        const nextId = blockId | 0;
+        if (nextId === heldBlockId) return;
+        heldBlockId = nextId;
+        heldBuildToken++;
+        const tok = heldBuildToken;
+
+        clearHeldVisual();
+        if (nextId <= 0) return;
+
+        const cfg = getBlockConfiguration(nextId);
+        if (!cfg) return;
+
+        const iconSpec = resolveAvatar2DIconSpec(cfg);
+        if (iconSpec) {
+            const mat = new THREE.MeshBasicMaterial({
+                color: 0xffffff,
+                alphaTest: 0.5,
+                side: THREE.DoubleSide
+            });
+            const holder = new THREE.Group();
+            const isBow = (cfg.isBow === true);
+            // ハサミ・火打石は Java Edition では item/generated 扱い、剣・ツール・棒・骨は item/handheld 扱い
+            const isHandheld = !isBow && (cfg.isHandheld === true || cfg.isTool === true) && !cfg.isShears && !cfg.isFlintAndSteel;
+            const d2r = Math.PI / 180;
+
+            holder.rotation.order = "XYZ";
+            if (isBow) {
+                // Java Edition models/item/bow.json thirdperson_righthand
+                holder.position.set(-1 / 16, -2 / 16, 2.5 / 16);
+                holder.rotation.set(-80 * d2r, 260 * d2r, -40 * d2r);
+                holder.scale.setScalar(0.9);
+            } else if (isHandheld) {
+                // Java Edition models/item/handheld.json thirdperson_righthand
+                holder.position.set(0, 4 / 16, 0.5 / 16);
+                holder.rotation.set(0, -90 * d2r, 55 * d2r);
+                holder.scale.setScalar(0.85);
+            } else {
+                // Java Edition models/item/generated.json thirdperson_righthand (トーチ・花・食料・素材等)
+                holder.position.set(0, 3 / 16, 1 / 16);
+                holder.rotation.set(0, 0, 0);
+                holder.scale.setScalar(0.55);
+            }
+
+            const itemMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+            itemMesh.visible = false;
+            itemMesh.userData.ownsGeometry = true;
+            holder.add(itemMesh);
+            heldAnchor.add(holder);
+
+            heldMode = "item2d";
+            held2DMat = mat;
+            held2DMesh = itemMesh;
+            heldItemCfg = cfg;
+            appliedAvatarBowTex = iconSpec.texture || "";
+            held2DIsLightSource = !!(cfg.lightLevel > 0 || cfg.isLightSource);
+
+            // 弓は引き絞り 3 段階テクスチャを事前キャッシュして切替時の遅延をゼロにする
+            if (isBow && Array.isArray(cfg.pullTextures)) {
+                for (let i = 0; i < cfg.pullTextures.length; i++) {
+                    loadPlayerHeldItemVisual(cfg.pullTextures[i], null);
+                }
+            }
+
+            loadPlayerHeldItemVisual(iconSpec, (entry) => {
+                if (tok !== heldBuildToken || !held2DMat || held2DMesh !== itemMesh) return;
+                if (entry.failed || !entry.texture) {
+                    clearHeldVisual();
+                    return;
+                }
+                if (itemMesh.userData.ownsGeometry && itemMesh.geometry) {
+                    itemMesh.geometry.dispose();
+                    itemMesh.userData.ownsGeometry = false;
+                }
+                itemMesh.geometry = entry.geometry;
+                held2DMat.map = entry.texture;
+                held2DMat.needsUpdate = true;
+                itemMesh.visible = true;
+            });
+            return;
+        }
+
+        if (cfg.geometryType === "none") return;
+
+        const rawMeta = (cfg.previewState !== null && cfg.previewState !== undefined)
+            ? cfg.previewState
+            : (cfg.defaultState ?? 0);
+        const maskedMeta = rawMeta & (cfg.stateMask ?? 0xFFF);
+        const srcGeom = getBlockGeometry(cfg.previewGeometryType || cfg.geometryType, cfg, maskedMeta);
+        const mats = getBlockMaterialsFast(nextId, maskedMeta);
+        if (!srcGeom || !mats) return;
+
+        const { geom, shades } = cloneBlockGeomForAvatar(srcGeom);
+        const bMesh = new THREE.Mesh(geom, mats);
+        bMesh.updateMatrixWorld(true);
+        _heldBox.setFromObject(bMesh);
+        _heldBox.getCenter(_heldCenter);
+        _heldBox.getSize(_heldSize);
+        bMesh.position.sub(_heldCenter);
+
+        const maxDim = Math.max(_heldSize.x, _heldSize.y, _heldSize.z, 1.0);
+        const holder = new THREE.Group();
+        holder.add(bMesh);
+        // Java Edition models/block/block.json thirdperson_righthand 完全準拠
+        const d2r = Math.PI / 180;
+        holder.rotation.order = "XYZ";
+        holder.position.set(0, 2.5 / 16, 0);
+        holder.rotation.set(75 * d2r, 45 * d2r, 0);
+        holder.scale.setScalar(0.375 / maxDim);
+
+        heldAnchor.add(holder);
+        heldMode = "block3d";
+        heldBlockGeom = geom;
+        heldBlockShades = shades;
+        heldLastLightCell = -1;
+    }
+
+    function syncAvatarBowPullVisual(active, stage) {
+        if (heldMode !== "item2d" || !held2DMesh || !held2DMat || !heldItemCfg || heldItemCfg.isBow !== true) {
+            return;
+        }
+        const pullList = Array.isArray(heldItemCfg.pullTextures) ? heldItemCfg.pullTextures : null;
+        const standbyPath = (typeof heldItemCfg.itemIcon === "string")
+            ? heldItemCfg.itemIcon
+            : (heldItemCfg.itemIcon && heldItemCfg.itemIcon.texture) || "";
+
+        let targetPath = standbyPath;
+        if (active && pullList && stage >= 0) {
+            const idx = Math.min(pullList.length - 1, stage | 0);
+            if (pullList[idx]) targetPath = pullList[idx];
+        }
+
+        if (!targetPath || targetPath === appliedAvatarBowTex) return;
+        appliedAvatarBowTex = targetPath;
+        const tok = heldBuildToken;
+        const targetMesh = held2DMesh;
+
+        loadPlayerHeldItemVisual(targetPath, (entry) => {
+            if (tok !== heldBuildToken || appliedAvatarBowTex !== targetPath || !held2DMat || held2DMesh !== targetMesh) {
+                return;
+            }
+            if (!entry.failed && entry.texture) {
+                if (targetMesh.userData.ownsGeometry && targetMesh.geometry) {
+                    targetMesh.geometry.dispose();
+                    targetMesh.userData.ownsGeometry = false;
+                }
+                targetMesh.geometry = entry.geometry;
+                held2DMat.map = entry.texture;
+                held2DMat.needsUpdate = true;
+                targetMesh.visible = true;
+            }
+        });
+    }
+
+    function syncArmorVisual() {
+        if (typeof mesh.userData.setArmorKeys !== "function" || typeof PlayerData.getArmorSlot !== "function") return;
+        for (let i = 0; i < 4; i++) {
+            const slot = PlayerData.getArmorSlot(i);
+            _armorKeysTmp[i] = (slot && slot.key) ? slot.key : "";
+        }
+        mesh.userData.setArmorKeys(_armorKeysTmp);
+    }
+
+    function reset(initialYaw = 0) {
+        const modelYaw = wrapPlayerAngle(initialYaw + Math.PI);
+        bodyYaw = modelYaw;
+        prevBodyYaw = modelYaw;
+        limbSwing = 0;
+        prevLimbSwing = 0;
+        limbSwingAmount = 0;
+        prevLimbSwingAmount = 0;
+        animAgeTicks = 0;
+        heldBlockId = -1;
+        clearHeldVisual();
+        if (typeof mesh.userData.setArmorKeys === "function") {
+            mesh.userData.setArmorKeys(["", "", "", ""]);
+        }
+        mesh.visible = false;
+    }
+
+    function stepTick() {
+        prevBodyYaw = bodyYaw;
+        prevLimbSwing = limbSwing;
+        prevLimbSwingAmount = limbSwingAmount;
+        animAgeTicks++;
+
+        const headYaw = wrapPlayerAngle(yaw + Math.PI);
+        const dx = player.position.x - player.prevPosition.x;
+        const dz = player.position.z - player.prevPosition.z;
+        const distSqXZ = dx * dx + dz * dz;
+        const distXZ = Math.sqrt(distSqXZ);
+
+        // 歩行量算出 (Java Edition LivingEntity#calculateEntityAnimation 完全準拠)
+        let targetAmount = distXZ * 4.0;
+        if (targetAmount > 1.0) targetAmount = 1.0;
+        limbSwingAmount += (targetAmount - limbSwingAmount) * 0.4;
+        if (limbSwingAmount < 0.001) limbSwingAmount = 0;
+        limbSwing += limbSwingAmount;
+
+        // 胴体の向き追従 (Java Edition LivingEntity#tick + tickHeadTurn 完全準拠)
+        let targetBodyYaw = bodyYaw;
+        if (distSqXZ > 0.0025) {
+            const moveYaw = Math.atan2(dx, dz);
+            const absDiff = Math.abs(wrapPlayerAngle(headYaw - moveYaw));
+            targetBodyYaw = (absDiff > (95 * Math.PI) / 180)
+                ? wrapPlayerAngle(moveYaw + Math.PI)
+                : moveYaw;
+        }
+
+        const useStateForBody = (typeof FirstPersonHand.getUseActionState === "function")
+            ? FirstPersonHand.getUseActionState()
+            : null;
+        if (
+            (typeof FirstPersonHand.getSwingProgress === "function" && FirstPersonHand.getSwingProgress() > 0) ||
+            (useStateForBody && (useStateForBody.bowActive || useStateForBody.eatActive))
+        ) {
+            targetBodyYaw = headYaw;
+        }
+
+        bodyYaw = wrapPlayerAngle(bodyYaw + wrapPlayerAngle(targetBodyYaw - bodyYaw) * 0.3);
+
+        const maxHeadOffset = (75 * Math.PI) / 180;
+        const softPullOffset = (50 * Math.PI) / 180;
+        let headDiff = wrapPlayerAngle(headYaw - bodyYaw);
+        if (headDiff > maxHeadOffset) headDiff = maxHeadOffset;
+        else if (headDiff < -maxHeadOffset) headDiff = -maxHeadOffset;
+        bodyYaw = wrapPlayerAngle(headYaw - headDiff);
+
+        if (Math.abs(headDiff) > softPullOffset) {
+            bodyYaw = wrapPlayerAngle(bodyYaw + headDiff * 0.2);
+        }
+    }
+
+    function updateRender(interpX, interpY, interpZ, alpha, isVisible) {
+        if (!isVisible) {
+            mesh.visible = false;
+            return;
+        }
+
+        mesh.visible = true;
+        mesh.position.set(interpX, interpY, interpZ);
+
+        syncHeldItem(activeBlockType);
+        syncArmorVisual();
+
+        const t = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
+        const interpBodyYaw = wrapPlayerAngle(prevBodyYaw + wrapPlayerAngle(bodyYaw - prevBodyYaw) * t);
+        mesh.rotation.y = interpBodyYaw;
+
+        const parts = mesh.userData.partGroups;
+        if (parts) {
+            const headYaw = wrapPlayerAngle(yaw + Math.PI);
+            let relHeadYaw = wrapPlayerAngle(headYaw - interpBodyYaw);
+            const maxHeadOffset = (75 * Math.PI) / 180;
+            if (relHeadYaw > maxHeadOffset) relHeadYaw = maxHeadOffset;
+            else if (relHeadYaw < -maxHeadOffset) relHeadYaw = -maxHeadOffset;
+
+            const crouching = !!sneakActive && !flightMode;
+
+            // スニーク姿勢 (Java Edition HumanoidModel#setupAnim crouching 準拠)
+            if (parts.head) {
+                parts.head.position.set(0, (crouching ? 19.8 : 24) / 16, 0);
+                parts.head.rotation.y = relHeadYaw;
+                parts.head.rotation.x = -pitch;
+            }
+            if (parts.body) {
+                parts.body.position.set(0, (crouching ? 20.8 : 24) / 16, 0);
+                parts.body.rotation.x = crouching ? 0.5 : 0;
+            }
+            if (parts.armR) parts.armR.position.set(-6 / 16, (crouching ? 18.8 : 22) / 16, 0);
+            if (parts.armL) parts.armL.position.set(6 / 16, (crouching ? 18.8 : 22) / 16, 0);
+            if (parts.legBR) parts.legBR.position.set(-2 / 16, (crouching ? 11.8 : 12) / 16, (crouching ? -4 : 0) / 16);
+            if (parts.legBL) parts.legBL.position.set(2 / 16, (crouching ? 11.8 : 12) / 16, (crouching ? -4 : 0) / 16);
+
+            // 歩行＆呼吸＆アイテム保持＆右腕スイングアニメーション
+            const ls = prevLimbSwing + (limbSwing - prevLimbSwing) * t;
+            const lsa = prevLimbSwingAmount + (limbSwingAmount - prevLimbSwingAmount) * t;
+            const legAngle = Math.cos(ls * 0.6662) * 1.4 * lsa;
+            const age = Math.max(0, animAgeTicks - 1) + t;
+            const breathX = Math.sin(age * 0.067) * 0.05;
+            const breathZ = Math.cos(age * 0.09) * 0.05 + 0.05;
+
+            if (parts.legBR) parts.legBR.rotation.x = legAngle;
+            if (parts.legBL) parts.legBL.rotation.x = -legAngle;
+
+            const crouchArmRotX = crouching ? 0.4 : 0;
+            let armRX = -legAngle * 0.5 + crouchArmRotX + breathX;
+            let armRY = 0;
+            let armRZ = -breathZ;
+            let armLX = legAngle * 0.5 + crouchArmRotX - breathX;
+            let armLY = 0;
+            let armLZ = breathZ;
+
+            const useState = (typeof FirstPersonHand.getUseActionState === "function")
+                ? FirstPersonHand.getUseActionState()
+                : null;
+            const isBowPose = !!(useState && useState.bowActive && heldItemCfg && heldItemCfg.isBow === true);
+            const isEatPose = !!(useState && useState.eatActive && heldItemCfg && heldItemCfg.isFood === true);
+
+            // 弓の引き絞り 3 段階テクスチャを三人称モデルへ同期
+            syncAvatarBowPullVisual(isBowPose, useState ? useState.bowStage : -1);
+
+            if (isBowPose) {
+                // Java Edition HumanoidModel.ArmPose.BOW_AND_ARROW 完全準拠:
+                // 右手で視線方向へ弓を構え、左手を内側へ絞って弦を引く（上下左右の視線に連動）
+                const headPitchRad = -pitch;
+                armRY = relHeadYaw + 0.1;
+                armLY = relHeadYaw - 0.5;
+                armRX = -Math.PI * 0.5 + headPitchRad + breathX;
+                armLX = -1.5 + headPitchRad - breathX;
+                armRZ = -breathZ;
+                armLZ = breathZ;
+            } else if (isEatPose) {
+                // 食事モーション: 右手を口元へ持ち上げ、Java Edition 準拠の 4 ticks 周期でもぐもぐ動かす
+                const crunch = Math.sin(useState.eatElapsed * 20.0 * Math.PI * 0.5);
+                armRX = -1.58 + (-pitch) * 0.35 + crunch * 0.15;
+                armRY = relHeadYaw * 0.55 + 0.52;
+                armRZ = -0.14 + crunch * 0.05;
+            } else {
+                // Java Edition HumanoidModel.ArmPose.ITEM 準拠: アイテム保持時は右腕を少し前へ構える
+                if (heldMode !== "none") {
+                    armRX = armRX * 0.5 - (Math.PI / 10);
+                }
+
+                const swingProg = (typeof FirstPersonHand.getSwingProgress === "function")
+                    ? FirstPersonHand.getSwingProgress()
+                    : 0;
+                if (swingProg > 0) {
+                    const s1 = 1.0 - swingProg;
+                    const sEase = 1.0 - s1 * s1 * s1;
+                    armRX -= Math.sin(sEase * Math.PI) * 1.2 + Math.sin(swingProg * Math.PI) * (0.7 - Math.abs(pitch)) * 0.4;
+                    armRY += Math.sin(Math.sqrt(swingProg) * Math.PI * 2.0) * 0.2;
+                    armRZ += Math.sin(swingProg * Math.PI) * -0.4;
+                }
+            }
+
+            if (parts.armR) {
+                parts.armR.rotation.x = armRX;
+                parts.armR.rotation.y = armRY;
+                parts.armR.rotation.z = armRZ;
+            }
+            if (parts.armL) {
+                parts.armL.rotation.x = armLX;
+                parts.armL.rotation.y = armLY;
+                parts.armL.rotation.z = armLZ;
+            }
+        }
+
+        // 周囲ライト（夜空青み＋松明暖色）＆被弾赤フラッシュを本体・防具・手持ちアイテムへ一括反映
+        const rawCell = _getWorldLightCell(
+            Math.floor(interpX),
+            Math.max(0, Math.min(CHUNK_HEIGHT - 1, Math.floor(interpY + 1.0))),
+            Math.floor(interpZ)
+        );
+        const resolvedCell = (rawCell >= 0) ? rawCell : 0xF0;
+
+        let lr = 0.85, lg = 0.85, lb = 0.85;
+        if (rawCell >= 0) {
+            const skyFactor = SHARED_SKY_UNIFORM.value;
+            const gamma = SHARED_GAMMA_UNIFORM.value;
+            const skyVal = LIGHT_LEVEL_FACTORS[(rawCell >> 4) & 15] * skyFactor;
+            const blkVal = LIGHT_LEVEL_FACTORS[rawCell & 15];
+            const skyTintR = 0.76 + (1.0 - 0.76) * skyFactor;
+            const skyTintG = 0.84 + (1.0 - 0.84) * skyFactor;
+            lr = applyJavaGamma(Math.max(skyTintR * skyVal, blkVal), gamma) * 0.85;
+            lg = applyJavaGamma(Math.max(skyTintG * skyVal, 0.93 * blkVal), gamma) * 0.85;
+            lb = applyJavaGamma(Math.max(skyVal, 0.82 * blkVal), gamma) * 0.85;
+        }
+
+        const isHurt = (hurtCamTicks > 0 || envHurtInvulnTicks > 0);
+        const mats = mesh.userData.partMaterials;
+        if (mats) {
+            for (let i = 0; i < mats.length; i++) {
+                const bc = mats[i].userData.baseColor;
+                if (isHurt) {
+                    mats[i].color.setRGB(
+                        Math.min(1.0, bc.r * lr * 0.65 + 0.45),
+                        bc.g * lg * 0.45,
+                        bc.b * lb * 0.45
+                    );
+                } else {
+                    mats[i].color.setRGB(bc.r * lr, bc.g * lg, bc.b * lb);
+                }
+            }
+        }
+
+        if (heldMode === "item2d" && held2DMat) {
+            if (held2DIsLightSource) {
+                held2DMat.color.setRGB(1.0, 1.0, 1.0);
+            } else {
+                held2DMat.color.setRGB(Math.min(1.0, lr / 0.85), Math.min(1.0, lg / 0.85), Math.min(1.0, lb / 0.85));
+            }
+        } else if (heldMode === "block3d" && heldBlockGeom && heldBlockShades && resolvedCell !== heldLastLightCell) {
+            heldLastLightCell = resolvedCell;
+            const sky = LIGHT_LEVEL_FACTORS[(resolvedCell >> 4) & 15];
+            const blk = LIGHT_LEVEL_FACTORS[resolvedCell & 15];
+            const colorAttr = heldBlockGeom.attributes.color;
+            const arr = colorAttr.array;
+            for (let i = 0, len = heldBlockShades.length; i < len; i++) {
+                const fw = heldBlockShades[i];
+                const i3 = i * 3;
+                arr[i3] = sky * fw;
+                arr[i3 + 1] = blk * fw;
+                arr[i3 + 2] = 0;
+            }
+            colorAttr.needsUpdate = true;
+        }
+    }
+
+    return { mesh, reset, stepTick, updateRender };
+})();
+
+const PlayerData = createPlayerData({
+    getMaxStackSize: (key) => {
+        const bid = keyToId(key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        return (cfg && Number.isInteger(cfg.maxStackSize) && cfg.maxStackSize > 0) ? cfg.maxStackSize : 64;
+    },
+    getArmorInfo: (key) => {
+        const bid = keyToId(key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        if (!cfg || cfg.isArmor !== true) return null;
+        return {
+            slot: cfg.armorSlot | 0,
+            defense: cfg.armorDefense || 0,
+            toughness: cfg.armorToughness || 0,
+            maxDurability: cfg.maxDurability || 0
+        };
+    }
+});
 
 const LootTableEngine = createLootTableEngine({
     BLOCK_CONFIG,
@@ -3515,6 +4163,28 @@ let physicsAccumulator = 0;
 let physicsStepCounter = 0;
 let envHurtInvulnTicks = 0;
 let isEyeInWater = false;
+
+// Java Edition GameRenderer#bobHurt 準拠 被弾カメラ傾き (10 ticks / 最大14度)
+const HURT_CAM_DURATION = 10;
+const HURT_CAM_MAX_ROLL = (14.0 * Math.PI) / 180.0;
+let hurtCamTicks = 0;
+let hurtCamPrevTicks = 0;
+let hurtCamDir = 1;
+let lastTrackedPlayerHealth = 20.0;
+
+function triggerHurtCameraShake(knockbackX = 0, knockbackZ = 0) {
+    hurtCamTicks = HURT_CAM_DURATION;
+    hurtCamPrevTicks = HURT_CAM_DURATION;
+    if (Math.abs(knockbackX) > 1e-4 || Math.abs(knockbackZ) > 1e-4) {
+        // 攻撃を受けた向きとカメラ右ベクトルの内積で傾き方向を決定
+        const rightX = Math.cos(yaw);
+        const rightZ = -Math.sin(yaw);
+        const sideDot = knockbackX * rightX + knockbackZ * rightZ;
+        hurtCamDir = sideDot >= 0 ? 1 : -1;
+    } else {
+        hurtCamDir = -hurtCamDir;
+    }
+}
 let worldTickAccumulator = 0;
 let worldTickCount = 0;
 let isInsideWorldTick = false;
@@ -3550,14 +4220,40 @@ const TickScheduler = createTickScheduler({
  * プレイヤーの AABB が指定ブロック上の感圧板検出領域 (x+0.125..x+0.875, y..y+0.25, z+0.125..z+0.875) に
  * 重なっているか判定する（Minecraft Java Edition BasePressurePlateBlock.TOUCH_AABB 準拠・ゼロGC）
  */
+/**
+ * Java Edition CombatRules#getDamageAfterAbsorb 完全準拠の防御軽減＆防具耐久消費
+ */
+function applyArmorMitigation(rawDamage, bypassArmor = false) {
+    if (bypassArmor || rawDamage <= 0 || PlayerData.data.gameMode !== GAME_MODES.SURVIVAL) {
+        return rawDamage;
+    }
+    const { defense, toughness, equippedCount } = PlayerData.getArmorSummary();
+    if (equippedCount <= 0 || defense <= 0) return rawDamage;
+
+    const brokenKeys = PlayerData.damageArmor(rawDamage);
+    for (let i = 0; i < brokenKeys.length; i++) {
+        addChatMessage(`${brokenKeys[i].toLowerCase()} が壊れました`, "#ffaa55");
+    }
+
+    const f = 2.0 + toughness * 0.25;
+    const effective = Math.max(defense * 0.2, defense - rawDamage / f);
+    const clamped = Math.max(0.0, Math.min(20.0, effective));
+    return rawDamage * (1.0 - clamped / 25.0);
+}
+
 function damagePlayerFromMob(amount, knockbackX, knockbackZ, sourceName) {
     if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL || SurvivalSystem.isDead()) return;
     if (envHurtInvulnTicks > 0 || amount <= 0) return;
 
     envHurtInvulnTicks = 10; // Java Edition 無敵時間 10 ticks
-    PlayerData.data.health = Math.max(0, PlayerData.data.health - amount);
+    const finalDamage = applyArmorMitigation(amount, false);
+    PlayerData.data.health = Math.max(0, PlayerData.data.health - finalDamage);
+    lastTrackedPlayerHealth = PlayerData.data.health;
+    triggerHurtCameraShake(knockbackX, knockbackZ);
+    EngineEvents.emit("playerDamaged", { amount: finalDamage, rawAmount: amount, sourceName, health: PlayerData.data.health });
     addPlayerExhaustion(0.1);
-    addChatMessage(`${sourceName} に攻撃された -${amount} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
+    const dmgDisp = Math.round(finalDamage * 10) / 10;
+    addChatMessage(`${sourceName} に攻撃された -${dmgDisp} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
 
     const len = Math.hypot(knockbackX, knockbackZ);
     if (len > 1e-5) {
@@ -3620,6 +4316,7 @@ const EntityManager = createEntityManager({
     getPlayerPosition: () => (player ? player.position : null),
     getPlayerVelocity: () => (player ? player.velocity : null),
     getPlayerHeight: getCurrentPlayerHeight,
+    getHeldItemKey: () => idToKey(activeBlockType) || "",
     isPlayerPushable: () => PlayerData.data.gameMode !== GAME_MODES.SPECTATOR,
     getRenderDistance: () => CHUNK_VISIBLE_DISTANCE,
     isPlayerTargetable: () => PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
@@ -3820,7 +4517,133 @@ const PistonAnimator = createPistonAnimator({
     requestChunkUpdate,
     blockTypes: BLOCK_TYPES
 });
-registerPistonAnimator(PistonAnimator.onPistonAction);
+
+function pushEntitiesOutOfPistonCell(bx, by, bz, dx, dy, dz) {
+    if (dx === 0 && dy === 0 && dz === 0) return;
+
+    // Java Edition PistonMovingBlockEntity#moveCollidedEntities 準拠:
+    // 移動先1x1x1ブロックとの厳密な交差のみ判定（上に乗っているだけの横巻き込みを防止）
+    const eps = 1e-4;
+    const minX = bx + eps, maxX = bx + 1.0 - eps;
+    const minY = by + eps, maxY = by + 1.0 - eps;
+    const minZ = bz + eps, maxZ = bz + 1.0 - eps;
+    // 真上押し出しはピストン上面へそのまま着地させ、水平・下押し出しは Java 版準拠の 0.01 余白のみ
+    const pad = (dy > 0) ? 0.001 : 0.01;
+
+    const computePushAmount = (eMinX, eMinY, eMinZ, eMaxX, eMaxY, eMaxZ) => {
+        if (eMaxX <= minX || eMinX >= maxX || eMaxY <= minY || eMinY >= maxY || eMaxZ <= minZ || eMinZ >= maxZ) {
+            return 0;
+        }
+        let dist = 0;
+        if (dx > 0) dist = (bx + 1.0 - eMinX) + pad;
+        else if (dx < 0) dist = (eMaxX - bx) + pad;
+        else if (dy > 0) dist = (by + 1.0 - eMinY) + pad;
+        else if (dy < 0) dist = (eMaxY - by) + pad;
+        else if (dz > 0) dist = (bz + 1.0 - eMinZ) + pad;
+        else if (dz < 0) dist = (eMaxZ - bz) + pad;
+        if (dist <= 0) return 0;
+        const maxPush = (dy !== 0) ? 1.01 : 1.62;
+        return Math.min(maxPush, dist);
+    };
+
+    // 1. プレイヤー（スペクテイター以外・押し出し元のピストンヘッド/移動ブロック自身を除外してクリップ）
+    if (player && PlayerData.data.gameMode !== GAME_MODES.SPECTATOR) {
+        const aabb = getPlayerAABB(player.position);
+        const push = computePushAmount(aabb.min.x, aabb.min.y, aabb.min.z, aabb.max.x, aabb.max.y, aabb.max.z);
+        if (push > 0) {
+            pushPlayerByPiston(dx * push, dy * push, dz * push, bx, by, bz);
+        }
+    }
+
+    // 2. モブ全個体（重なり分のみ押し出し、余計な跳ね・吹き飛ばしなし）
+    const ents = EntityManager.entities;
+    for (let i = 0; i < ents.length; i++) {
+        const e = ents[i];
+        if (!e || e.deathTime > 0) continue;
+        const hw = (e.def && e.def.width ? e.def.width : 0.6) * 0.5;
+        const eh = (e.def && e.def.height ? e.def.height : 1.0);
+        const push = computePushAmount(e.x - hw, e.y, e.z - hw, e.x + hw, e.y + eh, e.z + hw);
+        if (push <= 0) continue;
+
+        const nx = e.x + dx * push;
+        const ny = e.y + dy * push;
+        const nz = e.z + dz * push;
+        const footId = _getWorldBlockIdLoaded(Math.floor(nx), Math.floor(ny + 0.1), Math.floor(nz));
+        const headId = _getWorldBlockIdLoaded(Math.floor(nx), Math.floor(ny + Math.max(0.2, eh - 0.1)), Math.floor(nz));
+        const footCfg = footId > 0 ? _blockConfigFastArray[footId] : null;
+        const headCfg = headId > 0 ? _blockConfigFastArray[headId] : null;
+        const blocked = (footCfg && footCfg.isOpaqueCube === true) || (headCfg && headCfg.isOpaqueCube === true);
+
+        if (!blocked) {
+            e.x = nx;
+            e.y = ny;
+            e.z = nz;
+            if (dy > 0) {
+                if (Number.isFinite(e.vy) && e.vy < 0) e.vy = 0;
+                e.onGround = true;
+            }
+        }
+    }
+
+    // 3. ドロップアイテム（重なり分のみ押し出し）
+    const items = ItemEntityManager.items;
+    for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it) continue;
+        const push = computePushAmount(it.x - 0.125, it.y, it.z - 0.125, it.x + 0.125, it.y + 0.25, it.z + 0.125);
+        if (push <= 0) continue;
+        it.x += dx * push;
+        it.y += dy * push;
+        it.z += dz * push;
+        if (dy > 0 && Number.isFinite(it.vy) && it.vy < 0) {
+            it.vy = 0;
+        }
+    }
+
+    // 4. 矢などの投射物（重なり分のみ押し出し、刺さっていた矢は解放）
+    const projectiles = EntityManager.projectiles;
+    for (let i = 0; i < projectiles.length; i++) {
+        const pr = projectiles[i];
+        if (!pr) continue;
+        const push = computePushAmount(pr.x - 0.15, pr.y - 0.15, pr.z - 0.15, pr.x + 0.15, pr.y + 0.15, pr.z + 0.15);
+        if (push <= 0) continue;
+        pr.x += dx * push;
+        pr.y += dy * push;
+        pr.z += dz * push;
+        if ("inGround" in pr) pr.inGround = false;
+        if (dy > 0 && Number.isFinite(pr.vy) && pr.vy < 0) {
+            pr.vy = 0;
+        }
+    }
+}
+
+function pushEntitiesFromPistonAction(action) {
+    if (!action) return;
+    const isExtend = (action.type === "extend");
+    const mdx = isExtend ? action.dx : -action.dx;
+    const mdy = isExtend ? action.dy : -action.dy;
+    const mdz = isExtend ? action.dz : -action.dz;
+    if (mdx === 0 && mdy === 0 && mdz === 0) return;
+
+    // 移動したブロックの到達先セルを先頭（奥）から順に押し出し
+    if (Array.isArray(action.movedBlocks)) {
+        for (let i = 0; i < action.movedBlocks.length; i++) {
+            const b = action.movedBlocks[i];
+            if (!b) continue;
+            pushEntitiesOutOfPistonCell(b.toX, b.toY, b.toZ, mdx, mdy, mdz);
+        }
+    }
+
+    // 伸長時はピストンヘッドの到達先セルも押し出し（通常収縮では押し出さない）
+    if (isExtend) {
+        pushEntitiesOutOfPistonCell(action.x + action.dx, action.y + action.dy, action.z + action.dz, mdx, mdy, mdz);
+    }
+}
+
+registerPistonAnimator((action) => {
+    PistonAnimator.onPistonAction(action);
+    pushEntitiesFromPistonAction(action);
+});
 
 const ChestAnimator = createChestAnimator({
     scene,
@@ -4089,6 +4912,16 @@ function growFeatureFromSapling(featureName, wx, wy, wz) {
     );
 }
 
+function decayBlockFromRandomTick(wx, wy, wz, blockId, state) {
+    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        const drops = LootTableEngine.resolveBlockDrops(blockId, state);
+        for (let i = 0; i < drops.length; i++) {
+            ItemEntityManager.spawnBlockDrop(drops[i].blockId, wx, wy, wz, drops[i].count);
+        }
+    }
+    setWorldBlock(wx, wy, wz, BLOCK_TYPES.SKY, { persist: false });
+}
+
 // ランダムTickフック用再利用コンテキスト（ゼロGC）
 const _randomTickCtx = {
     x: 0,
@@ -4103,11 +4936,13 @@ const _randomTickCtx = {
     getLightOpacity: getBlockLightOpacity,
     getLightLevel: _getWorldLightCell,
     setBlock: setBlockFromWorldTick,
+    decayBlock: decayBlockFromRandomTick,
     nextRng: nextTickRng,
     growFeature: growFeatureFromSapling
 };
 
-const RANDOM_TICKS_PER_CHUNK = 12;
+// Java Edition randomTickSpeed=3 準拠 (Y=1..128 の 8セクション × 3 = 24)
+const RANDOM_TICKS_PER_CHUNK = 24;
 let _randomTickCursor = 0;
 
 function processRandomTicks(pCx, pCz) {
@@ -4171,9 +5006,13 @@ function processRandomTicks(pCx, pCz) {
  * 固定 20 TPS 物理シミュレーション 1ステップ実行（Minecraft Java Edition 準拠）
  */
 function runPhysicsStep() {
+    hurtCamPrevTicks = hurtCamTicks;
+    if (hurtCamTicks > 0) hurtCamTicks--;
+
     player.prevPosition.copy(player.position);
     if (SurvivalSystem.isSleeping() || SurvivalSystem.isDead()) {
         player.velocity.set(0, 0, 0);
+        lastTrackedPlayerHealth = PlayerData.data.health;
         return;
     }
 
@@ -4234,8 +5073,11 @@ function runPhysicsStep() {
         }
     }
 
-    // Java Edition 準拠: 満腹度 6 (肉3個) 以下または食事中・弓引き絞り中はダッシュ不可
-    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && (PlayerData.data.foodLevel <= 6 || SurvivalSystem.isActionBlockingSprint())) {
+    // Java Edition 準拠: 弓引き絞り中・食事中はゲームモード問わずダッシュ不可、サバイバル時は満腹度 6 (肉3個) 以下も不可
+    if (
+        SurvivalSystem.isActionBlockingSprint() ||
+        (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && PlayerData.data.foodLevel <= 6)
+    ) {
         dashActive = false;
     }
 
@@ -4274,8 +5116,8 @@ function runPhysicsStep() {
         }
     }
 
-    // サバイバルモード時の落下ダメージ計算（Java Edition 準拠: 3マス超で1ダメージ/マス、溶岩は落下距離半減）
-    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && !flightMode && !wasUnderwater) {
+    // サバイバルモード時の落下ダメージ計算（Java Edition 準拠: 3マス超で1ダメージ/マス、水中・ハシゴはリセット、溶岩は半減）
+    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && !flightMode && !wasUnderwater && !PhysicsEngine.isOnLadder()) {
         if (wasInLava) {
             PlayerData.data.fallDistance *= 0.5;
         }
@@ -4361,11 +5203,13 @@ function runPhysicsStep() {
     if (envHurtInvulnTicks > 0) envHurtInvulnTicks--;
 
     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-        const applyEnvDamage = (amount, message, ignoreCooldown = false) => {
+        const applyEnvDamage = (amount, message, ignoreCooldown = false, bypassArmor = false) => {
             if (!ignoreCooldown && envHurtInvulnTicks > 0) return false;
             envHurtInvulnTicks = 10; // Java Edition 無敵時間 10 ticks (0.5秒)
-            PlayerData.data.health = Math.max(0, PlayerData.data.health - amount);
-            addChatMessage(`${message} -${amount} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
+            const finalDmg = applyArmorMitigation(amount, bypassArmor);
+            PlayerData.data.health = Math.max(0, PlayerData.data.health - finalDmg);
+            const dmgDisp = Math.round(finalDmg * 10) / 10;
+            addChatMessage(`${message} -${dmgDisp} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
             if (PlayerData.data.health <= 0) {
                 SurvivalSystem.handlePlayerDeath(message);
             }
@@ -4418,7 +5262,7 @@ function runPhysicsStep() {
         if (PlayerData.data.fireTicks > 0) {
             PlayerData.data.fireTicks--;
             if (!touchedLava && !touchedFire && (PlayerData.data.fireTicks % 20) === 0 && PlayerData.data.fireTicks > 0) {
-                applyEnvDamage(1, "火傷でダメージ", true);
+                applyEnvDamage(1, "火傷でダメージ", true, true);
             }
         }
 
@@ -4463,7 +5307,7 @@ function runPhysicsStep() {
         }
 
         if (isSuffocating) {
-            applyEnvDamage(1, "壁の中で窒息した");
+            applyEnvDamage(1, "壁の中で窒息した", false, true);
         }
 
         // 7. 水中窒息（溺死）ダメージ (Java Edition: 酸素300 ticks -> 0で20 ticksごとに2 dmg)
@@ -4472,7 +5316,7 @@ function runPhysicsStep() {
             PlayerData.data.air -= 1;
             if (PlayerData.data.air <= -20) {
                 PlayerData.data.air = 0;
-                applyEnvDamage(2, "溺れた", true);
+                applyEnvDamage(2, "溺れた", true, true);
             }
         } else if (PlayerData.data.air < PlayerData.data.maxAir) {
             PlayerData.data.air = PlayerData.data.maxAir;
@@ -4483,6 +5327,13 @@ function runPhysicsStep() {
         PlayerData.data.air = PlayerData.data.maxAir;
     }
 
+    // 落下・溶岩・炎・サボテン・窒息・溺死・空腹など全ダメージ源で被弾カメラ揺れを発火
+    if (PlayerData.data.health < lastTrackedPlayerHealth - 1e-4) {
+        triggerHurtCameraShake(0, 0);
+    }
+    lastTrackedPlayerHealth = PlayerData.data.health;
+
+    PlayerAvatar.stepTick();
     BlockInteraction.resetLastPlacedIfOnGround();
 }
 
@@ -4712,6 +5563,9 @@ function runWorldTick(pCx, pCz) {
         spawnAmbientBlockParticles();
         ContainerUI.refreshIfOpen();
         ContainerUI.updateSurvivalHUD(PlayerData.data, isEyeInWater);
+        if ((worldTickCount - lastAutoSaveTick) >= AUTOSAVE_INTERVAL_TICKS) {
+            tryBackgroundAutoSave();
+        }
     } finally {
         isInsideWorldTick = false;
     }
@@ -4953,6 +5807,16 @@ function animate() {
         _interpPlayerPos.z
     );
 
+    let hurtRoll = 0;
+    if (hurtCamTicks > 0 || hurtCamPrevTicks > 0) {
+        const interpHurt = hurtCamPrevTicks + (hurtCamTicks - hurtCamPrevTicks) * physicsAlpha;
+        if (interpHurt > 0) {
+            const f = Math.max(0, Math.min(1, interpHurt / HURT_CAM_DURATION));
+            hurtRoll = Math.sin(f * f * f * f * Math.PI) * HURT_CAM_MAX_ROLL * hurtCamDir;
+        }
+    }
+    camera.rotation.set(pitch, yaw, hurtRoll);
+
     // Java Edition 準拠の動的視野角 (FOV Effects: ダッシュ+10% / 飛行+5% / 弓チャージ最大-15%)
     let fovMult = fovEffectsEnabled
         ? (dashActive ? (flightMode ? 1.15 : 1.10) : (flightMode ? 1.05 : 1.0))
@@ -4979,6 +5843,46 @@ function animate() {
         }
     }
 
+    // 6.5. -------- プレイヤー3Dモデル更新 & 3人称カメラ配置（壁めり込み防止レイキャスト付き） --------
+    const isSpectatorMode = (PlayerData.data.gameMode === GAME_MODES.SPECTATOR);
+    const isThirdPerson = (cameraPerspective !== 0) && !isSpectatorMode;
+
+    _savedEyeCamPos.copy(camera.position);
+    _savedEyeCamRot.copy(camera.rotation);
+
+    if (isThirdPerson) {
+        const cosP = Math.cos(pitch);
+        _tpLookDir.set(-Math.sin(yaw) * cosP, Math.sin(pitch), -Math.cos(yaw) * cosP);
+        if (cameraPerspective === 1) {
+            _tpRayDir.copy(_tpLookDir).negate();
+        } else {
+            _tpRayDir.copy(_tpLookDir);
+        }
+
+        let camDist = THIRD_PERSON_MAX_DIST;
+        const camWallHit = raycastVoxel(_savedEyeCamPos, _tpRayDir, THIRD_PERSON_MAX_DIST, false);
+        if (camWallHit && camWallHit.distance < camDist) {
+            camDist = Math.max(0.25, camWallHit.distance - 0.22);
+        }
+
+        camera.position.set(
+            _savedEyeCamPos.x + _tpRayDir.x * camDist,
+            _savedEyeCamPos.y + _tpRayDir.y * camDist,
+            _savedEyeCamPos.z + _tpRayDir.z * camDist
+        );
+        if (cameraPerspective === 2) {
+            camera.rotation.set(-pitch, yaw + Math.PI, -_savedEyeCamRot.z);
+        }
+    }
+
+    PlayerAvatar.updateRender(
+        _interpPlayerPos.x,
+        _interpPlayerPos.y,
+        _interpPlayerPos.z,
+        physicsAlpha,
+        isThirdPerson && !SurvivalSystem.isDead()
+    );
+
     // 7. -------- クラウド（雲）の描画更新 --------
     updateCloudGrid(scene, camera.position);
     updateCloudOpacity(camera.position, SkySystem.getCloudColor());
@@ -4989,7 +5893,6 @@ function animate() {
     EntityManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera);
 
     // 9. -------- 最終処理 & レンダリング --------
-    const isSpectatorMode = (PlayerData.data.gameMode === GAME_MODES.SPECTATOR);
     if (isSpectatorMode && selectionGroup.visible) {
         clearSelectionLines();
     }
@@ -4999,9 +5902,9 @@ function animate() {
             delta,
             playerX: _interpPlayerPos.x,
             playerZ: _interpPlayerPos.z,
-            eyeX: camera.position.x,
-            eyeY: camera.position.y,
-            eyeZ: camera.position.z,
+            eyeX: _savedEyeCamPos.x,
+            eyeY: _savedEyeCamPos.y,
+            eyeZ: _savedEyeCamPos.z,
             onGround: viewBobbingEnabled && player.onGround,
             flightMode,
             wasUnderwater,
@@ -5010,8 +5913,14 @@ function animate() {
         });
     }
     renderer.render(scene, camera);
-    if (!isSpectatorMode) {
+    if (!isSpectatorMode && !isThirdPerson) {
         FirstPersonHand.render(renderer);
+    }
+
+    // 描画完了後にカメラを目線位置へ復元（クリック設置・破壊・攻撃・弓射撃の起点を正確に維持）
+    if (isThirdPerson) {
+        camera.position.copy(_savedEyeCamPos);
+        camera.rotation.copy(_savedEyeCamRot);
     }
 }
 
@@ -5235,6 +6144,9 @@ async function startGame(
     FallingBlockManager.clear();
     ItemEntityManager.clear();
     FirstPersonHand.reset();
+    cameraPerspective = 0;
+    syncCameraPerspectiveButton();
+    PlayerAvatar.reset(0);
     BlockInteraction.resetAll();
     SurvivalSystem.cancelAll();
     SurvivalSystem.hideDeathScreen();
@@ -5305,6 +6217,9 @@ async function startGame(
         if (Array.isArray(savedWorldEntitiesState.items)) {
             ItemEntityManager.importState(savedWorldEntitiesState.items);
         }
+        if (savedWorldEntitiesState.fallingBlocks) {
+            FallingBlockManager.importState(savedWorldEntitiesState.fallingBlocks);
+        }
     }
 
     if (!PlayerData.data.abilities.mayfly) {
@@ -5321,6 +6236,9 @@ async function startGame(
     await prewarmSpawnChunks(updateProgress, 70, 95);
 
     // --- 5. 天体・カメラ初期同期 ---
+    hurtCamTicks = 0;
+    hurtCamPrevTicks = 0;
+    lastTrackedPlayerHealth = PlayerData.data.health;
     SkySystem.update(gameTime);
     smoothEyeHeight = getCurrentPlayerHeight() - (flightMode ? 0.15 : 0);
     camera.position.set(
@@ -5407,7 +6325,8 @@ async function saveCurrentWorld() {
             playerData: PlayerData.exportNBT(),
             blockEntities: BlockEntityManager.exportState(),
             entities: EntityManager.exportState(),
-            items: ItemEntityManager.exportState()
+            items: ItemEntityManager.exportState(),
+            fallingBlocks: FallingBlockManager.exportState()
         };
         const result = await saveWorldData({
             seed: s,
@@ -5437,6 +6356,26 @@ async function saveCurrentWorld() {
         isSavingWorld = false;
     }
 }
+
+const AUTOSAVE_INTERVAL_TICKS = 1200; // 60秒 (20 TPS × 60)
+let lastAutoSaveTick = 0;
+
+function tryBackgroundAutoSave() {
+    if (!isWorldSavedToDB || isSavingWorld) return;
+    if (!renderer || !player.spawnFixed) return;
+    if (ChunkSaveManager.dirtySaveKeys.size === 0) return;
+
+    lastAutoSaveTick = worldTickCount;
+    saveCurrentWorld().catch((err) => {
+        console.warn("[AutoSave] 失敗:", err);
+    });
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+        tryBackgroundAutoSave();
+    }
+});
 
 const btnSaveAndQuit = document.getElementById("btn-save-quit");
 
@@ -5550,7 +6489,7 @@ const SettingsManager = createSettingsManager({
     onBrightness: applyBrightnessSetting,
     onMouseSensitivity: applyMouseSensitivitySetting,
     onViewBobbing: (v) => { viewBobbingEnabled = !!v; },
-    onCloudsEnabled: (v) => setCloudsEnabled(v),
+    onCloudMode: (mode) => setCloudMode(mode),
     onFovEffects: (v) => { fovEffectsEnabled = !!v; },
     onHighDpi: applyHighDpiSetting
 });
@@ -5589,6 +6528,10 @@ const InputController = createInputController({
     },
     onPlaceRelease: () => BlockInteraction.clearLastPlaced(),
     onTapAttackEntity: () => (SurvivalSystem.isDead() ? false : BlockInteraction.handleTapAttackEntity()),
+    onSwingHand: () => {
+        if (SurvivalSystem.isDead() || PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return;
+        FirstPersonHand.triggerSwing();
+    },
     isRightHoldUseMode: () => (!SurvivalSystem.isDead() && canStartRightHoldUse()),
     onRightHoldStateChange: (active, cancelled) => {
         if (SurvivalSystem.isDead() && active) return;
@@ -5628,6 +6571,7 @@ const InputController = createInputController({
         physicsAccumulator = 0;
         worldTickAccumulator = 0;
     },
+    onCycleCameraMode: cycleCameraPerspective,
     onToggleChunkBorders: () => {
         showChunkBorders = !showChunkBorders;
         if (chunkBorderMesh) chunkBorderMesh.visible = showChunkBorders;
@@ -5726,6 +6670,11 @@ window.MinecraftEngine = Object.freeze({
     GAME_MODES,
     spawnMob: (typeId = MOB_TYPES.PIG, x = player.position.x + 2, y = player.position.y, z = player.position.z + 2) =>
         EntityManager.spawn(typeId, x, y, z),
+    cycleCameraPerspective,
+    getCameraPerspective: () => cameraPerspective,
+    on: EngineEvents.on,
+    off: EngineEvents.off,
+    emit: EngineEvents.emit,
     saveCurrentWorld,
     getStats: () => ({
         seed: currentSeed,

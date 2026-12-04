@@ -41,6 +41,7 @@ const ORE_VEIN_SPECS = [
     { key: "IRON_ORE", size: 9, count: 20, minY: 0, maxY: 64, triangular: false, salt: 0x40407 },
     { key: "GOLD_ORE", size: 9, count: 2, minY: 0, maxY: 32, triangular: false, salt: 0x5050B },
     { key: "REDSTONE_ORE", size: 8, count: 8, minY: 0, maxY: 16, triangular: false, salt: 0x6060D },
+    { key: "DIAMOND_ORE", size: 8, count: 1, minY: 0, maxY: 16, triangular: false, salt: 0x6860F },
     { key: "LAPIS_ORE", size: 7, count: 1, minY: 0, maxY: 32, triangular: true, salt: 0x70711 }
 ];
 

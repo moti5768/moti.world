@@ -82,6 +82,109 @@ function saplingBlock(name, texture, featureName, extra = null) {
     };
 }
 
+// Java Edition LeavesBlock 準拠: 葉伝いにマンハッタン距離 6 以内で原木に繋がっているかゼロGC判定
+const LEAF_MAX_LOG_DIST = 6;
+const LEAF_BFS_SPAN = LEAF_MAX_LOG_DIST * 2 + 1; // 13
+const LEAF_BFS_CELLS = LEAF_BFS_SPAN * LEAF_BFS_SPAN * LEAF_BFS_SPAN; // 2197
+const _leafVisited = new Uint32Array(LEAF_BFS_CELLS);
+const _leafQueue = new Int16Array(LEAF_BFS_CELLS);
+const _leafDistQueue = new Uint8Array(LEAF_BFS_CELLS);
+let _leafVisitStamp = 1;
+const _LEAF_DX = [1, -1, 0, 0, 0, 0];
+const _LEAF_DY = [0, 0, 1, -1, 0, 0];
+const _LEAF_DZ = [0, 0, 0, 0, 1, -1];
+
+function isLeafSupportedByLog(ox, oy, oz, getBlockId) {
+    if (++_leafVisitStamp >= 0x7FFFFFF0) {
+        _leafVisited.fill(0);
+        _leafVisitStamp = 1;
+    }
+    const stamp = _leafVisitStamp;
+    const center = LEAF_MAX_LOG_DIST;
+    const startIdx = (center * LEAF_BFS_SPAN + center) * LEAF_BFS_SPAN + center;
+    _leafVisited[startIdx] = stamp;
+
+    let head = 0;
+    let tail = 0;
+    _leafQueue[tail] = startIdx;
+    _leafDistQueue[tail] = 0;
+    tail++;
+
+    while (head < tail) {
+        const curIdx = _leafQueue[head];
+        const curDist = _leafDistQueue[head];
+        head++;
+        if (curDist >= LEAF_MAX_LOG_DIST) continue;
+
+        const lz = curIdx % LEAF_BFS_SPAN;
+        const tmp = (curIdx - lz) / LEAF_BFS_SPAN;
+        const ly = tmp % LEAF_BFS_SPAN;
+        const lx = (tmp - ly) / LEAF_BFS_SPAN;
+
+        const wx = ox + lx - center;
+        const wy = oy + ly - center;
+        const wz = oz + lz - center;
+        const nextDist = curDist + 1;
+
+        for (let d = 0; d < 6; d++) {
+            const nlx = lx + _LEAF_DX[d];
+            const nly = ly + _LEAF_DY[d];
+            const nlz = lz + _LEAF_DZ[d];
+            if (
+                nlx < 0 || nlx >= LEAF_BFS_SPAN ||
+                nly < 0 || nly >= LEAF_BFS_SPAN ||
+                nlz < 0 || nlz >= LEAF_BFS_SPAN
+            ) continue;
+
+            const nIdx = (nlx * LEAF_BFS_SPAN + nly) * LEAF_BFS_SPAN + nlz;
+            if (_leafVisited[nIdx] === stamp) continue;
+            _leafVisited[nIdx] = stamp;
+
+            const ny = wy + _LEAF_DY[d];
+            if (ny < 0 || ny >= 256) continue;
+
+            const bid = getBlockId(wx + _LEAF_DX[d], ny, wz + _LEAF_DZ[d]);
+            // 未ロードチャンクに接触した場合は原木がある可能性を残し誤消滅を防止
+            if (bid < 0) return true;
+            if (bid === BLOCK_TYPES.SKY) continue;
+
+            const nCfg = getBlockConfiguration(bid);
+            if (!nCfg) continue;
+            if (nCfg.isLog === true) return true;
+            if (nCfg.geometryType === "leaves" && nextDist < LEAF_MAX_LOG_DIST) {
+                _leafQueue[tail] = nIdx;
+                _leafDistQueue[tail] = nextDist;
+                tail++;
+            }
+        }
+    }
+    return false;
+}
+
+function leavesBlock(name, texture, extra = null) {
+    return {
+        name,
+        hardness: 0.2,
+        biomeTint: "foliage",
+        properties: { persistent: false },
+        textures: { all: texture },
+        geometryType: "leaves",
+        transparent: true,
+        cullAdjacentFaces: false,
+        lightOpacity: 1,
+        screenFill: false,
+        onPlace: ({ blockId, state }) => setBlockStateProp(blockId, state, "persistent", true),
+        onRandomTick: ({ x, y, z, blockId, state, getBlockId, decayBlock }) => {
+            if (getBlockStateProp(blockId, state, "persistent")) return;
+            if (isLeafSupportedByLog(x, y, z, getBlockId)) return;
+            if (typeof decayBlock === "function") {
+                decayBlock(x, y, z, blockId, state);
+            }
+        },
+        ...extra
+    };
+}
+
 defineBlocks({
     SKY: {
         id: 0,
@@ -127,11 +230,13 @@ defineBlocks({
             }
         },
         onPlace: ({ x, y, z, blockId, state, getBlockId }) => {
-            const shouldBeSnowy = (getBlockId(x, y + 1, z) === BLOCK_TYPES.SNOW);
+            const aboveId = getBlockId(x, y + 1, z);
+            const shouldBeSnowy = (aboveId === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && aboveId === BLOCK_TYPES.SNOW_LAYER));
             return setBlockStateProp(blockId, state, "snowy", shouldBeSnowy);
         },
         onNeighborChange: ({ x, y, z, blockId, state, getBlockId }) => {
-            const shouldBeSnowy = (getBlockId(x, y + 1, z) === BLOCK_TYPES.SNOW);
+            const aboveId = getBlockId(x, y + 1, z);
+            const shouldBeSnowy = (aboveId === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && aboveId === BLOCK_TYPES.SNOW_LAYER));
             if (getBlockStateProp(blockId, state, "snowy") !== shouldBeSnowy) {
                 return setBlockStateProp(blockId, state, "snowy", shouldBeSnowy);
             }
@@ -141,7 +246,8 @@ defineBlocks({
             const aboveId = getBlockId(x, y + 1, z);
             if (aboveId < 0) return;
 
-            if (aboveId === BLOCK_TYPES.SNOW) {
+            const isAboveSnow = (aboveId === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && aboveId === BLOCK_TYPES.SNOW_LAYER));
+            if (isAboveSnow) {
                 if (!getBlockStateProp(blockId, state, "snowy")) {
                     const nextMeta = setBlockStateProp(blockId, state, "snowy", true);
                     setBlock(x, y, z, packRawBlock(blockId, nextMeta));
@@ -175,7 +281,8 @@ defineBlocks({
 
             const targetAboveId = getBlockId(tx, ty + 1, tz);
             if (targetAboveId < 0) return;
-            if (targetAboveId !== BLOCK_TYPES.SNOW && getLightOpacity(targetAboveId) >= 2) return;
+            const isTargetSnow = (targetAboveId === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && targetAboveId === BLOCK_TYPES.SNOW_LAYER));
+            if (!isTargetSnow && getLightOpacity(targetAboveId) >= 2) return;
 
             const targetAboveLight = getLightLevel(tx, ty + 1, tz);
             if (targetAboveLight < 0) return;
@@ -187,7 +294,7 @@ defineBlocks({
                 BLOCK_TYPES.GRASS,
                 0,
                 "snowy",
-                targetAboveId === BLOCK_TYPES.SNOW
+                isTargetSnow
             );
             setBlock(tx, ty, tz, packRawBlock(BLOCK_TYPES.GRASS, spreadMeta));
         }
@@ -205,6 +312,60 @@ defineBlocks({
         }
     },
     SNOW: { name: "snow", hardness: 0.2, textures: { all: "textures/blocks/snow.png" } },
+    SNOW_LAYER: {
+        name: "snow_layer",
+        creativeTab: "natural",
+        isSnowLayer: true,
+        hardness: 0.1,
+        harvestTool: "shovel",
+        requiresTool: true,
+        minToolTier: 0,
+        properties: { layers: [1, 2, 3, 4, 5, 6, 7, 8] },
+        defaultState: { layers: 1 },
+        previewState: { layers: 1 },
+        shapeMode: "raw",
+        selectionPreset: "snow_layer",
+        geometryType: "snow_layer",
+        textures: { all: "textures/blocks/snow.png" },
+        collision: true,
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        previewType: "3D",
+        pistonPushReaction: "destroy",
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+            if (wy <= 0 || wy >= 255) return false;
+            const belowId = getBlockIdFn(wx, wy - 1, wz);
+            if (belowId <= 0 || belowId === BLOCK_TYPES.SKY || belowId === BLOCK_TYPES.WATER || belowId === BLOCK_TYPES.LAVA) {
+                return false;
+            }
+            if (belowId === BLOCK_TYPES.SNOW_LAYER) {
+                if (typeof getRawFn !== "function") return false;
+                const belowRaw = getRawFn(wx, wy - 1, wz);
+                const belowLayers = getBlockStateProp(belowId, getRawLocalState(belowRaw), "layers") | 0;
+                return belowLayers >= 8;
+            }
+            const belowCfg = getBlockConfiguration(belowId);
+            if (!belowCfg) return false;
+            if (belowCfg.isOpaqueCube === true) return true;
+            if (belowCfg.isSlab === true && typeof getRawFn === "function") {
+                const belowRaw = getRawFn(wx, wy - 1, wz);
+                const slabType = getBlockStateProp(belowId, getRawLocalState(belowRaw), "type");
+                return slabType === "top" || slabType === "double";
+            }
+            return false;
+        },
+        onRandomTick: ({ x, y, z, getLightLevel, setBlock }) => {
+            // Java Edition SnowLayerBlock#randomTick 準拠: ブロック光(松明等)が11以上で融解（日光では溶けない）
+            const light = getLightLevel(x, y, z);
+            if (light < 0) return;
+            const blockLight = light & 15;
+            if (blockLight > 11) {
+                setBlock(x, y, z, BLOCK_TYPES.SKY);
+            }
+        }
+    },
     GRAVEL: { name: "gravel", hardness: 0.6, isFallingBlock: true, textures: { all: "textures/blocks/gravel.png" } },
 
     LOG_OAK: {
@@ -230,30 +391,8 @@ defineBlocks({
         }
     },
 
-    LEAVES_OAK: {
-        name: "leaves_oak",
-        hardness: 0.2,
-        biomeTint: "foliage",
-        textures: { all: "textures/blocks/leaves_oak.png" },
-        geometryType: "leaves",
-        transparent: true,
-        cullAdjacentFaces: false,
-        lightOpacity: 1,
-        screenFill: false
-    },
-
-    LEAVES_BIRCH: {
-        name: "leaves_birch",
-        creativeTab: "natural",
-        hardness: 0.2,
-        biomeTint: "foliage",
-        textures: { all: "textures/blocks/leaves_birch.png" },
-        geometryType: "leaves",
-        transparent: true,
-        cullAdjacentFaces: false,
-        lightOpacity: 1,
-        screenFill: false
-    },
+    LEAVES_OAK: leavesBlock("leaves_oak", "textures/blocks/leaves_oak.png"),
+    LEAVES_BIRCH: leavesBlock("leaves_birch", "textures/blocks/leaves_birch.png", { creativeTab: "natural" }),
 
     MUSHROOM_BLOCK_RED: {
         name: "red_mushroom_block",

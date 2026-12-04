@@ -502,6 +502,121 @@ export function createFallingBlockManager(deps) {
         }
     }
 
+    function exportState() {
+        const falling = [];
+        for (let i = 0; i < entities.length; i++) {
+            const e = entities[i];
+            falling.push({
+                x: e.x,
+                y: e.y,
+                z: e.z,
+                vy: e.vy,
+                age: e.age | 0,
+                rawVoxel: e.rawVoxel & 0xFFFF
+            });
+        }
+
+        const tnts = [];
+        for (let i = 0; i < primedTnts.length; i++) {
+            const t = primedTnts[i];
+            tnts.push({
+                x: t.x,
+                y: t.y,
+                z: t.z,
+                vx: t.vx,
+                vy: t.vy,
+                vz: t.vz,
+                onGround: !!t.onGround,
+                fuse: t.fuse | 0
+            });
+        }
+
+        return { falling, tnts };
+    }
+
+    function importState(savedState) {
+        clear();
+        if (!savedState || typeof savedState !== "object") return;
+
+        if (Array.isArray(savedState.falling)) {
+            for (let i = 0; i < savedState.falling.length; i++) {
+                const s = savedState.falling[i];
+                if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.z)) continue;
+                const rawVoxel = (s.rawVoxel | 0) & 0xFFFF;
+                const blockId = getRawBlockId(rawVoxel);
+                const meta = getRawLocalState(rawVoxel);
+                const mats = getBlockMaterialsFast(blockId, meta);
+                if (!mats) continue;
+
+                const bx = Math.floor(s.x) | 0;
+                const by = Math.max(0, Math.min(chunkHeight - 1, Math.floor(s.y + 0.5)));
+                const bz = Math.floor(s.z) | 0;
+                const geom = acquireBoxGeometry();
+                const lightCell = applyLightToGeometry(geom, bx, by, bz, -1);
+
+                const mesh = new THREE.Mesh(geom, mats);
+                mesh.position.set(s.x, s.y + 0.5, s.z);
+                mesh.frustumCulled = true;
+                scene.add(mesh);
+
+                entities.push({
+                    x: s.x,
+                    y: s.y,
+                    prevY: s.y,
+                    z: s.z,
+                    vy: Number.isFinite(s.vy) ? s.vy : 0,
+                    age: Number.isFinite(s.age) ? Math.max(0, s.age | 0) : 0,
+                    rawVoxel,
+                    blockId,
+                    lastLightCell: lightCell,
+                    mesh
+                });
+            }
+        }
+
+        if (blockTypes.TNT && Array.isArray(savedState.tnts)) {
+            const baseMats = getBlockMaterialsFast(blockTypes.TNT, 0);
+            if (baseMats) {
+                for (let i = 0; i < savedState.tnts.length && primedTnts.length < 64; i++) {
+                    const s = savedState.tnts[i];
+                    if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.z)) continue;
+                    const fuse = Math.max(1, Number.isFinite(s.fuse) ? (s.fuse | 0) : 80);
+                    const isWhite = ((Math.floor(fuse / 5) & 1) === 0);
+
+                    const bx = Math.floor(s.x) | 0;
+                    const by = Math.max(0, Math.min(chunkHeight - 1, Math.floor(s.y + 0.5)));
+                    const bz = Math.floor(s.z) | 0;
+                    const geom = acquireBoxGeometry();
+                    const lightCell = applyLightToGeometry(geom, bx, by, bz, -1);
+
+                    const mesh = new THREE.Mesh(geom, isWhite ? _tntWhiteMat : baseMats);
+                    mesh.position.set(s.x, s.y + 0.5, s.z);
+                    mesh.frustumCulled = true;
+                    scene.add(mesh);
+
+                    primedTnts.push({
+                        x: s.x,
+                        y: s.y,
+                        z: s.z,
+                        prevX: s.x,
+                        prevY: s.y,
+                        prevZ: s.z,
+                        vx: Number.isFinite(s.vx) ? s.vx : 0,
+                        vy: Number.isFinite(s.vy) ? s.vy : 0,
+                        vz: Number.isFinite(s.vz) ? s.vz : 0,
+                        onGround: !!s.onGround,
+                        fuse,
+                        prevFuse: fuse,
+                        baseMats,
+                        isWhite,
+                        lastLightCell: lightCell,
+                        mesh
+                    });
+                }
+            }
+        }
+    }
+
     return {
         get count() { return entities.length + primedTnts.length; },
         canFallThrough,
@@ -511,6 +626,8 @@ export function createFallingBlockManager(deps) {
         applyExplosionImpulse,
         tick,
         updateRenderInterpolation,
+        exportState,
+        importState,
         clear
     };
 }

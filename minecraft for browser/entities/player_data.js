@@ -13,7 +13,26 @@ export const GAME_MODES = Object.freeze({
     SPECTATOR: 3
 });
 
-export function createPlayerData() {
+export function createPlayerData(options = null) {
+    const MAX_STACK_SIZE = 64;
+    const getMaxStackSizeFn = (options && typeof options.getMaxStackSize === "function")
+        ? options.getMaxStackSize
+        : null;
+    const getArmorInfoFn = (options && typeof options.getArmorInfo === "function")
+        ? options.getArmorInfo
+        : null;
+
+    function getMaxStackForKey(key) {
+        if (!key || !getMaxStackSizeFn) return MAX_STACK_SIZE;
+        const limit = getMaxStackSizeFn(String(key));
+        return (Number.isInteger(limit) && limit > 0) ? limit : MAX_STACK_SIZE;
+    }
+
+    function getArmorInfoForKey(key) {
+        if (!key || !getArmorInfoFn) return null;
+        return getArmorInfoFn(String(key)) || null;
+    }
+
     const data = {
         uuid: generateUuidV4(),
         name: "Player",
@@ -49,9 +68,10 @@ export function createPlayerData() {
             walkSpeed: 0.1
         },
 
-        // インベントリ（ホットバー 0..8 + メイン 9..35 = 計36スロット）
+        // インベントリ（ホットバー 0..8 + メイン 9..35 = 計36スロット）＋ 防具4スロット (0:頭, 1:胴, 2:脚, 3:足)
         selectedItemSlot: 0,
-        inventory: new Array(36).fill(null)
+        inventory: new Array(36).fill(null),
+        armor: new Array(4).fill(null)
     };
 
     function reset() {
@@ -76,6 +96,7 @@ export function createPlayerData() {
         data.abilities.flying = false;
         data.selectedItemSlot = 0;
         data.inventory.fill(null);
+        data.armor.fill(null);
     }
 
     /**
@@ -111,7 +132,8 @@ export function createPlayerData() {
                         // 実インベントリのスタック個数を維持
                         existing.id = `minecraft:${key.toLowerCase()}`;
                     } else {
-                        const fallbackCount = (data.gameMode === GAME_MODES.CREATIVE) ? 1 : 64;
+                        const maxStack = getMaxStackForKey(key);
+                        const fallbackCount = (data.gameMode === GAME_MODES.CREATIVE) ? 1 : maxStack;
                         data.inventory[i] = { id: `minecraft:${key.toLowerCase()}`, key, count: fallbackCount };
                     }
                 }
@@ -156,7 +178,15 @@ export function createPlayerData() {
             abilities: { ...data.abilities },
             SpawnPoint: data.spawnPoint ? { ...data.spawnPoint } : null,
             SelectedItemSlot: data.selectedItemSlot,
-            Inventory: compactInv
+            Inventory: compactInv,
+            Armor: data.armor.map((item, slot) => {
+                if (!item || !item.key || item.count <= 0) return null;
+                const rec = { Slot: slot, id: item.id, key: item.key, Count: 1 };
+                if (Number.isInteger(item.durability) && item.durability >= 0) {
+                    rec.durability = item.durability;
+                }
+                return rec;
+            })
         };
     }
 
@@ -202,26 +232,53 @@ export function createPlayerData() {
         if (Number.isInteger(nbt.SelectedItemSlot)) {
             data.selectedItemSlot = Math.max(0, Math.min(8, nbt.SelectedItemSlot));
         }
+        const overflowItems = [];
         if (Array.isArray(nbt.Inventory)) {
             for (let i = 0; i < nbt.Inventory.length; i++) {
                 const it = nbt.Inventory[i];
                 if (!it || !Number.isInteger(it.Slot)) continue;
                 if (it.Slot >= 0 && it.Slot < data.inventory.length && it.key) {
+                    const strKey = String(it.key);
+                    const maxStack = getMaxStackForKey(strKey);
+                    const rawCount = Math.max(0, it.Count | 0);
+                    if (rawCount <= 0) continue;
+                    const keepCount = Math.min(maxStack, rawCount);
                     const rec = {
-                        id: it.id || `minecraft:${String(it.key).toLowerCase()}`,
-                        key: String(it.key),
-                        count: it.Count | 0
+                        id: it.id || `minecraft:${strKey.toLowerCase()}`,
+                        key: strKey,
+                        count: keepCount
                     };
                     if (Number.isInteger(it.durability) && it.durability >= 0) {
                         rec.durability = it.durability;
                     }
                     data.inventory[it.Slot] = rec;
+                    if (rawCount > keepCount) {
+                        overflowItems.push({ key: strKey, count: rawCount - keepCount });
+                    }
                 }
             }
         }
+        // 旧セーブでスタック状態になっていたツール等を紛失せず空きスロットへ自動分離
+        for (let i = 0; i < overflowItems.length; i++) {
+            addItem(overflowItems[i].key, overflowItems[i].count);
+        }
+        if (Array.isArray(nbt.Armor)) {
+            for (let i = 0; i < 4 && i < nbt.Armor.length; i++) {
+                const ar = nbt.Armor[i];
+                if (!ar || !ar.key) continue;
+                const strKey = String(ar.key);
+                const rec = {
+                    id: ar.id || `minecraft:${strKey.toLowerCase()}`,
+                    key: strKey,
+                    count: 1
+                };
+                if (Number.isInteger(ar.durability) && ar.durability >= 0) {
+                    rec.durability = ar.durability;
+                }
+                data.armor[i] = rec;
+            }
+        }
     }
-
-    const MAX_STACK_SIZE = 64;
 
     function getSlot(slotIdx) {
         if (slotIdx < 0 || slotIdx >= data.inventory.length) return null;
@@ -236,7 +293,8 @@ export function createPlayerData() {
             data.inventory[slotIdx] = null;
             return null;
         }
-        const clamped = Math.max(1, Math.min(MAX_STACK_SIZE, n));
+        const maxStack = getMaxStackForKey(key);
+        const clamped = Math.max(1, Math.min(maxStack, n));
         const rec = { id: `minecraft:${String(key).toLowerCase()}`, key: String(key), count: clamped };
         if (Number.isInteger(durability) && durability >= 0) {
             rec.durability = durability;
@@ -251,32 +309,37 @@ export function createPlayerData() {
     }
 
     /**
-     * アイテムをインベントリへ追加（Java Edition 準拠: ホットバー→メインの順で既存スタック合体→空き枠格納）
+     * アイテムをインベントリへ追加（Java Edition 準拠: maxStackSize を厳守し、ツール等は1スロット1個ずつ格納）
      * @returns {{ added: number, remaining: number }}
      */
-    function addItem(key, count = 1) {
+    function addItem(key, count = 1, durability = null) {
         if (!key) return { added: 0, remaining: Math.max(0, count | 0) };
         const strKey = String(key);
+        const maxStack = getMaxStackForKey(strKey);
         let remaining = Math.max(0, count | 0);
         const initial = remaining;
         if (remaining <= 0) return { added: 0, remaining: 0 };
 
-        // 1. 既存の同種スタックへ合体 (0..8 ホットバー優先 -> 9..35 メイン)
-        for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
-            const cur = data.inventory[i];
-            if (cur && cur.key === strKey && cur.count < MAX_STACK_SIZE) {
-                const space = MAX_STACK_SIZE - cur.count;
-                const put = Math.min(space, remaining);
-                cur.count += put;
-                remaining -= put;
+        const hasCustomDurability = Number.isInteger(durability) && durability >= 0;
+
+        // 1. スタック可能アイテム (maxStack > 1) のみ既存スタックへ合体 (0..8 ホットバー優先 -> 9..35 メイン)
+        if (maxStack > 1 && !hasCustomDurability) {
+            for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
+                const cur = data.inventory[i];
+                if (cur && cur.key === strKey && cur.count < maxStack) {
+                    const space = maxStack - cur.count;
+                    const put = Math.min(space, remaining);
+                    cur.count += put;
+                    remaining -= put;
+                }
             }
         }
 
-        // 2. 空きスロットへ新規格納 (0..8 ホットバー優先 -> 9..35 メイン)
+        // 2. 空きスロットへ新規格納 (maxStack=1 のツール等は1スロット1個ずつ配置)
         for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
             if (!data.inventory[i]) {
-                const put = Math.min(MAX_STACK_SIZE, remaining);
-                setSlot(i, strKey, put);
+                const put = Math.min(maxStack, remaining);
+                setSlot(i, strKey, put, hasCustomDurability ? durability : null);
                 remaining -= put;
             }
         }
@@ -332,6 +395,110 @@ export function createPlayerData() {
         return taken;
     }
 
+    function getArmorSlot(armorIdx) {
+        if (armorIdx < 0 || armorIdx >= 4) return null;
+        const item = data.armor[armorIdx];
+        return (item && item.key && item.count > 0) ? item : null;
+    }
+
+    function setArmorSlot(armorIdx, key, durability = null) {
+        if (armorIdx < 0 || armorIdx >= 4) return null;
+        if (!key) {
+            data.armor[armorIdx] = null;
+            return null;
+        }
+        const strKey = String(key);
+        const rec = { id: `minecraft:${strKey.toLowerCase()}`, key: strKey, count: 1 };
+        if (Number.isInteger(durability) && durability >= 0) {
+            rec.durability = durability;
+        }
+        data.armor[armorIdx] = rec;
+        return rec;
+    }
+
+    function clearArmorSlot(armorIdx) {
+        if (armorIdx < 0 || armorIdx >= 4) return;
+        data.armor[armorIdx] = null;
+    }
+
+    /**
+     * 現在装備中の防具から Java Edition 準拠の総防御力・防具強度(toughness)を集計
+     */
+    function getArmorSummary() {
+        let defense = 0;
+        let toughness = 0;
+        let equippedCount = 0;
+        for (let i = 0; i < 4; i++) {
+            const item = getArmorSlot(i);
+            if (!item) continue;
+            const info = getArmorInfoForKey(item.key);
+            if (!info) continue;
+            defense += info.defense;
+            toughness += info.toughness;
+            equippedCount++;
+        }
+        return { defense, toughness, equippedCount };
+    }
+
+    /**
+     * Java Edition Inventory#hurtArmor 準拠:
+     * 被弾時に装備中の全防具へ Math.max(1, Math.floor(rawDamage / 4)) の耐久ダメージを与える
+     * @returns {string[]} 耐久0で壊れた防具キーの配列
+     */
+    function damageArmor(rawDamage) {
+        if (data.gameMode !== GAME_MODES.SURVIVAL || rawDamage <= 0) return [];
+        const wear = Math.max(1, Math.floor(rawDamage / 4));
+        const brokenKeys = [];
+        for (let i = 0; i < 4; i++) {
+            const item = getArmorSlot(i);
+            if (!item) continue;
+            const info = getArmorInfoForKey(item.key);
+            const maxDur = (info && info.maxDurability > 0) ? info.maxDurability : 0;
+            if (maxDur <= 0) continue;
+            const curDur = Number.isInteger(item.durability) ? item.durability : maxDur;
+            const nextDur = curDur - wear;
+            if (nextDur <= 0) {
+                brokenKeys.push(item.key);
+                data.armor[i] = null;
+            } else {
+                item.durability = nextDur;
+            }
+        }
+        return brokenKeys;
+    }
+
+    /**
+     * ホットバー選択スロットの防具を対応部位へ装着（既に装着中なら交換・Java Edition 1.19.4+ 準拠）
+     */
+    function equipArmorFromSlot(slotIdx, fallbackKey = null) {
+        const isCreative = (data.gameMode === GAME_MODES.CREATIVE);
+        const held = getSlot(slotIdx);
+        const keyToEquip = (held && held.key) ? held.key : fallbackKey;
+        if (!keyToEquip) return null;
+
+        const info = getArmorInfoForKey(keyToEquip);
+        if (!info || info.slot < 0 || info.slot > 3) return null;
+
+        const targetSlot = info.slot;
+        const prevEquipped = getArmorSlot(targetSlot);
+        const nextDur = (held && Number.isInteger(held.durability)) ? held.durability : info.maxDurability;
+
+        setArmorSlot(targetSlot, keyToEquip, nextDur);
+        if (!isCreative) {
+            if (prevEquipped) {
+                setSlot(slotIdx, prevEquipped.key, 1, Number.isInteger(prevEquipped.durability) ? prevEquipped.durability : null);
+            } else {
+                clearSlot(slotIdx);
+            }
+        }
+        return {
+            armorSlot: targetSlot,
+            equippedKey: keyToEquip,
+            swappedKey: prevEquipped ? prevEquipped.key : null,
+            summary: getArmorSummary()
+        };
+    }
+
     return {
         data,
         reset,
@@ -341,6 +508,12 @@ export function createPlayerData() {
         getSlot,
         setSlot,
         clearSlot,
+        getArmorSlot,
+        setArmorSlot,
+        clearArmorSlot,
+        getArmorSummary,
+        damageArmor,
+        equipArmorFromSlot,
         addItem,
         consumeSlot,
         countItem,

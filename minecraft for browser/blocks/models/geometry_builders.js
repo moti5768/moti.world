@@ -472,6 +472,56 @@ const GEOMETRY_BUILDERS = {
         adjustSideUVsForCarpet(geom, 0.0625);
         return geom;
     },
+    snow_layer: (config, meta = 0) => {
+        // meta: 0..7 -> 1..8層 (高さ 2/16 .. 16/16 ブロック)
+        const layers = (meta & 7) + 1;
+        const h = (layers * 2) / 16;
+        const geom = new THREE.BoxGeometry(1, h, 1);
+        geom.translate(0.5, h * 0.5, 0.5);
+
+        const posAttr = geom.getAttribute('position');
+        const normAttr = geom.getAttribute('normal');
+        const uvAttr = geom.getAttribute('uv');
+        const indexAttr = geom.index;
+
+        geom.clearGroups();
+        for (let i = 0; i < indexAttr.count; i += 6) {
+            const vi = indexAttr.array[i] * 3;
+            const nx = normAttr.array[vi];
+            const ny = normAttr.array[vi + 1];
+            const nz = normAttr.array[vi + 2];
+
+            let matIdx = 0;
+            if (nx > 0.5) matIdx = 0;
+            else if (nx < -0.5) matIdx = 1;
+            else if (ny > 0.5) matIdx = 2;
+            else if (ny < -0.5) matIdx = 3;
+            else if (nz > 0.5) matIdx = 4;
+            else if (nz < -0.5) matIdx = 5;
+
+            geom.addGroup(i, 6, matIdx);
+
+            for (let f = 0; f < 6; f++) {
+                const idx = indexAttr.array[i + f];
+                const vx = posAttr.array[idx * 3];
+                const vy = posAttr.array[idx * 3 + 1];
+                const vz = posAttr.array[idx * 3 + 2];
+                let u = 0, v = 0;
+                switch (matIdx) {
+                    case 0: u = 1.0 - vz; v = vy; break;
+                    case 1: u = vz; v = vy; break;
+                    case 2: u = vx; v = 1.0 - vz; break;
+                    case 3: u = vx; v = vz; break;
+                    case 4: u = vx; v = vy; break;
+                    case 5: u = 1.0 - vx; v = vy; break;
+                }
+                uvAttr.array[idx * 2] = u;
+                uvAttr.array[idx * 2 + 1] = v;
+            }
+        }
+        uvAttr.needsUpdate = true;
+        return geom;
+    },
     farmland: () => {
         // Java Edition template_farmland.json 準拠: 高さ 15/16 ブロック
         const h = 15 / 16;

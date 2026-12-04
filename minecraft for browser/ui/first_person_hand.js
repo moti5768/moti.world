@@ -333,17 +333,45 @@ function cloneBlockGeometryForHand(srcGeom) {
  *   -> Y: [ 0/16, 12/16] (肩=0.0 -> 拳=0.75, 長さ 0.75)
  *   -> Z: [-2/16, +2/16] (中心 0.0, 厚み 0.25)
  */
-function createJavaPlayerRightArm() {
+function applyFirstPersonArmUVs(geom, u, v, texW, texH) {
+    const w = 4, h = 12, d = 4;
+    const uvAttr = geom.attributes.uv;
+    // renderPlayerArm 座標系では -Y が肩(袖)、+Y が拳先端
+    const faceRects = [
+        [u + d + w + d, v + d, u + d + w + d + w, v + d + h], // 0: +X (腕下面)
+        [u, v + d, u + d, v + d + h],                         // 1: -X (腕上面/外側)
+        [u + d + w, v, u + d + w + w, v + d],                 // 2: +Y (拳の先端)
+        [u + d, v, u + d + w, v + d],                         // 3: -Y (肩の断面)
+        [u + d, v + d, u + d + w, v + d + h],                 // 4: +Z (正面)
+        [u + d + w, v + d, u + d + w + d, v + d + h]          // 5: -Z (腕内側)
+    ];
+
+    const eps = 0.0005;
+    for (let f = 0; f < 6; f++) {
+        const [px0, py0, px1, py1] = faceRects[f];
+        let u0 = px0 / texW + eps;
+        let u1 = px1 / texW - eps;
+        const vShoulder = 1.0 - (py0 / texH) - eps;
+        const vFist = 1.0 - (py1 / texH) + eps;
+        const baseV = f * 4;
+        for (let k = 0; k < 4; k++) {
+            const isRight = (k === 1 || k === 3);
+            const isPlusY = (k === 0 || k === 1);
+            // 側面は +Y 側(k=0,1) に拳(vFist)、-Y 側(k=2,3) に肩(vShoulder) を配置
+            const vCoord = (f === 2 || f === 3)
+                ? (isPlusY ? vShoulder : vFist)
+                : (isPlusY ? vFist : vShoulder);
+            uvAttr.setXY(baseV + k, isRight ? u1 : u0, vCoord);
+        }
+    }
+    uvAttr.needsUpdate = true;
+}
+
+function createJavaPlayerRightArm(skinTexturePath = "textures/entity/steve.png") {
     const group = new THREE.Group();
     const partMaterials = [];
 
-    const skinColor = new THREE.Color(0xc89575);
-    const sleeveColor = new THREE.Color(0x2899a4);
-
-    // renderPlayerArm 変換後にカメラから見て:
-    //   -X = 腕の上面（最明）, -Z = 左側面（中間）, +Y = 拳先端, +Z = 右側面, +X = 下面
-    function makeArmPartBox(w, h, d, baseColor) {
-        const geo = new THREE.BoxGeometry(w, h, d);
+    const addArmShadingColors = (geo) => {
         const norm = geo.attributes.normal;
         const count = geo.attributes.position.count;
         const col = new Float32Array(count * 3);
@@ -362,25 +390,73 @@ function createJavaPlayerRightArm() {
             col[i * 3 + 2] = fw;
         }
         geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    };
 
-        const mat = new THREE.MeshBasicMaterial({
-            color: baseColor.clone(),
-            vertexColors: true
+    // 右腕本体 (4x12x4 px: Y = 0.00[肩] .. 0.75[拳])
+    const baseGeo = new THREE.BoxGeometry(4 / 16, 12 / 16, 4 / 16);
+    addArmShadingColors(baseGeo);
+    applyFirstPersonArmUVs(baseGeo, 40, 16, 64, 64);
+
+    const baseColor = new THREE.Color(0xc89575);
+    const baseMat = new THREE.MeshBasicMaterial({
+        color: baseColor.clone(),
+        vertexColors: true
+    });
+    baseMat.userData.baseColor = baseColor.clone();
+    partMaterials.push(baseMat);
+
+    const baseMesh = new THREE.Mesh(baseGeo, baseMat);
+    baseMesh.position.set(-6 / 16, 6 / 16, 0);
+    group.add(baseMesh);
+
+    // 第2レイヤー袖 (64x64 スキン用: inflate 0.25px)
+    const sleeveGeo = new THREE.BoxGeometry(4.5 / 16, 12.5 / 16, 4.5 / 16);
+    addArmShadingColors(sleeveGeo);
+    applyFirstPersonArmUVs(sleeveGeo, 40, 32, 64, 64);
+
+    const sleeveColor = new THREE.Color(0xffffff);
+    const sleeveMat = new THREE.MeshBasicMaterial({
+        color: sleeveColor.clone(),
+        vertexColors: true,
+        alphaTest: 0.5,
+        side: THREE.DoubleSide
+    });
+    sleeveMat.userData.baseColor = sleeveColor.clone();
+    partMaterials.push(sleeveMat);
+
+    const sleeveMesh = new THREE.Mesh(sleeveGeo, sleeveMat);
+    sleeveMesh.position.set(-6 / 16, 6 / 16, 0);
+    sleeveMesh.visible = false;
+    group.add(sleeveMesh);
+
+    if (skinTexturePath) {
+        const loader = new THREE.TextureLoader();
+        loader.load(skinTexturePath, (tex) => {
+            tex.magFilter = THREE.NearestFilter;
+            tex.minFilter = THREE.NearestFilter;
+            tex.generateMipmaps = false;
+            tex.wrapS = THREE.ClampToEdgeWrapping;
+            tex.wrapT = THREE.ClampToEdgeWrapping;
+            tex.needsUpdate = true;
+
+            const img = tex.image;
+            const tw = (img && (img.naturalWidth || img.width)) || 64;
+            const th = (img && (img.naturalHeight || img.height)) || 64;
+
+            applyFirstPersonArmUVs(baseGeo, 40, 16, tw, th);
+            baseMat.map = tex;
+            baseMat.userData.baseColor.setHex(0xffffff);
+            baseMat.color.setHex(0xffffff);
+            baseMat.needsUpdate = true;
+
+            if (th >= 64) {
+                applyFirstPersonArmUVs(sleeveGeo, 40, 32, tw, th);
+                sleeveMat.map = tex;
+                sleeveMat.needsUpdate = true;
+                sleeveMesh.visible = true;
+            }
         });
-        mat.userData.baseColor = baseColor.clone();
-        partMaterials.push(mat);
-        return new THREE.Mesh(geo, mat);
     }
-
-    // 袖（肩側 4px: Y = 0.00 .. 0.25）
-    const sleeve = makeArmPartBox(4 / 16, 4 / 16, 4 / 16, sleeveColor);
-    sleeve.position.set(-6 / 16, 2 / 16, 0);
-    group.add(sleeve);
-
-    // 前腕〜拳（手首側 8px: Y = 0.25 .. 0.75）
-    const forearm = makeArmPartBox(4 / 16, 8 / 16, 4 / 16, skinColor);
-    forearm.position.set(-6 / 16, 8 / 16, 0);
-    group.add(forearm);
 
     group.userData.partMaterials = partMaterials;
     return group;
@@ -500,6 +576,14 @@ export function createFirstPersonHand(deps) {
     let eatActive = false;
     let eatElapsed = 0.0;
     let eatDurationSec = 1.6;
+    const _sharedUseActionState = {
+        bowActive: false,
+        bowElapsed: 0.0,
+        bowStage: -1,
+        eatActive: false,
+        eatElapsed: 0.0,
+        eatDuration: 1.6
+    };
 
     // Java Edition 20 TPS 離散アニメーション状態（o* が前Tick値、現在値との線形補間で滑らか描画）
     let tickAccum = 0.0;
@@ -1058,6 +1142,16 @@ export function createFirstPersonHand(deps) {
         setBowPullState,
         setEatState,
         triggerSwing,
+        getSwingProgress: () => getInterpolatedSwingProgress(tickAccum / TICK_DT),
+        getUseActionState: () => {
+            _sharedUseActionState.bowActive = bowPullActive;
+            _sharedUseActionState.bowElapsed = bowPullElapsed;
+            _sharedUseActionState.bowStage = bowPullStage;
+            _sharedUseActionState.eatActive = eatActive;
+            _sharedUseActionState.eatElapsed = eatElapsed;
+            _sharedUseActionState.eatDuration = eatDurationSec;
+            return _sharedUseActionState;
+        },
         setAspect,
         update,
         render,

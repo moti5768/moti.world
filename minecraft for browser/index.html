@@ -191,6 +191,13 @@
       <div id="inventory"></div>
       <div id="survival-inventory-view" style="display: none;">
         <div id="crafting-area">
+          <div id="armor-slots-panel" class="armor-slots-panel">
+            <div class="armor-header-row">
+              <span class="inv-section-label">装備</span>
+              <span id="armor-defense-badge" class="inv-grid-badge">防御 0/20</span>
+            </div>
+            <div id="player-armor-slots" class="armor-slot-grid"></div>
+          </div>
           <div class="crafting-left">
             <div class="crafting-header-row">
               <span class="inv-section-label">クラフト</span>
@@ -220,6 +227,14 @@
   </div>
 
   <div id="touch-controls-top">
+    <button class="touch-action-btn" id="btn-camera" type="button" aria-label="視点切替" title="視点切替 (F5)">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <path
+          d="M4 8.5C4 7.67 4.67 7 5.5 7H8l1.4-2h5.2L16 7h2.5c.83 0 1.5.67 1.5 1.5v9c0 .83-.67 1.5-1.5 1.5h-13C4.67 19 4 18.33 4 17.5v-9z"
+          stroke="white" stroke-width="1.8" stroke-linejoin="round" />
+        <circle cx="12" cy="13" r="3" stroke="white" stroke-width="1.8" />
+      </svg>
+    </button>
     <button class="touch-action-btn" id="btn-pause">
       <svg width="24" height="24" viewBox="0 0 24 24">
         <rect x="6" y="4" width="4" height="16" fill="white" />

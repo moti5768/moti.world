@@ -251,4 +251,79 @@ TOOL_AND_MATERIAL_DEFS.LAVA_BUCKET = makeMaterialItem("lava_bucket", "textures/i
     maxStackSize: 1
 });
 
+// --- 防具素材 & Java Edition ArmorMaterials.java 完全準拠 16種防具 ---
+TOOL_AND_MATERIAL_DEFS.LEATHER = makeMaterialItem("leather", "textures/items/leather.png");
+
+// armorSlot: 0=頭(helmet), 1=胴(chestplate), 2=脚(leggings), 3=足(boots)
+const ARMOR_TIER_SPECS = [
+    {
+        prefix: "LEATHER",
+        filePrefix: "leather",
+        toughness: 0.0,
+        durability: [55, 80, 75, 65],
+        defense: [1, 3, 2, 1],
+        iconColor: 0xA06540, // Java Edition デフォルト革色
+        iconFiles: [
+            "textures/items/leather_helmet.tga",
+            "textures/items/leather_chestplate.png",
+            "textures/items/leather_leggings.tga",
+            "textures/items/leather_boots.tga"
+        ]
+    },
+    {
+        prefix: "IRON",
+        filePrefix: "iron",
+        toughness: 0.0,
+        durability: [165, 240, 225, 195],
+        defense: [2, 6, 5, 2]
+    },
+    {
+        prefix: "GOLDEN",
+        filePrefix: "gold",
+        toughness: 0.0,
+        durability: [77, 112, 105, 91],
+        defense: [2, 5, 3, 1]
+    },
+    {
+        prefix: "DIAMOND",
+        filePrefix: "diamond",
+        toughness: 2.0,
+        durability: [363, 528, 495, 429],
+        defense: [3, 8, 6, 3]
+    }
+];
+
+const ARMOR_SLOT_NAMES = ["helmet", "chestplate", "leggings", "boots"];
+
+for (let t = 0; t < ARMOR_TIER_SPECS.length; t++) {
+    const tier = ARMOR_TIER_SPECS[t];
+    for (let s = 0; s < 4; s++) {
+        const piece = ARMOR_SLOT_NAMES[s];
+        const key = `${tier.prefix}_${piece.toUpperCase()}`;
+        const name = `${tier.prefix.toLowerCase()}_${piece}`;
+        const texPath = tier.iconFiles ? tier.iconFiles[s] : `textures/items/${tier.filePrefix}_${piece}.png`;
+        const itemIcon = (tier.iconColor !== undefined)
+            ? { texture: texPath, color: tier.iconColor }
+            : texPath;
+
+        TOOL_AND_MATERIAL_DEFS[key] = {
+            name,
+            creativeTab: "tools",
+            isItemOnly: true,
+            isArmor: true,
+            armorSlot: s,
+            armorDefense: tier.defense[s],
+            armorToughness: tier.toughness,
+            maxDurability: tier.durability[s],
+            maxStackSize: 1,
+            geometryType: "none",
+            collision: false,
+            transparent: true,
+            previewType: "2D",
+            itemIcon,
+            textures: {}
+        };
+    }
+}
+
 defineBlocks(TOOL_AND_MATERIAL_DEFS);

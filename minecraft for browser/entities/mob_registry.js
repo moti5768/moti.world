@@ -579,6 +579,7 @@ export function registerMobType(id, def) {
         emissiveExtractRedFallback: def.emissiveExtractRedFallback === true,
         defaultTexSize: def.defaultTexSize || [64, 32],
         heldItem: def.heldItem ? Object.freeze({ ...def.heldItem }) : null,
+        breedItems: Object.freeze(def.breedItems || []),
         drops: Object.freeze(def.drops || []),
         parts: Object.freeze(def.parts || [])
     });
@@ -618,6 +619,7 @@ registerMobType(MOB_TYPES.PIG, {
     spawnGroupMax: 4,
     texture: "textures/entity/pig/pig.png",
     defaultTexSize: [64, 32],
+    breedItems: ["CARROT", "POTATO", "BEETROOT", "WHEAT"],
     drops: [{ key: "PORKCHOP", cookedKey: "COOKED_PORKCHOP", min: 1, max: 3 }],
     parts: [
         // 頭＋鼻（首関節 pivot: y=12px, z=+6px）
@@ -654,6 +656,7 @@ registerMobType(MOB_TYPES.SHEEP, {
     texture: "textures/entity/sheep/sheep.tga",
     overlayTint: 0xffffff,
     defaultTexSize: [64, 64],
+    breedItems: ["WHEAT"],
     drops: [{ key: "WHITE_WOOL", min: 1, max: 1 }],
     parts: [
         // 素体 (sheep.png 上半分 y=0..31)
@@ -728,7 +731,11 @@ registerMobType(MOB_TYPES.COW, {
     spawnGroupMax: 4,
     texture: "textures/entity/cow/cow.png",
     defaultTexSize: [64, 32],
-    drops: [{ key: "BEEF", cookedKey: "COOKED_BEEF", min: 1, max: 3 }],
+    breedItems: ["WHEAT"],
+    drops: [
+        { key: "BEEF", cookedKey: "COOKED_BEEF", min: 1, max: 3 },
+        { key: "LEATHER", min: 0, max: 2 }
+    ],
     parts: [
         { role: "head", pivot: [0, 20, 8], offset: [0, 0, 3], pxSize: [8, 8, 6], uv: [0, 0], color: 0x443626 },
         { role: "hornR", parent: "head", offset: [-4.5, 3.5, 3.5], pxSize: [1, 3, 1], uv: [22, 0], color: 0xc2b8a3 },
@@ -763,6 +770,7 @@ registerMobType(MOB_TYPES.CHICKEN, {
     spawnGroupMax: 4,
     texture: "textures/entity/chicken.png",
     defaultTexSize: [64, 32],
+    breedItems: ["WHEAT_SEEDS"],
     drops: [
         { key: "RAW_CHICKEN", cookedKey: "COOKED_CHICKEN", min: 1, max: 1 },
         { key: "FEATHER", min: 0, max: 2 }
@@ -1197,6 +1205,465 @@ export function createMobMesh(mobDef) {
     root.userData.setHeldItemStage = setHeldItemStage;
     root.userData.setSheepAppearance = setSheepAppearance;
     return root;
+}
+
+// Minecraft Java Edition PlayerModel.java 準拠 (Classic 4px腕・64x64 / 64x32 自動判別・第2レイヤー対応)
+const PLAYER_MODEL_DEF = Object.freeze({
+    id: "minecraft:player",
+    name: "Player",
+    modelType: "humanoid",
+    width: 0.6,
+    height: 1.8,
+    texture: "textures/entity/steve.png",
+    defaultTexSize: [64, 64],
+    parts: Object.freeze([
+        // 基本レイヤー
+        { role: "head", pivot: [0, 24, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0xc89575 },
+        { role: "body", pivot: [0, 24, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0x2899a4 },
+        { role: "armR", pivot: [-6, 22, 0], offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [40, 16], color: 0xc89575 },
+        { role: "armL", pivot: [6, 22, 0], offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [40, 16], uv64: [32, 48], mirror32: true, color: 0xc89575 },
+        { role: "legBR", pivot: [-2, 12, 0], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3b3fb0 },
+        { role: "legBL", pivot: [2, 12, 0], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], uv64: [16, 48], mirror32: true, color: 0x3b3fb0 },
+        // 第2レイヤー（64x64 スキンの帽子・ジャケット・袖・ズボン）
+        { role: "hat", parent: "head", overlay: true, offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [32, 0], uv64: [32, 0], inflate: 0.5, color: 0xffffff },
+        { role: "jacket", parent: "body", overlay: true, offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 32], uv64: [16, 32], inflate: 0.25, color: 0xffffff },
+        { role: "sleeveR", parent: "armR", overlay: true, offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [40, 32], uv64: [40, 32], inflate: 0.25, color: 0xffffff },
+        { role: "sleeveL", parent: "armL", overlay: true, offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [48, 48], uv64: [48, 48], inflate: 0.25, color: 0xffffff },
+        { role: "pantsR", parent: "legBR", overlay: true, offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 32], uv64: [0, 32], inflate: 0.25, color: 0xffffff },
+        { role: "pantsL", parent: "legBL", overlay: true, offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 48], uv64: [0, 48], inflate: 0.25, color: 0xffffff }
+    ])
+});
+
+const PLAYER_ARMOR_TIERS = Object.freeze({
+    LEATHER: {
+        tint: 0xA06540,
+        fallbackColor: 0xA06540,
+        layer1: [
+            "textures/models/armor/leather_layer_1.png",
+            "textures/models/armor/cloth_1.png",
+            "textures/models/armor/leather_1.png",
+            "textures/models/armor/leather_1.tga"
+        ],
+        layer2: [
+            "textures/models/armor/leather_layer_2.png",
+            "textures/models/armor/cloth_2.png",
+            "textures/models/armor/leather_2.png",
+            "textures/models/armor/leather_2.tga"
+        ]
+    },
+    IRON: {
+        tint: 0xffffff,
+        fallbackColor: 0xd0d4d8,
+        layer1: [
+            "textures/models/armor/iron_layer_1.png",
+            "textures/models/armor/iron_1.png"
+        ],
+        layer2: [
+            "textures/models/armor/iron_layer_2.png",
+            "textures/models/armor/iron_2.png"
+        ]
+    },
+    GOLDEN: {
+        tint: 0xffffff,
+        fallbackColor: 0xf2d04e,
+        layer1: [
+            "textures/models/armor/gold_layer_1.png",
+            "textures/models/armor/gold_1.png"
+        ],
+        layer2: [
+            "textures/models/armor/gold_layer_2.png",
+            "textures/models/armor/gold_2.png"
+        ]
+    },
+    DIAMOND: {
+        tint: 0xffffff,
+        fallbackColor: 0x52e5df,
+        layer1: [
+            "textures/models/armor/diamond_layer_1.png",
+            "textures/models/armor/diamond_1.png"
+        ],
+        layer2: [
+            "textures/models/armor/diamond_layer_2.png",
+            "textures/models/armor/diamond_2.png"
+        ]
+    }
+});
+
+// Java Edition HumanoidArmorLayer 準拠の防具パーツ定義（テクスチャ用 64x32 UV ＋ 未配置時フォールバック形状）
+const PLAYER_ARMOR_SLOT_PARTS = Object.freeze([
+    // 0: Helmet (layer 1, inflate 1.0)
+    Object.freeze({
+        layer: 1,
+        textured: Object.freeze([
+            { parent: "head", offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], inflate: 1.0 }
+        ]),
+        fallback: Object.freeze([
+            { parent: "head", offset: [0, 6.2, 0], pxSize: [8, 4.2, 8], uv: [0, 0], inflate: 0.9 }
+        ])
+    }),
+    // 1: Chestplate (layer 1, inflate 1.0)
+    Object.freeze({
+        layer: 1,
+        textured: Object.freeze([
+            { parent: "body", offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], inflate: 1.0 },
+            { parent: "armR", offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [40, 16], inflate: 1.0 },
+            { parent: "armL", offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [40, 16], mirror: true, inflate: 1.0 }
+        ]),
+        fallback: Object.freeze([
+            { parent: "body", offset: [0, -5.5, 0], pxSize: [8, 11, 4], uv: [16, 16], inflate: 0.9 },
+            { parent: "armR", offset: [0, -0.8, 0], pxSize: [4, 5.2, 4], uv: [40, 16], inflate: 0.9 },
+            { parent: "armL", offset: [0, -0.8, 0], pxSize: [4, 5.2, 4], uv: [40, 16], mirror: true, inflate: 0.9 }
+        ])
+    }),
+    // 2: Leggings (layer 2, inflate 0.5)
+    Object.freeze({
+        layer: 2,
+        textured: Object.freeze([
+            { parent: "body", offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], inflate: 0.5 },
+            { parent: "legBR", offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], inflate: 0.5 },
+            { parent: "legBL", offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], mirror: true, inflate: 0.5 }
+        ]),
+        fallback: Object.freeze([
+            { parent: "body", offset: [0, -10.0, 0], pxSize: [8, 4.0, 4], uv: [16, 16], inflate: 0.55 },
+            { parent: "legBR", offset: [0, -4.0, 0], pxSize: [4, 8.0, 4], uv: [0, 16], inflate: 0.5 },
+            { parent: "legBL", offset: [0, -4.0, 0], pxSize: [4, 8.0, 4], uv: [0, 16], mirror: true, inflate: 0.5 }
+        ])
+    }),
+    // 3: Boots (layer 1, inflate 1.0)
+    Object.freeze({
+        layer: 1,
+        textured: Object.freeze([
+            { parent: "legBR", offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], inflate: 1.0 },
+            { parent: "legBL", offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], mirror: true, inflate: 1.0 }
+        ]),
+        fallback: Object.freeze([
+            { parent: "legBR", offset: [0, -9.5, 0], pxSize: [4, 5.0, 4], uv: [0, 16], inflate: 0.9 },
+            { parent: "legBL", offset: [0, -9.5, 0], pxSize: [4, 5.0, 4], uv: [0, 16], mirror: true, inflate: 0.9 }
+        ])
+    })
+]);
+
+const _armorTexCache = new Map();
+
+function loadArmorLayerTexture(tierKey, layerNum, onResult) {
+    const cacheKey = `${tierKey}|${layerNum}`;
+    const existing = _armorTexCache.get(cacheKey);
+    if (existing) {
+        if (existing.state === "loaded" || existing.state === "none") {
+            onResult(existing.texture, existing.width, existing.height);
+        } else {
+            existing.waiters.push(onResult);
+        }
+        return;
+    }
+
+    const spec = PLAYER_ARMOR_TIERS[tierKey];
+    const paths = spec ? (layerNum === 2 ? spec.layer2 : spec.layer1) : [];
+    const entry = { state: "loading", texture: null, width: 64, height: 32, waiters: [onResult] };
+    _armorTexCache.set(cacheKey, entry);
+
+    const finish = (tex, w, h) => {
+        entry.state = tex ? "loaded" : "none";
+        entry.texture = tex || null;
+        entry.width = w || 64;
+        entry.height = h || 32;
+        const cbs = entry.waiters;
+        entry.waiters = [];
+        for (let i = 0; i < cbs.length; i++) cbs[i](entry.texture, entry.width, entry.height);
+    };
+
+    const tryNext = (idx) => {
+        if (idx >= paths.length) {
+            finish(null, 64, 32);
+            return;
+        }
+        loadEntityTexture(
+            paths[idx],
+            (tex, w, h) => finish(tex, w, h),
+            () => tryNext(idx + 1)
+        );
+    };
+    tryNext(0);
+}
+
+function resolveArmorTierFromKey(itemKey) {
+    if (!itemKey || typeof itemKey !== "string") return null;
+    const upper = itemKey.toUpperCase();
+    if (upper.startsWith("LEATHER_")) return "LEATHER";
+    if (upper.startsWith("IRON_")) return "IRON";
+    if (upper.startsWith("GOLDEN_") || upper.startsWith("GOLD_")) return "GOLDEN";
+    if (upper.startsWith("DIAMOND_")) return "DIAMOND";
+    return null;
+}
+
+const _playerHeld2DCache = new Map();
+
+function decodeTgaBufferToCanvas2D(arrayBuffer) {
+    const { tex, width, height } = decodeTgaToDataTexture(arrayBuffer);
+    const src = tex.image && tex.image.data ? tex.image.data : null;
+    tex.dispose();
+    if (!src) throw new Error("Empty TGA data");
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    const out = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+        const srcRow = (height - 1 - y) * width * 4;
+        const dstRow = y * width * 4;
+        out.set(src.subarray(srcRow, srcRow + width * 4), dstRow);
+    }
+    if (ctx) ctx.putImageData(new ImageData(out, width, height), 0, 0);
+    return canvas;
+}
+
+function tintDrawableForHeld2D(drawable, tintHex) {
+    const w = drawable.naturalWidth || drawable.width || 16;
+    const rawH = drawable.naturalHeight || drawable.height || 16;
+    const h = (rawH > w && (rawH % w) === 0) ? w : rawH;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(drawable, 0, 0, w, h, 0, 0, w, h);
+
+    if (typeof tintHex === "number" && tintHex !== 0xffffff) {
+        const tr = (tintHex >> 16) & 255;
+        const tg = (tintHex >> 8) & 255;
+        const tb = tintHex & 255;
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const d = imgData.data;
+        for (let p = 0; p < d.length; p += 4) {
+            if (d[p + 3] === 0) continue;
+            d[p] = (d[p] * tr) / 255;
+            d[p + 1] = (d[p + 1] * tg) / 255;
+            d[p + 2] = (d[p + 2] * tb) / 255;
+            d[p + 3] = 255;
+        }
+        ctx.putImageData(imgData, 0, 0);
+    }
+    return c;
+}
+
+function loadDrawable2D(path) {
+    if (typeof path === "string" && path.toLowerCase().endsWith(".tga")) {
+        return fetch(path)
+            .then((res) => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return res.arrayBuffer();
+            })
+            .then((buf) => decodeTgaBufferToCanvas2D(buf));
+    }
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = path;
+    });
+}
+
+/**
+ * 三人称プレイヤーの手持ち 2D アイテム用 3D 押し出しジオメトリ＆テクスチャをキャッシュ付きで取得
+ * （PNG / TGA / ティント / オーバーレイ対応）
+ */
+export function loadPlayerHeldItemVisual(iconSpec, onReady) {
+    if (!iconSpec) return null;
+    const spec = (typeof iconSpec === "string")
+        ? { cacheKey: iconSpec, texture: iconSpec, color: null, overlay: null, overlayColor: null }
+        : iconSpec;
+    if (!spec.texture) return null;
+
+    const cacheKey = spec.cacheKey || `${spec.texture}|${spec.color ?? ""}|${spec.overlay ?? ""}|${spec.overlayColor ?? ""}`;
+    const cached = _playerHeld2DCache.get(cacheKey);
+    if (cached) {
+        if (cached.ready && onReady) onReady(cached);
+        else if (!cached.ready && onReady) cached.callbacks.push(onReady);
+        return cached;
+    }
+
+    const entry = {
+        ready: false,
+        failed: false,
+        texture: null,
+        geometry: _heldItemFallbackGeo,
+        callbacks: onReady ? [onReady] : []
+    };
+    _playerHeld2DCache.set(cacheKey, entry);
+
+    const notify = () => {
+        entry.ready = true;
+        const cbs = entry.callbacks;
+        entry.callbacks = [];
+        for (let i = 0; i < cbs.length; i++) cbs[i](entry);
+    };
+
+    loadDrawable2D(spec.texture)
+        .then(async (baseDrawable) => {
+            const composed = tintDrawableForHeld2D(
+                baseDrawable,
+                typeof spec.color === "number" ? spec.color : 0xffffff
+            );
+            if (spec.overlay) {
+                try {
+                    const ovDrawable = await loadDrawable2D(spec.overlay);
+                    const ovCanvas = tintDrawableForHeld2D(
+                        ovDrawable,
+                        typeof spec.overlayColor === "number" ? spec.overlayColor : 0xffffff
+                    );
+                    const bCtx = composed.getContext("2d");
+                    bCtx.imageSmoothingEnabled = false;
+                    bCtx.drawImage(ovCanvas, 0, 0, composed.width, composed.height);
+                } catch (_) { }
+            }
+
+            const tex = new THREE.Texture(composed);
+            tex.magFilter = THREE.NearestFilter;
+            tex.minFilter = THREE.NearestFilter;
+            tex.generateMipmaps = false;
+            tex.wrapS = THREE.ClampToEdgeWrapping;
+            tex.wrapT = THREE.ClampToEdgeWrapping;
+            tex.needsUpdate = true;
+
+            entry.texture = tex;
+            entry.geometry = buildExtrudedHeldItemGeometry(composed);
+            notify();
+        })
+        .catch(() => {
+            entry.failed = true;
+            notify();
+        });
+
+    return entry;
+}
+
+/**
+ * Java Edition PlayerRenderer 準拠のプレイヤー3Dモデル（Steve ＋ 4部位防具レイヤー）を生成する
+ */
+export function createPlayerMesh(texturePath = "textures/entity/steve.png") {
+    const def = (texturePath === PLAYER_MODEL_DEF.texture)
+        ? PLAYER_MODEL_DEF
+        : Object.freeze({ ...PLAYER_MODEL_DEF, texture: texturePath });
+    const mesh = createMobMesh(def);
+
+    // Java Edition PlayerRenderer#scale (0.9375F = 15/16) に完全一致
+    if (mesh.userData.visualPivot) {
+        mesh.userData.visualPivot.scale.setScalar(0.9375);
+    }
+
+    const parts = mesh.userData.partGroups || {};
+    const partMaterials = mesh.userData.partMaterials || [];
+
+    // 4部位（0:頭, 1:胴, 2:脚, 3:足）の防具メッシュを各関節グループへ直接マウント
+    const armorSlots = new Array(4);
+    const currentArmorKeys = ["", "", "", ""];
+
+    for (let s = 0; s < 4; s++) {
+        const slotSpec = PLAYER_ARMOR_SLOT_PARTS[s];
+        const texMat = new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            alphaTest: 0.5,
+            side: THREE.DoubleSide
+        });
+        texMat.userData.baseColor = new THREE.Color(0xffffff);
+        partMaterials.push(texMat);
+
+        const fbMat = new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            side: THREE.FrontSide
+        });
+        fbMat.userData.baseColor = new THREE.Color(0xffffff);
+        partMaterials.push(fbMat);
+
+        const texturedMeshes = [];
+        for (let i = 0; i < slotSpec.textured.length; i++) {
+            const p = slotSpec.textured[i];
+            const parentGroup = parts[p.parent];
+            if (!parentGroup) continue;
+            const g = createMinecraftPartGeometry(p, 64, 32);
+            const m = new THREE.Mesh(g, texMat);
+            m.visible = false;
+            m.userData.partDef = p;
+            parentGroup.add(m);
+            texturedMeshes.push(m);
+        }
+
+        const fallbackMeshes = [];
+        for (let i = 0; i < slotSpec.fallback.length; i++) {
+            const p = slotSpec.fallback[i];
+            const parentGroup = parts[p.parent];
+            if (!parentGroup) continue;
+            const g = createMinecraftPartGeometry(p, 64, 32);
+            const m = new THREE.Mesh(g, fbMat);
+            m.visible = false;
+            parentGroup.add(m);
+            fallbackMeshes.push(m);
+        }
+
+        armorSlots[s] = {
+            layer: slotSpec.layer,
+            texMat,
+            fbMat,
+            texturedMeshes,
+            fallbackMeshes,
+            token: 0
+        };
+    }
+
+    const setSlotVisible = (slotObj, showTextured, showFallback) => {
+        for (let i = 0; i < slotObj.texturedMeshes.length; i++) {
+            slotObj.texturedMeshes[i].visible = showTextured;
+        }
+        for (let i = 0; i < slotObj.fallbackMeshes.length; i++) {
+            slotObj.fallbackMeshes[i].visible = showFallback;
+        }
+    };
+
+    const setArmorKeys = (keys4) => {
+        if (!Array.isArray(keys4)) return;
+        for (let s = 0; s < 4; s++) {
+            const nextKey = keys4[s] ? String(keys4[s]) : "";
+            if (nextKey === currentArmorKeys[s]) continue;
+            currentArmorKeys[s] = nextKey;
+
+            const slotObj = armorSlots[s];
+            slotObj.token++;
+            const tok = slotObj.token;
+
+            const tierKey = resolveArmorTierFromKey(nextKey);
+            if (!tierKey) {
+                setSlotVisible(slotObj, false, false);
+                continue;
+            }
+
+            const tierSpec = PLAYER_ARMOR_TIERS[tierKey];
+            // ロード完了までフォールバック3D防具を即表示し、テクスチャが揃えば自動切替
+            slotObj.fbMat.userData.baseColor.setHex(tierSpec.fallbackColor);
+            slotObj.fbMat.color.setHex(tierSpec.fallbackColor);
+            setSlotVisible(slotObj, false, true);
+
+            loadArmorLayerTexture(tierKey, slotObj.layer, (tex, tw, th) => {
+                if (mesh.userData.disposed || slotObj.token !== tok) return;
+                if (!tex) return;
+
+                for (let i = 0; i < slotObj.texturedMeshes.length; i++) {
+                    const m = slotObj.texturedMeshes[i];
+                    const p = m.userData.partDef;
+                    applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], p.uv[0], p.uv[1], tw, th, p.mirror === true);
+                }
+                slotObj.texMat.map = tex;
+                slotObj.texMat.userData.baseColor.setHex(tierSpec.tint);
+                slotObj.texMat.color.setHex(tierSpec.tint);
+                slotObj.texMat.needsUpdate = true;
+                setSlotVisible(slotObj, true, false);
+            });
+        }
+    };
+
+    mesh.userData.setArmorKeys = setArmorKeys;
+    return mesh;
 }
 
 export function disposeMobMesh(root) {

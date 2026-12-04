@@ -354,8 +354,115 @@ export function createInventoryUI(deps) {
         sharedCamera.lookAt(0, 0, 0);
     }
 
+    function decodeTgaToCanvas(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        if (bytes.length < 18) throw new Error("Invalid TGA header");
+
+        const idLength = bytes[0];
+        const colorMapType = bytes[1];
+        const imageType = bytes[2];
+        const colorMapLen = bytes[5] | (bytes[6] << 8);
+        const colorMapDepth = bytes[7];
+        const width = bytes[12] | (bytes[13] << 8);
+        const height = bytes[14] | (bytes[15] << 8);
+        const bpp = bytes[16];
+        const descriptor = bytes[17];
+
+        if (width <= 0 || height <= 0) throw new Error("Invalid TGA dimensions");
+        if (imageType !== 2 && imageType !== 10 && imageType !== 3 && imageType !== 11) {
+            throw new Error(`Unsupported TGA imageType: ${imageType}`);
+        }
+        const bytesPerPixel = bpp >> 3;
+        if (bytesPerPixel !== 1 && bytesPerPixel !== 3 && bytesPerPixel !== 4) {
+            throw new Error(`Unsupported TGA bpp: ${bpp}`);
+        }
+
+        const colorMapBytes = (colorMapType !== 0) ? colorMapLen * Math.ceil(colorMapDepth / 8) : 0;
+        let offset = 18 + idLength + colorMapBytes;
+
+        const totalPixels = width * height;
+        const rgba = new Uint8ClampedArray(totalPixels * 4);
+        const originTop = (descriptor & 0x20) !== 0;
+        const originRight = (descriptor & 0x10) !== 0;
+
+        let r = 0, g = 0, b = 0, a = 255;
+        let hasZeroAlphaColor = false;
+        const readNext = () => {
+            if (bytesPerPixel === 4) {
+                b = bytes[offset++];
+                g = bytes[offset++];
+                r = bytes[offset++];
+                a = bytes[offset++];
+            } else if (bytesPerPixel === 3) {
+                b = bytes[offset++];
+                g = bytes[offset++];
+                r = bytes[offset++];
+                a = 255;
+            } else {
+                r = g = b = bytes[offset++];
+                a = 255;
+            }
+        };
+
+        const writePixel = (pixelIdx) => {
+            const row = (pixelIdx / width) | 0;
+            const col = pixelIdx - row * width;
+            // Canvas 2D は row=0 が上端のため、左下原点(originTop=false)の TGA を上下反転する
+            const dstRow = originTop ? row : (height - 1 - row);
+            const dstCol = originRight ? (width - 1 - col) : col;
+            const di = (dstRow * width + dstCol) * 4;
+            rgba[di] = r;
+            rgba[di + 1] = g;
+            rgba[di + 2] = b;
+            rgba[di + 3] = a;
+            if (a === 0 && (r | g | b) !== 0) hasZeroAlphaColor = true;
+        };
+
+        const isRle = (imageType === 10 || imageType === 11);
+        let pIdx = 0;
+        if (!isRle) {
+            while (pIdx < totalPixels && offset + bytesPerPixel <= bytes.length) {
+                readNext();
+                writePixel(pIdx++);
+            }
+        } else {
+            while (pIdx < totalPixels && offset < bytes.length) {
+                const header = bytes[offset++];
+                const count = (header & 0x7F) + 1;
+                if ((header & 0x80) !== 0) {
+                    readNext();
+                    for (let k = 0; k < count && pIdx < totalPixels; k++) writePixel(pIdx++);
+                } else {
+                    for (let k = 0; k < count && pIdx < totalPixels; k++) {
+                        readNext();
+                        writePixel(pIdx++);
+                    }
+                }
+            }
+        }
+
+        const c = document.createElement("canvas");
+        c.width = width;
+        c.height = height;
+        const ctx = c.getContext("2d");
+        if (ctx) ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+        return c;
+    }
+
     function loadImage(src) {
         if (imageCache.has(src)) return Promise.resolve(imageCache.get(src));
+        if (typeof src === "string" && src.toLowerCase().endsWith(".tga")) {
+            return fetch(src)
+                .then((res) => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    return res.arrayBuffer();
+                })
+                .then((buf) => {
+                    const canvas = decodeTgaToCanvas(buf);
+                    imageCache.set(src, canvas);
+                    return canvas;
+                });
+        }
         return new Promise((res, rej) => {
             const img = new Image();
             img.onload = () => {
@@ -619,6 +726,7 @@ export function createInventoryUI(deps) {
                 d[p] = (d[p] * tr) / 255;
                 d[p + 1] = (d[p + 1] * tg) / 255;
                 d[p + 2] = (d[p + 2] * tb) / 255;
+                d[p + 3] = 255;
             }
             cCtx.putImageData(imgData, 0, 0);
         }
@@ -712,6 +820,9 @@ export function createInventoryUI(deps) {
     const survivalViewEl = document.getElementById("survival-inventory-view");
     const mainInvGridEl = document.getElementById("player-main-inventory");
     const hotbarInvGridEl = document.getElementById("player-hotbar-inventory");
+    const armorSlotsPanelEl = document.getElementById("armor-slots-panel");
+    const armorSlotsGridEl = document.getElementById("player-armor-slots");
+    const armorDefenseBadgeEl = document.getElementById("armor-defense-badge");
     const craftingGridEl = document.getElementById("crafting-grid");
     const craftingOutputEl = document.getElementById("crafting-output-slot");
     const craftGridBadgeEl = document.getElementById("craft-grid-badge");
@@ -861,7 +972,7 @@ export function createInventoryUI(deps) {
                 e.stopPropagation();
                 if (touchMode === id) return;
                 if (cursorItem && cursorItem.key && cursorItem.count > 0) {
-                    returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count);
+                    returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null);
                     cursorItem = null;
                     renderCursorItem();
                     syncAllInventoryViews();
@@ -1233,9 +1344,45 @@ export function createInventoryUI(deps) {
         }
     }
 
-    // --- サバイバル36スロット DOM 参照 ---
+    // --- サバイバル36スロット ＋ 防具4スロット DOM 参照 ---
+    const ARMOR_PLACEHOLDERS = ["頭", "胴", "脚", "足"];
     const survivalSlotEls = new Array(36);
+    const armorSlotEls = new Array(4);
     let craftingSlotEls = [];
+
+    function getArmorSlotIndexForKey(key) {
+        if (!key) return -1;
+        const bid = keyToId(key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        return (cfg && cfg.isArmor === true && Number.isInteger(cfg.armorSlot)) ? cfg.armorSlot : -1;
+    }
+
+    function readArmorSlot(armorIdx) {
+        return (typeof store.getArmorSlot === "function") ? store.getArmorSlot(armorIdx) : null;
+    }
+
+    function writeArmorSlot(armorIdx, item) {
+        if (typeof store.setArmorSlot !== "function") return;
+        if (!item || !item.key || item.count <= 0) {
+            store.clearArmorSlot(armorIdx);
+            return;
+        }
+        store.setArmorSlot(armorIdx, item.key, Number.isInteger(item.durability) ? item.durability : null);
+    }
+
+    function renderArmorSlots() {
+        for (let i = 0; i < 4; i++) {
+            const el = armorSlotEls[i];
+            if (!el) continue;
+            const item = readArmorSlot(i);
+            renderItemIntoSlot(el, item, false, false);
+            el.classList.toggle("is-empty-armor", !item);
+        }
+        if (armorDefenseBadgeEl && typeof store.getArmorSummary === "function") {
+            const summary = store.getArmorSummary();
+            armorDefenseBadgeEl.textContent = `防御 ${summary.defense}/20`;
+        }
+    }
 
     function renderCursorItem() {
         if (!cursorItemEl) return;
@@ -1325,19 +1472,39 @@ export function createInventoryUI(deps) {
         renderHudHotbar();
         if (isOpen) {
             renderSurvivalSlots();
+            renderArmorSlots();
             renderCraftingSlotsUI();
             if (recipeBookOpen) renderRecipeBookList();
         }
         syncActiveBlockFromSelectedSlot();
     }
 
-    // --- スロット共通クリック操作（左クリック全移動・右クリック分割/1個設置・Shift高速移動） ---
-    function handleSlotClick(getSlotFn, setSlotFn, isRightClick, isShiftClick, slotIndexForShift = -1) {
+    // --- スロット共通クリック操作（左クリック全移動・右クリック分割/1個設置・Shift高速移動・防具部位制約） ---
+    function handleSlotClick(getSlotFn, setSlotFn, isRightClick, isShiftClick, slotIndexForShift = -1, armorFilterIdx = -1) {
         const cur = getSlotFn();
 
-        // Shift + 左クリック: ホットバー(0..8) ⇔ メイン持ち物(9..35) へ高速移動
+        // 防具スロットで Shift + 左クリック: 持ち物へ外す
+        if (isShiftClick && !isRightClick && armorFilterIdx >= 0) {
+            if (!cur) return;
+            const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null);
+            setSlotFn(remaining > 0 ? cloneItemWithDurability(cur, remaining) : null);
+            syncAllInventoryViews();
+            return;
+        }
+
+        // Shift + 左クリック: 防具アイテムなら空き防具スロットへ即装着、それ以外は ホットバー ⇔ メイン持ち物
         if (isShiftClick && !isRightClick && slotIndexForShift >= 0) {
             if (!cur) return;
+            if (!isCraftingTableSession) {
+                const targetArmorIdx = getArmorSlotIndexForKey(cur.key);
+                if (targetArmorIdx >= 0 && !readArmorSlot(targetArmorIdx)) {
+                    writeArmorSlot(targetArmorIdx, cloneItemWithDurability(cur, 1));
+                    const left = cur.count - 1;
+                    setSlotFn(left > 0 ? cloneItemWithDurability(cur, left) : null);
+                    syncAllInventoryViews();
+                    return;
+                }
+            }
             const inHotbar = slotIndexForShift < 9;
             const start = inHotbar ? 9 : 0;
             const end = inHotbar ? 36 : 9;
@@ -1363,6 +1530,10 @@ export function createInventoryUI(deps) {
             }
             setSlotFn(remaining > 0 ? cloneItemWithDurability(cur, remaining) : null);
             syncAllInventoryViews();
+            return;
+        }
+
+        if (cursorItem && armorFilterIdx >= 0 && getArmorSlotIndexForKey(cursorItem.key) !== armorFilterIdx) {
             return;
         }
 
@@ -1474,20 +1645,22 @@ export function createInventoryUI(deps) {
     /**
      * 統合版 (Bedrock Pocket UI) 風タップ処理（持ち物・ホットバー・2x2/3x3作業台共通）
      */
-    function handlePocketInvSlotTap(slotEl, kind, getFn, setFn, slotIdx = -1) {
+    function handlePocketInvSlotTap(slotEl, kind, getFn, setFn, slotIdx = -1, armorFilterIdx = -1) {
         const cur = getFn();
 
-        // 1. 即移動モード: ワンタップで ホットバー⇔持ち物 または クラフト枠→持ち物 へ移動
+        // 1. 即移動モード: ワンタップで 防具脱着 / ホットバー⇔持ち物 / クラフト枠→持ち物
         if (touchMode === "quick") {
             clearTouchSelection();
             if (!cur) return;
-            if (kind === "craft") {
-                const { remaining } = store.addItem(cur.key, cur.count);
+            if (kind === "armor") {
+                handleSlotClick(getFn, setFn, false, true, -1, armorFilterIdx);
+            } else if (kind === "craft") {
+                const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null);
                 setFn(remaining > 0 ? cloneItemWithDurability(cur, remaining) : null);
                 refreshCraftingOutput();
                 syncAllInventoryViews();
             } else if (slotIdx >= 0) {
-                handleSlotClick(getFn, setFn, false, true, slotIdx);
+                handleSlotClick(getFn, setFn, false, true, slotIdx, -1);
             }
             return;
         }
@@ -1495,7 +1668,7 @@ export function createInventoryUI(deps) {
         // 2. 入替 / 1個 / 半分モード: 1回目タップで選択(緑枠) -> 2回目タップで移動・分割・入替
         if (!selectedSlot) {
             if (!cur) return;
-            selectedSlot = { el: slotEl, kind, getFn, setFn, slotIdx };
+            selectedSlot = { el: slotEl, kind, getFn, setFn, slotIdx, armorFilterIdx };
             slotEl.classList.add("touch-selected");
             return;
         }
@@ -1507,6 +1680,16 @@ export function createInventoryUI(deps) {
 
         const src = selectedSlot.getFn();
         if (!src) {
+            clearTouchSelection();
+            return;
+        }
+
+        // 防具スロットの部位制約チェック（移動先・入替先の両方）
+        if (armorFilterIdx >= 0 && getArmorSlotIndexForKey(src.key) !== armorFilterIdx) {
+            clearTouchSelection();
+            return;
+        }
+        if (cur && selectedSlot.armorFilterIdx >= 0 && getArmorSlotIndexForKey(cur.key) !== selectedSlot.armorFilterIdx) {
             clearTouchSelection();
             return;
         }
@@ -1573,7 +1756,7 @@ export function createInventoryUI(deps) {
     /**
      * PC マウス操作とスマホタッチ操作（スクロール誤爆防止つき）を統一バインド
      */
-    function bindInvSlotEvents(slotEl, kind, getFn, setFn, slotIdx = -1) {
+    function bindInvSlotEvents(slotEl, kind, getFn, setFn, slotIdx = -1, armorFilterIdx = -1) {
         slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
 
         let startX = 0;
@@ -1600,7 +1783,7 @@ export function createInventoryUI(deps) {
             e.stopPropagation();
             lastTouchTapTime = performance.now();
             if (touchMode === "normal") touchMode = "swap";
-            handlePocketInvSlotTap(slotEl, kind, getFn, setFn, slotIdx);
+            handlePocketInvSlotTap(slotEl, kind, getFn, setFn, slotIdx, armorFilterIdx);
         }, { passive: false });
 
         slotEl.addEventListener("mousedown", (e) => {
@@ -1613,16 +1796,16 @@ export function createInventoryUI(deps) {
             lastMouseX = e.clientX;
             lastMouseY = e.clientY;
             if (e.button === 0 && !e.shiftKey && !cursorItem && touchMode !== "normal") {
-                handlePocketInvSlotTap(slotEl, kind, getFn, setFn, slotIdx);
+                handlePocketInvSlotTap(slotEl, kind, getFn, setFn, slotIdx, armorFilterIdx);
                 return;
             }
-            handleSlotClick(getFn, setFn, e.button === 2, !!e.shiftKey, slotIdx);
+            handleSlotClick(getFn, setFn, e.button === 2, !!e.shiftKey, slotIdx, armorFilterIdx);
         });
     }
 
-    function returnItemToInventoryOrDrop(key, count) {
+    function returnItemToInventoryOrDrop(key, count, durability = null) {
         if (!key || count <= 0) return;
-        const { remaining } = store.addItem(key, count);
+        const { remaining } = store.addItem(key, count, durability);
         if (remaining > 0 && typeof onDropOverflow === "function") {
             const bid = keyToId(key);
             if (bid > 0) onDropOverflow(bid, remaining);
@@ -1633,7 +1816,7 @@ export function createInventoryUI(deps) {
         for (let i = 0; i < craftingSlots.length; i++) {
             const item = craftingSlots[i];
             if (item && item.key && item.count > 0) {
-                returnItemToInventoryOrDrop(item.key, item.count);
+                returnItemToInventoryOrDrop(item.key, item.count, item.durability ?? null);
                 craftingSlots[i] = null;
             }
         }
@@ -1881,6 +2064,26 @@ export function createInventoryUI(deps) {
         mainInvGridEl.innerHTML = "";
         hotbarInvGridEl.innerHTML = "";
 
+        if (armorSlotsGridEl) {
+            armorSlotsGridEl.innerHTML = "";
+            for (let i = 0; i < 4; i++) {
+                const slotEl = document.createElement("div");
+                slotEl.className = "inv-slot armor-slot is-empty-armor";
+                slotEl.dataset.armorPlaceholder = ARMOR_PLACEHOLDERS[i];
+                attachTooltip(slotEl, () => Number(slotEl.dataset.blocktype || 0));
+                bindInvSlotEvents(
+                    slotEl,
+                    "armor",
+                    () => readArmorSlot(i),
+                    (next) => writeArmorSlot(i, next),
+                    -1,
+                    i
+                );
+                armorSlotsGridEl.appendChild(slotEl);
+                armorSlotEls[i] = slotEl;
+            }
+        }
+
         const createManagedSlot = (slotIdx) => {
             const slotEl = document.createElement("div");
             slotEl.className = "inv-slot";
@@ -1993,9 +2196,13 @@ export function createInventoryUI(deps) {
             hotbarEl.style.display = (isOpen && showSurvivalView) ? "none" : "";
         }
 
+        if (armorSlotsPanelEl) {
+            armorSlotsPanelEl.style.display = (showSurvivalView && !isCraftingTableSession) ? "flex" : "none";
+        }
         syncActionControlsVisibility();
         if (showSurvivalView) {
             renderSurvivalSlots();
+            renderArmorSlots();
             refreshCraftingOutput();
             if (recipeBookOpen) renderRecipeBookList();
         }
@@ -2191,7 +2398,7 @@ export function createInventoryUI(deps) {
 
         // カーソル保持中・クラフト枠残置中のアイテムを紛失せず持ち物へ自動返却
         if (cursorItem && cursorItem.key && cursorItem.count > 0) {
-            returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count);
+            returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null);
             cursorItem = null;
             renderCursorItem();
         }
@@ -2317,7 +2524,7 @@ export function createInventoryUI(deps) {
         if (!bid || bid === BLOCK_TYPES.SKY) return null;
 
         if (!isSurvivalMode()) {
-            return { blockId: bid, key: cur.key, count: dropAll ? MAX_STACK_SIZE : 1 };
+            return { blockId: bid, key: cur.key, count: dropAll ? getMaxStackForKey(cur.key) : 1 };
         }
 
         const dropCount = dropAll ? cur.count : 1;

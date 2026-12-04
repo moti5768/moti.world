@@ -381,7 +381,8 @@ function injectContainerStyles() {
             transform: translateX(-50%);
             width: min(460px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
             display: none;
-            justify-content: flex-end;
+            justify-content: space-between;
+            align-items: center;
             pointer-events: none;
             z-index: 1500;
             font-family: monospace, sans-serif;
@@ -438,9 +439,11 @@ export function createContainerUI(deps) {
     const survivalExtraHud = document.createElement("div");
     survivalExtraHud.id = "mc-hud-extra";
     survivalExtraHud.innerHTML = `
-        <div id="mc-hud-air" class="mc-hud-bar" style="color:#55ccff;"></div>
+        <div id="mc-hud-armor" class="mc-hud-bar" style="color:#c8dcf0; visibility:hidden;"></div>
+        <div id="mc-hud-air" class="mc-hud-bar" style="color:#55ccff; visibility:hidden;"></div>
     `;
     document.body.appendChild(survivalExtraHud);
+    const hudArmorEl = survivalExtraHud.querySelector("#mc-hud-armor");
     const hudAirEl = survivalExtraHud.querySelector("#mc-hud-air");
 
     const fireVignetteEl = document.createElement("div");
@@ -1462,14 +1465,31 @@ export function createContainerUI(deps) {
         // 炎上エフェクトは FirstPersonHand の fire_0 オーバーレイへ一本化
         if (fireVignetteEl.style.display !== "none") fireVignetteEl.style.display = "none";
 
+        const armorDef = (playerData && typeof playerData.getArmorSummary === "function")
+            ? (playerData.getArmorSummary().defense | 0)
+            : 0;
+        const showArmor = armorDef > 0;
         const showAir = !!isUnderwater;
-        survivalExtraHud.style.display = showAir ? "flex" : "none";
+
+        survivalExtraHud.style.display = (showArmor || showAir) ? "flex" : "none";
+        if (showArmor) {
+            const shields = Math.max(0, Math.min(10, Math.ceil(armorDef / 2)));
+            const armorStr = "◈".repeat(shields) + "◇".repeat(10 - shields) + ` ${armorDef}/20`;
+            if (hudArmorEl.textContent !== armorStr) hudArmorEl.textContent = armorStr;
+            hudArmorEl.style.visibility = "visible";
+        } else {
+            hudArmorEl.style.visibility = "hidden";
+        }
+
         if (showAir) {
             const maxAir = playerDataObj.maxAir || 300;
             const curAir = Number.isFinite(playerDataObj.air) ? playerDataObj.air : maxAir;
             const bubbles = Math.max(0, Math.min(10, Math.ceil((Math.max(0, curAir) / maxAir) * 10)));
             const airStr = "●".repeat(bubbles) + "○".repeat(10 - bubbles);
             if (hudAirEl.textContent !== airStr) hudAirEl.textContent = airStr;
+            hudAirEl.style.visibility = "visible";
+        } else {
+            hudAirEl.style.visibility = "hidden";
         }
     }
 

@@ -864,6 +864,17 @@ canvas,
     z-index: 300;
 }
 
+#btn-camera {
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+}
+
+#btn-camera.is-third-person {
+    background: rgba(45, 110, 185, 0.85);
+    outline: 1.5px solid rgba(160, 220, 255, 0.9);
+    outline-offset: -1.5px;
+}
+
 /* ======================================================
    【複数ワールド選択・作成・名前変更モーダル】
    ====================================================== */
@@ -1104,6 +1115,48 @@ canvas,
     background: rgba(0, 0, 0, 0.08);
     border: 2px solid #8b8b8b;
     align-items: flex-start;
+}
+
+.armor-slots-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.armor-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.armor-slot-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 42px);
+    grid-auto-rows: 42px;
+    gap: 3px;
+}
+
+.inv-slot.armor-slot.is-empty-armor::after {
+    content: attr(data-armor-placeholder);
+    color: rgba(255, 255, 255, 0.45);
+    font-family: monospace, sans-serif;
+    font-size: 13px;
+    font-weight: bold;
+    pointer-events: none;
+}
+
+@media (max-width: 600px),
+(max-height: 540px) {
+    .armor-slot-grid {
+        grid-template-columns: repeat(4, 34px);
+        grid-auto-rows: 34px;
+        gap: 2px;
+    }
+
+    .inv-slot.armor-slot.is-empty-armor::after {
+        font-size: 11px;
+    }
 }
 
 .crafting-left {

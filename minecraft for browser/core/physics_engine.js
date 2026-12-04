@@ -33,6 +33,7 @@ const JAVA_INPUT_DAMPING = 0.98;        // LocalPlayer#aiStep の入力係数
 const JAVA_WALK_SPEED = 0.1;            // 定常 4.317 blocks/s
 const JAVA_SPRINT_MULT = 1.3;           // 定常 5.612 blocks/s
 const JAVA_SNEAK_INPUT_MULT = 0.3;      // 定常 1.295 blocks/s
+const JAVA_USE_ITEM_INPUT_MULT = 0.2;   // LocalPlayer#aiStep (弓引き絞り・食事中の移動入力 0.2倍)
 const JAVA_AIR_ACCEL = 0.02;
 const JAVA_AIR_SPRINT_ACCEL = 0.026;    // 0.02 * 1.3
 const JAVA_JUMP_VELOCITY = 0.42;        // 最高到達高度 1.2522 blocks
@@ -83,6 +84,7 @@ export function createPhysicsEngine(deps) {
         getYaw,
         getSneakActive,
         getDashActive,
+        getIsUsingItem = () => false,
         getFlightMode,
         getWasUnderwater,
         getWasInLava = () => false,
@@ -92,6 +94,7 @@ export function createPhysicsEngine(deps) {
 
     let jumpCooldown = 0;
     let lastHorizontalCollision = false;
+    let lastLandedThisStep = false;
     let pendingPhysicsMode = "normal";   // "normal" | "flight" | "water"
     let pendingGroundFriction = JAVA_AIR_DRAG_XZ;
     let pendingOnLadder = false;
@@ -165,7 +168,10 @@ export function createPhysicsEngine(deps) {
     // ======================================================
     // 1. 衝突ボックス収集・解析的軸別クリップ
     // ======================================================
-    function collectCollisionBoxes(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ) {
+    function collectCollisionBoxes(
+        sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
+        ignoreX = 0x7FFFFFFF, ignoreY = 0x7FFFFFFF, ignoreZ = 0x7FFFFFFF
+    ) {
         const ix0 = Math.floor(sMinX) | 0;
         const ix1 = Math.floor(sMaxX) | 0;
         const iy0 = Math.floor(sMinY - 0.55) | 0;
@@ -180,6 +186,7 @@ export function createPhysicsEngine(deps) {
             if (y < 0 || y >= CHUNK_HEIGHT) continue;
             for (let x = ix0; x <= ix1; x = (x + 1) | 0) {
                 for (let z = iz0; z <= iz1; z = (z + 1) | 0) {
+                    if (x === ignoreX && y === ignoreY && z === ignoreZ) continue;
                     const rawVoxel = getVoxelAtWorld(x, y, z, true) | 0;
                     if (rawVoxel <= 0) continue;
 
@@ -422,6 +429,7 @@ export function createPhysicsEngine(deps) {
         const pos = player.position;
         const vel = player.velocity;
         lastHorizontalCollision = false;
+        lastLandedThisStep = false;
 
         let dx = vel.x * dt;
         let dy = vel.y * dt;
@@ -513,53 +521,142 @@ export function createPhysicsEngine(deps) {
         pos.y += resY;
         pos.z += resZ;
 
+        const landed = hitGround || steppedUp;
         lastHorizontalCollision = hitX || hitZ;
+        lastLandedThisStep = landed;
         if (hitX) vel.x = 0;
         if (hitZ) vel.z = 0;
         if (hitGround || hitCeiling || (steppedUp && !inFluid)) vel.y = 0;
         else if (steppedUp && inFluid && vel.y < 0) vel.y = 0;
-        if (hitGround || steppedUp) player.onGround = true;
+        if (landed) player.onGround = true;
+    }
+
+    function isColumnBlockedForPlayer(bx, bz, minY, maxY) {
+        const iy0 = Math.floor(minY + 1e-4) | 0;
+        const iy1 = Math.floor(maxY - 1e-4) | 0;
+        for (let y = iy0; y <= iy1; y = (y + 1) | 0) {
+            if (y < 0 || y >= CHUNK_HEIGHT) continue;
+            const rawVoxel = getVoxelAtWorld(bx, y, bz, true) | 0;
+            if (rawVoxel <= 0) continue;
+            const id = getRawBlockId(rawVoxel);
+            const cfg = blockConfigFastArray[id];
+            if (!cfg || cfg.collision === false) continue;
+
+            const gType = cfg.geometryType;
+            if (!gType || gType === "cube" || gType === "leaves") {
+                return true;
+            }
+
+            const meta = getRawLocalState(rawVoxel);
+            const relBoxes = getCollisionBoxesReadOnly(gType, meta);
+            const tMeta = getTransformMeta(id, meta);
+            for (let j = 0, len = relBoxes.length; j < len; j++) {
+                let src = relBoxes[j];
+                if (tMeta !== 0) {
+                    applyRotationToCollisionBox(src, tMeta, _collRotBox);
+                    src = _collRotBox;
+                }
+                if (maxY > y + src.min.y + COLL_OVERLAP_EPS && minY < y + src.max.y - COLL_OVERLAP_EPS) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     function resolvePlayerCollision() {
         axisSeparatedCollisionResolve(PHYSICS_STEP_DT);
 
+        if (getFlightMode()) return;
+
         _playerSizeTmp.h = getCurrentPlayerHeight();
         _playerSizeTmp.r = PLAYER_RADIUS - COLLISION_MARGIN;
+        const aabb = getPlayerAABB(player.position, _playerSizeTmp);
+        if (!checkAABBCollision(aabb)) return;
 
-        if (!checkAABBCollision(getPlayerAABB(player.position, _playerSizeTmp))) return;
+        // Java Edition LocalPlayer#moveTowardsClosestSpace 準拠:
+        // 上方向(+Y)へは絶対に無理やり押し上げず、水平4方向の空き空間へ穏やかに押し出す
+        const px = player.position.x;
+        const pz = player.position.z;
+        const bx = Math.floor(px) | 0;
+        const bz = Math.floor(pz) | 0;
+        const minY = aabb.min.y;
+        const maxY = aabb.max.y;
 
-        let bestDir = null;
+        const fracX = px - bx;
+        const fracZ = pz - bz;
+        let bestDirX = 0;
+        let bestDirZ = 0;
         let bestDist = Infinity;
 
-        for (let i = 0; i < COLLISION_DIRECTIONS.length; i++) {
-            const dir = COLLISION_DIRECTIONS[i];
-            let low = 0, high = 1.0;
-            let foundDist = null;
-
-            for (let j = 0; j < 8; j++) {
-                const mid = (low + high) * 0.5;
-                _moveTempVec.copy(player.position).addScaledVector(dir, mid);
-
-                if (!checkAABBCollision(getPlayerAABB(_moveTempVec, _playerSizeTmp))) {
-                    foundDist = mid;
-                    high = mid;
-                } else {
-                    low = mid;
-                }
-            }
-
-            if (foundDist !== null && foundDist < bestDist) {
-                bestDist = foundDist;
-                bestDir = dir;
-                if (bestDist < 0.01) break;
-            }
+        if (!isColumnBlockedForPlayer(bx - 1, bz, minY, maxY) && fracX < bestDist) {
+            bestDist = fracX;
+            bestDirX = -1;
+            bestDirZ = 0;
+        }
+        if (!isColumnBlockedForPlayer(bx + 1, bz, minY, maxY) && (1.0 - fracX) < bestDist) {
+            bestDist = 1.0 - fracX;
+            bestDirX = 1;
+            bestDirZ = 0;
+        }
+        if (!isColumnBlockedForPlayer(bx, bz - 1, minY, maxY) && fracZ < bestDist) {
+            bestDist = fracZ;
+            bestDirX = 0;
+            bestDirZ = -1;
+        }
+        if (!isColumnBlockedForPlayer(bx, bz + 1, minY, maxY) && (1.0 - fracZ) < bestDist) {
+            bestDist = 1.0 - fracZ;
+            bestDirX = 0;
+            bestDirZ = 1;
         }
 
-        if (bestDir) {
-            player.position.addScaledVector(bestDir, bestDist);
-        } else if (!getWasUnderwater() && !getWasInLava() && !getFlightMode()) {
-            player.position.y += 0.1;
+        if (bestDirX !== 0) {
+            player.velocity.x = bestDirX * 0.1;
+        } else if (bestDirZ !== 0) {
+            player.velocity.z = bestDirZ * 0.1;
+        }
+    }
+
+    /**
+     * Java Edition PistonMovingBlockEntity#moveCollidedEntities 準拠:
+     * ピストンによる押し出し変位を進行先の壁・天井との衝突クリップ付きで適用する（余計なジャンプ・速度加算なし）
+     */
+    function pushPlayerByPiston(
+        moveX, moveY, moveZ,
+        ignoreX = 0x7FFFFFFF, ignoreY = 0x7FFFFFFF, ignoreZ = 0x7FFFFFFF
+    ) {
+        if (moveX === 0 && moveY === 0 && moveZ === 0) return;
+
+        const pos = player.position;
+        const aabb = getPlayerAABB(pos);
+        const oMinX = aabb.min.x, oMinY = aabb.min.y, oMinZ = aabb.min.z;
+        const oMaxX = aabb.max.x, oMaxY = aabb.max.y, oMaxZ = aabb.max.z;
+
+        const sMinX = (moveX < 0 ? oMinX + moveX : oMinX) - 0.05;
+        const sMaxX = (moveX > 0 ? oMaxX + moveX : oMaxX) + 0.05;
+        const sMinY = (moveY < 0 ? oMinY + moveY : oMinY) - 0.05;
+        const sMaxY = (moveY > 0 ? oMaxY + moveY : oMaxY) + 0.05;
+        const sMinZ = (moveZ < 0 ? oMinZ + moveZ : oMinZ) - 0.05;
+        const sMaxZ = (moveZ > 0 ? oMaxZ + moveZ : oMaxZ) + 0.05;
+
+        const boxCount = collectCollisionBoxes(
+            sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
+            ignoreX, ignoreY, ignoreZ
+        );
+
+        let rx = 0, ry = 0, rz = 0;
+        if (moveY !== 0) ry = clipAxisY(oMinX, oMinY, oMinZ, oMaxX, oMaxY, oMaxZ, moveY, boxCount);
+        if (moveX !== 0) rx = clipAxisX(oMinX, oMinY + ry, oMinZ, oMaxX, oMaxY + ry, oMaxZ, moveX, boxCount);
+        if (moveZ !== 0) rz = clipAxisZ(oMinX + rx, oMinY + ry, oMinZ, oMaxX + rx, oMaxY + ry, oMaxZ, moveZ, boxCount);
+
+        pos.x += rx;
+        pos.y += ry;
+        pos.z += rz;
+
+        if (moveY > 0 && ry > 0) {
+            if (player.velocity.y < 0) player.velocity.y = 0;
+            player.onGround = true;
+            lastLandedThisStep = true;
         }
     }
 
@@ -570,7 +667,7 @@ export function createPhysicsEngine(deps) {
      * 本家 Java Edition Entity#moveRelative 準拠の水平加速加算
      * （LocalPlayer#aiStep と同じく入力に 0.98 乗算、スニーク時はさらに 0.3 乗算、長さ>1 のみ正規化）
      */
-    function applyJavaMoveRelative(accel, applySneakScale = false) {
+    function applyJavaMoveRelative(accel, applySneakScale = false, applyUseItemScale = false) {
         let forward = 0;
         let strafe = 0;
         if (keys["w"] || keys["arrowup"]) forward += 1;
@@ -585,6 +682,10 @@ export function createPhysicsEngine(deps) {
         if (applySneakScale) {
             forward *= JAVA_SNEAK_INPUT_MULT;
             strafe *= JAVA_SNEAK_INPUT_MULT;
+        }
+        if (applyUseItemScale) {
+            forward *= JAVA_USE_ITEM_INPUT_MULT;
+            strafe *= JAVA_USE_ITEM_INPUT_MULT;
         }
 
         const lenSq = forward * forward + strafe * strafe;
@@ -660,6 +761,8 @@ export function createPhysicsEngine(deps) {
     function updateNormalPhysics() {
         const dashActive = getDashActive();
         const sneakActive = getSneakActive();
+        const isUsingItem = getIsUsingItem();
+        const canSprint = dashActive && !sneakActive && !isUsingItem;
         const onLadder = isOnLadder();
 
         pendingPhysicsMode = "normal";
@@ -675,7 +778,7 @@ export function createPhysicsEngine(deps) {
         // 2. 本家 LivingEntity#jumpFromGround: 地上ジャンプ（travel() より先に発火）
         if ((getJumpRequest() || keys[" "]) && player.onGround && jumpCooldown === 0 && !onLadder) {
             player.velocity.y = JAVA_JUMP_VELOCITY;
-            if (dashActive && !sneakActive) {
+            if (canSprint) {
                 const yaw = getYaw();
                 player.velocity.x += -Math.sin(yaw) * JAVA_SPRINT_JUMP_BOOST;
                 player.velocity.z += -Math.cos(yaw) * JAVA_SPRINT_JUMP_BOOST;
@@ -686,21 +789,32 @@ export function createPhysicsEngine(deps) {
             setJumpRequest(false);
         }
 
-        // 3. 本家 LivingEntity#travel: 移動前の onGround 状態で摩擦係数と加速度を決定
+        // 3. 本家 LivingEntity#travel: 移動前の onGround と足元ブロックの slipperiness から摩擦と加速度を決定
         const wasOnGround = player.onGround;
-        pendingGroundFriction = wasOnGround ? JAVA_GROUND_DRAG_XZ : JAVA_AIR_DRAG_XZ;
+        let floorFriction = JAVA_BLOCK_FRICTION;
+        if (wasOnGround) {
+            const fx = Math.floor(player.position.x);
+            const fy = Math.floor(player.position.y - 0.05);
+            const fz = Math.floor(player.position.z);
+            const floorId = getVoxelAtWorld(fx, fy, fz, false);
+            const floorCfg = floorId > 0 ? blockConfigFastArray[floorId] : null;
+            if (floorCfg && typeof floorCfg.slipperiness === "number") {
+                floorFriction = Math.max(0.4, Math.min(0.99, floorCfg.slipperiness));
+            }
+        }
+        pendingGroundFriction = wasOnGround ? (floorFriction * JAVA_AIR_DRAG_XZ) : JAVA_AIR_DRAG_XZ;
 
         let accel;
         if (wasOnGround) {
-            const moveSpeed = (dashActive && !sneakActive)
+            const moveSpeed = canSprint
                 ? (JAVA_WALK_SPEED * JAVA_SPRINT_MULT)
                 : JAVA_WALK_SPEED;
-            accel = moveSpeed * (0.21600002 / (JAVA_BLOCK_FRICTION * JAVA_BLOCK_FRICTION * JAVA_BLOCK_FRICTION));
+            accel = moveSpeed * (0.21600002 / (floorFriction * floorFriction * floorFriction));
         } else {
-            accel = (dashActive && !sneakActive) ? JAVA_AIR_SPRINT_ACCEL : JAVA_AIR_ACCEL;
+            accel = canSprint ? JAVA_AIR_SPRINT_ACCEL : JAVA_AIR_ACCEL;
         }
 
-        applyJavaMoveRelative(accel, sneakActive);
+        applyJavaMoveRelative(accel, sneakActive, isUsingItem);
 
         // 4. 本家 LivingEntity#handleOnClimbable: ハシゴ上の速度クランプ＆スニークしがみつき
         if (onLadder) {
@@ -717,15 +831,16 @@ export function createPhysicsEngine(deps) {
 
     function updateFlightPhysics() {
         const dashActive = getDashActive();
+        const isUsingItem = getIsUsingItem();
 
         pendingPhysicsMode = "flight";
         pendingOnLadder = false;
         jumpCooldown = 0;
         setJumpRequest(false);
 
-        // 本家 Player#travel: 水平は abilities.flyingSpeed (0.05 / ダッシュ 0.10)、垂直は ±0.15
-        const flyAccel = dashActive ? (JAVA_FLY_SPEED * 2.0) : JAVA_FLY_SPEED;
-        applyJavaMoveRelative(flyAccel, false);
+        // 本家 Player#travel: 水平は abilities.flyingSpeed (0.05 / ダッシュ 0.10)、アイテム使用中は0.2倍減速
+        const flyAccel = (dashActive && !isUsingItem) ? (JAVA_FLY_SPEED * 2.0) : JAVA_FLY_SPEED;
+        applyJavaMoveRelative(flyAccel, false, isUsingItem);
 
         let vertDelta = 0;
         if (keys[" "] || keys["spacebar"]) vertDelta += JAVA_FLY_VERTICAL_ACCEL;
@@ -734,6 +849,12 @@ export function createPhysicsEngine(deps) {
     }
 
     function updateOnGround() {
+        // Java Edition Entity#move (verticalCollisionBelow) 準拠:
+        // このTick内で段差・床に着地していれば、同一Tickの水平移動で段から滑り出しても着地扱いを維持する
+        if (lastLandedThisStep) {
+            player.onGround = true;
+            return;
+        }
         const aabb = getPlayerAABB(player.position);
         _groundProbeBox.min.set(aabb.min.x, aabb.min.y - 0.002, aabb.min.z);
         _groundProbeBox.max.set(aabb.max.x, aabb.min.y + 0.001, aabb.max.z);
@@ -799,14 +920,15 @@ export function createPhysicsEngine(deps) {
     function updateUnderwaterPhysics() {
         const dashActive = getDashActive();
         const sneakActive = getSneakActive();
+        const isUsingItem = getIsUsingItem();
 
         pendingPhysicsMode = "water";
         pendingOnLadder = false;
-        pendingWaterSprint = dashActive && !sneakActive;
+        pendingWaterSprint = dashActive && !sneakActive && !isUsingItem;
         jumpCooldown = 0;
 
         // 本家 LivingEntity#travel (水中): 水平加速 0.02、浮上/潜水 ±0.04
-        applyJavaMoveRelative(JAVA_WATER_ACCEL, false);
+        applyJavaMoveRelative(JAVA_WATER_ACCEL, false, isUsingItem);
 
         if (pendingWaterSprint && (keys["w"] || keys["arrowup"])) {
             camera.getWorldDirection(_swimLookDir);
@@ -823,6 +945,7 @@ export function createPhysicsEngine(deps) {
 
     function updateLavaPhysics() {
         const sneakActive = getSneakActive();
+        const isUsingItem = getIsUsingItem();
 
         pendingPhysicsMode = "lava";
         pendingOnLadder = false;
@@ -830,7 +953,7 @@ export function createPhysicsEngine(deps) {
         jumpCooldown = 0;
 
         // 本家 LivingEntity#travel (溶岩内): 水平加速 0.02、ダッシュ泳ぎなし、浮上/潜水 ±0.04
-        applyJavaMoveRelative(JAVA_LAVA_ACCEL, false);
+        applyJavaMoveRelative(JAVA_LAVA_ACCEL, false, isUsingItem);
 
         if (keys[" "] || getJumpRequest()) {
             player.velocity.y += JAVA_LAVA_SWIM_UP;
@@ -1127,9 +1250,11 @@ export function createPhysicsEngine(deps) {
         getPlayerAABB,
         checkAABBCollision,
         resolvePlayerCollision,
+        pushPlayerByPiston,
         updateNormalPhysics,
         updateFlightPhysics,
         updateOnGround,
+        isOnLadder,
         isPlayerEntireBodyInWater,
         isPlayerInLava,
         updateUnderwaterPhysics,
@@ -1140,6 +1265,7 @@ export function createPhysicsEngine(deps) {
         reset() {
             jumpCooldown = 0;
             lastHorizontalCollision = false;
+            lastLandedThisStep = false;
             pendingPhysicsMode = "normal";
             pendingGroundFriction = JAVA_AIR_DRAG_XZ;
             pendingOnLadder = false;

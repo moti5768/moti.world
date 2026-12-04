@@ -1,26 +1,91 @@
 "use strict";
 import * as THREE from "./build/three.module.js";
 
-// 単一メッシュ雲レイヤー設定（169ドローコール -> 1ドローコールへ統合）
+// 雲レイヤー設定（2D: 1ドローコール / 3D: 深度プリパス+カラー 2ドローコール）
 const CLOUD_ALTITUDE = 256;
 const CLOUD_PLANE_SIZE = 4000;
 // 元のスケール（500ブロックあたり0.06リピート）と100%同一の密度を維持
 const CLOUD_UV_PER_BLOCK = 0.06 / 500;
 const CLOUD_REPEAT = CLOUD_PLANE_SIZE * CLOUD_UV_PER_BLOCK;
+// Java Edition LevelRenderer#renderClouds 準拠 (0.03 blocks/tick * 20 TPS = 0.6 blocks/s)
+const CLOUD_SCROLL_BLOCKS_PER_SEC = 0.6;
+
+// 3D 雲設定（Java Edition 準拠の 幅:厚み = 3:1 比率＆円形距離フェード）
+const CLOUD_3D_RADIUS_CELLS = 44;
+const CLOUD_3D_FADE_START = 820.0;
+const CLOUD_3D_FADE_END = 1340.0;
+const CLOUD_PHASE_HALF = CLOUD_PLANE_SIZE * 0.5;
 
 let cloudTexture = null;
+let cloudGrid = null;
+let cloudTexW = 256;
+let cloudTexH = 256;
+let cloudCellSize = 1.0 / (CLOUD_UV_PER_BLOCK * 256);
+let cloudThickness3D = cloudCellSize * 0.45;
+
+// 2D 雲リソース
 let cloudMesh = null;
 let cloudMaterial = null;
+
+// 3D 雲リソース（深度プリパス＋カラーパスの 2 メッシュで同一ジオメトリを共有）
+let cloudGroup3D = null;
+let cloudMesh3DDepth = null;
+let cloudMesh3DColor = null;
+let cloudGeo3D = null;
+let cloudMaterial3DDepth = null;
+let cloudMaterial3DColor = null;
+let cloud3DPosBuf = new Float32Array(0);
+let cloud3DColBuf = new Float32Array(0);
+let cloud3DIdxBuf = new Uint32Array(0);
+let lastCenterCellX = 0x7FFFFFFF;
+let lastCenterCellZ = 0x7FFFFFFF;
+const _uCloudFadeOffset = { value: new THREE.Vector2(0, 0) };
+
+let cloudScrollBlocks = 0;
 let cloudScrollX = 0;
-let lastSkyFactor = -1;
-let lastCloudAbove = null;
-let cloudsEnabled = true;
+let lastSkyColor = new THREE.Color(1, 1, 1);
+let lastCloudAbove = false;
+let cloudMode = "fancy"; // "fancy" (3D) | "fast" (2D) | "off"
+
+let _lastSceneRef = null;
+let _lastPlayerPosRef = new THREE.Vector3();
+let _hasPlayerPosRef = false;
+
+function normalizeCloudMode(mode) {
+    if (mode === "fancy" || mode === "fast" || mode === "off") return mode;
+    if (mode === true) return "fancy";
+    if (mode === false) return "off";
+    return "fancy";
+}
+
+function applyCloudVisibility() {
+    if (cloudMesh) {
+        cloudMesh.visible = (cloudMode === "fast");
+    }
+    if (cloudGroup3D) {
+        cloudGroup3D.visible = (cloudMode === "fancy");
+    }
+}
+
+export function setCloudMode(mode) {
+    const nextMode = normalizeCloudMode(mode);
+    if (nextMode === cloudMode) {
+        applyCloudVisibility();
+        return;
+    }
+    cloudMode = nextMode;
+    applyCloudVisibility();
+    if (_lastSceneRef && _hasPlayerPosRef && cloudTexture) {
+        updateCloudGrid(_lastSceneRef, _lastPlayerPosRef);
+    }
+}
+
+export function getCloudMode() {
+    return cloudMode;
+}
 
 export function setCloudsEnabled(enabled) {
-    cloudsEnabled = !!enabled;
-    if (cloudMesh) {
-        cloudMesh.visible = cloudsEnabled;
-    }
+    setCloudMode(enabled ? "fancy" : "off");
 }
 
 function wrapUnit(v) {
@@ -28,8 +93,15 @@ function wrapUnit(v) {
     return r < 0 ? r + 1 : r;
 }
 
+function sampleCloudGrid(gx, gz) {
+    if (!cloudGrid) return 0;
+    const wx = ((gx % cloudTexW) + cloudTexW) % cloudTexW;
+    const wz = ((gz % cloudTexH) + cloudTexH) % cloudTexH;
+    return cloudGrid[wz * cloudTexW + wx];
+}
+
 /**
- * クラウドテクスチャを読み込み、黒背景を透明化
+ * クラウドテクスチャを読み込み、黒背景を透明化＋3D雲用ビットマップを抽出
  */
 export function loadCloudTexture(callback) {
     new THREE.TextureLoader().load(
@@ -46,10 +118,25 @@ export function loadCloudTexture(callback) {
 
             const imageData = ctx.getImageData(0, 0, w, h);
             const data = imageData.data;
-            for (let i = 0, len = data.length; i < len; i += 4) {
-                if (!(data[i] | data[i + 1] | data[i + 2])) data[i + 3] = 0;
+            const grid = new Uint8Array(w * h);
+            for (let p = 0, i = 0, len = data.length; i < len; p++, i += 4) {
+                const isBlank = !(data[i] | data[i + 1] | data[i + 2]) || data[i + 3] < 128;
+                if (isBlank) {
+                    data[i + 3] = 0;
+                    grid[p] = 0;
+                } else {
+                    grid[p] = 1;
+                }
             }
             ctx.putImageData(imageData, 0, 0);
+
+            cloudGrid = grid;
+            cloudTexW = w;
+            cloudTexH = h;
+            cloudCellSize = 1.0 / (CLOUD_UV_PER_BLOCK * w);
+            cloudThickness3D = cloudCellSize * 0.45;
+            lastCenterCellX = 0x7FFFFFFF;
+            lastCenterCellZ = 0x7FFFFFFF;
 
             const tex = new THREE.CanvasTexture(canvas);
             tex.wrapS = THREE.RepeatWrapping;
@@ -79,7 +166,7 @@ export function setMinecraftSky(scene) {
 }
 
 /**
- * 単一雲レイヤー（円形距離フェードシェーダー付き）を1回だけ生成
+ * 2D 単一雲レイヤー（円形距離フェードシェーダー付き）を1回だけ生成
  */
 function ensureCloudMesh(scene) {
     if (cloudMesh || !cloudTexture) return cloudMesh;
@@ -122,15 +209,13 @@ function ensureCloudMesh(scene) {
         );
     };
 
-    const initialFactor = lastSkyFactor < 0 ? 1.0 : lastSkyFactor;
-    mat.color.setScalar(initialFactor);
+    mat.color.copy(lastSkyColor);
 
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(0, CLOUD_ALTITUDE, 0);
-    // 雲は水面(renderOrder=10)より先に描き、半透明水面越しに空と雲が正しく合成されるようにする
-    mesh.renderOrder = 5;
+    mesh.renderOrder = lastCloudAbove ? 15 : 5;
     mesh.frustumCulled = false;
-    mesh.visible = cloudsEnabled;
+    mesh.visible = (cloudMode === "fast");
 
     scene.add(mesh);
     cloudMesh = mesh;
@@ -139,15 +224,280 @@ function ensureCloudMesh(scene) {
 }
 
 /**
- * プレイヤー位置に基づき単一雲プレーンと UV オフセットを O(1) で同期
+ * 3D 立体雲レイヤー（Java Edition Fancy 準拠: 深度プリパス＋面別シェーディングカラー）を1回だけ生成
+ */
+function ensureCloudMesh3D(scene) {
+    if (cloudGroup3D || !cloudGrid) return cloudGroup3D;
+
+    const geo = new THREE.BufferGeometry();
+    cloudGeo3D = geo;
+
+    // Pass 1: 深度プリパス（半透明キュー内でカラーパス直前に実行し、二重透けを防止）
+    const depthMat = new THREE.MeshBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        colorWrite: false,
+        depthWrite: true,
+        depthTest: true,
+        side: THREE.FrontSide,
+        fog: false
+    });
+    depthMat.customProgramCacheKey = () => 'mc_cloud_3d_depth_v1';
+    depthMat.onBeforeCompile = (shader) => {
+        shader.uniforms.uCloudFadeOffset = _uCloudFadeOffset;
+        shader.vertexShader = `
+            uniform vec2 uCloudFadeOffset;
+            varying vec2 vCloudRelXZ;
+            ${shader.vertexShader}
+        `.replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            vCloudRelXZ = position.xz + uCloudFadeOffset;`
+        );
+        shader.fragmentShader = `
+            varying vec2 vCloudRelXZ;
+            ${shader.fragmentShader}
+        `.replace(
+            '#include <dithering_fragment>',
+            `if (length(vCloudRelXZ) >= ${CLOUD_3D_FADE_END.toFixed(1)}) discard;
+            #include <dithering_fragment>`
+        );
+    };
+
+    // Pass 2: 半透明カラーパス（Java Edition 準拠の面別シェーディング＋青空が透ける透明度）
+    const colorMat = new THREE.MeshBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+        depthTest: true,
+        depthFunc: THREE.LessEqualDepth,
+        side: THREE.FrontSide,
+        fog: false
+    });
+    colorMat.customProgramCacheKey = () => 'mc_cloud_3d_color_v1';
+    colorMat.onBeforeCompile = (shader) => {
+        shader.uniforms.uCloudFadeOffset = _uCloudFadeOffset;
+        shader.vertexShader = `
+            uniform vec2 uCloudFadeOffset;
+            varying vec2 vCloudRelXZ;
+            ${shader.vertexShader}
+        `.replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            vCloudRelXZ = position.xz + uCloudFadeOffset;`
+        );
+        shader.fragmentShader = `
+            varying vec2 vCloudRelXZ;
+            ${shader.fragmentShader}
+        `.replace(
+            '#include <dithering_fragment>',
+            `float cloudDist = length(vCloudRelXZ);
+            float cloudEdgeFade = 1.0 - smoothstep(${CLOUD_3D_FADE_START.toFixed(1)}, ${CLOUD_3D_FADE_END.toFixed(1)}, cloudDist);
+            gl_FragColor.a *= cloudEdgeFade;
+            if (gl_FragColor.a <= 0.004) discard;
+            #include <dithering_fragment>`
+        );
+    };
+    colorMat.color.copy(lastSkyColor);
+
+    const baseOrder = lastCloudAbove ? 15 : 5;
+    const depthMesh = new THREE.Mesh(geo, depthMat);
+    depthMesh.renderOrder = baseOrder;
+    depthMesh.frustumCulled = false;
+
+    const colorMesh = new THREE.Mesh(geo, colorMat);
+    colorMesh.renderOrder = baseOrder + 1;
+    colorMesh.frustumCulled = false;
+
+    const group = new THREE.Group();
+    group.add(depthMesh);
+    group.add(colorMesh);
+    group.position.set(0, CLOUD_ALTITUDE, 0);
+    group.visible = (cloudMode === "fancy");
+
+    scene.add(group);
+    cloudGroup3D = group;
+    cloudMesh3DDepth = depthMesh;
+    cloudMesh3DColor = colorMesh;
+    cloudMaterial3DDepth = depthMat;
+    cloudMaterial3DColor = colorMat;
+    return group;
+}
+
+/**
+ * 中心セル (centerCellX, centerCellZ) 周囲の円形領域にある 3D 雲ジオメトリを再利用バッファへ構築
+ */
+function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
+    if (!cloudGrid || !cloudGeo3D) return;
+
+    const R = CLOUD_3D_RADIUS_CELLS;
+    const R2 = R * R;
+    const cs = cloudCellSize;
+    const y0 = 0.0;
+    const y1 = cloudThickness3D;
+
+    // Pass 1: 露出面クワッド数を厳密カウント（動的バッファ確保・オーバーフロー防止）
+    let quadCount = 0;
+    for (let dz = -R; dz <= R; dz++) {
+        const dz2 = dz * dz;
+        const gz = centerCellZ + dz;
+        for (let dx = -R; dx <= R; dx++) {
+            if (dx * dx + dz2 > R2) continue;
+            const gx = centerCellX + dx;
+            if (!sampleCloudGrid(gx, gz)) continue;
+
+            quadCount += 2; // 上面(+Y) ＋ 下面(-Y)
+            if (!sampleCloudGrid(gx + 1, gz)) quadCount++;
+            if (!sampleCloudGrid(gx - 1, gz)) quadCount++;
+            if (!sampleCloudGrid(gx, gz + 1)) quadCount++;
+            if (!sampleCloudGrid(gx, gz - 1)) quadCount++;
+        }
+    }
+
+    const vertCount = quadCount * 4;
+    const indexCount = quadCount * 6;
+    if (vertCount === 0) {
+        cloudGeo3D.setDrawRange(0, 0);
+        return;
+    }
+
+    const needFloatLen = vertCount * 3;
+    let reallocated = false;
+    if (cloud3DPosBuf.length < needFloatLen) {
+        const nextFloatLen = Math.ceil(needFloatLen * 1.35);
+        cloud3DPosBuf = new Float32Array(nextFloatLen);
+        cloud3DColBuf = new Float32Array(nextFloatLen);
+        cloud3DIdxBuf = new Uint32Array(Math.ceil(indexCount * 1.35));
+        reallocated = true;
+    }
+
+    const pos = cloud3DPosBuf;
+    const col = cloud3DColBuf;
+    const idx = cloud3DIdxBuf;
+    let vPtr = 0;
+    let iPtr = 0;
+    let vBase = 0;
+
+    const pushQuad = (
+        ax, ay, az,
+        bx, by, bz,
+        cx, cy, cz,
+        dx, dy, dz,
+        shade
+    ) => {
+        pos[vPtr] = ax; pos[vPtr + 1] = ay; pos[vPtr + 2] = az;
+        pos[vPtr + 3] = bx; pos[vPtr + 4] = by; pos[vPtr + 5] = bz;
+        pos[vPtr + 6] = cx; pos[vPtr + 7] = cy; pos[vPtr + 8] = cz;
+        pos[vPtr + 9] = dx; pos[vPtr + 10] = dy; pos[vPtr + 11] = dz;
+
+        for (let k = 0; k < 12; k++) col[vPtr + k] = shade;
+        vPtr += 12;
+
+        idx[iPtr] = vBase;
+        idx[iPtr + 1] = vBase + 1;
+        idx[iPtr + 2] = vBase + 2;
+        idx[iPtr + 3] = vBase;
+        idx[iPtr + 4] = vBase + 2;
+        idx[iPtr + 5] = vBase + 3;
+        iPtr += 6;
+        vBase += 4;
+    };
+
+    // Pass 2: 隣接雲セル間の内面をカリングしつつ Java Edition 面別シェーディングで出力
+    for (let dz = -R; dz <= R; dz++) {
+        const dz2 = dz * dz;
+        const gz = centerCellZ + dz;
+        const z0 = dz * cs;
+        const z1 = z0 + cs;
+
+        for (let dx = -R; dx <= R; dx++) {
+            if (dx * dx + dz2 > R2) continue;
+            const gx = centerCellX + dx;
+            if (!sampleCloudGrid(gx, gz)) continue;
+
+            const x0 = dx * cs;
+            const x1 = x0 + cs;
+
+            // +Y 上面 (1.0)
+            pushQuad(x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, 1.0);
+            // -Y 下面 (0.7)
+            pushQuad(x0, y0, z1, x0, y0, z0, x1, y0, z0, x1, y0, z1, 0.7);
+
+            // +X / -X 側面 (0.9)
+            if (!sampleCloudGrid(gx + 1, gz)) {
+                pushQuad(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 0.9);
+            }
+            if (!sampleCloudGrid(gx - 1, gz)) {
+                pushQuad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, 0.9);
+            }
+            // +Z / -Z 側面 (0.8)
+            if (!sampleCloudGrid(gx, gz + 1)) {
+                pushQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0.8);
+            }
+            if (!sampleCloudGrid(gx, gz - 1)) {
+                pushQuad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0.8);
+            }
+        }
+    }
+
+    if (reallocated || !cloudGeo3D.attributes.position) {
+        cloudGeo3D.setAttribute('position', new THREE.BufferAttribute(cloud3DPosBuf, 3));
+        cloudGeo3D.setAttribute('color', new THREE.BufferAttribute(cloud3DColBuf, 3));
+        cloudGeo3D.setIndex(new THREE.BufferAttribute(cloud3DIdxBuf, 1));
+    } else {
+        cloudGeo3D.attributes.position.needsUpdate = true;
+        cloudGeo3D.attributes.color.needsUpdate = true;
+        cloudGeo3D.index.needsUpdate = true;
+    }
+    cloudGeo3D.setDrawRange(0, indexCount);
+}
+
+/**
+ * プレイヤー位置に基づき 3D / 2D 雲レイヤーを O(1) で同期
  */
 export function updateCloudGrid(scene, playerPos) {
+    _lastSceneRef = scene;
+    if (playerPos) {
+        _lastPlayerPosRef.copy(playerPos);
+        _hasPlayerPosRef = true;
+    }
+
     if (!cloudTexture) return;
-    const mesh = ensureCloudMesh(scene);
-    if (!mesh) return;
+    if (cloudMode === "off") {
+        applyCloudVisibility();
+        return;
+    }
 
     const px = playerPos.x;
     const pz = playerPos.z;
+
+    if (cloudMode === "fancy") {
+        if (cloudMesh) cloudMesh.visible = false;
+        const group = ensureCloudMesh3D(scene);
+        if (!group) return;
+        group.visible = true;
+
+        const cx = Math.floor((px + cloudScrollBlocks + CLOUD_PHASE_HALF) / cloudCellSize);
+        const cz = Math.floor((pz - CLOUD_PHASE_HALF) / cloudCellSize);
+        if (cx !== lastCenterCellX || cz !== lastCenterCellZ) {
+            lastCenterCellX = cx;
+            lastCenterCellZ = cz;
+            rebuildCloud3DGeometry(cx, cz);
+        }
+
+        const gx = cx * cloudCellSize - cloudScrollBlocks - CLOUD_PHASE_HALF;
+        const gz = cz * cloudCellSize + CLOUD_PHASE_HALF;
+        group.position.set(gx, CLOUD_ALTITUDE, gz);
+        _uCloudFadeOffset.value.set(gx - px, gz - pz);
+        return;
+    }
+
+    // 2D ("fast") モード
+    if (cloudGroup3D) cloudGroup3D.visible = false;
+    const mesh = ensureCloudMesh(scene);
+    if (!mesh) return;
+    mesh.visible = true;
     mesh.position.set(px, CLOUD_ALTITUDE, pz);
 
     // プレーン追従分を UV オフセットで厳密に打ち消し、雲がワールド空間に固定されて流れるようにする
@@ -158,26 +508,31 @@ export function updateCloudGrid(scene, playerPos) {
 }
 
 /**
- * 雲の風スクロール進行
+ * 雲の風スクロール進行（2D・3D 共通）
  */
 export function updateCloudTiles(delta) {
     if (!cloudTexture) return;
-    cloudScrollX = wrapUnit(cloudScrollX + 0.0005 * delta);
+    const period = cloudTexW * cloudCellSize;
+    cloudScrollBlocks = (cloudScrollBlocks + CLOUD_SCROLL_BLOCKS_PER_SEC * delta) % period;
+    if (cloudScrollBlocks < 0) cloudScrollBlocks += period;
+    cloudScrollX = wrapUnit(cloudScrollBlocks * CLOUD_UV_PER_BLOCK);
 }
 
 /**
  * 昼夜サイクルに応じた雲の色（Java Edition ClientLevel#getCloudColor 準拠 RGB またはスカラー）を O(1) 更新
  */
 export function updateCloudOpacity(playerPos, currentSkyFactor = 1.0) {
-    if (!cloudMaterial) return;
     if (currentSkyFactor && typeof currentSkyFactor === "object") {
-        cloudMaterial.color.setRGB(currentSkyFactor.r, currentSkyFactor.g, currentSkyFactor.b);
-        lastSkyFactor = -1;
-        return;
+        lastSkyColor.setRGB(currentSkyFactor.r, currentSkyFactor.g, currentSkyFactor.b);
+    } else {
+        lastSkyColor.setScalar(currentSkyFactor);
     }
-    if (currentSkyFactor !== lastSkyFactor) {
-        cloudMaterial.color.setScalar(currentSkyFactor);
-        lastSkyFactor = currentSkyFactor;
+
+    if (cloudMaterial) {
+        cloudMaterial.color.copy(lastSkyColor);
+    }
+    if (cloudMaterial3DColor) {
+        cloudMaterial3DColor.color.copy(lastSkyColor);
     }
 }
 
@@ -185,11 +540,17 @@ export function updateCloudOpacity(playerPos, currentSkyFactor = 1.0) {
  * カメラ高さに応じた雲レイヤーの描画順序を O(1) 調整（needsUpdate 再コンパイル不要）
  */
 export function adjustCloudLayerDepth(tileOrUnused, camera) {
-    if (!cloudMesh || !camera) return;
+    if (!camera) return;
     const above = camera.position.y >= CLOUD_ALTITUDE;
     if (above === lastCloudAbove) return;
-
-    // 雲の下にいるときは水面(10)より前(5)、雲の上にいるときは水面(10)より後(15)で正しく前後合成
-    cloudMesh.renderOrder = above ? 15 : 5;
     lastCloudAbove = above;
+
+    const baseOrder = above ? 15 : 5;
+    if (cloudMesh) {
+        cloudMesh.renderOrder = baseOrder;
+    }
+    if (cloudMesh3DDepth && cloudMesh3DColor) {
+        cloudMesh3DDepth.renderOrder = baseOrder;
+        cloudMesh3DColor.renderOrder = baseOrder + 1;
+    }
 }

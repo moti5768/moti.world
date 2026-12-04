@@ -128,6 +128,7 @@ export function createEntityManager(deps) {
         getPlayerPosition = () => null,
         getPlayerVelocity = () => null,
         getPlayerHeight = () => 1.8,
+        getHeldItemKey = () => "",
         isPlayerPushable = () => true,
         getRenderDistance = () => 6,
         isNaturalSpawningEnabled = () => true,
@@ -983,6 +984,13 @@ export function createEntityManager(deps) {
                 : 0,
             sheared: (typeId === MOB_TYPES.SHEEP) ? !!(saved && saved.sheared) : false,
             eatGrassTicks: 0,
+            // Java Edition Animal / AgeableMob 準拠 繁殖＆成長状態
+            isBaby: !!(saved && saved.isBaby),
+            babyAgeTicks: (saved && Number.isFinite(saved.babyAgeTicks))
+                ? Math.max(0, saved.babyAgeTicks | 0)
+                : ((saved && saved.isBaby) ? 24000 : 0),
+            inLoveTicks: 0,
+            breedCooldown: (saved && Number.isFinite(saved.breedCooldown)) ? Math.max(0, saved.breedCooldown | 0) : 0,
             noActionTime: 0,
             chunkActive: true,
             persistent: !!(saved && saved.persistent),
@@ -1182,8 +1190,19 @@ export function createEntityManager(deps) {
     /**
      * プレイヤーのモブ右クリック操作（火打石でクリーパー起爆 / ハサミで羊の毛刈り / 染料で16色染色）
      */
+    function isBreedFoodForDef(def, heldKey) {
+        if (!def || !heldKey || !def.breedItems || def.breedItems.length === 0) return false;
+        const upper = String(heldKey).toUpperCase();
+        for (let i = 0; i < def.breedItems.length; i++) {
+            if (def.breedItems[i] === upper) return true;
+        }
+        return false;
+    }
+
     function interactWithEntity(origin, dir, maxDistance, heldCfg) {
-        if (!heldCfg || (heldCfg.isShears !== true && heldCfg.isDye !== true && heldCfg.isFlintAndSteel !== true)) return null;
+        if (!heldCfg) return null;
+        const heldKey = getHeldItemKey() || (heldCfg.name ? String(heldCfg.name).toUpperCase() : "");
+        const isSpecial = (heldCfg.isShears === true || heldCfg.isDye === true || heldCfg.isFlintAndSteel === true);
         const hit = raycastEntity(origin, dir, maxDistance);
         if (!hit || !hit.entity) return null;
         const ent = hit.entity;
@@ -1196,9 +1215,9 @@ export function createEntityManager(deps) {
             return { handled: true, action: "ignite_creeper", toolWear: 1, consumeItem: false };
         }
 
-        if (ent.type === MOB_TYPES.SHEEP && ent.deathTime === 0) {
-            // 1. ハサミによる毛刈り (Java Edition Sheep#shear: 1〜3個ドロップ・耐久1消費)
-            if (heldCfg.isShears === true && !ent.sheared) {
+        if (ent.type === MOB_TYPES.SHEEP && ent.deathTime === 0 && isSpecial) {
+            // 1. ハサミによる毛刈り (Java Edition Sheep#shear: 大人のみ・1〜3個ドロップ・耐久1消費)
+            if (heldCfg.isShears === true && !ent.sheared && !ent.isBaby) {
                 ent.sheared = true;
                 ent.persistent = true;
                 if (typeof ent.mesh.userData.setSheepAppearance === "function") {
@@ -1225,6 +1244,44 @@ export function createEntityManager(deps) {
                 }
             }
         }
+
+        // 3. Java Edition Animal#mobInteract 準拠: 好物アイテムによるエサやり（発情 or 子供の成長10%短縮）
+        if (ent.deathTime === 0 && isBreedFoodForDef(ent.def, heldKey)) {
+            if (ent.isBaby) {
+                ent.babyAgeTicks = Math.max(0, ent.babyAgeTicks - Math.max(200, Math.floor(ent.babyAgeTicks * 0.1)));
+                ent.persistent = true;
+                if (typeof spawnEffectParticle === "function") {
+                    for (let k = 0; k < 5; k++) {
+                        spawnEffectParticle(
+                            "smoke",
+                            ent.x + (Math.random() - 0.5) * 0.5,
+                            ent.y + ent.def.height * 0.4 + Math.random() * 0.3,
+                            ent.z + (Math.random() - 0.5) * 0.5,
+                            0, 0.05, 0, 0.7
+                        );
+                    }
+                }
+                return { handled: true, action: "feed_baby", toolWear: 0, consumeItem: true };
+            }
+
+            if (ent.breedCooldown === 0 && ent.inLoveTicks === 0) {
+                ent.inLoveTicks = 600; // 30秒間 発情状態
+                ent.persistent = true;
+                if (typeof spawnEffectParticle === "function") {
+                    for (let k = 0; k < 7; k++) {
+                        spawnEffectParticle(
+                            "redstone",
+                            ent.x + (Math.random() - 0.5) * ent.def.width,
+                            ent.y + ent.def.height * 0.8 + Math.random() * 0.4,
+                            ent.z + (Math.random() - 0.5) * ent.def.width,
+                            0, 0.04, 0, 1.1
+                        );
+                    }
+                }
+                return { handled: true, action: "feed_love", toolWear: 0, consumeItem: true };
+            }
+        }
+
         return null;
     }
 
@@ -1245,7 +1302,7 @@ export function createEntityManager(deps) {
             }
         }
 
-        if (typeof onMobDrop === "function" && ent.def.drops && ent.def.drops.length > 0) {
+        if (!ent.isBaby && typeof onMobDrop === "function" && ent.def.drops && ent.def.drops.length > 0) {
             for (let i = 0; i < ent.def.drops.length; i++) {
                 const d = ent.def.drops[i];
                 if (ent.type === MOB_TYPES.SHEEP && d.key === "WHITE_WOOL" && ent.sheared) continue;
@@ -2286,8 +2343,102 @@ export function createEntityManager(deps) {
             ent.eatGrassTicks = 0;
         }
 
+        // Java Edition BreedGoal 準拠: 発情中の同種ペアを見つけて歩み寄り、1.6m以内で子供モブを誕生させる
+        let isBreedOrTemptMoving = false;
+        if (
+            !isSeekingFireEscape && !needsSunShelter && !isChasingPlayer &&
+            ent.panicTicks <= 0 && !ent.isBaby && ent.inLoveTicks > 0 && ent.eatGrassTicks <= 0
+        ) {
+            let mate = null;
+            let bestMateDistSq = 64.0; // 8m 以内
+            for (let mIdx = 0; mIdx < entities.length; mIdx++) {
+                const other = entities[mIdx];
+                if (
+                    other === ent ||
+                    !other.chunkActive ||
+                    other.deathTime > 0 ||
+                    other.type !== ent.type ||
+                    other.isBaby ||
+                    other.inLoveTicks <= 0
+                ) continue;
+                const mdx = other.x - ent.x;
+                const mdy = other.y - ent.y;
+                const mdz = other.z - ent.z;
+                const mdSq = mdx * mdx + mdy * mdy + mdz * mdz;
+                if (mdSq < bestMateDistSq) {
+                    bestMateDistSq = mdSq;
+                    mate = other;
+                }
+            }
+
+            if (mate) {
+                isBreedOrTemptMoving = true;
+                if (bestMateDistSq <= 2.56) {
+                    // 繁殖成立: 両親は5分クールダウン、子供1体を誕生させる
+                    ent.inLoveTicks = 0;
+                    mate.inLoveTicks = 0;
+                    ent.breedCooldown = 6000;
+                    mate.breedCooldown = 6000;
+                    ent.path = null;
+                    mate.path = null;
+
+                    const bx = (ent.x + mate.x) * 0.5;
+                    const by = Math.max(ent.y, mate.y);
+                    const bz = (ent.z + mate.z) * 0.5;
+                    const babyOpts = { isBaby: true, babyAgeTicks: 24000, persistent: true };
+                    if (ent.type === MOB_TYPES.SHEEP) {
+                        babyOpts.woolColor = (Math.random() < 0.5) ? ent.woolColor : mate.woolColor;
+                    }
+                    spawn(ent.type, bx, by, bz, babyOpts);
+                    if (typeof spawnEffectParticle === "function") {
+                        for (let k = 0; k < 8; k++) {
+                            spawnEffectParticle(
+                                "redstone",
+                                bx + (Math.random() - 0.5) * 0.8,
+                                by + 0.6 + Math.random() * 0.4,
+                                bz + (Math.random() - 0.5) * 0.8,
+                                0, 0.05, 0, 1.15
+                            );
+                        }
+                    }
+                } else if (ent.pathRepathCooldown <= 0) {
+                    ent.path = computeGridPath(ent, Math.floor(mate.x), Math.floor(mate.y + 0.5), Math.floor(mate.z), false);
+                    ent.pathIndex = 0;
+                    ent.pathAllowsWater = false;
+                    ent.pathTargetIsWater = false;
+                    ent.pathRepathCooldown = 10;
+                }
+            }
+        }
+
+        // Java Edition TemptGoal 準拠: 好物アイテムを持つプレイヤー (10m以内) へゆっくり追従
+        if (
+            !isBreedOrTemptMoving && !isSeekingFireEscape && !needsSunShelter && !isChasingPlayer &&
+            ent.panicTicks <= 0 && ent.eatGrassTicks <= 0 && playerPos && isBreedFoodForDef(def, getHeldItemKey())
+        ) {
+            const tdx = playerPos.x - ent.x;
+            const tdy = playerPos.y - ent.y;
+            const tdz = playerPos.z - ent.z;
+            const tDistSq = tdx * tdx + tdy * tdy + tdz * tdz;
+            if (tDistSq <= 100.0) {
+                isBreedOrTemptMoving = true;
+                speedModifier = 1.1;
+                if (tDistSq <= 6.25) {
+                    ent.path = null;
+                    ent.lookMode = "player";
+                    ent.lookTimer = 10;
+                } else if (ent.pathRepathCooldown <= 0) {
+                    ent.path = computeGridPath(ent, Math.floor(playerPos.x), Math.floor(playerPos.y + 0.5), Math.floor(playerPos.z), false);
+                    ent.pathIndex = 0;
+                    ent.pathAllowsWater = false;
+                    ent.pathTargetIsWater = false;
+                    ent.pathRepathCooldown = 10;
+                }
+            }
+        }
+
         // 平常時の WaterAvoidingRandomStrollGoal（Java Edition: 平均120 ticks間隔で乾燥地面へ散歩）
-        if (!isSeekingFireEscape && !needsSunShelter && !isChasingPlayer && ent.panicTicks <= 0 && !ent.inWater && ent.eatGrassTicks <= 0 && !ent.ignited) {
+        if (!isBreedOrTemptMoving && !isSeekingFireEscape && !needsSunShelter && !isChasingPlayer && ent.panicTicks <= 0 && !ent.inWater && ent.eatGrassTicks <= 0 && !ent.ignited) {
             const isStaringAtPlayer = (ent.lookMode === "player");
             if ((!ent.path || ent.pathIndex >= ent.path.length) && !isStaringAtPlayer && ent.strollCooldown <= 0) {
                 if (Math.random() < (1 / 120)) {
@@ -3213,6 +3364,26 @@ export function createEntityManager(deps) {
             ent.age++;
 
             if (ent.hurtTime > 0) ent.hurtTime--;
+            if (ent.breedCooldown > 0) ent.breedCooldown--;
+            if (ent.inLoveTicks > 0) {
+                ent.inLoveTicks--;
+                if ((ent.inLoveTicks % 15) === 0 && typeof spawnEffectParticle === "function") {
+                    spawnEffectParticle(
+                        "redstone",
+                        ent.x + (Math.random() - 0.5) * ent.def.width,
+                        ent.y + ent.def.height + 0.15,
+                        ent.z + (Math.random() - 0.5) * ent.def.width,
+                        0, 0.03, 0, 0.95
+                    );
+                }
+            }
+            if (ent.isBaby) {
+                if (ent.babyAgeTicks > 0) {
+                    ent.babyAgeTicks--;
+                } else {
+                    ent.isBaby = false;
+                }
+            }
 
             if (ent.deathTime > 0) {
                 ent.deathTime++;
@@ -3392,13 +3563,14 @@ export function createEntityManager(deps) {
                 ent.mesh.userData.fireGroup.visible = false;
             }
 
+            const baseScale = ent.isBaby ? 0.5 : 1.0;
             const pivot = ent.mesh.userData.visualPivot;
             if (pivot) {
                 if (ent.deathTime > 0) {
                     const dtInterp = ent.prevDeathTime + (ent.deathTime - ent.prevDeathTime) * t;
                     const f = Math.min(1.0, Math.sqrt(Math.max(0, (dtInterp - 1) / (ENTITY_DEATH_TICKS - 1))));
                     pivot.rotation.z = -f * (Math.PI * 0.5);
-                    pivot.scale.set(1, 1, 1);
+                    pivot.scale.set(baseScale, baseScale, baseScale);
                 } else {
                     pivot.rotation.z = 0;
                     // Java Edition CreeperRenderer#scale 完全準拠の起爆膨張変形
@@ -3407,11 +3579,11 @@ export function createEntityManager(deps) {
                         let f = Math.max(0, Math.min(1, (ent.prevSwell + (ent.swell - ent.prevSwell) * t) / fuseMax));
                         const wobble = 1.0 + Math.sin(f * 100.0) * f * 0.01;
                         const f4 = f * f * f * f;
-                        const scaleXZ = (1.0 + f4 * 0.4) * wobble;
-                        const scaleY = (1.0 + f4 * 0.1) / wobble;
+                        const scaleXZ = (1.0 + f4 * 0.4) * wobble * baseScale;
+                        const scaleY = (1.0 + f4 * 0.1) / wobble * baseScale;
                         pivot.scale.set(scaleXZ, scaleY, scaleXZ);
                     } else {
-                        pivot.scale.set(1, 1, 1);
+                        pivot.scale.set(baseScale, baseScale, baseScale);
                     }
                 }
             }
@@ -3420,7 +3592,7 @@ export function createEntityManager(deps) {
             const parts = ent.mesh.userData.partGroups;
             if (!parts) continue;
 
-            // 頭の独立した左右視線 (headYaw - bodyYaw) ＋ 上下見上げ/見下ろし (headPitch)
+            // 頭の独立した左右視線 (headYaw - bodyYaw) ＋ 上下見上げ/見下ろし (headPitch) ＋ 子供頭比率
             if (parts.head) {
                 const interpHeadYaw = ent.prevHeadYaw + wrapAngle(ent.headYaw - ent.prevHeadYaw) * t;
                 let relHeadYaw = wrapAngle(interpHeadYaw - interpBodyYaw);
@@ -3428,6 +3600,7 @@ export function createEntityManager(deps) {
                 else if (relHeadYaw < -MAX_HEAD_YAW_OFFSET) relHeadYaw = -MAX_HEAD_YAW_OFFSET;
                 parts.head.rotation.y = relHeadYaw;
                 parts.head.rotation.x = ent.prevHeadPitch + (ent.headPitch - ent.prevHeadPitch) * t;
+                parts.head.scale.setScalar(ent.isBaby ? 1.55 : 1.0);
             }
 
             const limbSwing = ent.prevLimbSwing + (ent.limbSwing - ent.prevLimbSwing) * t;
@@ -3622,6 +3795,9 @@ export function createEntityManager(deps) {
                 Health: e.health,
                 Fire: e.fireTicks,
                 Age: e.age,
+                IsBaby: e.isBaby,
+                BabyAge: e.babyAgeTicks,
+                BreedCooldown: e.breedCooldown,
                 PersistenceRequired: e.persistent,
                 CustomName: e.customName
             };
@@ -3649,6 +3825,9 @@ export function createEntityManager(deps) {
                 health: s.Health,
                 fireTicks: s.Fire,
                 age: s.Age,
+                isBaby: !!s.IsBaby,
+                babyAgeTicks: Number.isFinite(s.BabyAge) ? s.BabyAge : undefined,
+                breedCooldown: Number.isFinite(s.BreedCooldown) ? s.BreedCooldown : 0,
                 woolColor: Number.isInteger(s.Color) ? s.Color : undefined,
                 sheared: !!s.Sheared,
                 persistent: !!s.PersistenceRequired,

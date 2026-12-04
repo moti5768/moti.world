@@ -54,6 +54,22 @@ const CROP_SELECTION_BOXES = Object.freeze(
     )
 );
 
+// Java Edition SnowLayerBlock.SHAPE_BY_LAYER 準拠:
+// 選択枠は layers * 2/16、物理衝突は (layers - 1) * 2/16 (1層目は空配列で沈み込み通行)
+const SNOW_LAYER_SELECTION_BOXES = Object.freeze(
+    Array.from({ length: 8 }, (_, meta) =>
+        Object.freeze([createBox(0, 0, 0, 1, ((meta + 1) * 2) / 16, 1)])
+    )
+);
+
+const SNOW_LAYER_COLLISION_BOXES = Object.freeze(
+    Array.from({ length: 8 }, (_, meta) =>
+        meta === 0
+            ? Object.freeze([])
+            : Object.freeze([createBox(0, 0, 0, 1, (meta * 2) / 16, 1)])
+    )
+);
+
 // meta別(長さ16配列)衝突判定キャッシュ（Java JSONモデル自動導出・ボタン/ドア等用）
 const CUSTOM_COLLISION_BY_META = {};
 
@@ -206,6 +222,7 @@ export function getCollisionBoxesReadOnly(type, meta = 0) {
     if (type === "fence") return FENCE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "pane") return PANE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "chest") return CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0];
+    if (type === "snow_layer") return SNOW_LAYER_COLLISION_BOXES[meta & 7];
     const byMeta = CUSTOM_COLLISION_BY_META[type];
     if (byMeta) {
         const idx = (meta >= 0 && meta < byMeta.length) ? meta : 0;
@@ -230,6 +247,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "bed") return CUSTOM_COLLISION_CACHE.bed;
     if (preset === "farmland") return CUSTOM_COLLISION_CACHE.farmland;
     if (preset === "crop") return CROP_SELECTION_BOXES[meta & 7];
+    if (preset === "snow_layer") return SNOW_LAYER_SELECTION_BOXES[meta & 7];
     if (preset === "cactus") return CACTUS_SELECTION_BOXES;
     if (preset === "vine") return VINE_SELECTION_BOXES[meta & 31];
     if (preset === "water") return WATER_SELECTION_BOXES_BY_LEVEL[meta & 15];
@@ -252,6 +270,7 @@ export function getCollisionBoxes(type, meta = 0) {
     if (type === "fence") return getFenceCollisionBoxes(meta);
     if (type === "pane") return getPaneCollisionBoxes(meta);
     if (type === "chest") return cloneCollisionArray(CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0]);
+    if (type === "snow_layer") return cloneCollisionArray(SNOW_LAYER_COLLISION_BOXES[meta & 7]);
 
     const byMeta = CUSTOM_COLLISION_BY_META[type];
     const byMetaBoxes = byMeta

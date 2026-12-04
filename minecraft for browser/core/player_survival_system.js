@@ -169,8 +169,6 @@ export function createPlayerSurvivalSystem(deps) {
             power
         );
         if (fired) {
-            const hand = getFirstPersonHand();
-            if (hand) hand.triggerSwing();
             if (pd.data.gameMode === survivalMode && invUI) {
                 const wearRes = invUI.damageSelectedTool(1);
                 if (wearRes && wearRes.broken) {

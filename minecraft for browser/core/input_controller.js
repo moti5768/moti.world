@@ -95,12 +95,19 @@ export function createInputController(deps) {
         onSpawnDebugMob,
         onClearMobs,
         onToggleGameMode,
+        onCycleCameraMode = null,
+        onSwingHand = null,
         getLookSensitivity = () => 1.0
     } = deps;
 
     const pauseMenu = document.getElementById("pause-menu");
     const mainMenu = document.getElementById("main-menu");
     const settingsMenu = document.getElementById("settings-menu");
+    const loadingScreen = document.getElementById("loading-screen");
+    const worldConfigMenu = document.getElementById("world-config");
+    const worldSelectMenu = document.getElementById("world-select");
+    const worldRenameModal = document.getElementById("world-rename-modal");
+    const deathScreen = document.getElementById("death-screen");
     const btnOpenSettings = document.getElementById("btn-open-settings");
     const btnOpenSettingsPause = document.getElementById("btn-open-settings-pause");
     const btnSettingsBack = document.getElementById("btn-settings-back");
@@ -129,8 +136,19 @@ export function createInputController(deps) {
     if (leftControls) leftControls.style.display = isTouchDevice ? "block" : "none";
     if (rightControls) rightControls.style.display = isTouchDevice ? "block" : "none";
 
+    function isOverlayVisible(el) {
+        return !!(el && el.style.display !== "none" && !el.classList.contains("hidden"));
+    }
+
     function isMainMenuHidden() {
-        return !!(mainMenu && mainMenu.style.display === "none");
+        return !(
+            isOverlayVisible(mainMenu) ||
+            isOverlayVisible(loadingScreen) ||
+            isOverlayVisible(worldConfigMenu) ||
+            isOverlayVisible(worldSelectMenu) ||
+            isOverlayVisible(worldRenameModal) ||
+            isOverlayVisible(deathScreen)
+        );
     }
 
     function isGameplayInputActive() {
@@ -160,10 +178,13 @@ export function createInputController(deps) {
             interactIntervalIds[key] = null;
         }
 
-        // サバイバル採掘時は長押しホールド状態として硬度ベース採掘へ委譲
+        // サバイバル採掘時は長押しホールド状態として硬度ベース採掘へ委譲（空振りでもクリック直後に1回腕を振る）
         if (action === "destroy" && typeof isHoldMiningMode === "function" && isHoldMiningMode()) {
             if (typeof onMiningStateChange === "function") {
                 onMiningStateChange(true);
+            }
+            if (typeof onSwingHand === "function") {
+                onSwingHand();
             }
             return;
         }
@@ -177,6 +198,9 @@ export function createInputController(deps) {
         }
 
         onInteractBlock(action);
+        if (action === "destroy" && typeof onSwingHand === "function") {
+            onSwingHand();
+        }
         interactIntervalIds[key] = setInterval(() => {
             if (!isGameplayInputActive()) {
                 stopInteraction(key, true);
@@ -246,6 +270,14 @@ export function createInputController(deps) {
         const renderer = getRenderer();
         if (!renderer) return;
         const code = e.code;
+
+        if (code === "F5") {
+            e.preventDefault();
+            if (!e.repeat && isGameplayInputActive() && typeof onCycleCameraMode === "function") {
+                onCycleCameraMode();
+            }
+            return;
+        }
 
         if (code === "F3") {
             e.preventDefault();
@@ -859,6 +891,10 @@ export function createInputController(deps) {
                             break;
                         }
                         onInteractBlock("place");
+                        // 空や非対象をタップしたときも腕を振る（チェスト等でUIが開いた直後は抑止）
+                        if (isGameplayInputActive() && typeof onSwingHand === "function") {
+                            onSwingHand();
+                        }
                     }
                     break;
                 }

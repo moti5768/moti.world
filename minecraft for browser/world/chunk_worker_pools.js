@@ -96,6 +96,7 @@ export function createChunkWorkerPools(deps) {
                     IRON_ORE: BLOCK_TYPES.IRON_ORE,
                     GOLD_ORE: BLOCK_TYPES.GOLD_ORE,
                     REDSTONE_ORE: BLOCK_TYPES.REDSTONE_ORE,
+                    DIAMOND_ORE: BLOCK_TYPES.DIAMOND_ORE,
                     LAPIS_ORE: BLOCK_TYPES.LAPIS_ORE,
                     EMERALD_ORE: BLOCK_TYPES.EMERALD_ORE
                 }

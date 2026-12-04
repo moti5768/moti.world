@@ -524,6 +524,42 @@ export function createRecipeEngine(deps) {
             result: { key: "BREAD", count: 1 }
         })) added++;
 
+        // 16.5. 雪の層 (雪ブロック×3 横一列 -> 雪の層×6 / Java Edition 準拠)
+        if (registerRecipe({
+            id: "builtin_snow_layer",
+            type: "crafting_shaped",
+            pattern: ["SSS"],
+            key: { S: "SNOW" },
+            result: { key: "SNOW_LAYER", count: 6 }
+        })) added++;
+
+        // 17. Java Edition 準拠 防具16種（革・鉄・金・ダイヤ × 頭・胴・脚・足）
+        const armorTiers = [
+            { prefix: "LEATHER", material: "LEATHER" },
+            { prefix: "IRON", material: "IRON_INGOT" },
+            { prefix: "GOLDEN", material: "GOLD_INGOT" },
+            { prefix: "DIAMOND", material: "DIAMOND" }
+        ];
+        const armorShapes = [
+            { suffix: "HELMET", pattern: ["MMM", "M M"] },
+            { suffix: "CHESTPLATE", pattern: ["M M", "MMM", "MMM"] },
+            { suffix: "LEGGINGS", pattern: ["MMM", "M M", "M M"] },
+            { suffix: "BOOTS", pattern: ["M M", "M M"] }
+        ];
+        for (let t = 0; t < armorTiers.length; t++) {
+            const tier = armorTiers[t];
+            for (let s = 0; s < armorShapes.length; s++) {
+                const shape = armorShapes[s];
+                if (registerRecipe({
+                    id: `builtin_${tier.prefix.toLowerCase()}_${shape.suffix.toLowerCase()}`,
+                    type: "crafting_shaped",
+                    pattern: shape.pattern,
+                    key: { M: tier.material },
+                    result: { key: `${tier.prefix}_${shape.suffix}`, count: 1 }
+                })) added++;
+            }
+        }
+
         return added;
     }
 

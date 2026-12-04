@@ -287,12 +287,25 @@ export function createBlockInteraction(deps) {
     }
 
     /**
-     * Java Edition BlockBehaviour / BlockTags 準拠の適正ツール・必要ティア判定
-     */
+      * Java Edition BlockBehaviour / BlockTags 準拠の適正ツール・必要ティア判定
+      * - ブロック定義の harvestTool / requiresTool / minToolTier を最優先（新ブロック追加時の拡張性確保）
+      */
     function getBlockHarvestRule(bCfg) {
         if (!bCfg) return { tool: null, requiresTool: false, minTier: 0 };
+
+        if (bCfg.harvestTool !== undefined || bCfg.requiresTool !== undefined || bCfg.minToolTier !== undefined) {
+            return {
+                tool: bCfg.harvestTool ?? null,
+                requiresTool: bCfg.requiresTool === true,
+                minTier: bCfg.minToolTier ?? 0
+            };
+        }
+
         const n = bCfg.name || "";
 
+        if (n === "obsidian") {
+            return { tool: "pickaxe", requiresTool: true, minTier: 3 }; // ダイヤピッケル以上
+        }
         if (n === "gold_ore" || n === "redstone_ore" || n === "emerald_ore" || n === "diamond_ore") {
             return { tool: "pickaxe", requiresTool: true, minTier: 2 }; // 鉄ピッケル以上
         }
@@ -311,17 +324,21 @@ export function createBlockInteraction(deps) {
         if (n === "glowstone") {
             return { tool: "pickaxe", requiresTool: false, minTier: 0 };
         }
+        // 葉・羊毛・ツタ・苗木を木材(oak/birch)判定より先に評価して誤マッチを防止
+        if (bCfg.geometryType === "leaves" || n.includes("leaves") || n.includes("wool") || n === "vine") {
+            return { tool: "shears", requiresTool: false, minTier: 0 };
+        }
+        if (n.includes("sapling")) {
+            return { tool: null, requiresTool: false, minTier: 0 };
+        }
         if (
             bCfg.isLog || n.includes("plank") || n.includes("oak") || n.includes("birch") ||
-            n === "vine" || n === "chest" || n === "crafting_table" || n === "ladder" || n.includes("mushroom_block")
+            n === "chest" || n === "crafting_table" || n === "ladder" || n.includes("mushroom_block")
         ) {
             return { tool: "axe", requiresTool: false, minTier: 0 };
         }
         if (n === "dirt" || n === "grass_block" || n === "farmland" || n === "sand" || n === "gravel" || n === "snow") {
             return { tool: "shovel", requiresTool: false, minTier: 0 };
-        }
-        if (n.includes("leaves") || n.includes("wool") || n === "vine") {
-            return { tool: "shears", requiresTool: false, minTier: 0 };
         }
         return { tool: null, requiresTool: false, minTier: 0 };
     }
@@ -367,9 +384,8 @@ export function createBlockInteraction(deps) {
                     itemMgr.spawnBlockDrop(drops[i].blockId, bx, by, bz, drops[i].count);
                 }
             }
-            const blockHardness = (cfg && typeof cfg.hardness === "number") ? cfg.hardness : 1.0;
-            if (blockHardness > 0 && heldCfg && heldCfg.isTool === true) {
-                const wearCost = (heldCfg.toolType === "sword") ? 2 : 1;
+            const wearCost = getBlockBreakWearCost(heldCfg, cfg);
+            if (wearCost > 0) {
                 const wearRes = getInventoryUI().damageSelectedTool(wearCost);
                 if (wearRes && wearRes.broken) {
                     addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
@@ -550,20 +566,37 @@ export function createBlockInteraction(deps) {
         miningOverlay.update(hit, stage);
     }
 
+    // Java Edition 準拠のブロック破壊時ツール耐久値消費（弓・火打石・無関係ブロックへのハサミは 0 消費）
+    function getBlockBreakWearCost(heldCfg, blockCfg) {
+        if (!heldCfg || heldCfg.isTool !== true) return 0;
+        const tt = heldCfg.toolType;
+        if (heldCfg.isShears === true || tt === "shears") {
+            const n = (blockCfg && blockCfg.name) ? blockCfg.name : "";
+            return (blockCfg && (blockCfg.geometryType === "leaves" || n.includes("wool") || n === "vine")) ? 1 : 0;
+        }
+        const blockHardness = (blockCfg && typeof blockCfg.hardness === "number") ? blockCfg.hardness : 1.0;
+        if (blockHardness <= 0) return 0;
+        if (tt === "sword") return 2;
+        if (tt === "pickaxe" || tt === "axe" || tt === "shovel" || tt === "hoe") return 1;
+        return 0;
+    }
+
+    // Java Edition 準拠の近接攻撃時ツール耐久値消費（剣=1、ピッケル/斧/シャベル/クワ=2、弓/火打石/ハサミ=0）
+    function getEntityHitWearCost(heldCfg) {
+        if (!heldCfg || heldCfg.isTool !== true) return 0;
+        const tt = heldCfg.toolType;
+        if (tt === "sword") return 1;
+        if (tt === "pickaxe" || tt === "axe" || tt === "shovel" || tt === "hoe") return 2;
+        return 0;
+    }
+
     function getHeldAttackDamage() {
         const heldCfg = blockConfigFastArray[getActiveBlockType()];
         if (!heldCfg || heldCfg.isTool !== true) return 1.0;
-        const tier = heldCfg.toolTier ?? 0;
-        if (heldCfg.toolType === "sword") {
-            return [4.0, 5.0, 6.0, 7.0][tier] ?? 4.0;
+        if (typeof heldCfg.attackDamage === "number" && heldCfg.attackDamage > 0) {
+            return heldCfg.attackDamage;
         }
-        if (heldCfg.toolType === "axe") {
-            return [3.0, 4.0, 5.0, 6.0][tier] ?? 3.0;
-        }
-        if (heldCfg.toolType === "pickaxe") {
-            return [2.0, 3.0, 4.0, 5.0][tier] ?? 2.0;
-        }
-        return 1.5;
+        return 1.0;
     }
 
     function tryAttackEntity() {
@@ -597,8 +630,8 @@ export function createBlockInteraction(deps) {
         if (hitApplied && PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
             addPlayerExhaustion(0.1);
             const heldCfg = blockConfigFastArray[getActiveBlockType()];
-            if (heldCfg && heldCfg.isTool === true) {
-                const wearCost = (heldCfg.toolType === "sword") ? 1 : 2;
+            const wearCost = getEntityHitWearCost(heldCfg);
+            if (wearCost > 0) {
                 const wearRes = getInventoryUI().damageSelectedTool(wearCost);
                 if (wearRes && wearRes.broken) {
                     addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
@@ -613,9 +646,15 @@ export function createBlockInteraction(deps) {
      * モブへの専用右クリック操作（ハサミ毛刈り / 染料染色 / 火打石クリーパー着火）
      */
     function tryInteractHeldItemWithMob(heldCfg) {
-        if (!heldCfg || (heldCfg.isShears !== true && heldCfg.isDye !== true && heldCfg.isFlintAndSteel !== true)) {
-            return false;
-        }
+        if (!heldCfg) return false;
+        const isMobActionItem = (
+            heldCfg.isShears === true ||
+            heldCfg.isDye === true ||
+            heldCfg.isFlintAndSteel === true ||
+            heldCfg.isItemOnly === true ||
+            !!heldCfg.plantsCropKey
+        );
+        if (!isMobActionItem) return false;
         camera.getWorldDirection(_camDir);
         const blockHit = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
         const maxDist = blockHit ? blockHit.distance : ENTITY_ATTACK_RANGE;
@@ -728,6 +767,22 @@ export function createBlockInteraction(deps) {
         const activeBlockType = getActiveBlockType();
         if (action === "place") {
             const heldCfg = blockConfigFastArray[activeBlockType];
+            if (heldCfg && heldCfg.isArmor === true) {
+                const slotIdx = getSelectedHotbarIndex();
+                const fallbackKey = heldCfg.name ? String(heldCfg.name).toUpperCase() : null;
+                const equipped = PlayerData.equipArmorFromSlot(slotIdx, fallbackKey);
+                if (equipped) {
+                    getInventoryUI().syncFromPlayerData();
+                    getFirstPersonHand().triggerSwing();
+                    addChatMessage(
+                        `${heldCfg.name} を装備しました (防御力: ${equipped.summary.defense}/20)`,
+                        "#55ff88"
+                    );
+                }
+                stopInteraction("right");
+                stopInteraction("touch");
+                return;
+            }
             if (tryInteractHeldItemWithMob(heldCfg)) {
                 stopInteraction("right");
                 stopInteraction("touch");
@@ -757,6 +812,8 @@ export function createBlockInteraction(deps) {
         let effectiveNormal = rawNormal;
         let isReplacingBase = false;
         let isSlabMerge = false;
+        let isSnowLayerStack = false;
+        let snowLayerNextCount = 0;
 
         if (action === "place") {
             const hitCfgForSlab = getBlockConfiguration(hit.blockId);
@@ -777,9 +834,24 @@ export function createBlockInteraction(deps) {
                     isReplacingBase = true;
                     isSlabMerge = true;
                 }
+            } else if (
+                hit.blockId === activeBlockType &&
+                hitCfgForSlab && hitCfgForSlab.isSnowLayer === true &&
+                hasBlockStateProp(hit.blockId, "layers")
+            ) {
+                const hitLayers = getBlockStateProp(hit.blockId, hit.metadata, "layers") | 0;
+                if (hitLayers < 8 && (rawNormal.y > 0.5 || hitLayers === 1)) {
+                    bx = hit.x;
+                    by = hit.y;
+                    bz = hit.z;
+                    effectiveNormal = rawNormal;
+                    isReplacingBase = true;
+                    isSnowLayerStack = true;
+                    snowLayerNextCount = hitLayers + 1;
+                }
             }
 
-            if (!isSlabMerge) {
+            if (!isSlabMerge && !isSnowLayerStack) {
                 const resolved = resolvePlacementTarget(_interactBaseVec, _interactTargetVec, rawNormal);
                 bx = resolved.bx;
                 by = resolved.by;
@@ -804,12 +876,26 @@ export function createBlockInteraction(deps) {
         if (
             action === "place" &&
             !isSlabMerge &&
+            !isSnowLayerStack &&
             voxelIdOnly === activeBlockType &&
             cfg && cfg.isSlab === true &&
             hasBlockStateProp(voxelIdOnly, "type") &&
             getBlockStateProp(voxelIdOnly, getRawLocalState(voxel), "type") !== "double"
         ) {
             isSlabMerge = true;
+        } else if (
+            action === "place" &&
+            !isSlabMerge &&
+            !isSnowLayerStack &&
+            voxelIdOnly === activeBlockType &&
+            cfg && cfg.isSnowLayer === true &&
+            hasBlockStateProp(voxelIdOnly, "layers")
+        ) {
+            const existingLayers = getBlockStateProp(voxelIdOnly, getRawLocalState(voxel), "layers") | 0;
+            if (existingLayers < 8) {
+                isSnowLayerStack = true;
+                snowLayerNextCount = existingLayers + 1;
+            }
         }
 
         let playerBox = null;
@@ -1134,25 +1220,27 @@ export function createBlockInteraction(deps) {
             if (!heldSlot || heldSlot.count <= 0) return;
         }
 
-        if (!isSlabMerge && candidateHash === lastPlacedKey) return;
+        if (!isSlabMerge && !isSnowLayerStack && candidateHash === lastPlacedKey) return;
 
         if (voxelIdOnly !== blockTypes.SKY) {
-            if (!(isSlabMerge || cfg?.geometryType === "water" || cfg?.overwrite === true)) return;
+            if (!(isSlabMerge || isSnowLayerStack || cfg?.geometryType === "water" || cfg?.overwrite === true)) return;
         }
 
         let meta = isSlabMerge
             ? setBlockStateProp(placeBlockId, 0, "type", "double")
-            : calculatePlacementMeta(
-                placeBlockId,
-                _camDir,
-                effectiveNormal,
-                hit.point,
-                bx,
-                by,
-                bz,
-                _getBlockIdForPlacement,
-                _getRawForPlacement
-            );
+            : (isSnowLayerStack
+                ? setBlockStateProp(placeBlockId, 0, "layers", snowLayerNextCount)
+                : calculatePlacementMeta(
+                    placeBlockId,
+                    _camDir,
+                    effectiveNormal,
+                    hit.point,
+                    bx,
+                    by,
+                    bz,
+                    _getBlockIdForPlacement,
+                    _getRawForPlacement
+                ));
         if (meta < 0) return;
 
         if (newBlockCfg.autoSyncConnection) {
@@ -1219,7 +1307,7 @@ export function createBlockInteraction(deps) {
 
         hand.triggerSwing();
         lastPlacedKey = candidateHash;
-        if (isSlabMerge) {
+        if (isSlabMerge || isSnowLayerStack) {
             stopInteraction("right");
             stopInteraction("touch");
         }
