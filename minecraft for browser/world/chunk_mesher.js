@@ -216,6 +216,7 @@ export function createChunkMesher(deps) {
     const _meshBatchPool = [];
     const _opaqueBatchMap = new Map();
     const _waterBatchMap = new Map();
+    const _translucentBatchMap = new Map();
 
     // 2D Greedy Meshing 用再利用バッファ
     const _greedyMaskPos = new Int32Array(16 * CH_H);
@@ -225,6 +226,127 @@ export function createChunkMesher(deps) {
 
     // カスタム形状テンプレート事前ベイクキャッシュ
     const _bakedCustomTemplateCache = new Map();
+
+    // AO 遮蔽ビットテーブル (bit0: 下半分遮蔽 / bit1: 上半分遮蔽)
+    // フルブロック・ダブルスラブ=3、下付きスラブ・通常階段=1、上付きスラブ・逆さ階段=2
+    const AO_BIT_BOTTOM = 1;
+    const AO_BIT_TOP = 2;
+    const _rawAOBits = new Uint8Array(65536);
+    let _rawAOBitsReady = false;
+
+    function ensureRawAOBits() {
+        if (_rawAOBitsReady) return _rawAOBits;
+        _rawAOBits.fill(0);
+        const maxId = blockConfigFastArray.length;
+        for (let raw = 1; raw < 65536; raw++) {
+            const id = getRawBlockId(raw) | 0;
+            if (id <= 0 || id >= maxId) continue;
+            const cfg = blockConfigFastArray[id];
+            if (!cfg) continue;
+
+            if (isOpaqueBlock[id] === 1) {
+                _rawAOBits[raw] = AO_BIT_BOTTOM | AO_BIT_TOP;
+                continue;
+            }
+            const meta = getRawLocalState(raw) | 0;
+            if (cfg.isSlab === true && hasBlockStateProp(id, "type")) {
+                const slabType = getBlockStateProp(id, meta, "type");
+                if (slabType === "double") _rawAOBits[raw] = AO_BIT_BOTTOM | AO_BIT_TOP;
+                else if (slabType === "top") _rawAOBits[raw] = AO_BIT_TOP;
+                else _rawAOBits[raw] = AO_BIT_BOTTOM;
+                continue;
+            }
+            if (cfg.isStairs === true) {
+                // 階段は上付き(half=top)でも背面下半分が地面に接地し上面が直射日光を遮るため上下ともAO遮蔽あり
+                _rawAOBits[raw] = AO_BIT_BOTTOM | AO_BIT_TOP;
+            }
+        }
+        _rawAOBitsReady = true;
+        return _rawAOBits;
+    }
+
+    /**
+     * 横向き原木・階段・ハーフブロック等カスタム形状の 1 頂点に対する AO (0..3) を算出
+     * @param {number} vx,vy,vz - ブロック内ローカル頂点座標 (0..1)
+     * @param {number} wdx,wdy,wdz - 面のワールド軸方向法線 (-1|0|1)
+     */
+    function computeCustomVertexAO(x, y, z, vx, vy, vz, wdx, wdy, wdz, isStairs, getRawFn, aoBitsTable) {
+        const isBlocked = (ax, ay, az, mask) => ((aoBitsTable[getRawFn(ax, ay, az)] & mask) !== 0) ? 1 : 0;
+
+        const isOuter = (
+            (wdx > 0 && vx >= 0.999) || (wdx < 0 && vx <= 0.001) ||
+            (wdy > 0 && vy >= 0.999) || (wdy < 0 && vy <= 0.001) ||
+            (wdz > 0 && vz >= 0.999) || (wdz < 0 && vz <= 0.001)
+        );
+
+        const ox = (wdx !== 0) ? 0 : (vx <= 0.01 ? -1 : (vx >= 0.99 ? 1 : 0));
+        const oy = (wdy !== 0) ? 0 : (vy <= 0.01 ? -1 : (vy >= 0.99 ? 1 : 0));
+        const oz = (wdz !== 0) ? 0 : (vz <= 0.01 ? -1 : (vz >= 0.99 ? 1 : 0));
+
+        if (isOuter) {
+            const nx = x + wdx;
+            const ny = y + wdy;
+            const nz = z + wdz;
+
+            if (wdy !== 0) {
+                const mask = (wdy > 0) ? AO_BIT_BOTTOM : AO_BIT_TOP;
+                const s1 = (ox !== 0) ? isBlocked(nx + ox, ny, nz, mask) : 0;
+                const s2 = (oz !== 0) ? isBlocked(nx, ny, nz + oz, mask) : 0;
+                const c = (ox !== 0 && oz !== 0)
+                    ? ((s1 & s2) ? 1 : isBlocked(nx + ox, ny, nz + oz, mask))
+                    : 0;
+                return (s1 & s2) ? 0 : (3 - (s1 + s2 + c));
+            }
+
+            const hMask = (vy <= 0.51) ? AO_BIT_BOTTOM : AO_BIT_TOP;
+            const vMask = (oy < 0) ? AO_BIT_TOP : AO_BIT_BOTTOM;
+
+            if (wdx !== 0) {
+                const s1 = (oy !== 0) ? isBlocked(nx, ny + oy, nz, vMask) : 0;
+                const s2 = (oz !== 0) ? isBlocked(nx, ny, nz + oz, hMask) : 0;
+                const c = (oy !== 0 && oz !== 0)
+                    ? ((s1 & s2) ? 1 : isBlocked(nx, ny + oy, nz + oz, vMask))
+                    : 0;
+                return (s1 & s2) ? 0 : (3 - (s1 + s2 + c));
+            } else {
+                const s1 = (oy !== 0) ? isBlocked(nx, ny + oy, nz, vMask) : 0;
+                const s2 = (ox !== 0) ? isBlocked(nx + ox, ny, nz, hMask) : 0;
+                const c = (oy !== 0 && ox !== 0)
+                    ? ((s1 & s2) ? 1 : isBlocked(nx + ox, ny + oy, nz, vMask))
+                    : 0;
+                return (s1 & s2) ? 0 : (3 - (s1 + s2 + c));
+            }
+        }
+
+        // ブロック内部面（下付きスラブ上面・階段の下段踏面や蹴上げ面など）
+        let occ = 0;
+        if (wdy !== 0) {
+            const sideMask = (wdy > 0) ? AO_BIT_TOP : AO_BIT_BOTTOM;
+            const s1 = (ox !== 0) ? isBlocked(x + ox, y, z, sideMask) : 0;
+            const s2 = (oz !== 0) ? isBlocked(x, y, z + oz, sideMask) : 0;
+            const c = (ox !== 0 && oz !== 0)
+                ? ((s1 & s2) ? 1 : isBlocked(x + ox, y, z + oz, sideMask))
+                : 0;
+            occ = (s1 & s2) ? 3 : (s1 + s2 + c);
+            // 階段の下段踏面と背もたれの接合線（内角）へ自然なセルフ AO を付与
+            if (isStairs && ((vx > 0.45 && vx < 0.55) || (vz > 0.45 && vz < 0.55))) {
+                occ += 1;
+            }
+        } else {
+            const hMask = (vy <= 0.51) ? AO_BIT_BOTTOM : AO_BIT_TOP;
+            const vMask = (oy < 0) ? AO_BIT_TOP : AO_BIT_BOTTOM;
+            const s1 = (oy !== 0) ? isBlocked(x, y + oy, z, vMask) : 0;
+            const s2 = (wdx !== 0)
+                ? ((oz !== 0) ? isBlocked(x, y, z + oz, hMask) : 0)
+                : ((ox !== 0) ? isBlocked(x + ox, y, z, hMask) : 0);
+            occ = s1 + s2;
+            // 階段の蹴上げ面と下段踏面の接合線（内角）へ自然なセルフ AO を付与
+            if (isStairs && vy > 0.45 && vy < 0.55) {
+                occ += 1;
+            }
+        }
+        return occ >= 3 ? 0 : (3 - occ);
+    }
 
     const _OPEN_LIGHT_DX = [1, -1, 0, 0, 0, 0];
     const _OPEN_LIGHT_DY = [0, 0, 1, -1, 0, 0];
@@ -924,78 +1046,87 @@ export function createChunkMesher(deps) {
             return !!(mat && mat.userData && mat.userData.shaderUniforms && mat.userData.shaderUniforms.biomeTintMode > 0);
         }
 
-        function isAOBlocked(ax, ay, az) {
-            const t = get(ax, ay, az);
-            return (t !== 0 && isOpaqueBlock[t] === 1) ? 1 : 0;
+        const aoBitsTable = ensureRawAOBits();
+
+        function isAOBlocked(ax, ay, az, mask = AO_BIT_BOTTOM | AO_BIT_TOP) {
+            return ((aoBitsTable[getRawLocal(ax, ay, az)] & mask) !== 0) ? 1 : 0;
         }
 
         /**
          * Java Edition Ambient Occlusion (4頂点 × 2bit = 8bitパック) を算出
-         * 各頂点順 v0..v3 は emitGreedyQuad と 100% 一致
+         * フルブロックに加え、階段・ハーフブロックの接地側も正確に影を落とす
          */
         function computeFaceAOPack(faceIdx, x, y, z) {
             let s0a, s0b, c0, s1a, s1b, c1, s2a, s2b, c2, s3a, s3b, c3;
 
             if (faceIdx === 2) {
                 const ny = y + 1;
-                const xm = isAOBlocked(x - 1, ny, z);
-                const xp = isAOBlocked(x + 1, ny, z);
-                const zm = isAOBlocked(x, ny, z - 1);
-                const zp = isAOBlocked(x, ny, z + 1);
-                s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1);
-                s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1);
-                s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1);
-                s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1);
+                const xm = isAOBlocked(x - 1, ny, z, AO_BIT_BOTTOM);
+                const xp = isAOBlocked(x + 1, ny, z, AO_BIT_BOTTOM);
+                const zm = isAOBlocked(x, ny, z - 1, AO_BIT_BOTTOM);
+                const zp = isAOBlocked(x, ny, z + 1, AO_BIT_BOTTOM);
+                s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1, AO_BIT_BOTTOM);
+                s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1, AO_BIT_BOTTOM);
+                s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1, AO_BIT_BOTTOM);
+                s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1, AO_BIT_BOTTOM);
             } else if (faceIdx === 3) {
                 const ny = y - 1;
-                const xm = isAOBlocked(x - 1, ny, z);
-                const xp = isAOBlocked(x + 1, ny, z);
-                const zm = isAOBlocked(x, ny, z - 1);
-                const zp = isAOBlocked(x, ny, z + 1);
-                s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1);
-                s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1);
-                s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1);
-                s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1);
+                const xm = isAOBlocked(x - 1, ny, z, AO_BIT_TOP);
+                const xp = isAOBlocked(x + 1, ny, z, AO_BIT_TOP);
+                const zm = isAOBlocked(x, ny, z - 1, AO_BIT_TOP);
+                const zp = isAOBlocked(x, ny, z + 1, AO_BIT_TOP);
+                s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1, AO_BIT_TOP);
+                s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1, AO_BIT_TOP);
+                s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1, AO_BIT_TOP);
+                s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1, AO_BIT_TOP);
             } else if (faceIdx === 0) {
                 const nx = x + 1;
-                const ym = isAOBlocked(nx, y - 1, z);
-                const yp = isAOBlocked(nx, y + 1, z);
-                const zm = isAOBlocked(nx, y, z - 1);
-                const zp = isAOBlocked(nx, y, z + 1);
-                s0a = ym; s0b = zp; c0 = (ym & zp) ? 1 : isAOBlocked(nx, y - 1, z + 1);
-                s1a = ym; s1b = zm; c1 = (ym & zm) ? 1 : isAOBlocked(nx, y - 1, z - 1);
-                s2a = yp; s2b = zm; c2 = (yp & zm) ? 1 : isAOBlocked(nx, y + 1, z - 1);
-                s3a = yp; s3b = zp; c3 = (yp & zp) ? 1 : isAOBlocked(nx, y + 1, z + 1);
+                const ym = isAOBlocked(nx, y - 1, z, AO_BIT_TOP);
+                const yp = isAOBlocked(nx, y + 1, z, AO_BIT_BOTTOM);
+                const zmB = isAOBlocked(nx, y, z - 1, AO_BIT_BOTTOM);
+                const zpB = isAOBlocked(nx, y, z + 1, AO_BIT_BOTTOM);
+                const zmT = isAOBlocked(nx, y, z - 1, AO_BIT_TOP);
+                const zpT = isAOBlocked(nx, y, z + 1, AO_BIT_TOP);
+                s0a = ym; s0b = zpB; c0 = (ym & zpB) ? 1 : isAOBlocked(nx, y - 1, z + 1, AO_BIT_TOP);
+                s1a = ym; s1b = zmB; c1 = (ym & zmB) ? 1 : isAOBlocked(nx, y - 1, z - 1, AO_BIT_TOP);
+                s2a = yp; s2b = zmT; c2 = (yp & zmT) ? 1 : isAOBlocked(nx, y + 1, z - 1, AO_BIT_BOTTOM);
+                s3a = yp; s3b = zpT; c3 = (yp & zpT) ? 1 : isAOBlocked(nx, y + 1, z + 1, AO_BIT_BOTTOM);
             } else if (faceIdx === 1) {
                 const nx = x - 1;
-                const ym = isAOBlocked(nx, y - 1, z);
-                const yp = isAOBlocked(nx, y + 1, z);
-                const zm = isAOBlocked(nx, y, z - 1);
-                const zp = isAOBlocked(nx, y, z + 1);
-                s0a = ym; s0b = zm; c0 = (ym & zm) ? 1 : isAOBlocked(nx, y - 1, z - 1);
-                s1a = ym; s1b = zp; c1 = (ym & zp) ? 1 : isAOBlocked(nx, y - 1, z + 1);
-                s2a = yp; s2b = zp; c2 = (yp & zp) ? 1 : isAOBlocked(nx, y + 1, z + 1);
-                s3a = yp; s3b = zm; c3 = (yp & zm) ? 1 : isAOBlocked(nx, y + 1, z - 1);
+                const ym = isAOBlocked(nx, y - 1, z, AO_BIT_TOP);
+                const yp = isAOBlocked(nx, y + 1, z, AO_BIT_BOTTOM);
+                const zmB = isAOBlocked(nx, y, z - 1, AO_BIT_BOTTOM);
+                const zpB = isAOBlocked(nx, y, z + 1, AO_BIT_BOTTOM);
+                const zmT = isAOBlocked(nx, y, z - 1, AO_BIT_TOP);
+                const zpT = isAOBlocked(nx, y, z + 1, AO_BIT_TOP);
+                s0a = ym; s0b = zmB; c0 = (ym & zmB) ? 1 : isAOBlocked(nx, y - 1, z - 1, AO_BIT_TOP);
+                s1a = ym; s1b = zpB; c1 = (ym & zpB) ? 1 : isAOBlocked(nx, y - 1, z + 1, AO_BIT_TOP);
+                s2a = yp; s2b = zpT; c2 = (yp & zpT) ? 1 : isAOBlocked(nx, y + 1, z + 1, AO_BIT_BOTTOM);
+                s3a = yp; s3b = zmT; c3 = (yp & zmT) ? 1 : isAOBlocked(nx, y + 1, z - 1, AO_BIT_BOTTOM);
             } else if (faceIdx === 4) {
                 const nz = z + 1;
-                const xm = isAOBlocked(x - 1, y, nz);
-                const xp = isAOBlocked(x + 1, y, nz);
-                const ym = isAOBlocked(x, y - 1, nz);
-                const yp = isAOBlocked(x, y + 1, nz);
-                s0a = xm; s0b = ym; c0 = (xm & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz);
-                s1a = xp; s1b = ym; c1 = (xp & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz);
-                s2a = xp; s2b = yp; c2 = (xp & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz);
-                s3a = xm; s3b = yp; c3 = (xm & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz);
+                const xmB = isAOBlocked(x - 1, y, nz, AO_BIT_BOTTOM);
+                const xpB = isAOBlocked(x + 1, y, nz, AO_BIT_BOTTOM);
+                const xmT = isAOBlocked(x - 1, y, nz, AO_BIT_TOP);
+                const xpT = isAOBlocked(x + 1, y, nz, AO_BIT_TOP);
+                const ym = isAOBlocked(x, y - 1, nz, AO_BIT_TOP);
+                const yp = isAOBlocked(x, y + 1, nz, AO_BIT_BOTTOM);
+                s0a = xmB; s0b = ym; c0 = (xmB & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz, AO_BIT_TOP);
+                s1a = xpB; s1b = ym; c1 = (xpB & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz, AO_BIT_TOP);
+                s2a = xpT; s2b = yp; c2 = (xpT & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz, AO_BIT_BOTTOM);
+                s3a = xmT; s3b = yp; c3 = (xmT & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz, AO_BIT_BOTTOM);
             } else {
                 const nz = z - 1;
-                const xm = isAOBlocked(x - 1, y, nz);
-                const xp = isAOBlocked(x + 1, y, nz);
-                const ym = isAOBlocked(x, y - 1, nz);
-                const yp = isAOBlocked(x, y + 1, nz);
-                s0a = xp; s0b = ym; c0 = (xp & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz);
-                s1a = xm; s1b = ym; c1 = (xm & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz);
-                s2a = xm; s2b = yp; c2 = (xm & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz);
-                s3a = xp; s3b = yp; c3 = (xp & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz);
+                const xmB = isAOBlocked(x - 1, y, nz, AO_BIT_BOTTOM);
+                const xpB = isAOBlocked(x + 1, y, nz, AO_BIT_BOTTOM);
+                const xmT = isAOBlocked(x - 1, y, nz, AO_BIT_TOP);
+                const xpT = isAOBlocked(x + 1, y, nz, AO_BIT_TOP);
+                const ym = isAOBlocked(x, y - 1, nz, AO_BIT_TOP);
+                const yp = isAOBlocked(x, y + 1, nz, AO_BIT_BOTTOM);
+                s0a = xpB; s0b = ym; c0 = (xpB & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz, AO_BIT_TOP);
+                s1a = xmB; s1b = ym; c1 = (xmB & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz, AO_BIT_TOP);
+                s2a = xmT; s2b = yp; c2 = (xmT & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz, AO_BIT_BOTTOM);
+                s3a = xpT; s3b = yp; c3 = (xpT & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz, AO_BIT_BOTTOM);
             }
 
             const ao0 = (s0a & s0b) ? 0 : (3 - (s0a + s0b + c0));
@@ -1007,6 +1138,7 @@ export function createChunkMesher(deps) {
 
         releaseBatchMap(_opaqueBatchMap);
         releaseBatchMap(_waterBatchMap);
+        releaseBatchMap(_translucentBatchMap);
         _greedyMatToId.clear();
         _greedyIdToMat.length = 1;
         _liquidStyleMap.clear();
@@ -1023,7 +1155,7 @@ export function createChunkMesher(deps) {
             const biomeIdx = (key >>> 16) & 15;
             const aoPack = (key >>> 8) & 0xFF;
 
-            const batch = getOrAcquireBatch(_opaqueBatchMap, mat);
+            const batch = getOrAcquireBatch(mat.transparent ? _translucentBatchMap : _opaqueBatchMap, mat);
             ensureBatchCapacity(batch, 4, 6);
 
             const light = key & 0xFF;
@@ -1432,6 +1564,288 @@ export function createChunkMesher(deps) {
                 if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 4, z, secMinY);
                 if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 5, z, secMinY);
             }
+
+            // PASS 1.5: SNOW_LAYER 専用 2D/1D Greedy Meshing（底面不透明カリング・隣接雪側面カリング）
+            const SNOW_LAYER_ID = BLOCK_TYPES.SNOW_LAYER | 0;
+            if (SNOW_LAYER_ID > 0) {
+                const snowMats = getBlockMaterialsFast(SNOW_LAYER_ID, 0);
+                const snowMat = Array.isArray(snowMats) ? snowMats[0] : snowMats;
+                if (snowMat) {
+                    if (snowMat.map && (snowMat.map.wrapS !== THREE.RepeatWrapping || snowMat.map.wrapT !== THREE.RepeatWrapping)) {
+                        snowMat.map.wrapS = THREE.RepeatWrapping;
+                        snowMat.map.wrapT = THREE.RepeatWrapping;
+                        snowMat.map.needsUpdate = true;
+                    }
+
+                    const getSnowLayersRaw = (rawVal) => {
+                        if (rawVal === 0 || getRawBlockId(rawVal) !== SNOW_LAYER_ID) return 0;
+                        return getBlockStateProp(SNOW_LAYER_ID, getRawLocalState(rawVal), "layers") | 0;
+                    };
+
+                    const emitSnowQuad = (faceIdx, layers, aoPack, light, x0, y0, z0, w, h) => {
+                        const batch = getOrAcquireBatch(_opaqueBatchMap, snowMat);
+                        ensureBatchCapacity(batch, 4, 6);
+
+                        const hVal = layers * 0.125;
+                        const fw255 = FACE_FW[faceIdx] * 255.0;
+                        let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                        let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                        if (sByte > 255) sByte = 255;
+                        if (bByte > 255) bByte = 255;
+
+                        const ao0 = aoPack & 3;
+                        const ao1 = (aoPack >>> 2) & 3;
+                        const ao2 = (aoPack >>> 4) & 3;
+                        const ao3 = (aoPack >>> 6) & 3;
+                        let sh0 = (fw255 * AO_CURVE[ao0] + 0.5) | 0; if (sh0 > 255) sh0 = 255;
+                        let sh1 = (fw255 * AO_CURVE[ao1] + 0.5) | 0; if (sh1 > 255) sh1 = 255;
+                        let sh2 = (fw255 * AO_CURVE[ao2] + 0.5) | 0; if (sh2 > 255) sh2 = 255;
+                        let sh3 = (fw255 * AO_CURVE[ao3] + 0.5) | 0; if (sh3 > 255) sh3 = 255;
+
+                        const vBase = batch.vCount;
+                        const p0 = vBase * 3;
+                        const u0 = vBase * 2;
+                        const i0 = batch.iCount;
+                        const pos = batch.pos;
+                        const col = batch.col;
+                        const bCol = batch.bCol;
+                        const uv = batch.uv;
+                        const idx = batch.idx;
+                        const uvH = (faceIdx === 2 || faceIdx === 3) ? h : hVal;
+
+                        if (faceIdx === 2) {
+                            const yTop = y0 + hVal;
+                            pos[p0] = x0; pos[p0 + 1] = yTop; pos[p0 + 2] = z0 + h;
+                            pos[p0 + 3] = x0 + w; pos[p0 + 4] = yTop; pos[p0 + 5] = z0 + h;
+                            pos[p0 + 6] = x0 + w; pos[p0 + 7] = yTop; pos[p0 + 8] = z0;
+                            pos[p0 + 9] = x0; pos[p0 + 10] = yTop; pos[p0 + 11] = z0;
+                        } else if (faceIdx === 3) {
+                            pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                            pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                            pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0; pos[p0 + 8] = z0 + h;
+                            pos[p0 + 9] = x0; pos[p0 + 10] = y0; pos[p0 + 11] = z0 + h;
+                        } else if (faceIdx === 0) {
+                            const xRight = x0 + 1;
+                            const yTop = y0 + hVal;
+                            pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + w;
+                            pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                            pos[p0 + 6] = xRight; pos[p0 + 7] = yTop; pos[p0 + 8] = z0;
+                            pos[p0 + 9] = xRight; pos[p0 + 10] = yTop; pos[p0 + 11] = z0 + w;
+                        } else if (faceIdx === 1) {
+                            const yTop = y0 + hVal;
+                            pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                            pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + w;
+                            pos[p0 + 6] = x0; pos[p0 + 7] = yTop; pos[p0 + 8] = z0 + w;
+                            pos[p0 + 9] = x0; pos[p0 + 10] = yTop; pos[p0 + 11] = z0;
+                        } else if (faceIdx === 4) {
+                            const zFront = z0 + 1;
+                            const yTop = y0 + hVal;
+                            pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
+                            pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
+                            pos[p0 + 6] = x0 + w; pos[p0 + 7] = yTop; pos[p0 + 8] = zFront;
+                            pos[p0 + 9] = x0; pos[p0 + 10] = yTop; pos[p0 + 11] = zFront;
+                        } else {
+                            const yTop = y0 + hVal;
+                            pos[p0] = x0 + w; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                            pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                            pos[p0 + 6] = x0; pos[p0 + 7] = yTop; pos[p0 + 8] = z0;
+                            pos[p0 + 9] = x0 + w; pos[p0 + 10] = yTop; pos[p0 + 11] = z0;
+                        }
+
+                        col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = sh0;
+                        col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = sh1;
+                        col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = sh2;
+                        col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = sh3;
+                        for (let k = 0; k < 12; k++) bCol[p0 + k] = 255;
+
+                        uv[u0] = 0; uv[u0 + 1] = 0;
+                        uv[u0 + 2] = w; uv[u0 + 3] = 0;
+                        uv[u0 + 4] = w; uv[u0 + 5] = uvH;
+                        uv[u0 + 6] = 0; uv[u0 + 7] = uvH;
+
+                        if (ao0 + ao2 < ao1 + ao3) {
+                            idx[i0] = vBase + 1; idx[i0 + 1] = vBase + 2; idx[i0 + 2] = vBase + 3;
+                            idx[i0 + 3] = vBase + 1; idx[i0 + 4] = vBase + 3; idx[i0 + 5] = vBase;
+                        } else {
+                            idx[i0] = vBase; idx[i0 + 1] = vBase + 1; idx[i0 + 2] = vBase + 2;
+                            idx[i0 + 3] = vBase; idx[i0 + 4] = vBase + 2; idx[i0 + 5] = vBase + 3;
+                        }
+
+                        batch.vCount = vBase + 4;
+                        batch.iCount = i0 + 6;
+                    };
+
+                    const runSnowSlice2D = (mask, faceIdx, yVal) => {
+                        for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                            const rowOff = z << 4;
+                            for (let x = 0; x < CH_S;) {
+                                const key = mask[rowOff | x];
+                                if (key === 0) { x++; continue; }
+
+                                const aoPack = (key >>> 8) & 0xFF;
+                                const ao0 = aoPack & 3;
+                                const ao1 = (aoPack >>> 2) & 3;
+                                const ao2 = (aoPack >>> 4) & 3;
+                                const ao3 = (aoPack >>> 6) & 3;
+                                const canExpandX = (ao0 === ao1 && ao3 === ao2);
+                                const canExpandZ = (ao0 === ao3 && ao1 === ao2);
+
+                                let w = 1;
+                                if (canExpandX) {
+                                    while (x + w < CH_S && mask[rowOff | (x + w)] === key) w++;
+                                }
+                                let h = 1;
+                                if (canExpandZ) {
+                                    outerS: while (z + h < CH_S) {
+                                        const nextRow = (z + h) << 4;
+                                        for (let k = 0; k < w; k++) {
+                                            if (mask[nextRow | (x + k)] !== key) break outerS;
+                                        }
+                                        h++;
+                                    }
+                                }
+                                for (let dz = 0; dz < h; dz++) {
+                                    const clrRow = (z + dz) << 4;
+                                    for (let dx = 0; dx < w; dx++) mask[clrRow | (x + dx)] = 0;
+                                }
+                                emitSnowQuad(faceIdx, key >>> 16, aoPack, key & 0xFF, baseX + x, BEDROCK_LEVEL + yVal, baseZ + z, w, h);
+                                x += w;
+                            }
+                        }
+                    };
+
+                    const runSnowSide1D = (mask, faceIdx, yVal, fixedVal) => {
+                        for (let u = 0; u < CH_S;) {
+                            const key = mask[u];
+                            if (key === 0) { u++; continue; }
+                            let w = 1;
+                            while (u + w < CH_S && mask[u + w] === key) w++;
+                            for (let k = 0; k < w; k++) mask[u + k] = 0;
+                            const layers = key >>> 8;
+                            const light = key & 0xFF;
+                            if (faceIdx === 0 || faceIdx === 1) {
+                                emitSnowQuad(faceIdx, layers, 0xFF, light, baseX + fixedVal, BEDROCK_LEVEL + yVal, baseZ + u, w, 1);
+                            } else {
+                                emitSnowQuad(faceIdx, layers, 0xFF, light, baseX + u, BEDROCK_LEVEL + yVal, baseZ + fixedVal, w, 1);
+                            }
+                            u += w;
+                        }
+                    };
+
+                    for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
+                        let hasTop = false;
+                        let hasBot = false;
+                        let hasAnyRowSnow = false;
+
+                        for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                            const rowOff = z << 4;
+                            const zShift = z << 8;
+                            for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                                const cellIdx = rowOff | x;
+                                const vIdx = y | zShift | (x << 12);
+                                const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
+                                const layers = getSnowLayersRaw(raw);
+                                if (layers === 0) {
+                                    _greedyMaskPos[cellIdx] = 0;
+                                    _greedyMaskNeg[cellIdx] = 0;
+                                    continue;
+                                }
+                                hasAnyRowSnow = true;
+
+                                // 上面: layers < 8 は常に表示、layers === 8 は上が不透明ならカリング
+                                const upType = hasPistonAnim ? get(x, y + 1, z) : ((y < H_MAX) ? getRawBlockId(voxelData[vIdx + 1]) : 0);
+                                if (layers < 8 || isOpaqueBlock[upType] === 0) {
+                                    const aoPack = (layers === 8) ? computeFaceAOPack(2, x, y, z) : computeFaceAOPack(2, x, y - 1, z);
+                                    const lv = (layers === 8) ? getLightLevel(x, y + 1, z) : getLightLevel(x, y, z);
+                                    _greedyMaskPos[cellIdx] = (layers << 16) | (aoPack << 8) | lv;
+                                    hasTop = true;
+                                } else {
+                                    _greedyMaskPos[cellIdx] = 0;
+                                }
+
+                                // 底面: 下が不透明または8層雪なら完全カリング
+                                const dnRaw = hasPistonAnim ? getRawLocal(x, y - 1, z) : ((y > 0) ? voxelData[vIdx - 1] : 0);
+                                const dnType = getRawBlockId(dnRaw);
+                                if (isOpaqueBlock[dnType] === 0 && getSnowLayersRaw(dnRaw) < 8) {
+                                    const aoPack = computeFaceAOPack(3, x, y, z);
+                                    _greedyMaskNeg[cellIdx] = (layers << 16) | (aoPack << 8) | getLightLevel(x, y - 1, z);
+                                    hasBot = true;
+                                } else {
+                                    _greedyMaskNeg[cellIdx] = 0;
+                                }
+                            }
+                        }
+
+                        if (!hasAnyRowSnow) continue;
+                        if (hasTop) runSnowSlice2D(_greedyMaskPos, 2, y);
+                        if (hasBot) runSnowSlice2D(_greedyMaskNeg, 3, y);
+
+                        // X側面 (+X / -X) 1D Greedy
+                        for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                            let hasPX = false, hasNX = false;
+                            const xShift = x << 12;
+                            for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                                const vIdx = y | (z << 8) | xShift;
+                                const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
+                                const layers = getSnowLayersRaw(raw);
+                                if (layers === 0) {
+                                    _greedyMaskPos[z] = 0;
+                                    _greedyMaskNeg[z] = 0;
+                                    continue;
+                                }
+                                const pxRaw = hasPistonAnim ? getRawLocal(x + 1, y, z) : ((x < 15) ? voxelData[vIdx + STRIDE_X] : getRawLocal(16, y, z));
+                                if (isOpaqueBlock[getRawBlockId(pxRaw)] === 0 && getSnowLayersRaw(pxRaw) < layers) {
+                                    _greedyMaskPos[z] = (layers << 8) | getLightLevel(x + 1, y, z);
+                                    hasPX = true;
+                                } else {
+                                    _greedyMaskPos[z] = 0;
+                                }
+                                const nxRaw = hasPistonAnim ? getRawLocal(x - 1, y, z) : ((x > 0) ? voxelData[vIdx - STRIDE_X] : getRawLocal(-1, y, z));
+                                if (isOpaqueBlock[getRawBlockId(nxRaw)] === 0 && getSnowLayersRaw(nxRaw) < layers) {
+                                    _greedyMaskNeg[z] = (layers << 8) | getLightLevel(x - 1, y, z);
+                                    hasNX = true;
+                                } else {
+                                    _greedyMaskNeg[z] = 0;
+                                }
+                            }
+                            if (hasPX) runSnowSide1D(_greedyMaskPos, 0, y, x);
+                            if (hasNX) runSnowSide1D(_greedyMaskNeg, 1, y, x);
+                        }
+
+                        // Z側面 (+Z / -Z) 1D Greedy
+                        for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                            let hasPZ = false, hasNZ = false;
+                            const zShift = z << 8;
+                            for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                                const vIdx = y | zShift | (x << 12);
+                                const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
+                                const layers = getSnowLayersRaw(raw);
+                                if (layers === 0) {
+                                    _greedyMaskPos[x] = 0;
+                                    _greedyMaskNeg[x] = 0;
+                                    continue;
+                                }
+                                const pzRaw = hasPistonAnim ? getRawLocal(x, y, z + 1) : ((z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawLocal(x, y, 16));
+                                if (isOpaqueBlock[getRawBlockId(pzRaw)] === 0 && getSnowLayersRaw(pzRaw) < layers) {
+                                    _greedyMaskPos[x] = (layers << 8) | getLightLevel(x, y, z + 1);
+                                    hasPZ = true;
+                                } else {
+                                    _greedyMaskPos[x] = 0;
+                                }
+                                const nzRaw = hasPistonAnim ? getRawLocal(x, y, z - 1) : ((z > 0) ? voxelData[vIdx - STRIDE_Z] : getRawLocal(x, y, -1));
+                                if (isOpaqueBlock[getRawBlockId(nzRaw)] === 0 && getSnowLayersRaw(nzRaw) < layers) {
+                                    _greedyMaskNeg[x] = (layers << 8) | getLightLevel(x, y, z - 1);
+                                    hasNZ = true;
+                                } else {
+                                    _greedyMaskNeg[x] = 0;
+                                }
+                            }
+                            if (hasPZ) runSnowSide1D(_greedyMaskPos, 4, y, z);
+                            if (hasNZ) runSnowSide1D(_greedyMaskNeg, 5, y, z);
+                        }
+                    }
+                }
+            }
         }
 
         // PASS 2: カスタム形状＆横向き原木（このセクション内のみ）
@@ -1455,6 +1869,7 @@ export function createChunkMesher(deps) {
 
                     const type = getRawBlockId(raw);
                     const meta = getRawLocalState(raw);
+                    if (!useInstancing && type === BLOCK_TYPES.SNOW_LAYER) continue;
 
                     if (isCustomGeometryBlock[type] === 1) {
                         const cfg = blockConfigFastArray[type];
@@ -1600,6 +2015,16 @@ export function createChunkMesher(deps) {
                             if (bByte > 255) bByte = 255;
                             if (fwByte > 255) fwByte = 255;
 
+                            const applyCustomAO = (
+                                !isLiquid &&
+                                cfg.collision !== false &&
+                                gType !== "cross" &&
+                                gType !== "fire" &&
+                                gType !== "vine" &&
+                                !cfg.isLadder
+                            );
+                            const isStairsBlock = (cfg.isStairs === true);
+
                             const vBase = batch.vCount;
                             const bPos = batch.pos;
                             const bCol = batch.col;
@@ -1608,14 +2033,28 @@ export function createChunkMesher(deps) {
                             const bIdx = batch.idx;
                             const gPos = grp.pos;
 
+                            let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
                             let p = vBase * 3;
-                            for (let o = 0, len3 = vc * 3; o < len3; o += 3) {
-                                bPos[p] = gPos[o] + wx;
-                                bPos[p + 1] = gPos[o + 1] + wy;
-                                bPos[p + 2] = gPos[o + 2] + wz;
+                            for (let vi = 0, o = 0; vi < vc; vi++, o += 3) {
+                                const gx = gPos[o];
+                                const gy = gPos[o + 1];
+                                const gz = gPos[o + 2];
+                                let shByte = fwByte;
+                                if (applyCustomAO) {
+                                    const vAo = computeCustomVertexAO(x, y, z, gx, gy, gz, grp.wdx, grp.wdy, grp.wdz, isStairsBlock, getRawLocal, aoBitsTable);
+                                    if (vi === 0) ao0 = vAo;
+                                    else if (vi === 1) ao1 = vAo;
+                                    else if (vi === 2) ao2 = vAo;
+                                    else if (vi === 3) ao3 = vAo;
+                                    shByte = (grp.fw255 * AO_CURVE[vAo] + 0.5) | 0;
+                                    if (shByte > 255) shByte = 255;
+                                }
+                                bPos[p] = gx + wx;
+                                bPos[p + 1] = gy + wy;
+                                bPos[p + 2] = gz + wz;
                                 bCol[p] = sByte;
                                 bCol[p + 1] = bByte;
-                                bCol[p + 2] = fwByte;
+                                bCol[p + 2] = shByte;
                                 bBCol[p] = br;
                                 bBCol[p + 1] = bg;
                                 bBCol[p + 2] = bb;
@@ -1626,8 +2065,23 @@ export function createChunkMesher(deps) {
 
                             const gIdx = grp.idx;
                             let ip = batch.iCount;
-                            for (let k = 0; k < ic; k++) {
-                                bIdx[ip++] = vBase + gIdx[k];
+                            if (
+                                applyCustomAO &&
+                                vc === 4 && ic === 6 &&
+                                ao0 + ao2 < ao1 + ao3 &&
+                                gIdx[0] === 0 && gIdx[1] === 1 && gIdx[2] === 2 &&
+                                gIdx[3] === 0 && gIdx[4] === 2 && gIdx[5] === 3
+                            ) {
+                                bIdx[ip++] = vBase + 1;
+                                bIdx[ip++] = vBase + 2;
+                                bIdx[ip++] = vBase + 3;
+                                bIdx[ip++] = vBase + 1;
+                                bIdx[ip++] = vBase + 3;
+                                bIdx[ip++] = vBase;
+                            } else {
+                                for (let k = 0; k < ic; k++) {
+                                    bIdx[ip++] = vBase + gIdx[k];
+                                }
                             }
 
                             batch.vCount = vBase + vc;
@@ -1667,14 +2121,12 @@ export function createChunkMesher(deps) {
                             const batch = getOrAcquireBatch(_opaqueBatchMap, targetMat);
                             ensureBatchCapacity(batch, 4, 6);
 
-                            const fw = (wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65;
+                            const fw255 = ((wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65) * 255.0;
                             const light = getLightLevel(x + wNX, y + wNY, z + wNZ);
                             let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
                             let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
-                            let fwByte = (fw * 255.0 + 0.5) | 0;
                             if (sByte > 255) sByte = 255;
                             if (bByte > 255) bByte = 255;
-                            if (fwByte > 255) fwByte = 255;
 
                             const vBase = batch.vCount;
                             let p = vBase * 3;
@@ -1682,15 +2134,24 @@ export function createChunkMesher(deps) {
                             const bCol = batch.col;
                             const bBCol = batch.bCol;
 
-                            for (let j = 0; j < 12; j += 3) {
+                            let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
+                            for (let vi = 0, j = 0; vi < 4; vi++, j += 3) {
                                 const oj = offset + j;
                                 _v1.set(CUBE_VERTICES[oj], CUBE_VERTICES[oj + 1], CUBE_VERTICES[oj + 2]).applyMatrix4(logMat);
+                                const vAo = computeCustomVertexAO(x, y, z, _v1.x, _v1.y, _v1.z, wNX, wNY, wNZ, false, getRawLocal, aoBitsTable);
+                                if (vi === 0) ao0 = vAo;
+                                else if (vi === 1) ao1 = vAo;
+                                else if (vi === 2) ao2 = vAo;
+                                else ao3 = vAo;
+                                let shByte = (fw255 * AO_CURVE[vAo] + 0.5) | 0;
+                                if (shByte > 255) shByte = 255;
+
                                 bPos[p] = _v1.x + wx;
                                 bPos[p + 1] = _v1.y + wy;
                                 bPos[p + 2] = _v1.z + wz;
                                 bCol[p] = sByte;
                                 bCol[p + 1] = bByte;
-                                bCol[p + 2] = fwByte;
+                                bCol[p + 2] = shByte;
                                 bBCol[p] = 255;
                                 bBCol[p + 1] = 255;
                                 bBCol[p + 2] = 255;
@@ -1699,12 +2160,21 @@ export function createChunkMesher(deps) {
 
                             batch.uv.set(CUBE_UVS, vBase * 2);
                             const i0 = batch.iCount;
-                            batch.idx[i0] = vBase;
-                            batch.idx[i0 + 1] = vBase + 1;
-                            batch.idx[i0 + 2] = vBase + 2;
-                            batch.idx[i0 + 3] = vBase;
-                            batch.idx[i0 + 4] = vBase + 2;
-                            batch.idx[i0 + 5] = vBase + 3;
+                            if (ao0 + ao2 < ao1 + ao3) {
+                                batch.idx[i0] = vBase + 1;
+                                batch.idx[i0 + 1] = vBase + 2;
+                                batch.idx[i0 + 2] = vBase + 3;
+                                batch.idx[i0 + 3] = vBase + 1;
+                                batch.idx[i0 + 4] = vBase + 3;
+                                batch.idx[i0 + 5] = vBase;
+                            } else {
+                                batch.idx[i0] = vBase;
+                                batch.idx[i0 + 1] = vBase + 1;
+                                batch.idx[i0 + 2] = vBase + 2;
+                                batch.idx[i0 + 3] = vBase;
+                                batch.idx[i0 + 4] = vBase + 2;
+                                batch.idx[i0 + 5] = vBase + 3;
+                            }
 
                             batch.vCount = vBase + 4;
                             batch.iCount = i0 + 6;
@@ -1864,16 +2334,19 @@ export function createChunkMesher(deps) {
         // PASS 3: セクション統合メッシュ構築
         const opaqueMesh = buildCombinedMeshFromBatches(_opaqueBatchMap, 0, useFadeIn, baseX, baseZ, secMaxY, secMinY);
         const waterMesh = buildCombinedMeshFromBatches(_waterBatchMap, 10, useFadeIn, baseX, baseZ, secMaxY, secMinY);
+        const translucentMesh = buildCombinedMeshFromBatches(_translucentBatchMap, 11, useFadeIn, baseX, baseZ, secMaxY, secMinY);
 
         releaseBatchMap(_opaqueBatchMap);
         releaseBatchMap(_waterBatchMap);
+        releaseBatchMap(_translucentBatchMap);
 
-        if (!opaqueMesh && !waterMesh) return null;
+        if (!opaqueMesh && !waterMesh && !translucentMesh) return null;
 
         const secGroup = new THREE.Object3D();
         secGroup.userData.sy = sy;
         if (opaqueMesh) secGroup.add(opaqueMesh);
         if (waterMesh) secGroup.add(waterMesh);
+        if (translucentMesh) secGroup.add(translucentMesh);
 
         const boxMinY = BEDROCK_LEVEL + secMinY;
         const boxMaxY = BEDROCK_LEVEL + ((secMaxY + 1) < CH_H ? (secMaxY + 1) : CH_H);
@@ -1942,6 +2415,7 @@ export function createChunkMesher(deps) {
         const matToId = new Map();
         const matList = [null];
         const matBiomeModes = [0]; // 0:なし, 1:grass, 2:foliage, 3:water
+        const matIsTranslucentList = [0];
 
         const registerMat = (mat) => {
             if (!mat) return 0;
@@ -1959,12 +2433,34 @@ export function createChunkMesher(deps) {
                 else bMode = 1;
             }
             matBiomeModes.push(bMode);
+            matIsTranslucentList.push(mat.transparent === true ? 1 : 0);
             return id;
         };
 
         const rawToBlockId = new Uint16Array(65536);
         const rawFlags = new Uint8Array(65536);
         const rawToCubeStyle = new Uint16Array(65536);
+        const rawToSnowLayers = new Uint8Array(65536);
+        const rawToCrossMat = new Uint16Array(65536);
+
+        let crossTemplatePos = null;
+        let crossTemplateUv = null;
+        let crossTemplateIdx = null;
+
+        const SNOW_LAYER_ID = BLOCK_TYPES.SNOW_LAYER | 0;
+        let snowMatId = 0;
+        if (SNOW_LAYER_ID > 0) {
+            const sMats = getBlockMaterialsFast(SNOW_LAYER_ID, 0);
+            const sMat = Array.isArray(sMats) ? sMats[0] : sMats;
+            if (sMat) {
+                if (sMat.map && (sMat.map.wrapS !== THREE.RepeatWrapping || sMat.map.wrapT !== THREE.RepeatWrapping)) {
+                    sMat.map.wrapS = THREE.RepeatWrapping;
+                    sMat.map.wrapT = THREE.RepeatWrapping;
+                    sMat.map.needsUpdate = true;
+                }
+                snowMatId = registerMat(sMat);
+            }
+        }
 
         const styleKeyToId = new Map();
         const styleFaceMatsList = [0, 0, 0, 0, 0, 0];
@@ -1980,9 +2476,58 @@ export function createChunkMesher(deps) {
             const meta = getRawLocalState(raw) | 0;
             rawToBlockId[raw] = id;
 
+            // 既存の cross ジオメトリ頂点・UV・インデックスを 1 回だけ抽出（メインスレッド描画と完全一致）
+            const canWorkerCross = (
+                !cfg.customGeometry &&
+                cfg.geometryType === "cross" &&
+                (!cfg.shapeMode || cfg.shapeMode === "static")
+            );
+            let crossMatId = 0;
+            if (canWorkerCross) {
+                if (!crossTemplatePos) {
+                    const cGeo = getBlockGeometry("cross", cfg, 0);
+                    if (cGeo) {
+                        const pAttr = cGeo.getAttribute("position");
+                        const uAttr = cGeo.getAttribute("uv");
+                        const iAttr = cGeo.index;
+                        if (pAttr && pAttr.count > 0) {
+                            getCustomGeometryMatrix(0, _m1, _r1, _mTemp);
+                            _mTemp.makeTranslation(0.5, 0.5, 0.5);
+                            _m1.premultiply(_mTemp);
+
+                            const vc = pAttr.count;
+                            crossTemplatePos = new Float32Array(vc * 3);
+                            crossTemplateUv = new Float32Array(vc * 2);
+                            for (let vi = 0; vi < vc; vi++) {
+                                const o3 = vi * 3;
+                                const o2 = vi * 2;
+                                _v1.set(pAttr.array[o3], pAttr.array[o3 + 1], pAttr.array[o3 + 2]).applyMatrix4(_m1);
+                                crossTemplatePos[o3] = _v1.x;
+                                crossTemplatePos[o3 + 1] = _v1.y;
+                                crossTemplatePos[o3 + 2] = _v1.z;
+                                crossTemplateUv[o2] = uAttr ? uAttr.array[o2] : 0;
+                                crossTemplateUv[o2 + 1] = uAttr ? uAttr.array[o2 + 1] : 0;
+                            }
+                            const ic = iAttr ? iAttr.count : vc;
+                            crossTemplateIdx = new Uint16Array(ic);
+                            for (let k = 0; k < ic; k++) {
+                                crossTemplateIdx[k] = iAttr ? iAttr.array[k] : k;
+                            }
+                        }
+                    }
+                }
+                if (crossTemplatePos) {
+                    const cMats = getBlockMaterialsFast(id, cfg.hasStateMaterials ? meta : 0);
+                    const cMat = Array.isArray(cMats) ? cMats[0] : cMats;
+                    crossMatId = registerMat(cMat);
+                }
+            }
+
+            const isSnowLayer = (SNOW_LAYER_ID > 0 && id === SNOW_LAYER_ID && snowMatId > 0);
+            const isWorkerCross = (canWorkerCross && crossMatId > 0);
             const isLogRot = (isLogBlock[id] === 1 && meta !== 0);
             const isGreedy = (isGreedyCubeBlock[id] === 1 && !isLogRot);
-            const isCustom = (isCustomGeometryBlock[id] === 1 || isLogRot);
+            const isCustom = (!isSnowLayer && !isWorkerCross && (isCustomGeometryBlock[id] === 1 || isLogRot));
             const isLeaf = (isLeavesBlock && isLeavesBlock[id] === 1);
 
             let fl = 0;
@@ -1991,6 +2536,14 @@ export function createChunkMesher(deps) {
             if (isCustom) fl |= 4;
             if (cullSameBlock[id] === 1) fl |= 8;
             if (isLeaf) fl |= 16;
+            if (isSnowLayer) {
+                fl |= 32;
+                rawToSnowLayers[raw] = getBlockStateProp(id, meta, "layers") | 0;
+            }
+            if (isWorkerCross) {
+                fl |= 64;
+                rawToCrossMat[raw] = crossMatId;
+            }
             rawFlags[raw] = fl;
 
             if (isGreedy) {
@@ -2012,6 +2565,9 @@ export function createChunkMesher(deps) {
 
         _workerMatRegistry = matList;
 
+        _rawAOBitsReady = false;
+        const rawAOBitsCopy = new Uint8Array(ensureRawAOBits());
+
         return {
             bedrockLevel: BEDROCK_LEVEL,
             lightLevelFactors: new Float32Array(LIGHT_LEVEL_FACTORS),
@@ -2020,10 +2576,18 @@ export function createChunkMesher(deps) {
             waterPalette: new Uint8Array(waterPalette || grassPalette),
             rawToBlockId,
             rawFlags,
+            rawAOBits: rawAOBitsCopy,
             rawToCubeStyle,
+            rawToSnowLayers,
+            rawToCrossMat,
+            crossTemplatePos,
+            crossTemplateUv,
+            crossTemplateIdx,
+            snowMatId,
             styleFaceMats: new Uint16Array(styleFaceMatsList),
             styleLeafCoreMats: new Uint16Array(styleLeafCoreMatsList),
-            matBiomeMode: new Uint8Array(matBiomeModes)
+            matBiomeMode: new Uint8Array(matBiomeModes),
+            matIsTranslucent: new Uint8Array(matIsTranslucentList)
         };
     }
 
@@ -2184,7 +2748,7 @@ export function createChunkMesher(deps) {
         };
     }
 
-    function buildCubeMeshFromWorkerPayload(cube, useFadeIn, baseX, baseZ, minY, maxY) {
+    function buildCubeMeshFromWorkerPayload(cube, useFadeIn, baseX, baseZ, minY, maxY, renderOrder = 0) {
         if (!cube || !cube.groups || cube.groups.length === 0) return null;
 
         const geom = new THREE.BufferGeometry();
@@ -2227,7 +2791,7 @@ export function createChunkMesher(deps) {
         );
 
         const mesh = new THREE.Mesh(geom, materials.length === 1 ? materials[0] : materials);
-        mesh.renderOrder = 0;
+        mesh.renderOrder = renderOrder;
         mesh.frustumCulled = false;
         mesh.matrixAutoUpdate = false;
         mesh.updateMatrix();
@@ -2239,7 +2803,7 @@ export function createChunkMesher(deps) {
      * 複数セクション (syFrom..syTo) の Worker キューブ出力をマテリアル別に 1 つの BufferGeometry へ本物の結合を行う
      * （同一マテリアルの Draw call をチャンク内で 1 本化し、アトラス化なしで Draw calls を大幅削減）
      */
-    function buildMergedCubeMeshFromWorkerSections(workerSecs, syFrom, syTo, useFadeIn, baseX, baseZ) {
+    function buildMergedCubeMeshFromWorkerSections(workerSecs, syFrom, syTo, useFadeIn, baseX, baseZ, fieldName = "cube", renderOrder = 0) {
         const matPieces = new Map(); // matId -> Array<{ pos, col, bCol, uv, idx, iStart, iCount, vStart, vc }>
         let totalVerts = 0;
         let totalIndices = 0;
@@ -2248,9 +2812,8 @@ export function createChunkMesher(deps) {
 
         for (let sy = syFrom; sy <= syTo; sy++) {
             const ws = workerSecs[sy];
-            if (!ws || !ws.cube || !ws.cube.groups || ws.cube.groups.length === 0) continue;
-
-            const cube = ws.cube;
+            const cube = ws ? ws[fieldName] : null;
+            if (!cube || !cube.groups || cube.groups.length === 0) continue;
             const pos = new Float32Array(cube.pos);
             const col = new Uint8Array(cube.col);
             const bCol = new Uint8Array(cube.bCol);
@@ -2365,7 +2928,7 @@ export function createChunkMesher(deps) {
         );
 
         const mesh = new THREE.Mesh(geom, materials.length === 1 ? materials[0] : materials);
-        mesh.renderOrder = 0;
+        mesh.renderOrder = renderOrder;
         mesh.frustumCulled = false;
         mesh.matrixAutoUpdate = false;
         mesh.updateMatrix();
@@ -2380,6 +2943,7 @@ export function createChunkMesher(deps) {
         const baseX = cx * CH_S;
         const baseZ = cz * CH_S;
         const yStart = sy << 4;
+        const aoBitsTable = ensureRawAOBits();
 
         function getRawLocal(x, y, z) {
             if (y < 0 || y >= CH_H) return 0;
@@ -2584,19 +3148,54 @@ export function createChunkMesher(deps) {
                     if (bByte > 255) bByte = 255;
                     if (fwByte > 255) fwByte = 255;
 
+                    const applyCustomAO = (
+                        !isLiquid &&
+                        cfg.collision !== false &&
+                        gType !== "cross" &&
+                        gType !== "fire" &&
+                        gType !== "vine" &&
+                        !cfg.isLadder
+                    );
+                    const isStairsBlock = (cfg.isStairs === true);
+
                     const vBase = batch.vCount;
                     const bPos = batch.pos, bCol = batch.col, bBCol = batch.bCol, bIdx = batch.idx, gPos = grp.pos;
+                    let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
                     let p = vBase * 3;
-                    for (let o = 0, len3 = vc * 3; o < len3; o += 3) {
-                        bPos[p] = gPos[o] + wx; bPos[p + 1] = gPos[o + 1] + wy; bPos[p + 2] = gPos[o + 2] + wz;
-                        bCol[p] = sByte; bCol[p + 1] = bByte; bCol[p + 2] = fwByte;
+                    for (let vi = 0, o = 0; vi < vc; vi++, o += 3) {
+                        const gx = gPos[o];
+                        const gy = gPos[o + 1];
+                        const gz = gPos[o + 2];
+                        let shByte = fwByte;
+                        if (applyCustomAO) {
+                            const vAo = computeCustomVertexAO(x, y, z, gx, gy, gz, grp.wdx, grp.wdy, grp.wdz, isStairsBlock, getRawLocal, aoBitsTable);
+                            if (vi === 0) ao0 = vAo;
+                            else if (vi === 1) ao1 = vAo;
+                            else if (vi === 2) ao2 = vAo;
+                            else if (vi === 3) ao3 = vAo;
+                            shByte = (grp.fw255 * AO_CURVE[vAo] + 0.5) | 0;
+                            if (shByte > 255) shByte = 255;
+                        }
+                        bPos[p] = gx + wx; bPos[p + 1] = gy + wy; bPos[p + 2] = gz + wz;
+                        bCol[p] = sByte; bCol[p + 1] = bByte; bCol[p + 2] = shByte;
                         bBCol[p] = br; bBCol[p + 1] = bg; bBCol[p + 2] = bb;
                         p += 3;
                     }
                     batch.uv.set(grp.uv, vBase * 2);
                     const gIdx = grp.idx;
                     let ip = batch.iCount;
-                    for (let k = 0; k < ic; k++) bIdx[ip++] = vBase + gIdx[k];
+                    if (
+                        applyCustomAO &&
+                        vc === 4 && ic === 6 &&
+                        ao0 + ao2 < ao1 + ao3 &&
+                        gIdx[0] === 0 && gIdx[1] === 1 && gIdx[2] === 2 &&
+                        gIdx[3] === 0 && gIdx[4] === 2 && gIdx[5] === 3
+                    ) {
+                        bIdx[ip++] = vBase + 1; bIdx[ip++] = vBase + 2; bIdx[ip++] = vBase + 3;
+                        bIdx[ip++] = vBase + 1; bIdx[ip++] = vBase + 3; bIdx[ip++] = vBase;
+                    } else {
+                        for (let k = 0; k < ic; k++) bIdx[ip++] = vBase + gIdx[k];
+                    }
                     batch.vCount = vBase + vc;
                     batch.iCount = ip;
                 }
@@ -2630,30 +3229,42 @@ export function createChunkMesher(deps) {
                     const batch = getOrAcquireBatch(_opaqueBatchMap, targetMat);
                     ensureBatchCapOrAlias(batch, 4, 6);
 
-                    const fw = (wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65;
+                    const fw255 = ((wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65) * 255.0;
                     const light = getLightLevel(x + wNX, y + wNY, z + wNZ);
                     let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
                     let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
-                    let fwByte = (fw * 255.0 + 0.5) | 0;
                     if (sByte > 255) sByte = 255;
                     if (bByte > 255) bByte = 255;
-                    if (fwByte > 255) fwByte = 255;
 
                     const vBase = batch.vCount;
                     let p = vBase * 3;
                     const bPos = batch.pos, bCol = batch.col, bBCol = batch.bCol;
-                    for (let j = 0; j < 12; j += 3) {
+                    let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
+                    for (let vi = 0, j = 0; vi < 4; vi++, j += 3) {
                         const oj = offset + j;
                         _v1.set(CUBE_VERTICES[oj], CUBE_VERTICES[oj + 1], CUBE_VERTICES[oj + 2]).applyMatrix4(logMat);
+                        const vAo = computeCustomVertexAO(x, y, z, _v1.x, _v1.y, _v1.z, wNX, wNY, wNZ, false, getRawLocal, aoBitsTable);
+                        if (vi === 0) ao0 = vAo;
+                        else if (vi === 1) ao1 = vAo;
+                        else if (vi === 2) ao2 = vAo;
+                        else ao3 = vAo;
+                        let shByte = (fw255 * AO_CURVE[vAo] + 0.5) | 0;
+                        if (shByte > 255) shByte = 255;
+
                         bPos[p] = _v1.x + wx; bPos[p + 1] = _v1.y + wy; bPos[p + 2] = _v1.z + wz;
-                        bCol[p] = sByte; bCol[p + 1] = bByte; bCol[p + 2] = fwByte;
+                        bCol[p] = sByte; bCol[p + 1] = bByte; bCol[p + 2] = shByte;
                         bBCol[p] = 255; bBCol[p + 1] = 255; bBCol[p + 2] = 255;
                         p += 3;
                     }
                     batch.uv.set(CUBE_UVS, vBase * 2);
                     const i0 = batch.iCount;
-                    batch.idx[i0] = vBase; batch.idx[i0 + 1] = vBase + 1; batch.idx[i0 + 2] = vBase + 2;
-                    batch.idx[i0 + 3] = vBase; batch.idx[i0 + 4] = vBase + 2; batch.idx[i0 + 5] = vBase + 3;
+                    if (ao0 + ao2 < ao1 + ao3) {
+                        batch.idx[i0] = vBase + 1; batch.idx[i0 + 1] = vBase + 2; batch.idx[i0 + 2] = vBase + 3;
+                        batch.idx[i0 + 3] = vBase + 1; batch.idx[i0 + 4] = vBase + 3; batch.idx[i0 + 5] = vBase;
+                    } else {
+                        batch.idx[i0] = vBase; batch.idx[i0 + 1] = vBase + 1; batch.idx[i0 + 2] = vBase + 2;
+                        batch.idx[i0 + 3] = vBase; batch.idx[i0 + 4] = vBase + 2; batch.idx[i0 + 5] = vBase + 3;
+                    }
                     batch.vCount = vBase + 4;
                     batch.iCount = i0 + 6;
                 }
@@ -2813,7 +3424,13 @@ export function createChunkMesher(deps) {
             if (!ws) return;
 
             const cubeMesh = ws.cube
-                ? buildCubeMeshFromWorkerPayload(ws.cube, useFadeIn, baseX, baseZ, ws.minY, ws.maxY)
+                ? buildCubeMeshFromWorkerPayload(ws.cube, useFadeIn, baseX, baseZ, ws.minY, ws.maxY, 0)
+                : null;
+            const translucentMesh = ws.translucent
+                ? buildCubeMeshFromWorkerPayload(ws.translucent, useFadeIn, baseX, baseZ, ws.minY, ws.maxY, 11)
+                : null;
+            const detailMesh = ws.detail
+                ? buildCubeMeshFromWorkerPayload(ws.detail, useFadeIn, baseX, baseZ, ws.minY, ws.maxY, 0)
                 : null;
 
             let customOpaqueMesh = null;
@@ -2830,7 +3447,7 @@ export function createChunkMesher(deps) {
                 waterMesh = built.waterMesh;
             }
 
-            if (!cubeMesh && !customOpaqueMesh && !waterMesh) return;
+            if (!cubeMesh && !translucentMesh && !detailMesh && !customOpaqueMesh && !waterMesh) return;
 
             const boxMinY = BEDROCK_LEVEL + ws.minY;
             const boxMaxY = BEDROCK_LEVEL + ((ws.maxY + 1) < CH_H ? (ws.maxY + 1) : CH_H);
@@ -2838,11 +3455,13 @@ export function createChunkMesher(deps) {
             const secGroup = new THREE.Object3D();
             secGroup.userData.sy = sy;
             if (cubeMesh) secGroup.add(cubeMesh);
-            if (customOpaqueMesh) {
-                secGroup.add(customOpaqueMesh);
-                secGroup.userData.customDetailMesh = customOpaqueMesh;
+            if (detailMesh) secGroup.add(detailMesh);
+            if (customOpaqueMesh) secGroup.add(customOpaqueMesh);
+            if (detailMesh || customOpaqueMesh) {
+                secGroup.userData.customDetailMesh = detailMesh || customOpaqueMesh;
             }
             if (waterMesh) secGroup.add(waterMesh);
+            if (translucentMesh) secGroup.add(translucentMesh);
 
             secGroup.userData.boundingBox = new THREE.Box3(
                 new THREE.Vector3(baseX, boxMinY, baseZ),
@@ -2884,12 +3503,21 @@ export function createChunkMesher(deps) {
             };
 
             const mergedCube = buildMergedCubeMeshFromWorkerSections(
-                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ
+                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "cube", 0
             );
             if (mergedCube && mergedCube.mesh) {
                 ensureMergedGroup().add(mergedCube.mesh);
                 if (mergedCube.minY < mergedMinY) mergedMinY = mergedCube.minY;
                 if (mergedCube.maxY > mergedMaxY) mergedMaxY = mergedCube.maxY;
+            }
+
+            const mergedTranslucent = buildMergedCubeMeshFromWorkerSections(
+                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "translucent", 11
+            );
+            if (mergedTranslucent && mergedTranslucent.mesh) {
+                ensureMergedGroup().add(mergedTranslucent.mesh);
+                if (mergedTranslucent.minY < mergedMinY) mergedMinY = mergedTranslucent.minY;
+                if (mergedTranslucent.maxY > mergedMaxY) mergedMaxY = mergedTranslucent.maxY;
             }
 
             for (let sy = MERGE_SURFACE_START_SY; sy < SECTIONS_PER_CHUNK; sy++) {
@@ -2964,6 +3592,7 @@ export function createChunkMesher(deps) {
         clearTemplateCache() {
             _bakedCustomTemplateCache.clear();
             _liquidFlatInfoCache.clear();
+            _rawAOBitsReady = false;
         }
     };
 }

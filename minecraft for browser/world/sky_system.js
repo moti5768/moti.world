@@ -105,6 +105,7 @@ export function createSkySystem(deps) {
         getPlayer,
         getRenderDistance = () => 6,
         getBiomeTemperature = () => 0.8,
+        getWeatherState = null,
         sharedSkyUniform
     } = deps;
 
@@ -113,7 +114,9 @@ export function createSkySystem(deps) {
     let sunriseMesh = null;
     let sunriseUniforms = null;
     let sunMesh = null;
+    let sunMaterial = null;
     let moonMesh = null;
+    let moonMaterial = null;
     let moonTexture = null;
     let starGroup = null;
     let starMaterial = null;
@@ -284,7 +287,7 @@ export function createSkySystem(deps) {
         sunTex.minFilter = THREE.NearestFilter;
         sunTex.generateMipmaps = false;
 
-        const sunMat = new THREE.MeshBasicMaterial({
+        sunMaterial = new THREE.MeshBasicMaterial({
             map: sunTex,
             transparent: true,
             side: THREE.DoubleSide,
@@ -293,7 +296,7 @@ export function createSkySystem(deps) {
             color: new THREE.Color(0xffffff),
             fog: false
         });
-        sunMesh = new THREE.Mesh(new THREE.PlaneGeometry(520, 520), sunMat);
+        sunMesh = new THREE.Mesh(new THREE.PlaneGeometry(520, 520), sunMaterial);
         sunMesh.renderOrder = -20;
         sunMesh.frustumCulled = false;
         scene.add(sunMesh);
@@ -306,7 +309,7 @@ export function createSkySystem(deps) {
         moonTexture.repeat.set(0.25, 0.5);
         moonTexture.offset.set(0, 0.5);
 
-        const moonMat = new THREE.MeshBasicMaterial({
+        moonMaterial = new THREE.MeshBasicMaterial({
             map: moonTexture,
             transparent: true,
             side: THREE.DoubleSide,
@@ -315,7 +318,7 @@ export function createSkySystem(deps) {
             color: new THREE.Color(0xffffff),
             fog: false
         });
-        moonMesh = new THREE.Mesh(new THREE.PlaneGeometry(360, 360), moonMat);
+        moonMesh = new THREE.Mesh(new THREE.PlaneGeometry(360, 360), moonMaterial);
         moonMesh.renderOrder = -20;
         moonMesh.frustumCulled = false;
         scene.add(moonMesh);
@@ -417,19 +420,50 @@ export function createSkySystem(deps) {
         _smoothBiomeSky.g += (_targetBiomeSky.g - _smoothBiomeSky.g) * 0.06;
         _smoothBiomeSky.b += (_targetBiomeSky.b - _smoothBiomeSky.b) * 0.06;
 
-        // 2. Java Edition ClientLevel#getSkyColor: 太陽高度係数で天頂空色を決定
+        const weather = (typeof getWeatherState === "function") ? getWeatherState() : null;
+        const rainLevel = weather ? Math.max(0.0, Math.min(1.0, weather.rainLevel || 0.0)) : 0.0;
+        const thunderLevel = weather ? Math.max(0.0, Math.min(1.0, weather.thunderLevel || 0.0)) : 0.0;
+        const flashLevel = weather ? Math.max(0.0, Math.min(1.0, weather.flashLevel || 0.0)) : 0.0;
+        const clearFactor = 1.0 - rainLevel;
+
+        // 2. Java Edition ClientLevel#getSkyColor: 太陽高度係数＋降雨・雷雨による灰青シフト
         const sunH = getSunHeightFactor(timeOfDay);
-        const skyR = _smoothBiomeSky.r * sunH;
-        const skyG = _smoothBiomeSky.g * sunH;
-        const skyB = _smoothBiomeSky.b * sunH;
-        _skyColorObj.setRGB(skyR, skyG, skyB);
+        let skyR = _smoothBiomeSky.r * sunH;
+        let skyG = _smoothBiomeSky.g * sunH;
+        let skyB = _smoothBiomeSky.b * sunH;
+
+        if (rainLevel > 0.0) {
+            const lum = (skyR * 0.3 + skyG * 0.59 + skyB * 0.11) * 0.6;
+            const keep = 1.0 - rainLevel * 0.75;
+            skyR = skyR * keep + lum * (1.0 - keep);
+            skyG = skyG * keep + lum * (1.0 - keep);
+            skyB = skyB * keep + lum * (1.0 - keep);
+        }
+        if (thunderLevel > 0.0) {
+            const lum = (skyR * 0.3 + skyG * 0.59 + skyB * 0.11) * 0.2;
+            const keep = 1.0 - thunderLevel * 0.75;
+            skyR = skyR * keep + lum * (1.0 - keep);
+            skyG = skyG * keep + lum * (1.0 - keep);
+            skyB = skyB * keep + lum * (1.0 - keep);
+        }
+        if (flashLevel > 0.0) {
+            const fk = flashLevel * 0.85;
+            skyR = skyR * (1.0 - fk) + 0.85 * fk;
+            skyG = skyG * (1.0 - fk) + 0.88 * fk;
+            skyB = skyB * (1.0 - fk) + 1.0 * fk;
+        }
+        _skyColorObj.setRGB(
+            Math.max(0.0, Math.min(1.0, skyR)),
+            Math.max(0.0, Math.min(1.0, skyG)),
+            Math.max(0.0, Math.min(1.0, skyB))
+        );
 
         // 3. Java Edition OverworldEffects#getBrightnessDependentFogColor
         let fogR = OVERWORLD_FOG_BASE_R * (sunH * 0.94 + 0.06);
         let fogG = OVERWORLD_FOG_BASE_G * (sunH * 0.94 + 0.06);
         let fogB = OVERWORLD_FOG_BASE_B * (sunH * 0.91 + 0.09);
 
-        // 4. Java Edition FogRenderer#setupColor: 描画距離に応じた天頂色とフォグ色のブレンド
+        // 4. Java Edition FogRenderer#setupColor: 描画距離に応じた天頂色とフォグ色のブレンド＋天候減衰
         const renderDist = Math.max(2, Math.min(32, (typeof getRenderDistance === "function" ? getRenderDistance() : 6)));
         const distRatio = 0.25 + (0.75 * renderDist) / 32.0;
         const skyBlend = 1.0 - Math.pow(distRatio, 0.25);
@@ -437,20 +471,41 @@ export function createSkySystem(deps) {
         fogG += (skyG - fogG) * skyBlend;
         fogB += (skyB - fogB) * skyBlend;
 
+        if (rainLevel > 0.0) {
+            const fRG = 1.0 - rainLevel * 0.5;
+            const fB = 1.0 - rainLevel * 0.4;
+            fogR *= fRG;
+            fogG *= fRG;
+            fogB *= fB;
+        }
+        if (thunderLevel > 0.0) {
+            const tDark = 1.0 - thunderLevel * 0.5;
+            fogR *= tDark;
+            fogG *= tDark;
+            fogB *= tDark;
+        }
+
         // 5. Java Edition DimensionSpecialEffects#getSunriseColor & FogRenderer 視線方向ブレンド
         const hasSunrise = computeSunriseColor(timeOfDay, _sunriseCol);
         const isSunriseSide = Math.sin(sunAngle) < 0.0; // true: 東(+X), false: 西(-X)
+        const sunriseAlpha = _sunriseCol.a * clearFactor;
 
-        if (hasSunrise && _sunriseCol.a > 0.001) {
+        if (hasSunrise && sunriseAlpha > 0.001) {
             camera.getWorldDirection(_tmpCamDir);
             const sunAxisX = isSunriseSide ? 1.0 : -1.0;
             const dot = _tmpCamDir.x * sunAxisX;
             if (dot > 0.0) {
-                const k = dot * _sunriseCol.a;
+                const k = dot * sunriseAlpha;
                 fogR = fogR * (1.0 - k) + _sunriseCol.r * k;
                 fogG = fogG * (1.0 - k) + _sunriseCol.g * k;
                 fogB = fogB * (1.0 - k) + _sunriseCol.b * k;
             }
+        }
+        if (flashLevel > 0.0) {
+            const fk = flashLevel * 0.65;
+            fogR = fogR * (1.0 - fk) + 0.85 * fk;
+            fogG = fogG * (1.0 - fk) + 0.88 * fk;
+            fogB = fogB * (1.0 - fk) + 1.0 * fk;
         }
 
         _fogColorObj.setRGB(
@@ -466,10 +521,27 @@ export function createSkySystem(deps) {
             skyB * 0.6 + 0.10 * sunH
         );
 
-        // 7. Java Edition ClientLevel#getCloudColor（雲 RGB 色）
-        _cloudColorObj.r = sunH * 0.9 + 0.1;
-        _cloudColorObj.g = sunH * 0.9 + 0.1;
-        _cloudColorObj.b = sunH * 0.85 + 0.15;
+        // 7. Java Edition ClientLevel#getCloudColor（降雨・雷雨時は雲を暗灰色へ減衰）
+        let cloudR = sunH * 0.9 + 0.1;
+        let cloudG = sunH * 0.9 + 0.1;
+        let cloudB = sunH * 0.85 + 0.15;
+        if (rainLevel > 0.0) {
+            const cLum = (cloudR * 0.3 + cloudG * 0.59 + cloudB * 0.11) * 0.6;
+            const cKeep = 1.0 - rainLevel * 0.8;
+            cloudR = cloudR * cKeep + cLum * (1.0 - cKeep);
+            cloudG = cloudG * cKeep + cLum * (1.0 - cKeep);
+            cloudB = cloudB * cKeep + cLum * (1.0 - cKeep);
+        }
+        if (thunderLevel > 0.0) {
+            const cLum = (cloudR * 0.3 + cloudG * 0.59 + cloudB * 0.11) * 0.2;
+            const cKeep = 1.0 - thunderLevel * 0.8;
+            cloudR = cloudR * cKeep + cLum * (1.0 - cKeep);
+            cloudG = cloudG * cKeep + cLum * (1.0 - cKeep);
+            cloudB = cloudB * cKeep + cLum * (1.0 - cKeep);
+        }
+        _cloudColorObj.r = cloudR;
+        _cloudColorObj.g = cloudG;
+        _cloudColorObj.b = cloudB;
 
         // 8. スカイドーム＆朝焼けファンへ反映
         if (skyDomeMesh && skyDomeUniforms) {
@@ -483,25 +555,31 @@ export function createSkySystem(deps) {
         }
 
         if (sunriseMesh && sunriseUniforms) {
-            if (hasSunrise && _sunriseCol.a > 0.002) {
+            if (hasSunrise && sunriseAlpha > 0.002) {
                 sunriseMesh.visible = true;
                 sunriseMesh.position.copy(playerPos);
                 sunriseMesh.rotation.set(Math.PI * 0.5, 0.0, isSunriseSide ? Math.PI * 1.5 : Math.PI * 0.5);
-                sunriseUniforms.uSunriseColor.value.set(_sunriseCol.r, _sunriseCol.g, _sunriseCol.b, _sunriseCol.a);
+                sunriseUniforms.uSunriseColor.value.set(_sunriseCol.r, _sunriseCol.g, _sunriseCol.b, sunriseAlpha);
             } else {
                 sunriseMesh.visible = false;
             }
         }
 
+        // 9. Java Edition skyDarken 準拠: 降雨・雷雨中はブロック用スカイライトを暗くする
+        const baseSkyLight = getSkyLightFactor(renderTime);
+        const weatherLightMult = (1.0 - rainLevel * 0.22) * (1.0 - thunderLevel * 0.22);
+        const finalSkyLight = Math.max(0.12, baseSkyLight * weatherLightMult);
+
         const renderer = typeof getRenderer === "function" ? getRenderer() : null;
         if (renderer) renderer.setClearColor(_fogColorObj);
         if (scene.fog) scene.fog.color.copy(_fogColorObj);
-        if (sharedSkyUniform) sharedSkyUniform.value = getSkyLightFactor(renderTime);
+        if (sharedSkyUniform) sharedSkyUniform.value = finalSkyLight;
+        return finalSkyLight;
     }
 
     function updateSunMoonPosition(renderTime) {
         const player = typeof getPlayer === "function" ? getPlayer() : null;
-        if (!sunMesh || !moonMesh || !player) return;
+        if (!sunMesh || !moonMesh || !player) return getSkyLightFactor(renderTime);
 
         // 日またぎを自動検知して月齢(0..7)を進める
         if (lastObservedTime >= 0 && (lastObservedTime - renderTime) > 12000) {
@@ -519,6 +597,8 @@ export function createSkySystem(deps) {
 
         const timeOfDay = getJavaTimeOfDay(renderTime);
         const sunAngle = timeOfDay * TWO_PI;
+        const weather = (typeof getWeatherState === "function") ? getWeatherState() : null;
+        const celestialOpacity = weather ? Math.max(0.0, 1.0 - (weather.rainLevel || 0.0)) : 1.0;
 
         // Java Edition 軌道: +X=東(日の出), +Y=正午, -X=西(日没), -Y=真夜中
         _tmpSunDir.set(-Math.sin(sunAngle), Math.cos(sunAngle), 0.0).normalize();
@@ -532,10 +612,12 @@ export function createSkySystem(deps) {
         moonMesh.position.set(player.position.x - sunX, player.position.y - sunY, player.position.z);
         moonMesh.lookAt(player.position);
 
-        sunMesh.visible = (sunY > -260);
-        moonMesh.visible = (sunY < 260);
+        if (sunMaterial) sunMaterial.opacity = celestialOpacity;
+        if (moonMaterial) moonMaterial.opacity = celestialOpacity;
+        sunMesh.visible = (sunY > -260) && (celestialOpacity > 0.01);
+        moonMesh.visible = (sunY < 260) && (celestialOpacity > 0.01);
 
-        updateSkyAndFogColor(renderTime, timeOfDay, sunAngle, player.position);
+        return updateSkyAndFogColor(renderTime, timeOfDay, sunAngle, player.position);
     }
 
     function updateStars(renderTime) {
@@ -544,15 +626,27 @@ export function createSkySystem(deps) {
 
         const timeOfDay = getJavaTimeOfDay(renderTime);
         const sunAngle = timeOfDay * TWO_PI;
+        const weather = (typeof getWeatherState === "function") ? getWeatherState() : null;
+        const clearFactor = weather ? Math.max(0.0, 1.0 - (weather.rainLevel || 0.0)) : 1.0;
 
-        // Java Edition Level#getStarBrightness 完全準拠
+        // Java Edition Level#getStarBrightness 完全準拠（降雨中は雲に隠れる）
         const f = 1.0 - Math.max(0.0, Math.min(1.0, Math.cos(sunAngle) * 2.0 + 0.25));
-        const starBrightness = f * f * 0.5;
+        const starBrightness = f * f * 0.5 * clearFactor;
 
         starMaterial.opacity = Math.min(1.0, starBrightness * 1.45);
         starGroup.rotation.z = sunAngle;
         starGroup.position.copy(player.position);
         starGroup.visible = starBrightness > 0.005;
+    }
+
+    function getCurrentSkyLightFactor(renderTime) {
+        const baseSkyLight = getSkyLightFactor(renderTime);
+        const weather = (typeof getWeatherState === "function") ? getWeatherState() : null;
+        if (!weather) return baseSkyLight;
+        const rainLevel = Math.max(0.0, Math.min(1.0, weather.rainLevel || 0.0));
+        const thunderLevel = Math.max(0.0, Math.min(1.0, weather.thunderLevel || 0.0));
+        const weatherLightMult = (1.0 - rainLevel * 0.22) * (1.0 - thunderLevel * 0.22);
+        return Math.max(0.12, baseSkyLight * weatherLightMult);
     }
 
     return {
@@ -563,10 +657,11 @@ export function createSkySystem(deps) {
             initStars();
         },
         update(renderTime) {
-            updateSunMoonPosition(renderTime);
+            const skyLight = updateSunMoonPosition(renderTime);
             updateStars(renderTime);
-            return getSkyLightFactor(renderTime);
+            return skyLight;
         },
+        getCurrentSkyLightFactor,
         getCloudColor() {
             return _cloudColorObj;
         },

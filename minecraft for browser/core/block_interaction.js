@@ -260,6 +260,16 @@ export function createBlockInteraction(deps) {
         );
     }
 
+    function isReplaceableBlock(raw, blockId, cfg) {
+        if (!cfg || blockId === blockTypes.SKY) return true;
+        if (cfg.geometryType === "water") return true;
+        // Java Edition SnowLayerBlock#canBeReplaced 準拠: layers === 1 のみ上書き可能
+        if (cfg.isSnowLayer === true && hasBlockStateProp(blockId, "layers")) {
+            return (getBlockStateProp(blockId, getRawLocalState(raw), "layers") | 0) <= 1;
+        }
+        return cfg.overwrite === true;
+    }
+
     function resolvePlacementTarget(base, target, rawNormal) {
         const baseX = Math.floor(base.x);
         const baseY = Math.floor(base.y);
@@ -269,12 +279,14 @@ export function createBlockInteraction(deps) {
         const baseId = getRawBlockId(baseRaw);
         const baseCfg = getBlockConfiguration(baseId);
 
-        if (baseId !== blockTypes.SKY && baseCfg && (baseCfg.overwrite === true || baseCfg.geometryType === "water")) {
+        if (baseId !== blockTypes.SKY && isReplaceableBlock(baseRaw, baseId, baseCfg)) {
             _placementResult.bx = baseX;
             _placementResult.by = baseY;
             _placementResult.bz = baseZ;
             _placementResult.replacingBase = true;
-            _placementResult.effectiveNormal = (baseCfg.geometryType === "cross") ? _replaceUpNormal : rawNormal;
+            _placementResult.effectiveNormal = (baseCfg.geometryType === "cross" || baseCfg.isSnowLayer === true)
+                ? _replaceUpNormal
+                : rawNormal;
             return _placementResult;
         }
 
@@ -374,10 +386,11 @@ export function createBlockInteraction(deps) {
         getFirstPersonHand().triggerSwing();
 
         const activeBlockType = getActiveBlockType();
-        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+        const isSurvival = (PlayerData.data.gameMode === GAME_MODES.SURVIVAL);
+        if (isSurvival) {
             addPlayerExhaustion(0.005);
             const heldCfg = blockConfigFastArray[activeBlockType];
-            if (canHarvestBlockWithTool(cfg, heldCfg)) {
+            if (cfg?.noDrop !== true && canHarvestBlockWithTool(cfg, heldCfg)) {
                 const drops = getLootTableEngine().resolveBlockDrops(voxelIdOnly, voxelMeta, heldCfg);
                 const itemMgr = getItemEntityManager();
                 for (let i = 0; i < drops.length; i++) {
@@ -405,6 +418,7 @@ export function createBlockInteraction(deps) {
                 z: bz,
                 blockId: voxelIdOnly,
                 state: voxelMeta,
+                isSurvival,
                 getRaw: _getRawForPlacement,
                 setBlock: setWorldBlock
             });
@@ -1223,7 +1237,7 @@ export function createBlockInteraction(deps) {
         if (!isSlabMerge && !isSnowLayerStack && candidateHash === lastPlacedKey) return;
 
         if (voxelIdOnly !== blockTypes.SKY) {
-            if (!(isSlabMerge || isSnowLayerStack || cfg?.geometryType === "water" || cfg?.overwrite === true)) return;
+            if (!(isSlabMerge || isSnowLayerStack || isReplaceableBlock(voxel, voxelIdOnly, cfg))) return;
         }
 
         let meta = isSlabMerge

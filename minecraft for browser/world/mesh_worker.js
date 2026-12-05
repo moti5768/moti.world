@@ -21,6 +21,10 @@ const FLAG_GREEDY_CUBE = 1 << 1;
 const FLAG_CUSTOM_OR_ROTLOG = 1 << 2;
 const FLAG_CULL_SAME = 1 << 3;
 const FLAG_LEAVES = 1 << 4;
+const FLAG_SNOW_LAYER = 1 << 5;
+const FLAG_CROSS = 1 << 6;
+const AO_BIT_BOTTOM = 1;
+const AO_BIT_TOP = 2;
 
 const FACE_FW = new Float32Array([0.8, 0.8, 1.0, 0.5, 0.65, 0.65]);
 const AO_CURVE = new Float32Array([0.52, 0.70, 0.85, 1.0]);
@@ -34,10 +38,18 @@ let foliagePalette = null;
 let waterPalette = null;
 let rawToBlockId = null;
 let rawFlags = null;
+let rawAOBits = null;
 let rawToCubeStyle = null;
+let rawToSnowLayers = null;
+let rawToCrossMat = null;
+let crossTemplatePos = null;
+let crossTemplateUv = null;
+let crossTemplateIdx = null;
+let snowMatId = 0;
 let styleFaceMats = null;
 let styleLeafCoreMats = null;
 let matBiomeMode = null; // 0:なし, 1:grass, 2:foliage, 3:water
+let matIsTranslucent = null;
 
 // Worker 内再利用スクラッチバッファ（ゼロGC）
 const _secColMinY = new Int16Array(256);
@@ -46,6 +58,7 @@ const _greedyMaskPos = new Uint32Array(16 * SECTION_HEIGHT);
 const _greedyMaskNeg = new Uint32Array(16 * SECTION_HEIGHT);
 const _secInnerLeafState = new Uint32Array(4096);
 const _customIdxScratch = new Uint16Array(4096);
+const _crossIdxScratch = new Uint16Array(4096);
 let _innerLeafStamp = 2;
 
 // Java Edition VisGraph 準拠 6面間通り抜け可視マスク(15bit)計算用（world/occlusion_culler.js と完全一致）
@@ -361,9 +374,11 @@ function buildChunkInWorker(msg) {
         return r !== 0 && ((rawFlags[r] & (FLAG_OPAQUE | FLAG_LEAVES)) !== 0);
     }
 
-    function isAOBlocked(ax, ay, az) {
+    function isAOBlocked(ax, ay, az, mask = AO_BIT_BOTTOM | AO_BIT_TOP) {
         const r = getRawPadded(ax, ay, az);
-        return (r !== 0 && (rawFlags[r] & FLAG_OPAQUE) !== 0) ? 1 : 0;
+        if (r === 0) return 0;
+        if (rawAOBits) return ((rawAOBits[r] & mask) !== 0) ? 1 : 0;
+        return ((rawFlags[r] & FLAG_OPAQUE) !== 0) ? 1 : 0;
     }
 
     function computeFaceAOPack(faceIdx, x, y, z) {
@@ -371,64 +386,72 @@ function buildChunkInWorker(msg) {
 
         if (faceIdx === 2) {
             const ny = y + 1;
-            const xm = isAOBlocked(x - 1, ny, z);
-            const xp = isAOBlocked(x + 1, ny, z);
-            const zm = isAOBlocked(x, ny, z - 1);
-            const zp = isAOBlocked(x, ny, z + 1);
-            s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1);
-            s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1);
-            s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1);
-            s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1);
+            const xm = isAOBlocked(x - 1, ny, z, AO_BIT_BOTTOM);
+            const xp = isAOBlocked(x + 1, ny, z, AO_BIT_BOTTOM);
+            const zm = isAOBlocked(x, ny, z - 1, AO_BIT_BOTTOM);
+            const zp = isAOBlocked(x, ny, z + 1, AO_BIT_BOTTOM);
+            s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1, AO_BIT_BOTTOM);
+            s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1, AO_BIT_BOTTOM);
+            s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1, AO_BIT_BOTTOM);
+            s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1, AO_BIT_BOTTOM);
         } else if (faceIdx === 3) {
             const ny = y - 1;
-            const xm = isAOBlocked(x - 1, ny, z);
-            const xp = isAOBlocked(x + 1, ny, z);
-            const zm = isAOBlocked(x, ny, z - 1);
-            const zp = isAOBlocked(x, ny, z + 1);
-            s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1);
-            s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1);
-            s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1);
-            s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1);
+            const xm = isAOBlocked(x - 1, ny, z, AO_BIT_TOP);
+            const xp = isAOBlocked(x + 1, ny, z, AO_BIT_TOP);
+            const zm = isAOBlocked(x, ny, z - 1, AO_BIT_TOP);
+            const zp = isAOBlocked(x, ny, z + 1, AO_BIT_TOP);
+            s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1, AO_BIT_TOP);
+            s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1, AO_BIT_TOP);
+            s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1, AO_BIT_TOP);
+            s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1, AO_BIT_TOP);
         } else if (faceIdx === 0) {
             const nx = x + 1;
-            const ym = isAOBlocked(nx, y - 1, z);
-            const yp = isAOBlocked(nx, y + 1, z);
-            const zm = isAOBlocked(nx, y, z - 1);
-            const zp = isAOBlocked(nx, y, z + 1);
-            s0a = ym; s0b = zp; c0 = (ym & zp) ? 1 : isAOBlocked(nx, y - 1, z + 1);
-            s1a = ym; s1b = zm; c1 = (ym & zm) ? 1 : isAOBlocked(nx, y - 1, z - 1);
-            s2a = yp; s2b = zm; c2 = (yp & zm) ? 1 : isAOBlocked(nx, y + 1, z - 1);
-            s3a = yp; s3b = zp; c3 = (yp & zp) ? 1 : isAOBlocked(nx, y + 1, z + 1);
+            const ym = isAOBlocked(nx, y - 1, z, AO_BIT_TOP);
+            const yp = isAOBlocked(nx, y + 1, z, AO_BIT_BOTTOM);
+            const zmB = isAOBlocked(nx, y, z - 1, AO_BIT_BOTTOM);
+            const zpB = isAOBlocked(nx, y, z + 1, AO_BIT_BOTTOM);
+            const zmT = isAOBlocked(nx, y, z - 1, AO_BIT_TOP);
+            const zpT = isAOBlocked(nx, y, z + 1, AO_BIT_TOP);
+            s0a = ym; s0b = zpB; c0 = (ym & zpB) ? 1 : isAOBlocked(nx, y - 1, z + 1, AO_BIT_TOP);
+            s1a = ym; s1b = zmB; c1 = (ym & zmB) ? 1 : isAOBlocked(nx, y - 1, z - 1, AO_BIT_TOP);
+            s2a = yp; s2b = zmT; c2 = (yp & zmT) ? 1 : isAOBlocked(nx, y + 1, z - 1, AO_BIT_BOTTOM);
+            s3a = yp; s3b = zpT; c3 = (yp & zpT) ? 1 : isAOBlocked(nx, y + 1, z + 1, AO_BIT_BOTTOM);
         } else if (faceIdx === 1) {
             const nx = x - 1;
-            const ym = isAOBlocked(nx, y - 1, z);
-            const yp = isAOBlocked(nx, y + 1, z);
-            const zm = isAOBlocked(nx, y, z - 1);
-            const zp = isAOBlocked(nx, y, z + 1);
-            s0a = ym; s0b = zm; c0 = (ym & zm) ? 1 : isAOBlocked(nx, y - 1, z - 1);
-            s1a = ym; s1b = zp; c1 = (ym & zp) ? 1 : isAOBlocked(nx, y - 1, z + 1);
-            s2a = yp; s2b = zp; c2 = (yp & zp) ? 1 : isAOBlocked(nx, y + 1, z + 1);
-            s3a = yp; s3b = zm; c3 = (yp & zm) ? 1 : isAOBlocked(nx, y + 1, z - 1);
+            const ym = isAOBlocked(nx, y - 1, z, AO_BIT_TOP);
+            const yp = isAOBlocked(nx, y + 1, z, AO_BIT_BOTTOM);
+            const zmB = isAOBlocked(nx, y, z - 1, AO_BIT_BOTTOM);
+            const zpB = isAOBlocked(nx, y, z + 1, AO_BIT_BOTTOM);
+            const zmT = isAOBlocked(nx, y, z - 1, AO_BIT_TOP);
+            const zpT = isAOBlocked(nx, y, z + 1, AO_BIT_TOP);
+            s0a = ym; s0b = zmB; c0 = (ym & zmB) ? 1 : isAOBlocked(nx, y - 1, z - 1, AO_BIT_TOP);
+            s1a = ym; s1b = zpB; c1 = (ym & zpB) ? 1 : isAOBlocked(nx, y - 1, z + 1, AO_BIT_TOP);
+            s2a = yp; s2b = zpT; c2 = (yp & zpT) ? 1 : isAOBlocked(nx, y + 1, z + 1, AO_BIT_BOTTOM);
+            s3a = yp; s3b = zmT; c3 = (yp & zmT) ? 1 : isAOBlocked(nx, y + 1, z - 1, AO_BIT_BOTTOM);
         } else if (faceIdx === 4) {
             const nz = z + 1;
-            const xm = isAOBlocked(x - 1, y, nz);
-            const xp = isAOBlocked(x + 1, y, nz);
-            const ym = isAOBlocked(x, y - 1, nz);
-            const yp = isAOBlocked(x, y + 1, nz);
-            s0a = xm; s0b = ym; c0 = (xm & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz);
-            s1a = xp; s1b = ym; c1 = (xp & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz);
-            s2a = xp; s2b = yp; c2 = (xp & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz);
-            s3a = xm; s3b = yp; c3 = (xm & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz);
+            const xmB = isAOBlocked(x - 1, y, nz, AO_BIT_BOTTOM);
+            const xpB = isAOBlocked(x + 1, y, nz, AO_BIT_BOTTOM);
+            const xmT = isAOBlocked(x - 1, y, nz, AO_BIT_TOP);
+            const xpT = isAOBlocked(x + 1, y, nz, AO_BIT_TOP);
+            const ym = isAOBlocked(x, y - 1, nz, AO_BIT_TOP);
+            const yp = isAOBlocked(x, y + 1, nz, AO_BIT_BOTTOM);
+            s0a = xmB; s0b = ym; c0 = (xmB & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz, AO_BIT_TOP);
+            s1a = xpB; s1b = ym; c1 = (xpB & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz, AO_BIT_TOP);
+            s2a = xpT; s2b = yp; c2 = (xpT & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz, AO_BIT_BOTTOM);
+            s3a = xmT; s3b = yp; c3 = (xmT & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz, AO_BIT_BOTTOM);
         } else {
             const nz = z - 1;
-            const xm = isAOBlocked(x - 1, y, nz);
-            const xp = isAOBlocked(x + 1, y, nz);
-            const ym = isAOBlocked(x, y - 1, nz);
-            const yp = isAOBlocked(x, y + 1, nz);
-            s0a = xp; s0b = ym; c0 = (xp & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz);
-            s1a = xm; s1b = ym; c1 = (xm & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz);
-            s2a = xm; s2b = yp; c2 = (xm & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz);
-            s3a = xp; s3b = yp; c3 = (xp & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz);
+            const xmB = isAOBlocked(x - 1, y, nz, AO_BIT_BOTTOM);
+            const xpB = isAOBlocked(x + 1, y, nz, AO_BIT_BOTTOM);
+            const xmT = isAOBlocked(x - 1, y, nz, AO_BIT_TOP);
+            const xpT = isAOBlocked(x + 1, y, nz, AO_BIT_TOP);
+            const ym = isAOBlocked(x, y - 1, nz, AO_BIT_TOP);
+            const yp = isAOBlocked(x, y + 1, nz, AO_BIT_BOTTOM);
+            s0a = xpB; s0b = ym; c0 = (xpB & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz, AO_BIT_TOP);
+            s1a = xmB; s1b = ym; c1 = (xmB & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz, AO_BIT_TOP);
+            s2a = xmT; s2b = yp; c2 = (xmT & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz, AO_BIT_BOTTOM);
+            s3a = xpT; s3b = yp; c3 = (xpT & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz, AO_BIT_BOTTOM);
         }
 
         const ao0 = (s0a & s0b) ? 0 : (3 - (s0a + s0b + c0));
@@ -451,8 +474,10 @@ function buildChunkInWorker(msg) {
         let secMinY = CH_H;
         let secMaxY = -1;
         let customCount = 0;
+        let crossCount = 0;
         let opaqueCount = 0;
         let hasAnyGreedy = false;
+        let hasAnySnow = false;
 
         for (let x = 0; x < CH_S; x = (x + 1) | 0) {
             const xOff = x << 12;
@@ -481,6 +506,10 @@ function buildChunkInWorker(msg) {
                     if ((fl & FLAG_OPAQUE) !== 0) opaqueCount++;
                     if ((fl & FLAG_GREEDY_CUBE) !== 0) {
                         hasAnyGreedy = true;
+                    } else if ((fl & FLAG_SNOW_LAYER) !== 0) {
+                        hasAnySnow = true;
+                    } else if ((fl & FLAG_CROSS) !== 0) {
+                        _crossIdxScratch[crossCount++] = vIdx;
                     } else if ((fl & FLAG_CUSTOM_OR_ROTLOG) !== 0) {
                         _customIdxScratch[customCount++] = vIdx;
                     }
@@ -500,510 +529,775 @@ function buildChunkInWorker(msg) {
         }
 
         let cubePayload = null;
+        let translucentPayload = null;
 
-        if (hasAnyGreedy) {
-            _innerLeafStamp += 2;
-            if (_innerLeafStamp >= 0x7FFFFFF0) {
-                _secInnerLeafState.fill(0);
-                _innerLeafStamp = 2;
-            }
-            const leafOuterStamp = _innerLeafStamp;
-            const leafInnerStamp = _innerLeafStamp + 1;
-
-            const isInnerLeafAt = (x, y, z) => {
-                const inSec = (((x | z) & ~15) === 0) && y >= yStart && y <= yEnd;
-                let sIdx = 0;
-                if (inSec) {
-                    sIdx = ((y - yStart) << 8) | (z << 4) | x;
-                    const st = _secInnerLeafState[sIdx];
-                    if (st === leafInnerStamp) return true;
-                    if (st === leafOuterStamp) return false;
+        if (hasAnyGreedy || hasAnySnow) {
+            if (hasAnyGreedy) {
+                _innerLeafStamp += 2;
+                if (_innerLeafStamp >= 0x7FFFFFF0) {
+                    _secInnerLeafState.fill(0);
+                    _innerLeafStamp = 2;
                 }
-                const isInner = (
-                    isLeafOrOpaqueRaw(getRawPadded(x + 1, y, z)) &&
-                    isLeafOrOpaqueRaw(getRawPadded(x - 1, y, z)) &&
-                    isLeafOrOpaqueRaw(getRawPadded(x, y + 1, z)) &&
-                    isLeafOrOpaqueRaw(getRawPadded(x, y - 1, z)) &&
-                    isLeafOrOpaqueRaw(getRawPadded(x, y, z + 1)) &&
-                    isLeafOrOpaqueRaw(getRawPadded(x, y, z - 1))
-                );
-                if (inSec) {
-                    _secInnerLeafState[sIdx] = isInner ? leafInnerStamp : leafOuterStamp;
-                }
-                return isInner;
-            };
+                const leafOuterStamp = _innerLeafStamp;
+                const leafInnerStamp = _innerLeafStamp + 1;
 
-            const shouldShowFace = (myType, myOpaque, myCullSame, nRaw, nx, ny, nz) => {
-                if (nRaw === 0) return true;
-                const nFl = rawFlags[nRaw];
-                if ((nFl & FLAG_OPAQUE) !== 0) return false;
-                if ((nFl & FLAG_LEAVES) !== 0 && isInnerLeafAt(nx, ny, nz)) return false;
-                if (myOpaque !== 0) return true;
-                if (myCullSame !== 0) return rawToBlockId[nRaw] !== myType;
-                return true;
-            };
+                const isInnerLeafAt = (x, y, z) => {
+                    const inSec = (((x | z) & ~15) === 0) && y >= yStart && y <= yEnd;
+                    let sIdx = 0;
+                    if (inSec) {
+                        sIdx = ((y - yStart) << 8) | (z << 4) | x;
+                        const st = _secInnerLeafState[sIdx];
+                        if (st === leafInnerStamp) return true;
+                        if (st === leafOuterStamp) return false;
+                    }
+                    const isInner = (
+                        isLeafOrOpaqueRaw(getRawPadded(x + 1, y, z)) &&
+                        isLeafOrOpaqueRaw(getRawPadded(x - 1, y, z)) &&
+                        isLeafOrOpaqueRaw(getRawPadded(x, y + 1, z)) &&
+                        isLeafOrOpaqueRaw(getRawPadded(x, y - 1, z)) &&
+                        isLeafOrOpaqueRaw(getRawPadded(x, y, z + 1)) &&
+                        isLeafOrOpaqueRaw(getRawPadded(x, y, z - 1))
+                    );
+                    if (inSec) {
+                        _secInnerLeafState[sIdx] = isInner ? leafInnerStamp : leafOuterStamp;
+                    }
+                    return isInner;
+                };
 
-            const emitGreedyQuad = (faceIdx, key, x0, y0, z0, w, h) => {
-                const matId = key >>> 20;
-                if (matId <= 0) return;
-                const biomeIdx = (key >>> 16) & 15;
-                const aoPack = (key >>> 8) & 0xFF;
-                const light = key & 0xFF;
+                const shouldShowFace = (myType, myOpaque, myCullSame, nRaw, nx, ny, nz) => {
+                    if (nRaw === 0) return true;
+                    const nFl = rawFlags[nRaw];
+                    if ((nFl & FLAG_OPAQUE) !== 0) return false;
+                    if ((nFl & FLAG_LEAVES) !== 0 && isInnerLeafAt(nx, ny, nz)) return false;
+                    if (myOpaque !== 0) return true;
+                    if (myCullSame !== 0) return rawToBlockId[nRaw] !== myType;
+                    return true;
+                };
 
-                const batch = getOrAcquireMatBatch(matId);
-                ensureBatchCap(batch, 4, 6);
+                const emitGreedyQuad = (faceIdx, key, x0, y0, z0, w, h) => {
+                    const matId = key >>> 20;
+                    if (matId <= 0) return;
+                    const biomeIdx = (key >>> 16) & 15;
+                    const aoPack = (key >>> 8) & 0xFF;
+                    const light = key & 0xFF;
 
-                const fw255 = FACE_FW[faceIdx] * 255.0;
-                let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
-                let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
-                if (sByte > 255) sByte = 255;
-                if (bByte > 255) bByte = 255;
+                    const batch = getOrAcquireMatBatch(matId);
+                    ensureBatchCap(batch, 4, 6);
 
-                const ao0 = aoPack & 3;
-                const ao1 = (aoPack >>> 2) & 3;
-                const ao2 = (aoPack >>> 4) & 3;
-                const ao3 = (aoPack >>> 6) & 3;
-                let sh0 = (fw255 * AO_CURVE[ao0] + 0.5) | 0; if (sh0 > 255) sh0 = 255;
-                let sh1 = (fw255 * AO_CURVE[ao1] + 0.5) | 0; if (sh1 > 255) sh1 = 255;
-                let sh2 = (fw255 * AO_CURVE[ao2] + 0.5) | 0; if (sh2 > 255) sh2 = 255;
-                let sh3 = (fw255 * AO_CURVE[ao3] + 0.5) | 0; if (sh3 > 255) sh3 = 255;
+                    const fw255 = FACE_FW[faceIdx] * 255.0;
+                    let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                    let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
+                    if (sByte > 255) sByte = 255;
+                    if (bByte > 255) bByte = 255;
 
-                const vBase = batch.vCount;
-                const p0 = vBase * 3;
-                const u0 = vBase * 2;
-                const i0 = batch.iCount;
-                const pos = batch.pos;
-                const col = batch.col;
-                const bCol = batch.bCol;
-                const uv = batch.uv;
-                const idx = batch.idx;
+                    const ao0 = aoPack & 3;
+                    const ao1 = (aoPack >>> 2) & 3;
+                    const ao2 = (aoPack >>> 4) & 3;
+                    const ao3 = (aoPack >>> 6) & 3;
+                    let sh0 = (fw255 * AO_CURVE[ao0] + 0.5) | 0; if (sh0 > 255) sh0 = 255;
+                    let sh1 = (fw255 * AO_CURVE[ao1] + 0.5) | 0; if (sh1 > 255) sh1 = 255;
+                    let sh2 = (fw255 * AO_CURVE[ao2] + 0.5) | 0; if (sh2 > 255) sh2 = 255;
+                    let sh3 = (fw255 * AO_CURVE[ao3] + 0.5) | 0; if (sh3 > 255) sh3 = 255;
 
-                if (faceIdx === 2) {
-                    const yTop = y0 + 1;
-                    pos[p0] = x0; pos[p0 + 1] = yTop; pos[p0 + 2] = z0 + h;
-                    pos[p0 + 3] = x0 + w; pos[p0 + 4] = yTop; pos[p0 + 5] = z0 + h;
-                    pos[p0 + 6] = x0 + w; pos[p0 + 7] = yTop; pos[p0 + 8] = z0;
-                    pos[p0 + 9] = x0; pos[p0 + 10] = yTop; pos[p0 + 11] = z0;
-                } else if (faceIdx === 3) {
-                    pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
-                    pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
-                    pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0; pos[p0 + 8] = z0 + h;
-                    pos[p0 + 9] = x0; pos[p0 + 10] = y0; pos[p0 + 11] = z0 + h;
-                } else if (faceIdx === 0) {
-                    const xRight = x0 + 1;
-                    pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + w;
-                    pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
-                    pos[p0 + 6] = xRight; pos[p0 + 7] = y0 + h; pos[p0 + 8] = z0;
-                    pos[p0 + 9] = xRight; pos[p0 + 10] = y0 + h; pos[p0 + 11] = z0 + w;
-                } else if (faceIdx === 1) {
-                    pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
-                    pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + w;
-                    pos[p0 + 6] = x0; pos[p0 + 7] = y0 + h; pos[p0 + 8] = z0 + w;
-                    pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h; pos[p0 + 11] = z0;
-                } else if (faceIdx === 4) {
-                    const zFront = z0 + 1;
-                    pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
-                    pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
-                    pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0 + h; pos[p0 + 8] = zFront;
-                    pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h; pos[p0 + 11] = zFront;
-                } else {
-                    pos[p0] = x0 + w; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
-                    pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
-                    pos[p0 + 6] = x0; pos[p0 + 7] = y0 + h; pos[p0 + 8] = z0;
-                    pos[p0 + 9] = x0 + w; pos[p0 + 10] = y0 + h; pos[p0 + 11] = z0;
-                }
+                    const vBase = batch.vCount;
+                    const p0 = vBase * 3;
+                    const u0 = vBase * 2;
+                    const i0 = batch.iCount;
+                    const pos = batch.pos;
+                    const col = batch.col;
+                    const bCol = batch.bCol;
+                    const uv = batch.uv;
+                    const idx = batch.idx;
 
-                col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = sh0;
-                col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = sh1;
-                col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = sh2;
-                col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = sh3;
-
-                if (biomeIdx === 15) {
-                    const bm = matBiomeMode[matId];
-                    const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
-                    if (verts) {
-                        const lx = x0 - baseX;
-                        const lz = z0 - baseZ;
-                        let k0, k1, k2, k3;
-                        if (faceIdx === 2) {
-                            k0 = ((lz + 1) * 17 + lx) * 3;
-                            k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                            k2 = (lz * 17 + (lx + 1)) * 3;
-                            k3 = (lz * 17 + lx) * 3;
-                        } else if (faceIdx === 3) {
-                            k0 = (lz * 17 + lx) * 3;
-                            k1 = (lz * 17 + (lx + 1)) * 3;
-                            k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                            k3 = ((lz + 1) * 17 + lx) * 3;
-                        } else if (faceIdx === 0) {
-                            k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                            k1 = (lz * 17 + (lx + 1)) * 3;
-                            k2 = k1;
-                            k3 = k0;
-                        } else if (faceIdx === 1) {
-                            k0 = (lz * 17 + lx) * 3;
-                            k1 = ((lz + 1) * 17 + lx) * 3;
-                            k2 = k1;
-                            k3 = k0;
-                        } else if (faceIdx === 4) {
-                            k0 = ((lz + 1) * 17 + lx) * 3;
-                            k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                            k2 = k1;
-                            k3 = k0;
-                        } else {
-                            k0 = (lz * 17 + (lx + 1)) * 3;
-                            k1 = (lz * 17 + lx) * 3;
-                            k2 = k1;
-                            k3 = k0;
-                        }
-                        bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
-                        bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
-                        bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
-                        bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
+                    if (faceIdx === 2) {
+                        const yTop = y0 + 1;
+                        pos[p0] = x0; pos[p0 + 1] = yTop; pos[p0 + 2] = z0 + h;
+                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = yTop; pos[p0 + 5] = z0 + h;
+                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = yTop; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = yTop; pos[p0 + 11] = z0;
+                    } else if (faceIdx === 3) {
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0; pos[p0 + 8] = z0 + h;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = y0; pos[p0 + 11] = z0 + h;
+                    } else if (faceIdx === 0) {
+                        const xRight = x0 + 1;
+                        pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + w;
+                        pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = xRight; pos[p0 + 7] = y0 + h; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = xRight; pos[p0 + 10] = y0 + h; pos[p0 + 11] = z0 + w;
+                    } else if (faceIdx === 1) {
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + w;
+                        pos[p0 + 6] = x0; pos[p0 + 7] = y0 + h; pos[p0 + 8] = z0 + w;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h; pos[p0 + 11] = z0;
+                    } else if (faceIdx === 4) {
+                        const zFront = z0 + 1;
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
+                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
+                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0 + h; pos[p0 + 8] = zFront;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h; pos[p0 + 11] = zFront;
                     } else {
-                        for (let k = 0; k < 12; k++) bCol[p0 + k] = 255;
+                        pos[p0] = x0 + w; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = x0; pos[p0 + 7] = y0 + h; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = x0 + w; pos[p0 + 10] = y0 + h; pos[p0 + 11] = z0;
                     }
-                } else {
-                    let br = 255, bg = 255, bb = 255;
-                    if (biomeIdx > 0) {
+
+                    col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = sh0;
+                    col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = sh1;
+                    col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = sh2;
+                    col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = sh3;
+
+                    if (biomeIdx === 15) {
                         const bm = matBiomeMode[matId];
-                        const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
-                        const pi = (biomeIdx - 1) * 3;
-                        if (palette && pi + 2 < palette.length) {
-                            br = palette[pi];
-                            bg = palette[pi + 1];
-                            bb = palette[pi + 2];
+                        const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
+                        if (verts) {
+                            const lx = x0 - baseX;
+                            const lz = z0 - baseZ;
+                            let k0, k1, k2, k3;
+                            if (faceIdx === 2) {
+                                k0 = ((lz + 1) * 17 + lx) * 3;
+                                k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                                k2 = (lz * 17 + (lx + 1)) * 3;
+                                k3 = (lz * 17 + lx) * 3;
+                            } else if (faceIdx === 3) {
+                                k0 = (lz * 17 + lx) * 3;
+                                k1 = (lz * 17 + (lx + 1)) * 3;
+                                k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                                k3 = ((lz + 1) * 17 + lx) * 3;
+                            } else if (faceIdx === 0) {
+                                k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                                k1 = (lz * 17 + (lx + 1)) * 3;
+                                k2 = k1;
+                                k3 = k0;
+                            } else if (faceIdx === 1) {
+                                k0 = (lz * 17 + lx) * 3;
+                                k1 = ((lz + 1) * 17 + lx) * 3;
+                                k2 = k1;
+                                k3 = k0;
+                            } else if (faceIdx === 4) {
+                                k0 = ((lz + 1) * 17 + lx) * 3;
+                                k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                                k2 = k1;
+                                k3 = k0;
+                            } else {
+                                k0 = (lz * 17 + (lx + 1)) * 3;
+                                k1 = (lz * 17 + lx) * 3;
+                                k2 = k1;
+                                k3 = k0;
+                            }
+                            bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
+                            bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
+                            bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
+                            bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
+                        } else {
+                            for (let k = 0; k < 12; k++) bCol[p0 + k] = 255;
+                        }
+                    } else {
+                        let br = 255, bg = 255, bb = 255;
+                        if (biomeIdx > 0) {
+                            const bm = matBiomeMode[matId];
+                            const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
+                            const pi = (biomeIdx - 1) * 3;
+                            if (palette && pi + 2 < palette.length) {
+                                br = palette[pi];
+                                bg = palette[pi + 1];
+                                bb = palette[pi + 2];
+                            }
+                        }
+                        bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
+                        bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
+                        bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
+                        bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
+                    }
+
+                    uv[u0] = 0; uv[u0 + 1] = 0;
+                    uv[u0 + 2] = w; uv[u0 + 3] = 0;
+                    uv[u0 + 4] = w; uv[u0 + 5] = h;
+                    uv[u0 + 6] = 0; uv[u0 + 7] = h;
+
+                    if (ao0 + ao2 < ao1 + ao3) {
+                        idx[i0] = vBase + 1;
+                        idx[i0 + 1] = vBase + 2;
+                        idx[i0 + 2] = vBase + 3;
+                        idx[i0 + 3] = vBase + 1;
+                        idx[i0 + 4] = vBase + 3;
+                        idx[i0 + 5] = vBase;
+                    } else {
+                        idx[i0] = vBase;
+                        idx[i0 + 1] = vBase + 1;
+                        idx[i0 + 2] = vBase + 2;
+                        idx[i0 + 3] = vBase;
+                        idx[i0 + 4] = vBase + 2;
+                        idx[i0 + 5] = vBase + 3;
+                    }
+
+                    batch.vCount = vBase + 4;
+                    batch.iCount = i0 + 6;
+                };
+
+                const runGreedySlice = (mask, uSize, vSize, faceIdx, fixedAxisVal, yOffset) => {
+                    for (let v = 0; v < vSize; v = (v + 1) | 0) {
+                        const rowOff = v * uSize;
+                        for (let u = 0; u < uSize;) {
+                            const key = mask[rowOff + u];
+                            if (key === 0) { u++; continue; }
+
+                            const isBiomeGrad = (((key >>> 16) & 15) === 15);
+                            const aoPack = (key >>> 8) & 0xFF;
+                            const ao0 = aoPack & 3;
+                            const ao1 = (aoPack >>> 2) & 3;
+                            const ao2 = (aoPack >>> 4) & 3;
+                            const ao3 = (aoPack >>> 6) & 3;
+                            const canExpandU = !isBiomeGrad && (ao0 === ao1 && ao3 === ao2);
+                            const canExpandV = !isBiomeGrad && (ao0 === ao3 && ao1 === ao2);
+
+                            let w = 1;
+                            if (canExpandU) {
+                                while (u + w < uSize && mask[rowOff + u + w] === key) w++;
+                            }
+
+                            let h = 1;
+                            if (canExpandV) {
+                                outer: while (v + h < vSize) {
+                                    const nextRow = (v + h) * uSize + u;
+                                    for (let k = 0; k < w; k++) {
+                                        if (mask[nextRow + k] !== key) break outer;
+                                    }
+                                    h++;
+                                }
+                            }
+
+                            for (let dv = 0; dv < h; dv++) {
+                                const clrRow = (v + dv) * uSize + u;
+                                for (let du = 0; du < w; du++) {
+                                    mask[clrRow + du] = 0;
+                                }
+                            }
+
+                            if (faceIdx === 2 || faceIdx === 3) {
+                                emitGreedyQuad(faceIdx, key, baseX + u, bedrockLevel + fixedAxisVal, baseZ + v, w, h);
+                            } else if (faceIdx === 0 || faceIdx === 1) {
+                                emitGreedyQuad(faceIdx, key, baseX + fixedAxisVal, bedrockLevel + yOffset + v, baseZ + u, w, h);
+                            } else {
+                                emitGreedyQuad(faceIdx, key, baseX + u, bedrockLevel + yOffset + v, baseZ + fixedAxisVal, w, h);
+                            }
+
+                            u += w;
                         }
                     }
-                    bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
-                    bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
-                    bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
-                    bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
-                }
+                };
 
-                uv[u0] = 0; uv[u0 + 1] = 0;
-                uv[u0 + 2] = w; uv[u0 + 3] = 0;
-                uv[u0 + 4] = w; uv[u0 + 5] = h;
-                uv[u0 + 6] = 0; uv[u0 + 7] = h;
+                const isFullOpaque = (opaqueCount === 4096);
+                const sliceStep = isFullOpaque ? 15 : 1;
 
-                if (ao0 + ao2 < ao1 + ao3) {
-                    idx[i0] = vBase + 1;
-                    idx[i0 + 1] = vBase + 2;
-                    idx[i0 + 2] = vBase + 3;
-                    idx[i0 + 3] = vBase + 1;
-                    idx[i0 + 4] = vBase + 3;
-                    idx[i0 + 5] = vBase;
-                } else {
-                    idx[i0] = vBase;
-                    idx[i0 + 1] = vBase + 1;
-                    idx[i0 + 2] = vBase + 2;
-                    idx[i0 + 3] = vBase;
-                    idx[i0 + 4] = vBase + 2;
-                    idx[i0 + 5] = vBase + 3;
-                }
+                // 1-A. Y軸スライス（完全不透明ブロック塊は上下の境界面2層のみ走査）
+                for (let y = secMinY; y <= secMaxY; y = (y + sliceStep) | 0) {
+                    let hasPos = false;
+                    let hasNeg = false;
 
-                batch.vCount = vBase + 4;
-                batch.iCount = i0 + 6;
-            };
+                    for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                        const rowOff = z << 4;
+                        const zShift = z << 8;
+                        for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                            const cellIdx = rowOff | x;
+                            const vIdx = y | zShift | (x << 12);
+                            const raw = voxelData[vIdx];
+                            if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
 
-            const runGreedySlice = (mask, uSize, vSize, faceIdx, fixedAxisVal, yOffset) => {
-                for (let v = 0; v < vSize; v = (v + 1) | 0) {
-                    const rowOff = v * uSize;
-                    for (let u = 0; u < uSize;) {
-                        const key = mask[rowOff + u];
-                        if (key === 0) { u++; continue; }
+                            const styleId = rawToCubeStyle[raw];
+                            if (styleId === 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
 
-                        const isBiomeGrad = (((key >>> 16) & 15) === 15);
-                        const aoPack = (key >>> 8) & 0xFF;
-                        const ao0 = aoPack & 3;
-                        const ao1 = (aoPack >>> 2) & 3;
-                        const ao2 = (aoPack >>> 4) & 3;
-                        const ao3 = (aoPack >>> 6) & 3;
-                        const canExpandU = !isBiomeGrad && (ao0 === ao1 && ao3 === ao2);
-                        const canExpandV = !isBiomeGrad && (ao0 === ao3 && ao1 === ao2);
+                            const fl = rawFlags[raw];
+                            const myType = rawToBlockId[raw];
+                            const isLeaf = (fl & FLAG_LEAVES) !== 0;
+                            const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
+                            const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
+                            const myCs = (fl & FLAG_CULL_SAME);
+                            const matBase = styleId * 6;
+                            const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
+                            const bCellIdx = (z << 4) | x;
+                            const cellBiomeShift = biomeIds
+                                ? ((biomePure && biomePure[bCellIdx] === 0)
+                                    ? (15 << 16)
+                                    : (((biomeIds[bCellIdx] + 1) & 15) << 16))
+                                : 0;
 
-                        let w = 1;
-                        if (canExpandU) {
-                            while (u + w < uSize && mask[rowOff + u + w] === key) w++;
-                        }
-
-                        let h = 1;
-                        if (canExpandV) {
-                            outer: while (v + h < vSize) {
-                                const nextRow = (v + h) * uSize + u;
-                                for (let k = 0; k < w; k++) {
-                                    if (mask[nextRow + k] !== key) break outer;
+                            const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
+                            if (shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z)) {
+                                const mId = matTable[matBase + 2];
+                                if (mId > 0) {
+                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                    const aoPack = computeFaceAOPack(2, x, y, z);
+                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y + 1, z)) >>> 0;
+                                    hasPos = true;
+                                } else {
+                                    _greedyMaskPos[cellIdx] = 0;
                                 }
-                                h++;
+                            } else {
+                                _greedyMaskPos[cellIdx] = 0;
+                            }
+
+                            const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
+                            if (shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z)) {
+                                const mId = matTable[matBase + 3];
+                                if (mId > 0) {
+                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                    const aoPack = computeFaceAOPack(3, x, y, z);
+                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y - 1, z)) >>> 0;
+                                    hasNeg = true;
+                                } else {
+                                    _greedyMaskNeg[cellIdx] = 0;
+                                }
+                            } else {
+                                _greedyMaskNeg[cellIdx] = 0;
                             }
                         }
+                    }
 
-                        for (let dv = 0; dv < h; dv++) {
-                            const clrRow = (v + dv) * uSize + u;
-                            for (let du = 0; du < w; du++) {
-                                mask[clrRow + du] = 0;
+                    if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, CH_S, 2, y, 0);
+                    if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, CH_S, 3, y, 0);
+                }
+
+                // 1-B. X軸スライス（完全不透明ブロック塊は x=0, 15 の境界面のみ走査）
+                const vSizeXZ = secMaxY - secMinY + 1;
+                for (let x = 0; x < CH_S; x = (x + sliceStep) | 0) {
+                    let hasPos = false;
+                    let hasNeg = false;
+                    const xShift = x << 12;
+
+                    for (let ly = 0; ly < vSizeXZ; ly = (ly + 1) | 0) {
+                        const y = secMinY + ly;
+                        const rowOff = ly << 4;
+                        for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                            const cellIdx = rowOff | z;
+                            const vIdx = y | (z << 8) | xShift;
+                            const raw = voxelData[vIdx];
+                            if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
+
+                            const styleId = rawToCubeStyle[raw];
+                            if (styleId === 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
+
+                            const fl = rawFlags[raw];
+                            const myType = rawToBlockId[raw];
+                            const isLeaf = (fl & FLAG_LEAVES) !== 0;
+                            const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
+                            const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
+                            const myCs = (fl & FLAG_CULL_SAME);
+                            const matBase = styleId * 6;
+                            const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
+                            const bCellIdx = (z << 4) | x;
+                            const cellBiomeShift = biomeIds
+                                ? ((biomePure && biomePure[bCellIdx] === 0)
+                                    ? (15 << 16)
+                                    : (((biomeIds[bCellIdx] + 1) & 15) << 16))
+                                : 0;
+
+                            const pxRaw = (x < 15) ? voxelData[vIdx + STRIDE_X] : getRawPadded(16, y, z);
+                            if (shouldShowFace(myType, myOp, myCs, pxRaw, x + 1, y, z)) {
+                                const mId = matTable[matBase + 0];
+                                if (mId > 0) {
+                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                    const aoPack = computeFaceAOPack(0, x, y, z);
+                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x + 1, y, z)) >>> 0;
+                                    hasPos = true;
+                                } else {
+                                    _greedyMaskPos[cellIdx] = 0;
+                                }
+                            } else {
+                                _greedyMaskPos[cellIdx] = 0;
+                            }
+
+                            const nxRaw = (x > 0) ? voxelData[vIdx - STRIDE_X] : getRawPadded(-1, y, z);
+                            if (shouldShowFace(myType, myOp, myCs, nxRaw, x - 1, y, z)) {
+                                const mId = matTable[matBase + 1];
+                                if (mId > 0) {
+                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                    const aoPack = computeFaceAOPack(1, x, y, z);
+                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x - 1, y, z)) >>> 0;
+                                    hasNeg = true;
+                                } else {
+                                    _greedyMaskNeg[cellIdx] = 0;
+                                }
+                            } else {
+                                _greedyMaskNeg[cellIdx] = 0;
                             }
                         }
+                    }
 
-                        if (faceIdx === 2 || faceIdx === 3) {
-                            emitGreedyQuad(faceIdx, key, baseX + u, bedrockLevel + fixedAxisVal, baseZ + v, w, h);
-                        } else if (faceIdx === 0 || faceIdx === 1) {
-                            emitGreedyQuad(faceIdx, key, baseX + fixedAxisVal, bedrockLevel + yOffset + v, baseZ + u, w, h);
+                    if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 0, x, secMinY);
+                    if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 1, x, secMinY);
+                }
+
+                // 1-C. Z軸スライス（完全不透明ブロック塊は z=0, 15 の境界面のみ走査）
+                for (let z = 0; z < CH_S; z = (z + sliceStep) | 0) {
+                    let hasPos = false;
+                    let hasNeg = false;
+                    const zShift = z << 8;
+
+                    for (let ly = 0; ly < vSizeXZ; ly = (ly + 1) | 0) {
+                        const y = secMinY + ly;
+                        const rowOff = ly << 4;
+                        for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                            const cellIdx = rowOff | x;
+                            const vIdx = y | zShift | (x << 12);
+                            const raw = voxelData[vIdx];
+                            if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
+
+                            const styleId = rawToCubeStyle[raw];
+                            if (styleId === 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
+
+                            const fl = rawFlags[raw];
+                            const myType = rawToBlockId[raw];
+                            const isLeaf = (fl & FLAG_LEAVES) !== 0;
+                            const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
+                            const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
+                            const myCs = (fl & FLAG_CULL_SAME);
+                            const matBase = styleId * 6;
+                            const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
+                            const bCellIdx = (z << 4) | x;
+                            const cellBiomeShift = biomeIds
+                                ? ((biomePure && biomePure[bCellIdx] === 0)
+                                    ? (15 << 16)
+                                    : (((biomeIds[bCellIdx] + 1) & 15) << 16))
+                                : 0;
+
+                            const pzRaw = (z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawPadded(x, y, 16);
+                            if (shouldShowFace(myType, myOp, myCs, pzRaw, x, y, z + 1)) {
+                                const mId = matTable[matBase + 4];
+                                if (mId > 0) {
+                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                    const aoPack = computeFaceAOPack(4, x, y, z);
+                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y, z + 1)) >>> 0;
+                                    hasPos = true;
+                                } else {
+                                    _greedyMaskPos[cellIdx] = 0;
+                                }
+                            } else {
+                                _greedyMaskPos[cellIdx] = 0;
+                            }
+
+                            const nzRaw = (z > 0) ? voxelData[vIdx - STRIDE_Z] : getRawPadded(x, y, -1);
+                            if (shouldShowFace(myType, myOp, myCs, nzRaw, x, y, z - 1)) {
+                                const mId = matTable[matBase + 5];
+                                if (mId > 0) {
+                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                    const aoPack = computeFaceAOPack(5, x, y, z);
+                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y, z - 1)) >>> 0;
+                                    hasNeg = true;
+                                } else {
+                                    _greedyMaskNeg[cellIdx] = 0;
+                                }
+                            } else {
+                                _greedyMaskNeg[cellIdx] = 0;
+                            }
+                        }
+                    }
+
+                    if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 4, z, secMinY);
+                    if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 5, z, secMinY);
+                }
+            }
+
+            // 1-D. SNOW_LAYER 専用 2D/1D Greedy Meshing（Worker 内で cube へ完全統合）
+            if (hasAnySnow && snowMatId > 0 && rawToSnowLayers) {
+                const emitSnowQuad = (faceIdx, layers, aoPack, light, x0, y0, z0, w, h) => {
+                    const batch = getOrAcquireMatBatch(snowMatId);
+                    ensureBatchCap(batch, 4, 6);
+
+                    const hVal = layers * 0.125;
+                    const fw255 = FACE_FW[faceIdx] * 255.0;
+                    let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                    let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
+                    if (sByte > 255) sByte = 255;
+                    if (bByte > 255) bByte = 255;
+
+                    const ao0 = aoPack & 3;
+                    const ao1 = (aoPack >>> 2) & 3;
+                    const ao2 = (aoPack >>> 4) & 3;
+                    const ao3 = (aoPack >>> 6) & 3;
+                    let sh0 = (fw255 * AO_CURVE[ao0] + 0.5) | 0; if (sh0 > 255) sh0 = 255;
+                    let sh1 = (fw255 * AO_CURVE[ao1] + 0.5) | 0; if (sh1 > 255) sh1 = 255;
+                    let sh2 = (fw255 * AO_CURVE[ao2] + 0.5) | 0; if (sh2 > 255) sh2 = 255;
+                    let sh3 = (fw255 * AO_CURVE[ao3] + 0.5) | 0; if (sh3 > 255) sh3 = 255;
+
+                    const vBase = batch.vCount;
+                    const p0 = vBase * 3;
+                    const u0 = vBase * 2;
+                    const i0 = batch.iCount;
+                    const pos = batch.pos;
+                    const col = batch.col;
+                    const bCol = batch.bCol;
+                    const uv = batch.uv;
+                    const idx = batch.idx;
+                    const uvH = (faceIdx === 2 || faceIdx === 3) ? h : hVal;
+
+                    if (faceIdx === 2) {
+                        const yTop = y0 + hVal;
+                        pos[p0] = x0; pos[p0 + 1] = yTop; pos[p0 + 2] = z0 + h;
+                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = yTop; pos[p0 + 5] = z0 + h;
+                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = yTop; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = yTop; pos[p0 + 11] = z0;
+                    } else if (faceIdx === 3) {
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0; pos[p0 + 8] = z0 + h;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = y0; pos[p0 + 11] = z0 + h;
+                    } else if (faceIdx === 0) {
+                        const xRight = x0 + 1;
+                        const yTop = y0 + hVal;
+                        pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + w;
+                        pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = xRight; pos[p0 + 7] = yTop; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = xRight; pos[p0 + 10] = yTop; pos[p0 + 11] = z0 + w;
+                    } else if (faceIdx === 1) {
+                        const yTop = y0 + hVal;
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + w;
+                        pos[p0 + 6] = x0; pos[p0 + 7] = yTop; pos[p0 + 8] = z0 + w;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = yTop; pos[p0 + 11] = z0;
+                    } else if (faceIdx === 4) {
+                        const zFront = z0 + 1;
+                        const yTop = y0 + hVal;
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
+                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
+                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = yTop; pos[p0 + 8] = zFront;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = yTop; pos[p0 + 11] = zFront;
+                    } else {
+                        const yTop = y0 + hVal;
+                        pos[p0] = x0 + w; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = x0; pos[p0 + 7] = yTop; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = x0 + w; pos[p0 + 10] = yTop; pos[p0 + 11] = z0;
+                    }
+
+                    col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = sh0;
+                    col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = sh1;
+                    col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = sh2;
+                    col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = sh3;
+                    for (let k = 0; k < 12; k++) bCol[p0 + k] = 255;
+
+                    uv[u0] = 0; uv[u0 + 1] = 0;
+                    uv[u0 + 2] = w; uv[u0 + 3] = 0;
+                    uv[u0 + 4] = w; uv[u0 + 5] = uvH;
+                    uv[u0 + 6] = 0; uv[u0 + 7] = uvH;
+
+                    if (ao0 + ao2 < ao1 + ao3) {
+                        idx[i0] = vBase + 1; idx[i0 + 1] = vBase + 2; idx[i0 + 2] = vBase + 3;
+                        idx[i0 + 3] = vBase + 1; idx[i0 + 4] = vBase + 3; idx[i0 + 5] = vBase;
+                    } else {
+                        idx[i0] = vBase; idx[i0 + 1] = vBase + 1; idx[i0 + 2] = vBase + 2;
+                        idx[i0 + 3] = vBase; idx[i0 + 4] = vBase + 2; idx[i0 + 5] = vBase + 3;
+                    }
+
+                    batch.vCount = vBase + 4;
+                    batch.iCount = i0 + 6;
+                };
+
+                const runSnowSlice2D = (mask, faceIdx, yVal) => {
+                    for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                        const rowOff = z << 4;
+                        for (let x = 0; x < CH_S;) {
+                            const key = mask[rowOff | x];
+                            if (key === 0) { x++; continue; }
+
+                            const aoPack = (key >>> 8) & 0xFF;
+                            const ao0 = aoPack & 3;
+                            const ao1 = (aoPack >>> 2) & 3;
+                            const ao2 = (aoPack >>> 4) & 3;
+                            const ao3 = (aoPack >>> 6) & 3;
+                            const canExpandX = (ao0 === ao1 && ao3 === ao2);
+                            const canExpandZ = (ao0 === ao3 && ao1 === ao2);
+
+                            let w = 1;
+                            if (canExpandX) {
+                                while (x + w < CH_S && mask[rowOff | (x + w)] === key) w++;
+                            }
+                            let h = 1;
+                            if (canExpandZ) {
+                                outerSW: while (z + h < CH_S) {
+                                    const nextRow = (z + h) << 4;
+                                    for (let k = 0; k < w; k++) {
+                                        if (mask[nextRow | (x + k)] !== key) break outerSW;
+                                    }
+                                    h++;
+                                }
+                            }
+                            for (let dz = 0; dz < h; dz++) {
+                                const clrRow = (z + dz) << 4;
+                                for (let dx = 0; dx < w; dx++) mask[clrRow | (x + dx)] = 0;
+                            }
+                            emitSnowQuad(faceIdx, key >>> 16, aoPack, key & 0xFF, baseX + x, bedrockLevel + yVal, baseZ + z, w, h);
+                            x += w;
+                        }
+                    }
+                };
+
+                const runSnowSide1D = (mask, faceIdx, yVal, fixedVal) => {
+                    for (let u = 0; u < CH_S;) {
+                        const key = mask[u];
+                        if (key === 0) { u++; continue; }
+                        let w = 1;
+                        while (u + w < CH_S && mask[u + w] === key) w++;
+                        for (let k = 0; k < w; k++) mask[u + k] = 0;
+                        const layers = key >>> 8;
+                        const light = key & 0xFF;
+                        if (faceIdx === 0 || faceIdx === 1) {
+                            emitSnowQuad(faceIdx, layers, 0xFF, light, baseX + fixedVal, bedrockLevel + yVal, baseZ + u, w, 1);
                         } else {
-                            emitGreedyQuad(faceIdx, key, baseX + u, bedrockLevel + yOffset + v, baseZ + fixedAxisVal, w, h);
+                            emitSnowQuad(faceIdx, layers, 0xFF, light, baseX + u, bedrockLevel + yVal, baseZ + fixedVal, w, 1);
                         }
-
                         u += w;
                     }
-                }
-            };
+                };
 
-            const isFullOpaque = (opaqueCount === 4096);
-            const sliceStep = isFullOpaque ? 15 : 1;
+                for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
+                    let hasTop = false;
+                    let hasBot = false;
+                    let hasRowSnow = false;
 
-            // 1-A. Y軸スライス（完全不透明ブロック塊は上下の境界面2層のみ走査）
-            for (let y = secMinY; y <= secMaxY; y = (y + sliceStep) | 0) {
-                let hasPos = false;
-                let hasNeg = false;
-
-                for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                    const rowOff = z << 4;
-                    const zShift = z << 8;
-                    for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                        const cellIdx = rowOff | x;
-                        const vIdx = y | zShift | (x << 12);
-                        const raw = voxelData[vIdx];
-                        if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
-
-                        const styleId = rawToCubeStyle[raw];
-                        if (styleId === 0) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
-
-                        const fl = rawFlags[raw];
-                        const myType = rawToBlockId[raw];
-                        const isLeaf = (fl & FLAG_LEAVES) !== 0;
-                        const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
-                        const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
-                        const myCs = (fl & FLAG_CULL_SAME);
-                        const matBase = styleId * 6;
-                        const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
-                        const bCellIdx = (z << 4) | x;
-                        const cellBiomeShift = biomeIds
-                            ? ((biomePure && biomePure[bCellIdx] === 0)
-                                ? (15 << 16)
-                                : (((biomeIds[bCellIdx] + 1) & 15) << 16))
-                            : 0;
-
-                        const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
-                        if (shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z)) {
-                            const mId = matTable[matBase + 2];
-                            if (mId > 0) {
-                                const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                const aoPack = computeFaceAOPack(2, x, y, z);
-                                _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y + 1, z)) >>> 0;
-                                hasPos = true;
-                            } else {
-                                _greedyMaskPos[cellIdx] = 0;
-                            }
-                        } else {
-                            _greedyMaskPos[cellIdx] = 0;
-                        }
-
-                        const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
-                        if (shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z)) {
-                            const mId = matTable[matBase + 3];
-                            if (mId > 0) {
-                                const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                const aoPack = computeFaceAOPack(3, x, y, z);
-                                _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y - 1, z)) >>> 0;
-                                hasNeg = true;
-                            } else {
-                                _greedyMaskNeg[cellIdx] = 0;
-                            }
-                        } else {
-                            _greedyMaskNeg[cellIdx] = 0;
-                        }
-                    }
-                }
-
-                if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, CH_S, 2, y, 0);
-                if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, CH_S, 3, y, 0);
-            }
-
-            // 1-B. X軸スライス（完全不透明ブロック塊は x=0, 15 の境界面のみ走査）
-            const vSizeXZ = secMaxY - secMinY + 1;
-            for (let x = 0; x < CH_S; x = (x + sliceStep) | 0) {
-                let hasPos = false;
-                let hasNeg = false;
-                const xShift = x << 12;
-
-                for (let ly = 0; ly < vSizeXZ; ly = (ly + 1) | 0) {
-                    const y = secMinY + ly;
-                    const rowOff = ly << 4;
                     for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                        const cellIdx = rowOff | z;
-                        const vIdx = y | (z << 8) | xShift;
-                        const raw = voxelData[vIdx];
-                        if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
+                        const rowOff = z << 4;
+                        const zShift = z << 8;
+                        for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                            const cellIdx = rowOff | x;
+                            const vIdx = y | zShift | (x << 12);
+                            const layers = rawToSnowLayers[voxelData[vIdx]];
+                            if (layers === 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
+                            hasRowSnow = true;
 
-                        const styleId = rawToCubeStyle[raw];
-                        if (styleId === 0) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
-
-                        const fl = rawFlags[raw];
-                        const myType = rawToBlockId[raw];
-                        const isLeaf = (fl & FLAG_LEAVES) !== 0;
-                        const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
-                        const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
-                        const myCs = (fl & FLAG_CULL_SAME);
-                        const matBase = styleId * 6;
-                        const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
-                        const bCellIdx = (z << 4) | x;
-                        const cellBiomeShift = biomeIds
-                            ? ((biomePure && biomePure[bCellIdx] === 0)
-                                ? (15 << 16)
-                                : (((biomeIds[bCellIdx] + 1) & 15) << 16))
-                            : 0;
-
-                        const pxRaw = (x < 15) ? voxelData[vIdx + STRIDE_X] : getRawPadded(16, y, z);
-                        if (shouldShowFace(myType, myOp, myCs, pxRaw, x + 1, y, z)) {
-                            const mId = matTable[matBase + 0];
-                            if (mId > 0) {
-                                const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                const aoPack = computeFaceAOPack(0, x, y, z);
-                                _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x + 1, y, z)) >>> 0;
-                                hasPos = true;
+                            const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
+                            if (layers < 8 || (rawFlags[upRaw] & FLAG_OPAQUE) === 0) {
+                                const aoPack = (layers === 8) ? computeFaceAOPack(2, x, y, z) : computeFaceAOPack(2, x, y - 1, z);
+                                const lv = (layers === 8) ? getLightPadded(x, y + 1, z) : getLightPadded(x, y, z);
+                                _greedyMaskPos[cellIdx] = ((layers << 16) | (aoPack << 8) | lv) >>> 0;
+                                hasTop = true;
                             } else {
                                 _greedyMaskPos[cellIdx] = 0;
                             }
-                        } else {
-                            _greedyMaskPos[cellIdx] = 0;
-                        }
 
-                        const nxRaw = (x > 0) ? voxelData[vIdx - STRIDE_X] : getRawPadded(-1, y, z);
-                        if (shouldShowFace(myType, myOp, myCs, nxRaw, x - 1, y, z)) {
-                            const mId = matTable[matBase + 1];
-                            if (mId > 0) {
-                                const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                const aoPack = computeFaceAOPack(1, x, y, z);
-                                _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x - 1, y, z)) >>> 0;
-                                hasNeg = true;
+                            const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
+                            if ((rawFlags[dnRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[dnRaw] < 8) {
+                                const aoPack = computeFaceAOPack(3, x, y, z);
+                                _greedyMaskNeg[cellIdx] = ((layers << 16) | (aoPack << 8) | getLightPadded(x, y - 1, z)) >>> 0;
+                                hasBot = true;
                             } else {
                                 _greedyMaskNeg[cellIdx] = 0;
                             }
-                        } else {
-                            _greedyMaskNeg[cellIdx] = 0;
                         }
                     }
-                }
 
-                if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 0, x, secMinY);
-                if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 1, x, secMinY);
-            }
+                    if (!hasRowSnow) continue;
+                    if (hasTop) runSnowSlice2D(_greedyMaskPos, 2, y);
+                    if (hasBot) runSnowSlice2D(_greedyMaskNeg, 3, y);
 
-            // 1-C. Z軸スライス（完全不透明ブロック塊は z=0, 15 の境界面のみ走査）
-            for (let z = 0; z < CH_S; z = (z + sliceStep) | 0) {
-                let hasPos = false;
-                let hasNeg = false;
-                const zShift = z << 8;
-
-                for (let ly = 0; ly < vSizeXZ; ly = (ly + 1) | 0) {
-                    const y = secMinY + ly;
-                    const rowOff = ly << 4;
                     for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                        const cellIdx = rowOff | x;
-                        const vIdx = y | zShift | (x << 12);
-                        const raw = voxelData[vIdx];
-                        if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
-
-                        const styleId = rawToCubeStyle[raw];
-                        if (styleId === 0) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
-
-                        const fl = rawFlags[raw];
-                        const myType = rawToBlockId[raw];
-                        const isLeaf = (fl & FLAG_LEAVES) !== 0;
-                        const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
-                        const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
-                        const myCs = (fl & FLAG_CULL_SAME);
-                        const matBase = styleId * 6;
-                        const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
-                        const bCellIdx = (z << 4) | x;
-                        const cellBiomeShift = biomeIds
-                            ? ((biomePure && biomePure[bCellIdx] === 0)
-                                ? (15 << 16)
-                                : (((biomeIds[bCellIdx] + 1) & 15) << 16))
-                            : 0;
-
-                        const pzRaw = (z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawPadded(x, y, 16);
-                        if (shouldShowFace(myType, myOp, myCs, pzRaw, x, y, z + 1)) {
-                            const mId = matTable[matBase + 4];
-                            if (mId > 0) {
-                                const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                const aoPack = computeFaceAOPack(4, x, y, z);
-                                _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y, z + 1)) >>> 0;
-                                hasPos = true;
-                            } else {
-                                _greedyMaskPos[cellIdx] = 0;
+                        let hasPX = false, hasNX = false;
+                        const xShift = x << 12;
+                        for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                            const vIdx = y | (z << 8) | xShift;
+                            const layers = rawToSnowLayers[voxelData[vIdx]];
+                            if (layers === 0) {
+                                _greedyMaskPos[z] = 0;
+                                _greedyMaskNeg[z] = 0;
+                                continue;
                             }
-                        } else {
-                            _greedyMaskPos[cellIdx] = 0;
-                        }
-
-                        const nzRaw = (z > 0) ? voxelData[vIdx - STRIDE_Z] : getRawPadded(x, y, -1);
-                        if (shouldShowFace(myType, myOp, myCs, nzRaw, x, y, z - 1)) {
-                            const mId = matTable[matBase + 5];
-                            if (mId > 0) {
-                                const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                const aoPack = computeFaceAOPack(5, x, y, z);
-                                _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y, z - 1)) >>> 0;
-                                hasNeg = true;
+                            const pxRaw = (x < 15) ? voxelData[vIdx + STRIDE_X] : getRawPadded(16, y, z);
+                            if ((rawFlags[pxRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[pxRaw] < layers) {
+                                _greedyMaskPos[z] = ((layers << 8) | getLightPadded(x + 1, y, z)) >>> 0;
+                                hasPX = true;
                             } else {
-                                _greedyMaskNeg[cellIdx] = 0;
+                                _greedyMaskPos[z] = 0;
                             }
-                        } else {
-                            _greedyMaskNeg[cellIdx] = 0;
+                            const nxRaw = (x > 0) ? voxelData[vIdx - STRIDE_X] : getRawPadded(-1, y, z);
+                            if ((rawFlags[nxRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[nxRaw] < layers) {
+                                _greedyMaskNeg[z] = ((layers << 8) | getLightPadded(x - 1, y, z)) >>> 0;
+                                hasNX = true;
+                            } else {
+                                _greedyMaskNeg[z] = 0;
+                            }
                         }
+                        if (hasPX) runSnowSide1D(_greedyMaskPos, 0, y, x);
+                        if (hasNX) runSnowSide1D(_greedyMaskNeg, 1, y, x);
+                    }
+
+                    for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                        let hasPZ = false, hasNZ = false;
+                        const zShift = z << 8;
+                        for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                            const vIdx = y | zShift | (x << 12);
+                            const layers = rawToSnowLayers[voxelData[vIdx]];
+                            if (layers === 0) {
+                                _greedyMaskPos[x] = 0;
+                                _greedyMaskNeg[x] = 0;
+                                continue;
+                            }
+                            const pzRaw = (z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawPadded(x, y, 16);
+                            if ((rawFlags[pzRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[pzRaw] < layers) {
+                                _greedyMaskPos[x] = ((layers << 8) | getLightPadded(x, y, z + 1)) >>> 0;
+                                hasPZ = true;
+                            } else {
+                                _greedyMaskPos[x] = 0;
+                            }
+                            const nzRaw = (z > 0) ? voxelData[vIdx - STRIDE_Z] : getRawPadded(x, y, -1);
+                            if ((rawFlags[nzRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[nzRaw] < layers) {
+                                _greedyMaskNeg[x] = ((layers << 8) | getLightPadded(x, y, z - 1)) >>> 0;
+                                hasNZ = true;
+                            } else {
+                                _greedyMaskNeg[x] = 0;
+                            }
+                        }
+                        if (hasPZ) runSnowSide1D(_greedyMaskPos, 4, y, z);
+                        if (hasNZ) runSnowSide1D(_greedyMaskNeg, 5, y, z);
                     }
                 }
-
-                if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 4, z, secMinY);
-                if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 5, z, secMinY);
             }
 
-            // マテリアル別バッチを単一 TypedArray 群へ統合して Transferable 登録
-            let totalVerts = 0;
-            let totalIndices = 0;
-            for (let i = 0; i < _usedMatIds.length; i++) {
-                const b = _matBatches[_usedMatIds[i]];
-                if (b && b.vCount > 0 && b.iCount > 0) {
-                    totalVerts += b.vCount;
-                    totalIndices += b.iCount;
+            // マテリアル別バッチを不透明(cubePayload)と半透明(translucentPayload)へ分離パック
+            const packUsedBatches = (wantTranslucent) => {
+                let totalVerts = 0;
+                let totalIndices = 0;
+                for (let i = 0; i < _usedMatIds.length; i++) {
+                    const mid = _usedMatIds[i];
+                    const isTrans = !!(matIsTranslucent && matIsTranslucent[mid] === 1);
+                    if (isTrans !== wantTranslucent) continue;
+                    const b = _matBatches[mid];
+                    if (b && b.vCount > 0 && b.iCount > 0) {
+                        totalVerts += b.vCount;
+                        totalIndices += b.iCount;
+                    }
                 }
-            }
+                if (totalVerts === 0 || totalIndices === 0) return null;
 
-            if (totalVerts > 0 && totalIndices > 0) {
                 const finalPos = new Float32Array(totalVerts * 3);
                 const finalCol = new Uint8Array(totalVerts * 3);
                 const finalBCol = new Uint8Array(totalVerts * 3);
@@ -1017,6 +1311,8 @@ function buildChunkInWorker(msg) {
 
                 for (let i = 0; i < _usedMatIds.length; i++) {
                     const mid = _usedMatIds[i];
+                    const isTrans = !!(matIsTranslucent && matIsTranslucent[mid] === 1);
+                    if (isTrans !== wantTranslucent) continue;
                     const b = _matBatches[mid];
                     if (!b || b.vCount === 0 || b.iCount === 0) continue;
 
@@ -1038,7 +1334,7 @@ function buildChunkInWorker(msg) {
                 }
 
                 transferables.push(finalPos.buffer, finalCol.buffer, finalBCol.buffer, finalUv.buffer, finalIdx.buffer);
-                cubePayload = {
+                return {
                     pos: finalPos.buffer,
                     col: finalCol.buffer,
                     bCol: finalBCol.buffer,
@@ -1046,6 +1342,154 @@ function buildChunkInWorker(msg) {
                     idx: finalIdx.buffer,
                     isUint16Idx: useUint16Idx,
                     groups
+                };
+            };
+
+            cubePayload = packUsedBatches(false);
+            translucentPayload = packUsedBatches(true);
+
+            releaseUsedBatches();
+        }
+
+        // 草花 (cross) を Worker 内で詳細メッシュ (detailPayload) として並列構築
+        let detailPayload = null;
+        if (crossCount > 0 && rawToCrossMat && crossTemplatePos && crossTemplateUv && crossTemplateIdx) {
+            const tPos = crossTemplatePos;
+            const tUv = crossTemplateUv;
+            const tIdx = crossTemplateIdx;
+            const tVc = (tPos.length / 3) | 0;
+            const tIc = tIdx.length;
+            const tLen3 = tPos.length;
+
+            for (let ci = 0; ci < crossCount; ci++) {
+                const vIdx = _crossIdxScratch[ci];
+                const raw = voxelData[vIdx];
+                const matId = rawToCrossMat[raw];
+                if (matId <= 0) continue;
+
+                const y = vIdx & 255;
+                const z = (vIdx >> 8) & 15;
+                const x = vIdx >> 12;
+                const wx = baseX + x;
+                const wy = bedrockLevel + y;
+                const wz = baseZ + z;
+
+                const light = lightMap[vIdx];
+                let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
+                if (sByte > 255) sByte = 255;
+                if (bByte > 255) bByte = 255;
+
+                let br = 255, bg = 255, bb = 255;
+                const bm = matBiomeMode[matId];
+                if (bm > 0) {
+                    const bCellIdx = (z << 4) | x;
+                    const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
+                    if (verts && biomePure && biomePure[bCellIdx] === 0) {
+                        const v00 = (z * 17 + x) * 3;
+                        const v10 = v00 + 3;
+                        const v01 = ((z + 1) * 17 + x) * 3;
+                        const v11 = v01 + 3;
+                        br = (verts[v00] + verts[v10] + verts[v01] + verts[v11] + 2) >> 2;
+                        bg = (verts[v00 + 1] + verts[v10 + 1] + verts[v01 + 1] + verts[v11 + 1] + 2) >> 2;
+                        bb = (verts[v00 + 2] + verts[v10 + 2] + verts[v01 + 2] + verts[v11 + 2] + 2) >> 2;
+                    } else if (biomeIds) {
+                        const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
+                        const pi = biomeIds[bCellIdx] * 3;
+                        if (palette && pi + 2 < palette.length) {
+                            br = palette[pi];
+                            bg = palette[pi + 1];
+                            bb = palette[pi + 2];
+                        }
+                    }
+                }
+
+                const batch = getOrAcquireMatBatch(matId);
+                ensureBatchCap(batch, tVc, tIc);
+
+                const vBase = batch.vCount;
+                const bPos = batch.pos;
+                const bCol = batch.col;
+                const bBCol = batch.bCol;
+                const bIdx = batch.idx;
+
+                let p = vBase * 3;
+                for (let o = 0; o < tLen3; o += 3) {
+                    bPos[p] = tPos[o] + wx;
+                    bPos[p + 1] = tPos[o + 1] + wy;
+                    bPos[p + 2] = tPos[o + 2] + wz;
+                    bCol[p] = sByte;
+                    bCol[p + 1] = bByte;
+                    bCol[p + 2] = 255;
+                    bBCol[p] = br;
+                    bBCol[p + 1] = bg;
+                    bBCol[p + 2] = bb;
+                    p += 3;
+                }
+
+                batch.uv.set(tUv, vBase * 2);
+
+                let ip = batch.iCount;
+                for (let k = 0; k < tIc; k++) {
+                    bIdx[ip++] = vBase + tIdx[k];
+                }
+
+                batch.vCount = vBase + tVc;
+                batch.iCount = ip;
+            }
+
+            let dTotalVerts = 0;
+            let dTotalIndices = 0;
+            for (let i = 0; i < _usedMatIds.length; i++) {
+                const b = _matBatches[_usedMatIds[i]];
+                if (b && b.vCount > 0 && b.iCount > 0) {
+                    dTotalVerts += b.vCount;
+                    dTotalIndices += b.iCount;
+                }
+            }
+
+            if (dTotalVerts > 0 && dTotalIndices > 0) {
+                const dPos = new Float32Array(dTotalVerts * 3);
+                const dCol = new Uint8Array(dTotalVerts * 3);
+                const dBCol = new Uint8Array(dTotalVerts * 3);
+                const dUv = new Float32Array(dTotalVerts * 2);
+                const dUseU16 = (dTotalVerts <= 65535);
+                const dIdx = dUseU16 ? new Uint16Array(dTotalIndices) : new Uint32Array(dTotalIndices);
+                const dGroups = [];
+
+                let vOff = 0;
+                let iOff = 0;
+                for (let i = 0; i < _usedMatIds.length; i++) {
+                    const mid = _usedMatIds[i];
+                    const b = _matBatches[mid];
+                    if (!b || b.vCount === 0 || b.iCount === 0) continue;
+
+                    const vc = b.vCount;
+                    const ic = b.iCount;
+                    dPos.set(b.pos.subarray(0, vc * 3), vOff * 3);
+                    dCol.set(b.col.subarray(0, vc * 3), vOff * 3);
+                    dBCol.set(b.bCol.subarray(0, vc * 3), vOff * 3);
+                    dUv.set(b.uv.subarray(0, vc * 2), vOff * 2);
+
+                    const srcIdx = b.idx;
+                    for (let k = 0; k < ic; k++) {
+                        dIdx[iOff + k] = srcIdx[k] + vOff;
+                    }
+
+                    dGroups.push(iOff, ic, mid);
+                    vOff += vc;
+                    iOff += ic;
+                }
+
+                transferables.push(dPos.buffer, dCol.buffer, dBCol.buffer, dUv.buffer, dIdx.buffer);
+                detailPayload = {
+                    pos: dPos.buffer,
+                    col: dCol.buffer,
+                    bCol: dBCol.buffer,
+                    uv: dUv.buffer,
+                    idx: dIdx.buffer,
+                    isUint16Idx: dUseU16,
+                    groups: dGroups
                 };
             }
 
@@ -1059,12 +1503,14 @@ function buildChunkInWorker(msg) {
             customBuf = customArr.buffer;
         }
 
-        if (cubePayload || customBuf) {
+        if (cubePayload || translucentPayload || detailPayload || customBuf) {
             sectionsOut[sy] = {
                 sy,
                 minY: secMinY,
                 maxY: secMaxY,
                 cube: cubePayload,
+                translucent: translucentPayload,
+                detail: detailPayload,
                 customBuf
             };
         }
@@ -1099,10 +1545,18 @@ self.onmessage = function (e) {
         waterPalette = msg.waterPalette ? new Uint8Array(msg.waterPalette) : grassPalette;
         rawToBlockId = new Uint16Array(msg.rawToBlockId);
         rawFlags = new Uint8Array(msg.rawFlags);
+        rawAOBits = msg.rawAOBits ? new Uint8Array(msg.rawAOBits) : null;
         rawToCubeStyle = new Uint16Array(msg.rawToCubeStyle);
+        rawToSnowLayers = msg.rawToSnowLayers ? new Uint8Array(msg.rawToSnowLayers) : null;
+        rawToCrossMat = msg.rawToCrossMat ? new Uint16Array(msg.rawToCrossMat) : null;
+        crossTemplatePos = msg.crossTemplatePos ? new Float32Array(msg.crossTemplatePos) : null;
+        crossTemplateUv = msg.crossTemplateUv ? new Float32Array(msg.crossTemplateUv) : null;
+        crossTemplateIdx = msg.crossTemplateIdx ? new Uint16Array(msg.crossTemplateIdx) : null;
+        snowMatId = msg.snowMatId | 0;
         styleFaceMats = new Uint16Array(msg.styleFaceMats);
         styleLeafCoreMats = new Uint16Array(msg.styleLeafCoreMats);
         matBiomeMode = new Uint8Array(msg.matBiomeMode);
+        matIsTranslucent = msg.matIsTranslucent ? new Uint8Array(msg.matIsTranslucent) : null;
         _matBatches = new Array(matBiomeMode.length).fill(null);
         _usedMatIds.length = 0;
         initialized = true;

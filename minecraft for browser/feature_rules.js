@@ -17,54 +17,59 @@ export const FeatureRules = {
         rules: []
     },
 
-    // 平原 (Plains): 木はほぼ無く、広大な背の高い草の群生と花畑＋水辺サトウキビ
+    // 平原 (Plains): 草・2マス草・チューリップ/フランスギク/ヒナソウ等の多品種花畑＋水辺サトウキビ
     [BIOME_TYPES.PLAINS]: {
-        attempts: 20,
+        attempts: 22,
         rules: [
-            { feature: 'GRASS_PATCH', chance: 0.58, isStructure: false },
-            { feature: 'FLOWER_PATCH', chance: 0.16, isStructure: false },
-            { feature: 'ROSE_PATCH', chance: 0.08, isStructure: false },
+            { feature: 'GRASS_PATCH', chance: 0.42, isStructure: false },
+            { feature: 'DOUBLE_GRASS_PATCH', chance: 0.16, isStructure: false },
+            { feature: 'PLAINS_FLOWER_PATCH', chance: 0.24, isStructure: false },
             { feature: 'SUGAR_CANE_PATCH', chance: 0.10, isStructure: false }
         ]
     },
 
-    // 森林 (Forest): オーク＋白樺の混交林 ＋ 下草と花・キノコ・水辺サトウキビ
+    // 森林 (Forest): オーク＋白樺の混交林 ＋ 下草・2マス草・バラの低木/ボタン/ライラック＋キノコ
     [BIOME_TYPES.FOREST]: {
-        attempts: 38,
+        attempts: 40,
         rules: [
             { feature: 'OAK_TREE', chance: 0.34, isStructure: true },
             { feature: 'BIRCH_TREE', chance: 0.10, isStructure: true },
-            { feature: 'GRASS_PATCH', chance: 0.22, isStructure: false },
-            { feature: 'FLOWER_PATCH', chance: 0.06, isStructure: false },
+            { feature: 'GRASS_PATCH', chance: 0.16, isStructure: false },
+            { feature: 'DOUBLE_GRASS_PATCH', chance: 0.06, isStructure: false },
+            { feature: 'FLOWER_PATCH', chance: 0.05, isStructure: false },
             { feature: 'ROSE_PATCH', chance: 0.04, isStructure: false },
+            { feature: 'DOUBLE_FLOWER_PATCH', chance: 0.06, isStructure: false },
             { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.03, isStructure: false },
             { feature: 'MUSHROOM_RED_PATCH', chance: 0.02, isStructure: false },
             { feature: 'SUGAR_CANE_PATCH', chance: 0.06, isStructure: false }
         ]
     },
 
-    // タイガ (Taiga): 高密度の針葉樹林 ＋ 下草（Beta 1.8: trees=10, grass=1）
+    // タイガ (Taiga): 高密度の針葉樹林 ＋ シダ・大きなシダ・下草
     [BIOME_TYPES.TAIGA]: {
         attempts: 34,
         rules: [
             { feature: 'TAIGA_TREE', chance: 0.44, isStructure: true },
-            { feature: 'GRASS_PATCH', chance: 0.14, isStructure: false },
+            { feature: 'FERN_PATCH', chance: 0.14, isStructure: false },
+            { feature: 'LARGE_FERN_PATCH', chance: 0.08, isStructure: false },
+            { feature: 'GRASS_PATCH', chance: 0.08, isStructure: false },
             { feature: 'FLOWER_PATCH', chance: 0.03, isStructure: false },
             { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.03, isStructure: false }
         ]
     },
 
-    // 湿地 (Swampland): ツタ付き沼地の木 ＋ 巨大キノコ(茶/赤) ＋ 小キノコ ＋ 下草 ＋ サトウキビ
+    // 湿地 (Swampland): ツタ付き沼地の木 ＋ 巨大キノコ ＋ ヒスイラン ＋ 下草 ＋ サトウキビ
     [BIOME_TYPES.SWAMPLAND]: {
         attempts: 26,
         rules: [
             { feature: 'SWAMP_TREE', chance: 0.14, isStructure: true },
             { feature: 'HUGE_BROWN_MUSHROOM', chance: 0.06, isStructure: true },
             { feature: 'HUGE_RED_MUSHROOM', chance: 0.05, isStructure: true },
-            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.18, isStructure: false },
-            { feature: 'MUSHROOM_RED_PATCH', chance: 0.12, isStructure: false },
-            { feature: 'GRASS_PATCH', chance: 0.16, isStructure: false },
-            { feature: 'DEADBUSH', chance: 0.06, isStructure: false },
+            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.16, isStructure: false },
+            { feature: 'MUSHROOM_RED_PATCH', chance: 0.10, isStructure: false },
+            { feature: 'SWAMP_ORCHID_PATCH', chance: 0.10, isStructure: false },
+            { feature: 'GRASS_PATCH', chance: 0.14, isStructure: false },
+            { feature: 'DEADBUSH', chance: 0.05, isStructure: false },
             { feature: 'SUGAR_CANE_PATCH', chance: 0.14, isStructure: false }
         ]
     },
@@ -87,6 +92,20 @@ export const FeatureRules = {
             { feature: 'CACTUS_PATCH', chance: 0.07, isStructure: true },
             { feature: 'DEADBUSH_PATCH', chance: 0.14, isStructure: false },
             { feature: 'SUGAR_CANE_PATCH', chance: 0.12, isStructure: false }
+        ]
+    },
+
+    // 花の森 (Flower Forest): オーク＆シラカバの疎林 ＋ 高密度グラデーション花畑＆2マス花
+    [BIOME_TYPES.FLOWER_FOREST]: {
+        attempts: 48,
+        rules: [
+            { feature: 'FLOWER_FOREST_PATCH', chance: 0.42, isStructure: false },
+            { feature: 'DOUBLE_FLOWER_PATCH', chance: 0.18, isStructure: false },
+            { feature: 'OAK_TREE', chance: 0.14, isStructure: true },
+            { feature: 'BIRCH_TREE', chance: 0.08, isStructure: true },
+            { feature: 'GRASS_PATCH', chance: 0.08, isStructure: false },
+            { feature: 'DOUBLE_GRASS_PATCH', chance: 0.03, isStructure: false },
+            { feature: 'SUGAR_CANE_PATCH', chance: 0.03, isStructure: false }
         ]
     },
 

@@ -37,6 +37,176 @@ const textureLoader = new THREE.TextureLoader(loadingManager);
 const textureCache = new Map();
 const failedTextureCache = new Set();
 
+const _tgaPxTmp = new Uint8Array(4);
+
+export function isTgaPath(path) {
+    return typeof path === "string" && /\.tga(\?.*)?$/i.test(path);
+}
+
+/**
+ * TGA バイナリ (非圧縮/RLE・24/32bit TrueColor・8/16bit Grayscale) を Canvas へデコード
+ */
+export function decodeTgaToCanvas(arrayBuffer) {
+    const data = new Uint8Array(arrayBuffer);
+    if (data.length < 18) throw new Error("Invalid TGA header");
+
+    const idLength = data[0];
+    const colorMapType = data[1];
+    const imageType = data[2];
+    const colorMapLen = data[5] | (data[6] << 8);
+    const colorMapDepth = data[7];
+    const width = data[12] | (data[13] << 8);
+    const height = data[14] | (data[15] << 8);
+    const pixelDepth = data[16];
+    const descriptor = data[17];
+
+    const isTrueColor = (imageType === 2 || imageType === 10);
+    const isGray = (imageType === 3 || imageType === 11);
+    const isRle = (imageType === 10 || imageType === 11);
+    if ((!isTrueColor && !isGray) || width <= 0 || height <= 0) {
+        throw new Error(`Unsupported TGA format (type=${imageType}, ${width}x${height})`);
+    }
+
+    const bpp = pixelDepth >> 3;
+    if (bpp < 1 || bpp > 4) {
+        throw new Error(`Unsupported TGA bit depth: ${pixelDepth}`);
+    }
+
+    let offset = 18 + idLength + (colorMapType ? colorMapLen * ((colorMapDepth + 7) >> 3) : 0);
+    const topOrigin = (descriptor & 0x20) !== 0;
+    const rightOrigin = (descriptor & 0x10) !== 0;
+    const totalPixels = width * height;
+    const rgba = new Uint8ClampedArray(totalPixels * 4);
+
+    const readPixel = () => {
+        if (isGray) {
+            const v = data[offset++];
+            _tgaPxTmp[0] = v;
+            _tgaPxTmp[1] = v;
+            _tgaPxTmp[2] = v;
+            _tgaPxTmp[3] = (bpp >= 2) ? data[offset++] : 255;
+        } else if (bpp === 4) {
+            const b = data[offset++];
+            const g = data[offset++];
+            const r = data[offset++];
+            const a = data[offset++];
+            _tgaPxTmp[0] = r;
+            _tgaPxTmp[1] = g;
+            _tgaPxTmp[2] = b;
+            _tgaPxTmp[3] = a;
+        } else if (bpp === 3) {
+            const b = data[offset++];
+            const g = data[offset++];
+            const r = data[offset++];
+            _tgaPxTmp[0] = r;
+            _tgaPxTmp[1] = g;
+            _tgaPxTmp[2] = b;
+            _tgaPxTmp[3] = 255;
+        } else if (bpp === 2) {
+            const lo = data[offset++];
+            const hi = data[offset++];
+            const p16 = lo | (hi << 8);
+            _tgaPxTmp[0] = (((p16 >> 10) & 31) * 255 / 31) | 0;
+            _tgaPxTmp[1] = (((p16 >> 5) & 31) * 255 / 31) | 0;
+            _tgaPxTmp[2] = ((p16 & 31) * 255 / 31) | 0;
+            _tgaPxTmp[3] = 255;
+        } else {
+            const v = data[offset++];
+            _tgaPxTmp[0] = v;
+            _tgaPxTmp[1] = v;
+            _tgaPxTmp[2] = v;
+            _tgaPxTmp[3] = 255;
+        }
+    };
+
+    const writePixelAt = (idx) => {
+        const row = (idx / width) | 0;
+        const col = idx - row * width;
+        const dstY = topOrigin ? row : (height - 1 - row);
+        const dstX = rightOrigin ? (width - 1 - col) : col;
+        const d4 = (dstY * width + dstX) << 2;
+        rgba[d4] = _tgaPxTmp[0];
+        rgba[d4 + 1] = _tgaPxTmp[1];
+        rgba[d4 + 2] = _tgaPxTmp[2];
+        rgba[d4 + 3] = _tgaPxTmp[3];
+    };
+
+    let pixelIdx = 0;
+    if (isRle) {
+        while (pixelIdx < totalPixels && offset < data.length) {
+            const header = data[offset++];
+            const runLen = (header & 0x7F) + 1;
+            if ((header & 0x80) !== 0) {
+                readPixel();
+                for (let k = 0; k < runLen && pixelIdx < totalPixels; k++, pixelIdx++) {
+                    writePixelAt(pixelIdx);
+                }
+            } else {
+                for (let k = 0; k < runLen && pixelIdx < totalPixels && offset < data.length; k++, pixelIdx++) {
+                    readPixel();
+                    writePixelAt(pixelIdx);
+                }
+            }
+        }
+    } else {
+        for (; pixelIdx < totalPixels && offset < data.length; pixelIdx++) {
+            readPixel();
+            writePixelAt(pixelIdx);
+        }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+        ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+    }
+    canvas.complete = true;
+    return canvas;
+}
+
+function applyImageToBlockTexture(targetTex, image) {
+    const w = image ? (image.naturalWidth || image.width || 0) : 0;
+    const h = image ? (image.naturalHeight || image.height || 0) : 0;
+    const isPot = w > 0 && h > 0 && (w & (w - 1)) === 0 && (h & (h - 1)) === 0;
+
+    targetTex.image = image;
+    targetTex.magFilter = THREE.NearestFilter;
+    targetTex.minFilter = isPot ? THREE.NearestMipmapNearestFilter : THREE.NearestFilter;
+    targetTex.generateMipmaps = isPot;
+    targetTex.wrapS = THREE.RepeatWrapping;
+    targetTex.wrapT = THREE.RepeatWrapping;
+    targetTex.needsUpdate = true;
+}
+
+function loadBlockImageByPath(path, onLoaded, onError) {
+    if (isTgaPath(path)) {
+        fetch(path)
+            .then((res) => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return res.arrayBuffer();
+            })
+            .then((buf) => {
+                const canvas = decodeTgaToCanvas(buf);
+                onLoaded(canvas);
+            })
+            .catch(() => {
+                if (typeof onError === "function") onError();
+            });
+        return;
+    }
+
+    textureLoader.load(
+        path,
+        (tex) => onLoaded(tex.image),
+        undefined,
+        () => {
+            if (typeof onError === "function") onError();
+        }
+    );
+}
+
 export function cachedLoadTexture(path, fallback = null) {
     if (!path || path === "" || path === "none" || failedTextureCache.has(path)) {
         if (fallback && fallback !== path && !failedTextureCache.has(fallback)) {
@@ -58,33 +228,25 @@ export function cachedLoadTexture(path, fallback = null) {
 
     textureCache.set(path, placeholder);
 
-    textureLoader.load(
+    loadBlockImageByPath(
         path,
-        (tex) => {
-            tex.magFilter = THREE.NearestFilter;
-            tex.minFilter = THREE.NearestMipmapNearestFilter;
-            tex.generateMipmaps = true;
-            placeholder.image = tex.image;
-            placeholder.magFilter = tex.magFilter;
-            placeholder.minFilter = tex.minFilter;
-            placeholder.generateMipmaps = true;
-            placeholder.wrapS = THREE.RepeatWrapping;
-            placeholder.wrapT = THREE.RepeatWrapping;
-            placeholder.needsUpdate = true;
+        (img) => {
+            applyImageToBlockTexture(placeholder, img);
         },
-        undefined,
         () => {
             console.error(`[Texture] Failed to load: ${path}`);
             failedTextureCache.add(path);
 
             if (fallback && fallback !== path && !failedTextureCache.has(fallback)) {
-                textureLoader.load(fallback, (fbTex) => {
-                    placeholder.image = fbTex.image;
-                    placeholder.magFilter = THREE.NearestFilter;
-                    placeholder.needsUpdate = true;
-                }, undefined, () => {
-                    failedTextureCache.add(fallback);
-                });
+                loadBlockImageByPath(
+                    fallback,
+                    (fbImg) => {
+                        applyImageToBlockTexture(placeholder, fbImg);
+                    },
+                    () => {
+                        failedTextureCache.add(fallback);
+                    }
+                );
             }
         }
     );
@@ -116,19 +278,14 @@ function loadOptionalOverlayTexture(path) {
     };
     optionalOverlayCache.set(path, entry);
 
-    textureLoader.load(
+    loadBlockImageByPath(
         path,
-        (tex) => {
-            tex.magFilter = THREE.NearestFilter;
-            tex.minFilter = THREE.NearestMipmapNearestFilter;
-            tex.wrapS = THREE.RepeatWrapping;
-            tex.wrapT = THREE.RepeatWrapping;
-            tex.generateMipmaps = true;
-            tex.needsUpdate = true;
+        (img) => {
+            const tex = new THREE.Texture();
+            applyImageToBlockTexture(tex, img);
             entry.texUniform.value = tex;
             entry.ready.value = 1.0;
         },
-        undefined,
         () => {
             // 未配置時は grass_side.png 緑領域の自動オーバーレイへフォールバック
             entry.ready.value = 0.0;
@@ -220,9 +377,9 @@ function onBeforeCompileBlock(shader, mat) {
             #ifdef USE_MAP
             float maxC = max(texelColor.r, max(texelColor.g, texelColor.b));
             float minC = min(texelColor.r, min(texelColor.g, texelColor.b));
-            // グレースケールテクスチャはそのまま乗算、既存緑テクスチャは明度を保ってバイオーム色へ置換
+            // グレースケールテクスチャはそのまま乗算、既存緑テクスチャは最大チャンネル基準で明度を揃えてバイオーム色へ置換
             float isGray = step(maxC - minC, 0.04);
-            float lum = clamp(dot(texelColor.rgb, vec3(0.32, 0.58, 0.10)) * 1.35, 0.0, 1.0);
+            float lum = clamp(maxC * 1.35, 0.0, 1.0);
             vec3 tinted = mix(vec3(lum) * vBiomeTint, texelColor.rgb * vBiomeTint, isGray);
             diffuseColor.rgb = diffuse * tinted;
             #endif`
@@ -333,11 +490,12 @@ export function getOrCreateSharedBlockMaterial(texPath, config, props, override 
 export function createMaterialsFromBlockConfig(config, stateOverride = null) {
     const gType = config.geometryType;
     const isWater = (gType === "water") || !!config.isWater;
+    const isTranslucent = config.isTranslucent === true;
     const effOpacity = (stateOverride && stateOverride.opacity !== undefined) ? stateOverride.opacity : (config.opacity ?? 1.0);
-    const isBlendTransparent = isWater && (effOpacity < 1.0);
+    const isBlendTransparent = isTranslucent || (isWater && (effOpacity < 1.0));
     const isDoubleSide = (gType === "cross" || gType === "leaves" || gType === "ladder" || gType === "wire" || gType === "vine");
 
-    const isAlphaCutout = !isWater && (
+    const isAlphaCutout = !isWater && !isTranslucent && (
         config.alphaCutout === true ||
         gType === "cross" ||
         gType === "leaves" ||

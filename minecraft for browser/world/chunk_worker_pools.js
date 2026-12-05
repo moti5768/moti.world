@@ -35,6 +35,7 @@ export function createChunkWorkerPools(deps) {
         getChunkBiomeColors,
         getBiomePalettes,
         syncBorderLightFromNeighbors,
+        requestChunkUpdateMaskByKey = null,
         enqueueChunkForBuild
     } = deps;
 
@@ -128,10 +129,10 @@ export function createChunkWorkerPools(deps) {
                 ChunkSaveManager.workerBaseCache.set(key, new Uint16Array(msg.buffer));
             }
 
-            // Java Edition 準拠の依存ウェイクアップ: 周囲3x3で待機していた描画範囲内チャンクを確実に再投入
+            // Java Edition 準拠の 5x5 依存ウェイクアップ: 3x3 Features 完了待ちの描画範囲内チャンクを漏れなく再投入
             const loadedChunks = getLoadedChunks();
-            for (let dx = -1; dx <= 1; dx++) {
-                for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -2; dx <= 2; dx++) {
+                for (let dz = -2; dz <= 2; dz++) {
                     const ncx = msg.cx + dx;
                     const ncz = msg.cz + dz;
                     if (!isChunkWithinRenderDistance(ncx, ncz, pCx, pCz)) continue;
@@ -150,7 +151,7 @@ export function createChunkWorkerPools(deps) {
             if (typeof Worker === "undefined") return;
 
             const hwCores = navigator.hardwareConcurrency || 4;
-            const count = Math.min(3, Math.max(1, Math.floor(hwCores * 0.35)));
+            const count = Math.min(4, Math.max(2, Math.floor(hwCores * 0.4)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./terrain_worker.js", { type: "module" });
@@ -207,7 +208,7 @@ export function createChunkWorkerPools(deps) {
 
             updateCenter(pCx, pCz, renderDist) {
                 if (!available) return;
-                const maxR = Math.max(renderDist + 3.5, 8.5);
+                const maxR = Math.max(renderDist + 5.0, 10.5);
                 const msg = { type: "center", gen: generation, pCx: pCx | 0, pCz: pCz | 0, maxRetainR2: maxR * maxR };
                 for (let i = 0; i < workers.length; i++) {
                     workers[i].postMessage(msg);
@@ -221,7 +222,7 @@ export function createChunkWorkerPools(deps) {
             request(cx, cz) {
                 if (!available) return false;
                 dispatchOne(cx, cz, true);
-                if (inFlight.size < 32) {
+                if (inFlight.size < 64) {
                     for (let dx = -1; dx <= 1; dx++) {
                         for (let dz = -1; dz <= 1; dz++) {
                             if (dx === 0 && dz === 0) continue;
@@ -328,13 +329,33 @@ export function createChunkWorkerPools(deps) {
             const lightData = new Uint8Array(msg.buffer);
             chunkLightCache.set(key, lightData);
 
-            // 隣接4チャンクと双方向境界同期し、光が流出した既ロード隣接チャンクは非同期再構築キューへ積む
+            // 隣接4チャンクと双方向境界同期し、影響セクションが少数なら該当セクションだけ差分更新する
             _workerLightDirtySet.clear();
             syncBorderLightFromNeighbors(key, voxelData, _workerLightDirtySet);
-            for (const dKey of _workerLightDirtySet.keys()) {
-                if (dKey !== key && loadedChunks.has(dKey)) {
-                    pendingChunkUpdates.add(dKey);
+            for (const [dKey, dMask] of _workerLightDirtySet.entries()) {
+                if (dKey === key || !loadedChunks.has(dKey)) continue;
+                if (MeshWorkerPool.isPending(dKey)) continue;
+
+                const nChunk = loadedChunks.get(dKey);
+                if (
+                    typeof requestChunkUpdateMaskByKey === "function" &&
+                    nChunk &&
+                    !nChunk.userData.mergedFar &&
+                    dMask !== 0 &&
+                    dMask !== 0xFFFF
+                ) {
+                    let bitCount = 0;
+                    let m = dMask;
+                    while (m) {
+                        m &= (m - 1);
+                        bitCount++;
+                    }
+                    if (bitCount <= 2) {
+                        requestChunkUpdateMaskByKey(dKey, dMask);
+                        continue;
+                    }
                 }
+                pendingChunkUpdates.add(dKey);
             }
             _workerLightDirtySet.clear();
 
@@ -396,7 +417,7 @@ export function createChunkWorkerPools(deps) {
             },
 
             hasCapacity() {
-                return available && inFlight.size < 12;
+                return available && inFlight.size < 20;
             },
 
             isPending(key) {
@@ -413,7 +434,7 @@ export function createChunkWorkerPools(deps) {
                 const chunkLightCache = getChunkLightCache();
                 if (inFlight.has(key)) return false;
                 if (!forceRecompute && chunkLightCache.has(key)) return false;
-                if (inFlight.size >= 12) return false;
+                if (inFlight.size >= 20) return false;
 
                 const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
@@ -536,10 +557,32 @@ export function createChunkWorkerPools(deps) {
                 const cWater = new Uint8Array(initData.waterPalette);
                 const cRawId = new Uint16Array(initData.rawToBlockId);
                 const cRawFl = new Uint8Array(initData.rawFlags);
+                const cAoBits = new Uint8Array(initData.rawAOBits);
                 const cStyle = new Uint16Array(initData.rawToCubeStyle);
+                const cSnowL = new Uint8Array(initData.rawToSnowLayers);
+                const cCrossMat = new Uint16Array(initData.rawToCrossMat);
                 const cFace = new Uint16Array(initData.styleFaceMats);
                 const cLeaf = new Uint16Array(initData.styleLeafCoreMats);
                 const cBiome = new Uint8Array(initData.matBiomeMode);
+                const cTrans = new Uint8Array(initData.matIsTranslucent);
+
+                const transferList = [
+                    cLight.buffer, cGrass.buffer, cFol.buffer, cWater.buffer,
+                    cRawId.buffer, cRawFl.buffer, cAoBits.buffer, cStyle.buffer, cSnowL.buffer, cCrossMat.buffer,
+                    cFace.buffer, cLeaf.buffer, cBiome.buffer, cTrans.buffer
+                ];
+                let cCrossPosBuf = null;
+                let cCrossUvBuf = null;
+                let cCrossIdxBuf = null;
+                if (initData.crossTemplatePos && initData.crossTemplateUv && initData.crossTemplateIdx) {
+                    const cp = new Float32Array(initData.crossTemplatePos);
+                    const cu = new Float32Array(initData.crossTemplateUv);
+                    const ci = new Uint16Array(initData.crossTemplateIdx);
+                    cCrossPosBuf = cp.buffer;
+                    cCrossUvBuf = cu.buffer;
+                    cCrossIdxBuf = ci.buffer;
+                    transferList.push(cCrossPosBuf, cCrossUvBuf, cCrossIdxBuf);
+                }
 
                 workers[i].postMessage(
                     {
@@ -551,16 +594,20 @@ export function createChunkWorkerPools(deps) {
                         waterPalette: cWater.buffer,
                         rawToBlockId: cRawId.buffer,
                         rawFlags: cRawFl.buffer,
+                        rawAOBits: cAoBits.buffer,
                         rawToCubeStyle: cStyle.buffer,
+                        rawToSnowLayers: cSnowL.buffer,
+                        rawToCrossMat: cCrossMat.buffer,
+                        crossTemplatePos: cCrossPosBuf,
+                        crossTemplateUv: cCrossUvBuf,
+                        crossTemplateIdx: cCrossIdxBuf,
+                        snowMatId: initData.snowMatId | 0,
                         styleFaceMats: cFace.buffer,
                         styleLeafCoreMats: cLeaf.buffer,
-                        matBiomeMode: cBiome.buffer
+                        matBiomeMode: cBiome.buffer,
+                        matIsTranslucent: cTrans.buffer
                     },
-                    [
-                        cLight.buffer, cGrass.buffer, cFol.buffer, cWater.buffer,
-                        cRawId.buffer, cRawFl.buffer, cStyle.buffer,
-                        cFace.buffer, cLeaf.buffer, cBiome.buffer
-                    ]
+                    transferList
                 );
             }
         }

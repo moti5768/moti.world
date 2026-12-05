@@ -18,7 +18,8 @@ export const BETA18_IDS = Object.freeze({
     EXTREME_HILLS: 4, // 旧 MOUNTAINS 互換枠
     RIVER: 5,
     OCEAN: 6,
-    SWAMPLAND: 7
+    SWAMPLAND: 7,
+    FLOWER_FOREST: 8
 });
 
 const LAND_BIOMES = new Int32Array([
@@ -256,6 +257,31 @@ class GenLayerBiomeBeta18 extends GenLayerBase {
                 } else {
                     this.initChunkSeed(areaX + x, wz);
                     out[row + x] = LAND_BIOMES[this.nextInt(LAND_BIOMES.length)];
+                }
+            }
+        }
+        return out;
+    }
+}
+
+/**
+ * 4.5. GenLayerFlowerForest: Java Edition 準拠で Forest 領域の一部 (25%) を Flower Forest へ変異
+ */
+class GenLayerFlowerForest extends GenLayerBase {
+    getInts(areaX, areaZ, areaW, areaH) {
+        const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
+        const out = new Int32Array(areaW * areaH);
+
+        for (let z = 0; z < areaH; z++) {
+            const row = z * areaW;
+            const wz = areaZ + z;
+            for (let x = 0; x < areaW; x++) {
+                const v = p[row + x];
+                if (v === BETA18_IDS.FOREST) {
+                    this.initChunkSeed(areaX + x, wz);
+                    out[row + x] = (this.nextInt(4) === 0) ? BETA18_IDS.FLOWER_FOREST : v;
+                } else {
+                    out[row + x] = v;
                 }
             }
         }
@@ -508,9 +534,10 @@ export function createBeta18BiomeGenerator(seed = 0, biomeSize = 4) {
     continent = new GenLayerZoom(2003, continent, false);
     continent = new GenLayerAddIsland(4, continent);
 
-    // 2. バイオームブランチ（陸地を6種へ分割し、2 + biomeSize = 6回ズーム＋Smooth）
+    // 2. バイオームブランチ（陸地を6種へ分割し、2段ズーム後に一部森林を花の森へ変異 → 残りズーム＋Smooth）
     let biomeLayer = new GenLayerBiomeBeta18(200, continent);
     biomeLayer = GenLayerZoom.magnify(1000, biomeLayer, 2);
+    biomeLayer = new GenLayerFlowerForest(300, biomeLayer);
     biomeLayer = GenLayerZoom.magnify(1002, biomeLayer, biomeSize);
     biomeLayer = new GenLayerSmooth(1000, biomeLayer);
 

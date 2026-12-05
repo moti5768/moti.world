@@ -123,6 +123,9 @@ export function createEntityManager(deps) {
         blockConfigFastArray,
         getWorldLightCell = null,
         getSkyLightFactor = () => 1.0,
+        isRainingAt = () => false,
+        isPrecipitationAt = () => false,
+        isThundering = () => false,
         getLightBrightnessAt = () => 1.0,
         getLightColorAt = null,
         getPlayerPosition = () => null,
@@ -1188,6 +1191,32 @@ export function createEntityManager(deps) {
     }
 
     /**
+     * Java Edition LightningBolt#tick 準拠: 着弾点 3m 以内のモブへ 5 ダメージ＆8秒(160 ticks)炎上
+     */
+    function strikeEntitiesWithLightning(lx, ly, lz) {
+        const cx = lx + 0.5;
+        const cz = lz + 0.5;
+        for (let i = entities.length - 1; i >= 0; i--) {
+            const ent = entities[i];
+            if (!ent.chunkActive || ent.deathTime > 0) continue;
+            if (
+                Math.abs(ent.x - cx) <= 3.0 + ent.def.width * 0.5 &&
+                Math.abs(ent.z - cz) <= 3.0 + ent.def.width * 0.5 &&
+                ent.y + ent.def.height >= ly - 3.0 &&
+                ent.y <= ly + 6.0
+            ) {
+                if (ent.fireTicks < 160) ent.fireTicks = 160;
+                damageEntity(ent, 5, {
+                    ignoreInvuln: false,
+                    knockbackX: ent.x - cx,
+                    knockbackZ: ent.z - cz,
+                    knockback: 0.45
+                });
+            }
+        }
+    }
+
+    /**
      * プレイヤーのモブ右クリック操作（火打石でクリーパー起爆 / ハサミで羊の毛刈り / 染料で16色染色）
      */
     function isBreedFoodForDef(def, heldKey) {
@@ -1494,6 +1523,7 @@ export function createEntityManager(deps) {
     function isExposedToSun(bx, feetY, bz, height) {
         if (getSkyLightFactor() < 0.72 || typeof getWorldLightCell !== "function") return false;
         const headY = Math.min(chunkHeight - 1, Math.floor(feetY + height - 0.1));
+        if (isPrecipitationAt(bx, headY, bz)) return false;
         const cell = getWorldLightCell(bx, headY, bz);
         return cell >= 0 && ((cell >> 4) & 15) === 15;
     }
@@ -2920,8 +2950,14 @@ export function createEntityManager(deps) {
             }
         }
 
-        // 6. 消火・溶岩・炎・サボテン・アンデッド直射日光炎上
-        if (inWater) {
+        // 6. 消火・溶岩・炎・サボテン・アンデッド直射日光炎上（雨による消火＆雨雪中の不燃に対応）
+        const mobBx = Math.floor(ent.x);
+        const mobBz = Math.floor(ent.z);
+        const mobFootY = Math.floor(ent.y);
+        const mobHeadY = Math.min(chunkHeight - 1, Math.floor(ent.y + height - 0.1));
+        const inRainNow = !inLava && !inFire && (isRainingAt(mobBx, mobFootY, mobBz) || isRainingAt(mobBx, mobHeadY, mobBz));
+
+        if (inWater || inRainNow) {
             ent.fireTicks = 0;
         } else {
             if (inLava) {
@@ -2932,16 +2968,9 @@ export function createEntityManager(deps) {
                 damageEntity(ent, 1);
             }
 
-            if (ent.def.burnsInSunlight && getSkyLightFactor() >= 0.72 && typeof getWorldLightCell === "function") {
-                const headCell = getWorldLightCell(
-                    Math.floor(ent.x),
-                    Math.min(chunkHeight - 1, Math.floor(ent.y + height - 0.1)),
-                    Math.floor(ent.z)
-                );
-                if (headCell >= 0 && ((headCell >> 4) & 15) === 15) {
-                    // 残り20 ticks以下になった時だけ再延焼させ、20 ticksごとの炎上ダメージが止まらないようにする
-                    if (ent.fireTicks <= 20) ent.fireTicks = 160;
-                }
+            if (ent.def.burnsInSunlight && isExposedToSun(mobBx, ent.y, mobBz, height)) {
+                // 残り20 ticks以下になった時だけ再延焼させ、20 ticksごとの炎上ダメージが止まらないようにする
+                if (ent.fireTicks <= 20) ent.fireTicks = 160;
             }
         }
 
@@ -3047,16 +3076,22 @@ export function createEntityManager(deps) {
             return false;
         }
 
-        // Java Edition 光量条件（敵: 実効光量 <= 7 / 動物: 実効光量 >= 9）
+        // Java Edition 光量条件（敵: 実効光量 <= 7 / 雷雨中は日中も屋外湧き可 / 動物: 実効光量 >= 9）
         if (typeof getWorldLightCell === "function") {
             const cell = getWorldLightCell(bx, by, bz);
             if (cell < 0) return false;
-            const effSky = Math.floor(((cell >> 4) & 15) * skyFactor);
+            const rawSky = (cell >> 4) & 15;
+            const effSky = Math.floor(rawSky * skyFactor);
             const blk = cell & 15;
             const effLight = effSky > blk ? effSky : blk;
 
-            if (def.category === "monster" && effLight > 7) return false;
-            if (def.category === "creature" && effLight < 9) return false;
+            if (def.category === "monster") {
+                const monsterSky = isThundering() ? Math.max(0, rawSky - 10) : effSky;
+                const monsterLight = monsterSky > blk ? monsterSky : blk;
+                if (monsterLight > 7) return false;
+            } else if (def.category === "creature" && effLight < 9) {
+                return false;
+            }
         }
 
         return true;
@@ -3848,6 +3883,7 @@ export function createEntityManager(deps) {
         interactWithEntity,
         damageEntity,
         damageEntitiesInRadius,
+        strikeEntitiesWithLightning,
         spawnPlayerArrow,
         tick,
         updateRenderInterpolation,

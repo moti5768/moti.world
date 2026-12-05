@@ -10,7 +10,6 @@ const CS = 16;
 const CH = 256;
 const CS_CH = CS * CH;            // 4096
 const TOTAL_CELLS = CS * CH * CS; // 65536
-const MOVE_OFFSETS = new Int32Array([CS_CH, -CS_CH, 1, -1, CH, -CH]);
 
 const LIGHT_RING_SIZE = 131072;
 const LIGHT_RING_MASK = LIGHT_RING_SIZE - 1;
@@ -43,15 +42,29 @@ function computeInitialLightMap(voxelData) {
     // PHASE 1: 天空光 (SkyLight) ＋ 発光ブロック同時収集 ＋ 256列ハイトマップ記録
     // ======================================================
     let bSeedCount = 0;
+    const v32 = (voxelData.byteOffset === 0 && (voxelData.byteLength & 3) === 0)
+        ? new Uint32Array(voxelData.buffer, 0, TOTAL_CELLS >>> 1)
+        : null;
 
-    // 1-A: 上空空気帯を fill(0xF0) で一括処理し、地表以深は発光スキャンのみ実行
+    // 1-A: 上空空気帯を 32bit×4 (8ブロック単位) で高速スキップ＋fill(0xF0) 一括処理
     for (let x = 0; x < 16; x = (x + 1) | 0) {
         const xBase = (x << 12) | 0;
         const xCol = x << 4;
         for (let z = 0; z < 16; z = (z + 1) | 0) {
             const xzBase = (xBase | (z << 8)) | 0;
             let y = 255;
-            while (y >= 0 && voxelData[xzBase | y] === 0) y = (y - 1) | 0;
+            if (v32) {
+                const minY32 = xzBase >>> 1;
+                let y32 = minY32 + 127;
+                while (y32 >= minY32 + 3 && (v32[y32] | v32[y32 - 1] | v32[y32 - 2] | v32[y32 - 3]) === 0) {
+                    y32 -= 4;
+                }
+                while (y32 >= minY32 && v32[y32] === 0) y32--;
+                y = ((y32 - minY32) << 1) + 1;
+                if (y >= 0 && voxelData[xzBase | y] === 0) y--;
+            } else {
+                while (y >= 0 && voxelData[xzBase | y] === 0) y = (y - 1) | 0;
+            }
             if (y < 255) {
                 lightData.fill(0xF0, xzBase + y + 1, xzBase + 256);
             }

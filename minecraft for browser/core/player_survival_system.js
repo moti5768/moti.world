@@ -32,6 +32,8 @@ export function createPlayerSurvivalSystem(deps) {
         setGameTime,
         updateGlobalSkyLight,
         syncSkySystem,
+        isThundering = () => false,
+        onWakeClearWeather = null,
         getPlayerData,
         getFirstPersonHand,
         getInventoryUI,
@@ -468,8 +470,9 @@ export function createPlayerSurvivalSystem(deps) {
         if (!bedInfo || sleepState.active) return;
 
         const t = ((getGameTime() % ticksPerDay) + ticksPerDay) % ticksPerDay;
-        if (t < 12542 || t > 23460) {
-            addChatMessage("夜しか眠れません", "#ffff55");
+        const thunderingNow = (typeof isThundering === "function") && !!isThundering();
+        if (!thunderingNow && (t < 12542 || t > 23460)) {
+            addChatMessage("夜または雷雨のときしか眠れません", "#ffff55");
             return;
         }
 
@@ -527,6 +530,9 @@ export function createPlayerSurvivalSystem(deps) {
 
         if (sleepState.elapsed >= sleepState.duration) {
             const info = sleepState.bedInfo;
+            if (typeof onWakeClearWeather === "function") {
+                onWakeClearWeather();
+            }
             setGameTime(0);
             updateGlobalSkyLight(0);
             syncSkySystem(0);

@@ -47,7 +47,13 @@ import {
 } from './particles.js';
 import { setMinecraftSky, loadCloudTexture, updateCloudGrid, updateCloudTiles, updateCloudOpacity, adjustCloudLayerDepth, setCloudMode } from './cloudsky.js';
 
-import { BIOME_CONFIG, BIOME_COUNT } from './biomes/biomes.js';
+import {
+    BIOME_CONFIG,
+    BIOME_COUNT,
+    getBiomeTemperatureAt,
+    isSnowyTemperature,
+    getPrecipitationAt
+} from './biomes/biomes.js';
 import { createBeta18TerrainEngine } from './world/beta18_terrain.js';
 
 import { Features } from './features.js';
@@ -59,6 +65,7 @@ import {
 } from './world/save_manager.js';
 
 import { TICKS_PER_DAY, getSkyLightFactor, getGameClock, createSkySystem } from './world/sky_system.js';
+import { createWeatherSystem } from './world/weather_system.js';
 import { createLightingEngine, LIGHT_LEVEL_FACTORS, applyJavaGamma } from './world/lighting_engine.js';
 import { SHARED_GAMMA_UNIFORM } from './blocks/materials.js';
 import {
@@ -230,10 +237,11 @@ function bumpChunkEditVersion(key) {
 
 export const ChunkSaveManager = {
     modifiedChunks: new Map(),
-    workerBaseCache: new Map(),    // Web Worker で事前生成した未装飾ベース地形の一時待機キャッシュ（回路・保存対象から完全隔離）
-    playerModifiedKeys: new Set(), // プレイヤー編集済み・セーブ読込済みチャンク（自動回収から保護・永続保存対象）
-    dirtySaveKeys: new Set(),      // 前回セーブ以降に新たに編集されたチャンク（高速差分セーブ対象）
-    decoratedChunks: new Set(),    // applyDecorations 完了済みチャンク
+    workerBaseCache: new Map(),      // Web Worker で事前生成した未装飾ベース地形の一時待機キャッシュ（回路・保存対象から完全隔離）
+    playerModifiedKeys: new Set(),   // プレイヤー編集済み・セーブ読込済みチャンク（自動回収から保護・永続保存対象）
+    dirtySaveKeys: new Set(),        // 前回セーブ以降に新たに編集されたチャンク（高速差分セーブ対象）
+    featuresAppliedChunks: new Set(),// Phase 1: 木・草花・構造物配置済みチャンク
+    decoratedChunks: new Set(),      // Phase 2: 3x3 Features 完了＋積雪パス確定済みチャンク
     chunkUpdateInfo: new Map(),
 
     // 共有バッファ (メモリ再確保を防止)
@@ -364,13 +372,45 @@ export const ChunkSaveManager = {
         return dataArray;
     },
 
-    // 2. ワールド座標系でブロックを配置（木・構造物と草花の上書き権限を分離しロード順非依存を実現）
+    _decoReplaceableTable: null,
+
+    _getDecoReplaceableTable: function () {
+        let tbl = this._decoReplaceableTable;
+        if (!tbl) {
+            tbl = new Uint8Array(MAX_BLOCK_IDS);
+            const ids = [
+                BLOCK_TYPES.LEAVES_OAK,
+                BLOCK_TYPES.LEAVES_BIRCH,
+                BLOCK_TYPES.TALLGRASS,
+                BLOCK_TYPES.FLOWER,
+                BLOCK_TYPES.FLOWER_ROSE,
+                BLOCK_TYPES.MUSHROOM_RED,
+                BLOCK_TYPES.MUSHROOM_BROWN,
+                BLOCK_TYPES.DEADBUSH,
+                BLOCK_TYPES.SNOW_LAYER,
+                BLOCK_TYPES.VINE
+            ];
+            for (let i = 0; i < ids.length; i++) {
+                const bid = ids[i];
+                if (bid > 0 && bid < MAX_BLOCK_IDS) tbl[bid] = 1;
+            }
+            for (let id = 1; id < MAX_BLOCK_IDS; id++) {
+                const cfg = _blockConfigFastArray[id];
+                if (cfg && cfg.geometryType === "cross" && id !== BLOCK_TYPES.SUGAR_CANE) {
+                    tbl[id] = 1;
+                }
+            }
+            this._decoReplaceableTable = tbl;
+        }
+        return tbl;
+    },
+
+    // 2. ワールド座標系でブロックを配置（木・構造物は葉・草花・雪を上書き可、草花はSKYのみ）
     setBlockWorldDecoration: function (wx, wy, wz, blockId, allowOverwrite, allowLeafOverwrite = true) {
         if (wy < 0 || wy >= CHUNK_HEIGHT) return;
         const cx = wx >> 4;
         const cz = wz >> 4;
         const key = encodeChunkKey(cx, cz);
-        // プレイヤー編集済み・セーブ読込済みチャンクには他チャンクからの木・草花を絶対に上書きさせない
         if (this.playerModifiedKeys.has(key)) return;
 
         const lx = wx & 15;
@@ -381,12 +421,10 @@ export const ChunkSaveManager = {
         const oldRaw = dataArray[idx];
         const currentId = getRawBlockId(oldRaw);
 
-        const SKY = BLOCK_TYPES.SKY;
-        const isLeaf = (currentId === BLOCK_TYPES.LEAVES_OAK || currentId === BLOCK_TYPES.LEAVES_BIRCH);
-
+        const repTbl = this._getDecoReplaceableTable();
         if (
-            currentId === SKY ||
-            (allowLeafOverwrite && isLeaf) ||
+            currentId === BLOCK_TYPES.SKY ||
+            (allowLeafOverwrite && repTbl[currentId] === 1) ||
             allowOverwrite
         ) {
             const packed = blockId & 0xFFFF;
@@ -394,8 +432,8 @@ export const ChunkSaveManager = {
             dataArray[idx] = packed;
             this._markChunkForUpdate(cx, cz, wy);
 
-            // 葉1ブロックごとの同期ライトBFSを廃止し、越境先の既ロード/ライト済チャンクだけを集約して後で1回だけ非同期更新する
-            if (chunkLightCache.has(key) || loadedChunks.has(key)) {
+            if (chunkLightCache.has(key) || loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) {
+                bumpChunkEditVersion(key);
                 _decoTouchedNeighbors.add(key);
             }
         }
@@ -420,15 +458,19 @@ export const ChunkSaveManager = {
     _decoGridInit: new Uint8Array(9),
     _decoNonSurfaceTable: null,
 
-    // 4. デコレーション適用処理（3x3ローカルキャッシュ・高速地表テーブル・決定論的乱数）
-    applyDecorations: function (cx, cz) {
+    // 4-A. Phase 1: 木・草花・構造物のみを配置（積雪は全隣接3x3のFeatures完了後に別パスで実行）
+    applyFeaturesOnly: function (cx, cz) {
+        const selfKey = encodeChunkKey(cx, cz);
+        if (this.featuresAppliedChunks.has(selfKey)) return;
+        this.featuresAppliedChunks.add(selfKey);
+
         const baseX = (cx << 4) | 0;
         const baseZ = (cz << 4) | 0;
         const seaLevel = SEA_LEVEL | 0;
-        const selfKey = encodeChunkKey(cx, cz);
         _decoTouchedNeighbors.clear();
 
         const centerData = this.getOrCreateBaseTerrain(cx, cz);
+        if (this.playerModifiedKeys.has(selfKey)) return;
 
         const sampleBiome = _getBiomeAt(baseX + 8, baseZ + 8);
         const biomeRuleConfig = FeatureRules[sampleBiome.id] ?? FeatureRules[sampleBiome.name] ?? FeatureRules['Default'];
@@ -441,7 +483,7 @@ export const ChunkSaveManager = {
             SKY, WATER, LAVA, LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH,
             MUSHROOM_BLOCK_RED, MUSHROOM_BLOCK_BROWN, MUSHROOM_STEM,
             TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN, DEADBUSH, CACTUS,
-            SUGAR_CANE, VINE
+            SUGAR_CANE, VINE, SNOW_LAYER
         } = BLOCK_TYPES;
 
         let nonSurface = this._decoNonSurfaceTable;
@@ -451,14 +493,21 @@ export const ChunkSaveManager = {
                 LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH,
                 MUSHROOM_BLOCK_RED, MUSHROOM_BLOCK_BROWN, MUSHROOM_STEM,
                 TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN,
-                DEADBUSH, CACTUS, SUGAR_CANE, VINE
+                DEADBUSH, CACTUS, SUGAR_CANE, VINE, SNOW_LAYER
             ];
             for (let k = 0; k < skipIds.length; k++) {
                 const sid = skipIds[k];
                 if (sid > 0 && sid < MAX_BLOCK_IDS) nonSurface[sid] = 1;
             }
+            for (let id = 1; id < MAX_BLOCK_IDS; id++) {
+                const cfg = _blockConfigFastArray[id];
+                if (cfg && cfg.geometryType === "cross") {
+                    nonSurface[id] = 1;
+                }
+            }
             this._decoNonSurfaceTable = nonSurface;
         }
+        const repTbl = this._getDecoReplaceableTable();
 
         const gridData = this._decoGridData;
         const gridKey = this._decoGridKey;
@@ -467,7 +516,7 @@ export const ChunkSaveManager = {
         gridInit.fill(0);
         gridData[4] = centerData;
         gridKey[4] = selfKey;
-        gridMod[4] = this.playerModifiedKeys.has(selfKey) ? 1 : 0;
+        gridMod[4] = 0;
         gridInit[4] = 1;
 
         const ensureSlot = (dx, dz) => {
@@ -511,23 +560,23 @@ export const ChunkSaveManager = {
             const idx = (wy | ((wz & 15) << 8) | ((wx & 15) << 12)) | 0;
             const oldRaw = dataArray[idx];
             const currentId = getRawBlockId(oldRaw);
-            const isLeaf = (currentId === LEAVES_OAK || currentId === LEAVES_BIRCH);
 
-            if (currentId === SKY || (allowLeafOverwrite && isLeaf) || allowOverwrite) {
+            if (currentId === SKY || (allowLeafOverwrite && repTbl[currentId] === 1) || allowOverwrite) {
                 const packed = blockId & 0xFFFF;
                 if (oldRaw === packed) return;
                 dataArray[idx] = packed;
                 if (slot !== 4) {
                     const nKey = gridKey[slot];
                     this._markByKey(nKey, wy);
-                    if (chunkLightCache.has(nKey) || loadedChunks.has(nKey)) {
+                    if (chunkLightCache.has(nKey) || loadedChunks.has(nKey) || LightWorkerPool.isPending(nKey) || MeshWorkerPool.isPending(nKey)) {
+                        bumpChunkEditVersion(nKey);
                         _decoTouchedNeighbors.add(nKey);
                     }
                 }
             }
         };
 
-        // 木・構造物は葉っぱの上書きを許可、草花はSKYのみ配置（隣接チャンクの葉を突き破る非決定性を防止）
+        // 木・構造物は葉・草花・雪の上書きを許可し、草花はSKYのみ配置する
         const setBlockStructure = (wx, wy, wz, bid, ow) => setBlockFast(wx, wy, wz, bid, ow, true);
         const setBlockPlant = (wx, wy, wz, bid, ow) => setBlockFast(wx, wy, wz, bid, ow, false);
 
@@ -543,10 +592,10 @@ export const ChunkSaveManager = {
 
             let rnd = ((Math.imul(h, 31) >>> 0) / 4294967296);
 
-            // 自チャンク配列を直接走査して真の地面Yを高速特定（空気は raw===0 で即スキップ）
+            // 自然地形は Y<=128 のため 144 から走査し無駄な空ループを削減
             const colBase = (lz << 8) | (lx << 12);
             let surfaceY = -1;
-            for (let y = CHUNK_HEIGHT - 1; y >= seaLevel; y--) {
+            for (let y = 144; y >= seaLevel; y--) {
                 const raw = centerData[colBase | y];
                 if (raw === 0) continue;
                 const block = getRawBlockId(raw);
@@ -578,32 +627,110 @@ export const ChunkSaveManager = {
             }
         }
 
-        // 越境した既ロード/ライト済の隣接チャンクをキューへ集約し、複数方向からの重複再計算とCPUバーストを防ぐ
+        // 万一すでにロード／Worker 投入済みだった隣接チャンクへ越境した場合は確実に再同期
         if (_decoTouchedNeighbors.size > 0) {
             for (const nKey of _decoTouchedNeighbors) {
                 if (nKey === selfKey) continue;
                 if (loadedChunks.has(nKey)) {
                     pendingChunkUpdates.add(nKey);
-                } else if (
-                    chunkLightCache.has(nKey) &&
-                    !LightWorkerPool.isPending(nKey) &&
-                    !MeshWorkerPool.isPending(nKey)
-                ) {
+                } else {
                     chunkLightCache.delete(nKey);
+                    enqueueChunkForBuild(nKey);
                 }
             }
             _decoTouchedNeighbors.clear();
         }
     },
 
-    // 5. チャンクデータ取得の入り口を整理（デコレーション完了フラグで二重適用を防止）
+    // 4-B. Phase 2: 周囲3x3の木・構造物が確定した後に1回だけ積雪パスを実行（バイオームキャッシュ共有で超軽量）
+    applySnowLayer: function (cx, cz) {
+        const selfKey = encodeChunkKey(cx, cz);
+        if (this.decoratedChunks.has(selfKey)) return;
+        this.decoratedChunks.add(selfKey);
+
+        const SNOW_LAYER = BLOCK_TYPES.SNOW_LAYER;
+        if (!SNOW_LAYER || this.playerModifiedKeys.has(selfKey)) return;
+
+        const centerData = this.modifiedChunks.get(selfKey);
+        if (!centerData) return;
+
+        const biomeColors = getChunkBiomeColors(cx, cz);
+        if (!biomeColors || !biomeColors.ids) return;
+        const bIds = biomeColors.ids;
+
+        // 温暖バイオーム単一チャンクは O(1) で即スキップ
+        if (biomeColors.isUniform) {
+            const uCfg = BIOME_CONFIG[bIds[0]];
+            if (!uCfg || uCfg.hasPrecipitation === false || (uCfg.temperature ?? 0.8) > 0.55) {
+                return;
+            }
+        }
+
+        const baseX = (cx << 4) | 0;
+        const baseZ = (cz << 4) | 0;
+        const seaLevel = SEA_LEVEL | 0;
+        const GRASS = BLOCK_TYPES.GRASS;
+        const WATER = BLOCK_TYPES.WATER;
+        const ICE = BLOCK_TYPES.ICE;
+        const snowLayerRaw = packRawBlock(SNOW_LAYER, setBlockStateProp(SNOW_LAYER, 0, "layers", 1));
+        const snowyGrassRaw = GRASS
+            ? packRawBlock(GRASS, setBlockStateProp(GRASS, 0, "snowy", true))
+            : 0;
+
+        for (let lz = 0; lz < 16; lz++) {
+            const wz = baseZ + lz;
+            const rowOff = lz << 4;
+            for (let lx = 0; lx < 16; lx++) {
+                const bCfg = BIOME_CONFIG[bIds[rowOff | lx]];
+                if (!bCfg || bCfg.hasPrecipitation === false) continue;
+                if ((bCfg.temperature ?? 0.8) > 0.55) continue;
+
+                const wx = baseX + lx;
+                const colBase = (lz << 8) | (lx << 12);
+                for (let y = 148; y >= seaLevel; y--) {
+                    const raw = centerData[colBase | y];
+                    if (raw === 0) continue;
+
+                    const topId = getRawBlockId(raw);
+                    // Java Edition FreezeTopLayerFeature 準拠: 寒冷地・高地の露出水源を氷へ凍結
+                    if (ICE && topId === WATER && (getRawLocalState(raw) & 15) === 0) {
+                        const waterTemp = getBiomeTemperatureAt(bCfg, y, wx, wz);
+                        if (isSnowyTemperature(waterTemp)) {
+                            centerData[colBase | y] = ICE;
+                        }
+                        break;
+                    }
+
+                    const snowY = y + 1;
+                    if (snowY < CHUNK_HEIGHT && centerData[colBase | snowY] === 0) {
+                        const temp = getBiomeTemperatureAt(bCfg, snowY, wx, wz);
+                        if (isSnowyTemperature(temp)) {
+                            if (_isOpaqueBlock[topId] === 1 || _isLeavesBlock[topId] === 1) {
+                                centerData[colBase | snowY] = snowLayerRaw;
+                                if (topId === GRASS && snowyGrassRaw !== 0) {
+                                    centerData[colBase | y] = snowyGrassRaw;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    },
+
+    // 5. 同期フォールバック用チャンク取得（3x3 Features → 積雪を確実に完了させて返す）
     captureBaseChunkData: function (cx, cz) {
         const key = encodeChunkKey(cx, cz);
         const dataArray = this.getOrCreateBaseTerrain(cx, cz);
 
         if (!this.decoratedChunks.has(key)) {
-            this.decoratedChunks.add(key);
-            this.applyDecorations(cx, cz);
+            for (let dx = -1; dx <= 1; dx++) {
+                for (let dz = -1; dz <= 1; dz++) {
+                    this.applyFeaturesOnly(cx + dx, cz + dz);
+                }
+            }
+            this.applySnowLayer(cx, cz);
         }
 
         return dataArray;
@@ -733,9 +860,13 @@ const SkySystem = createSkySystem({
     getPlayer: () => player,
     getRenderDistance: () => CHUNK_VISIBLE_DISTANCE,
     getBiomeTemperature: () => {
-        const b = _getBiomeAt(Math.floor(player.position.x), Math.floor(player.position.z));
-        return (b && typeof b.temperature === "number") ? b.temperature : 0.8;
+        const px = Math.floor(player.position.x);
+        const py = Math.floor(player.position.y);
+        const pz = Math.floor(player.position.z);
+        const b = _getBiomeAt(px, pz);
+        return getBiomeTemperatureAt(b, py, px, pz);
     },
+    getWeatherState: () => WeatherSystem.getSkyState(),
     sharedSkyUniform: SHARED_SKY_UNIFORM
 });
 
@@ -1144,8 +1275,8 @@ function isChunkWithinDataRetainDistance(cx, cz, pCx, pCz) {
     const dist = CHUNK_VISIBLE_DISTANCE;
     const dx = cx - pCx;
     const dz = cz - pCz;
-    // 描画アンロード範囲よりさらに外側にデータ保持マージンを確保（3x3境界参照を保証）
-    const maxR = Math.max(dist + 3.0, 8.0);
+    // 描画アンロード範囲より外側に 5x5 事前生成＆境界保護マージンを確保
+    const maxR = Math.max(dist + 4.5, 10.0);
     return (dx * dx + dz * dz) <= (maxR * maxR);
 }
 
@@ -1231,7 +1362,7 @@ function refreshChunkSections(cx, cz, syMask) {
 
     recomputeChunkBoundingBox(container);
     syncSingleChunkSkyLight(container);
-    OcclusionCuller.invalidate();
+    OcclusionCuller.notifyChunkMutated(container);
 }
 
 function refreshChunkAt(cx, cz) {
@@ -1257,7 +1388,11 @@ function refreshChunkAt(cx, cz) {
 
     scene.add(newChunk);
     loadedChunks.set(key, newChunk);
-    OcclusionCuller.invalidate();
+    if (oldChunk) {
+        OcclusionCuller.notifyChunkReplaced(oldChunk, newChunk);
+    } else {
+        OcclusionCuller.notifyChunkAdded(newChunk);
+    }
 
     if (oldChunk) {
         for (let i = activeFadeTasks.length - 1; i >= 0; i--) {
@@ -1412,11 +1547,13 @@ const {
         water: _biomeWaterPalette
     }),
     syncBorderLightFromNeighbors: (key, voxelData, dirtySet) => syncBorderLightFromNeighbors(key, voxelData, dirtySet),
+    requestChunkUpdateMaskByKey,
     enqueueChunkForBuild
 });
 
-const FAR_MERGE_CHUNK_RADIUS = 5;   // 5チャンク(80m)以遠の地上帯(sy=3..15)をマテリアル別に本物の結合
-const FAR_UNMERGE_CHUNK_RADIUS = 4; // 4チャンク以内へ近づいたら16セクションへ自動分割復帰
+const FAR_MERGE_CHUNK_RADIUS = 7;   // 7チャンク(112m)以遠の地上帯(sy=3..15)を結合（詳細カリング8チャンクと整合）
+const FAR_UNMERGE_CHUNK_RADIUS = 5; // 5チャンク以内へ近づいたら自動分割復帰（2チャンクのヒステリシスで再構築を抑制）
+const _deferredMeshKeys = [];
 
 function enqueueChunkForBuild(key) {
     if (chunkQueueSet.has(key) || loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) return;
@@ -1469,7 +1606,11 @@ function replaceLoadedChunkMesh(key, newMesh, oldChunk, needsBorderSync = false)
     syncSingleChunkSkyLight(newMesh);
     scene.add(newMesh);
     loadedChunks.set(key, newMesh);
-    OcclusionCuller.invalidate();
+    if (oldChunk) {
+        OcclusionCuller.notifyChunkReplaced(oldChunk, newMesh);
+    } else {
+        OcclusionCuller.notifyChunkAdded(newMesh);
+    }
 
     if (oldChunk) {
         for (let i = activeFadeTasks.length - 1; i >= 0; i--) {
@@ -1490,9 +1631,14 @@ function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = fal
     syncSingleChunkSkyLight(mesh);
     mesh.userData.fadedIn = !useFade;
 
+    const prevMesh = loadedChunks.get(key) || null;
     scene.add(mesh);
     loadedChunks.set(key, mesh);
-    OcclusionCuller.invalidate();
+    if (prevMesh) {
+        OcclusionCuller.notifyChunkReplaced(prevMesh, mesh);
+    } else {
+        OcclusionCuller.notifyChunkAdded(mesh);
+    }
 
     // 保留されていた予約Tickと自然生成された露出流体を起動
     TickScheduler.onChunkLoaded(cx, cz);
@@ -1583,7 +1729,7 @@ function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
         tasksProcessed++;
     }
 
-    // 2. 新規チャンクの地形・ライト・メッシュ投入（近距離順・RD=32対応）
+    // 2. 新規チャンクの 3x3 Features → Snow → Light → Mesh 段階パイプライン（同期地形生成ゼロ）
     while (
         (chunkQueue.length > 0 || priorityBuildQueue.length > 0) &&
         tasksProcessed < MAX_CHUNKS_PER_FRAME &&
@@ -1599,29 +1745,61 @@ function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
         if (!isChunkWithinRenderDistance(cx, cz, pCx, pCz)) continue;
         if (loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
 
-        // 本体または周囲 3x3 のベース地形が未生成なら Web Worker へ委譲（完了時に依存ウェイクアップで自動再投入）
-        if (useWorker && !TerrainWorkerPool.isAreaBaseReady(cx, cz)) {
-            TerrainWorkerPool.request(cx, cz);
-            if (++workerDispatches >= MAX_WORKER_DISPATCH_PER_FRAME) break;
-            continue;
+        // 2-A. 周囲 3x3 の Features（木・草花）をすべて完了させた上で自チャンクの積雪を 1 回だけ確定
+        if (!isInitialBoost && !ChunkSaveManager.decoratedChunks.has(key)) {
+            let waitingBase = false;
+            let hitBudget = false;
+            for (let dx = -1; dx <= 1; dx++) {
+                for (let dz = -1; dz <= 1; dz++) {
+                    const ncx = cx + dx;
+                    const ncz = cz + dz;
+                    const nKey = encodeChunkKey(ncx, ncz);
+                    if (ChunkSaveManager.featuresAppliedChunks.has(nKey)) continue;
+
+                    if (useWorker && !TerrainWorkerPool.isAreaBaseReady(ncx, ncz)) {
+                        TerrainWorkerPool.request(ncx, ncz);
+                        waitingBase = true;
+                        if (++workerDispatches >= MAX_WORKER_DISPATCH_PER_FRAME) {
+                            hitBudget = true;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    ChunkSaveManager.applyFeaturesOnly(ncx, ncz);
+                    if ((performance.now() - startTime) >= FRAME_TIME_BUDGET) {
+                        hitBudget = true;
+                        break;
+                    }
+                }
+                if (hitBudget) break;
+            }
+
+            if (waitingBase || hitBudget) {
+                if (hitBudget || TerrainWorkerPool.pendingCount >= 56) {
+                    enqueueChunkForBuild(key);
+                }
+                if (hitBudget) break;
+                continue;
+            }
+
+            ChunkSaveManager.applySnowLayer(cx, cz);
         }
 
-        // 通常プレイ時はデコレーション後に初期ライト計算を Web Worker へ委譲
-        if (!isInitialBoost && (!ChunkSaveManager.decoratedChunks.has(key) || !chunkLightCache.has(key))) {
-            if (useLightWorker && !chunkLightCache.has(key) && !LightWorkerPool.hasCapacity()) {
+        // 2-B. 確定済みチャンクの初期ライト計算を Web Worker へ委譲
+        if (!isInitialBoost && !chunkLightCache.has(key)) {
+            if (useLightWorker && !LightWorkerPool.hasCapacity()) {
                 enqueueChunkForBuild(key);
                 break;
             }
-            const vData = ChunkSaveManager.captureBaseChunkData(cx, cz);
-            if (vData && !chunkLightCache.has(key)) {
+            const vData = ChunkSaveManager.modifiedChunks.get(key) || ChunkSaveManager.captureBaseChunkData(cx, cz);
+            if (vData) {
                 if (useLightWorker) {
                     if (LightWorkerPool.request(cx, cz, vData)) {
                         if (++lightDispatches >= MAX_LIGHT_DISPATCH_PER_FRAME) break;
                         continue;
                     }
-                    if (LightWorkerPool.isPending(key)) {
-                        continue;
-                    }
+                    if (LightWorkerPool.isPending(key)) continue;
                     enqueueChunkForBuild(key);
                     break;
                 }
@@ -1632,11 +1810,20 @@ function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
             break;
         }
 
-        // 通常プレイ時はメッシュ構築を MeshWorkerPool へ委譲
+        // 2-C. メッシュ構築を MeshWorkerPool へ委譲（隣接4チャンクが現在ライト計算中なら完了まで1フレーム待って二度手間を回避）
         if (useMeshWorker) {
             if (!MeshWorkerPool.hasCapacity()) {
                 enqueueChunkForBuild(key);
                 break;
+            }
+            if (
+                LightWorkerPool.isPending(encodeChunkKey(cx + 1, cz)) ||
+                LightWorkerPool.isPending(encodeChunkKey(cx - 1, cz)) ||
+                LightWorkerPool.isPending(encodeChunkKey(cx, cz + 1)) ||
+                LightWorkerPool.isPending(encodeChunkKey(cx, cz - 1))
+            ) {
+                _deferredMeshKeys.push(key);
+                continue;
             }
             const vData = ChunkSaveManager.modifiedChunks.get(key) || ChunkSaveManager.captureBaseChunkData(cx, cz);
             const lMap = chunkLightCache.get(key) || generateChunkLightMap(key, vData);
@@ -1645,7 +1832,6 @@ function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
                     if (++meshDispatches >= MAX_MESH_DISPATCH_PER_FRAME) break;
                     continue;
                 }
-                // inFlight 満杯時はキューへ戻して次フレームへ持ち越し（メインスレッド同期フォールバックでカクつかない）
                 enqueueChunkForBuild(key);
                 break;
             }
@@ -1660,6 +1846,13 @@ function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
         commitLoadedChunkMesh(cx, cz, key, mesh, useFade, false);
         tasksProcessed++;
     }
+
+    if (_deferredMeshKeys.length > 0) {
+        for (let i = 0; i < _deferredMeshKeys.length; i++) {
+            enqueueChunkForBuild(_deferredMeshKeys[i]);
+        }
+        _deferredMeshKeys.length = 0;
+    }
     return tasksProcessed;
 }
 
@@ -1671,7 +1864,9 @@ function checkNeighborUpdate(ncx, ncz, oppositeBit) {
     const mask = neighborMesh.userData.missingNeighborMask | 0;
     if ((mask & oppositeBit) !== 0) {
         neighborMesh.userData.missingNeighborMask = mask & ~oppositeBit;
-        pendingChunkUpdates.add(nKey);
+        if (!MeshWorkerPool.isPending(nKey)) {
+            pendingChunkUpdates.add(nKey);
+        }
     }
 }
 
@@ -1682,14 +1877,14 @@ function onMeshChildFinalize(child) {
     }
 }
 
-// 全ブロックマテリアルが SHARED_SKY_UNIFORM を共有するため、昼夜更新は O(1) で完結する
+// 全ブロックマテリアルが SHARED_SKY_UNIFORM を共有するため、昼夜＆天候暗化を一貫維持する
 function syncSingleChunkSkyLight(mesh) {
     if (!mesh) return;
-    SHARED_SKY_UNIFORM.value = getSkyLightFactor(gameTime);
+    SHARED_SKY_UNIFORM.value = SkySystem.getCurrentSkyLightFactor(gameTime);
 }
 
 function updateGlobalSkyLight(time = gameTime) {
-    SHARED_SKY_UNIFORM.value = getSkyLightFactor(time);
+    SHARED_SKY_UNIFORM.value = SkySystem.getCurrentSkyLightFactor(time);
 }
 
 /* ======================================================
@@ -1795,7 +1990,7 @@ function unloadChunkByKey(hashKey) {
     if (!mesh) return;
 
     loadedChunks.delete(hashKey);
-    OcclusionCuller.invalidate();
+    OcclusionCuller.notifyChunkRemoved(mesh);
     pendingChunkUpdates.delete(hashKey);
     chunkUpdateLookup.delete(hashKey);
     chunkUpdateMasks.delete(hashKey);
@@ -1902,6 +2097,7 @@ function evictDistantChunkCaches(pCx, pCz) {
         decodeChunkKey(key, _evictCoordTmp);
         if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
             ChunkSaveManager.modifiedChunks.delete(key);
+            ChunkSaveManager.featuresAppliedChunks.delete(key);
             ChunkSaveManager.decoratedChunks.delete(key);
             ChunkSaveManager.chunkUpdateInfo.delete(key);
             chunkEditVersions.delete(key);
@@ -2780,7 +2976,7 @@ function setWorldBlock(wx, wy, wz, newRaw, options = null) {
     if (notifyNC && _blockUpdateDepth < MAX_BLOCK_UPDATE_DEPTH) {
         _blockUpdateDepth++;
         try {
-            const extraCoords = updateNeighborBlockStates(bx, by, bz, _cascadeLightDirtySet);
+            const extraCoords = updateNeighborBlockStates(bx, by, bz, _cascadeLightDirtySet, persist);
             flushCascadeLightUpdates();
             notifyNeighborsNC(bx, by, bz);
 
@@ -2867,7 +3063,7 @@ function flushCascadeLightUpdates() {
     _cascadeLightDirtySet.clear();
 }
 
-function updateNeighborBlockStates(originX, originY, originZ, outLightDirty = _lightDirtySet) {
+function updateNeighborBlockStates(originX, originY, originZ, outLightDirty = _lightDirtySet, persist = true) {
     _cascadeVisited.clear();
     let extraCoords = null;
 
@@ -2968,8 +3164,12 @@ function updateNeighborBlockStates(originX, originY, originZ, outLightDirty = _l
             if (nextRaw !== raw) {
                 const cx = wx >> 4;
                 const cz = wz >> 4;
-                ChunkSaveManager.setBlock(cx, cz, wx & 15, wy, wz & 15, nextRaw);
-                updateLightAtBlockChange(wx, wy, wz, raw, nextRaw, outLightDirty);
+                if (persist) {
+                    ChunkSaveManager.setBlock(cx, cz, wx & 15, wy, wz & 15, nextRaw);
+                    updateLightAtBlockChange(wx, wy, wz, raw, nextRaw, outLightDirty);
+                } else {
+                    setBlockFromWorldTick(wx, wy, wz, nextRaw, false, false);
+                }
 
                 if (wx !== originX || wy !== originY || wz !== originZ) {
                     if (!extraCoords) extraCoords = [];
@@ -3010,6 +3210,8 @@ const SurvivalSystem = createPlayerSurvivalSystem({
     setGameTime: (t) => { gameTime = t; },
     updateGlobalSkyLight,
     syncSkySystem: (t) => SkySystem.update(t),
+    isThundering: () => WeatherSystem.isThundering(),
+    onWakeClearWeather: () => WeatherSystem.setWeather("clear"),
     getPlayerData: () => PlayerData,
     getFirstPersonHand: () => FirstPersonHand,
     getInventoryUI: () => InventoryUI,
@@ -4351,6 +4553,9 @@ const EntityManager = createEntityManager({
         triggerArrowButtonAt(bx, by, bz);
         triggerEntityStepAt(bx, by, bz);
     },
+    isRainingAt: (wx, wy, wz) => WeatherSystem.isRainingAt(wx, wy, wz),
+    isPrecipitationAt: (wx, wy, wz) => WeatherSystem.isPrecipitationAt(wx, wy, wz),
+    isThundering: () => WeatherSystem.isThundering(),
     getFireAnimationTexture: getSharedFireAnimationTexture,
     spawnEffectParticle
 });
@@ -4780,6 +4985,68 @@ const FlameEngine = createFlameEngine({
     difficulty: 2
 });
 
+/**
+ * 雨・雪を遮る最上段ブロックの直上 Y 座標を高速算出（Java Edition MOTION_BLOCKING 相当）
+ */
+function getRainBlockingTopY(wx, wz) {
+    const vData = _getLoadedVoxelData(wx >> 4, wz >> 4);
+    if (!vData) return CHUNK_HEIGHT;
+    const colBase = ((wz & 15) << 8) | ((wx & 15) << 12);
+    const { WATER, LAVA } = BLOCK_TYPES;
+
+    for (let y = CHUNK_HEIGHT - 1; y >= 0; y--) {
+        const raw = vData[colBase | y];
+        if (raw === 0) continue;
+        const id = getRawBlockId(raw);
+        if (_isOpaqueBlock[id] === 1 || _isLeavesBlock[id] === 1 || id === WATER || id === LAVA) {
+            return y + 1;
+        }
+        const cfg = _blockConfigFastArray[id];
+        if (cfg && cfg.collision !== false) {
+            return y + 1;
+        }
+    }
+    return 0;
+}
+
+const WeatherSystem = createWeatherSystem({
+    scene,
+    chunkHeight: CHUNK_HEIGHT,
+    blockTypes: BLOCK_TYPES,
+    getPlayerPosition: () => (player ? player.position : null),
+    getBiomeAt: _getBiomeAt,
+    getPrecipitationAt,
+    getRainBlockingTopY,
+    getWorldRawLoaded: _getWorldRawLoaded,
+    getWorldLightCell: _getWorldLightCell,
+    setWorldBlock,
+    isOpaqueBlock: _isOpaqueBlock,
+    isLeavesBlock: _isLeavesBlock,
+    setBlockStateProp,
+    packRawBlock,
+    getRawBlockId,
+    getRawLocalState,
+    spawnEffectParticle,
+    getSkyLightFactor: () => SHARED_SKY_UNIFORM.value,
+    onLightningStrike: (lx, ly, lz) => {
+        EntityManager.strikeEntitiesWithLightning(lx, ly, lz);
+        if (player && PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+            const dx = player.position.x - (lx + 0.5);
+            const dz = player.position.z - (lz + 0.5);
+            if (
+                Math.abs(dx) <= 3.3 &&
+                Math.abs(dz) <= 3.3 &&
+                player.position.y + getCurrentPlayerHeight() >= ly - 3.0 &&
+                player.position.y <= ly + 6.0
+            ) {
+                if (PlayerData.data.fireTicks < 160) PlayerData.data.fireTicks = 160;
+                damagePlayerFromMob(5, dx, dz, "雷");
+            }
+        }
+    },
+    addChatMessage
+});
+
 function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP = true) {
     if (wy < 0 || wy >= CHUNK_HEIGHT) return false;
     const cx = wx >> 4;
@@ -4936,9 +5203,11 @@ const _randomTickCtx = {
     getLightOpacity: getBlockLightOpacity,
     getLightLevel: _getWorldLightCell,
     setBlock: setBlockFromWorldTick,
+    setWorldBlock,
     decayBlock: decayBlockFromRandomTick,
     nextRng: nextTickRng,
-    growFeature: growFeatureFromSapling
+    growFeature: growFeatureFromSapling,
+    isRainingAt: (wx, wy, wz) => WeatherSystem.isRainingAt(wx, wy, wz)
 };
 
 // Java Edition randomTickSpeed=3 準拠 (Y=1..128 の 8セクション × 3 = 24)
@@ -5242,9 +5511,17 @@ function runPhysicsStep() {
             }
         }
 
-        // 1. 水に触れたら即消火（Java Edition 準拠）
+        // 1. 水または雨に触れたら即消火（Java Edition Entity#isInWaterOrRain 準拠）
         if (touchedWater || wasUnderwater) {
             PlayerData.data.fireTicks = 0;
+        } else if (PlayerData.data.fireTicks > 0 && WeatherSystem.isRaining()) {
+            const rx = Math.floor(player.position.x);
+            const rz = Math.floor(player.position.z);
+            const footY = Math.floor(player.position.y);
+            const headBlockY = Math.floor(player.position.y + getCurrentPlayerHeight());
+            if (WeatherSystem.isRainingAt(rx, footY, rz) || WeatherSystem.isRainingAt(rx, headBlockY, rz)) {
+                PlayerData.data.fireTicks = 0;
+            }
         }
 
         // 2. 溶岩ダメージ (4 dmg / 10 ticks + 15秒延焼)
@@ -5544,6 +5821,7 @@ function runWorldTick(pCx, pCz) {
     isInsideWorldTick = true;
     try {
         gameTime = (gameTime + TIME_SPEED) % TICKS_PER_DAY;
+        WeatherSystem.tick();
         TextureAnimator.tick();
         EntityManager.tick();
         FallingBlockManager.tick();
@@ -5731,6 +6009,10 @@ function animate() {
         const pzInt = Math.floor(player.position.z);
         const biome = _getBiomeAt(pxInt, pzInt);
         const biomeName = biome ? biome.name : "Unknown";
+        const currentTemp = getBiomeTemperatureAt(biome, Math.floor(py), pxInt, pzInt);
+        const tempStateLabel = isSnowyTemperature(currentTemp)
+            ? "Snow"
+            : (biome && biome.hasPrecipitation === false ? "Dry" : "Rain");
 
         const safeWorldName = String(currentWorldName || "新しい世界")
             .replace(/&/g, "&amp;")
@@ -5740,13 +6022,13 @@ function animate() {
         fpsCounter.innerHTML = `
         <b>Minecraft test 0.0.1</b> - ${safeWorldName}<br>
         Seed: ${currentSeed}<br>
-        Time: ${getGameClock(gameTime)} (${Math.floor(gameTime)} ticks)<br>
+        Time: ${getGameClock(gameTime)} (${Math.floor(gameTime)} ticks) / Weather: ${WeatherSystem.getWeatherLabel()}<br>
        ${fps} fps, ${measuredTps.toFixed(1)} tps, ${measuredChunkUpdates} chunk updates (${queuedUpdates} queued)<br>
         <b>Draw calls: ${drawCalls}</b> (Tri: ${triangles.toLocaleString()})<br>
         ${editedCount} edited chunks (${unsavedCount} unsaved / ${cachedChunkCount} cached)<br>
         C: ${OcclusionCuller.stats.renderedSections}/${OcclusionCuller.stats.totalSections} sections (${loadedChunks.size} chunks, Quality: ${CHUNK_VISIBLE_DISTANCE})<br>
         Dimension: Overworld<br>
-        <b>Biome: ${biomeName}</b><br>
+        <b>Biome: ${biomeName}</b> (Temp: ${currentTemp.toFixed(2)} / ${tempStateLabel})<br>
         x: ${pxInt} (C: ${curPCx})<br>
         y: ${Math.round(py)} (feet)<br>
         z: ${pzInt} (C: ${curPCz})<br>
@@ -5882,6 +6164,9 @@ function animate() {
         physicsAlpha,
         isThirdPerson && !SurvivalSystem.isDead()
     );
+
+    // 6.8. -------- 天候（雨・雪・稲妻）の描画更新 --------
+    WeatherSystem.updateRender(camera.position, isPaused ? 0 : delta, isPaused ? 1.0 : worldTickAlpha);
 
     // 7. -------- クラウド（雲）の描画更新 --------
     updateCloudGrid(scene, camera.position);
@@ -6062,6 +6347,7 @@ async function startGame(
 
     initCanvas();
     SkySystem.init();
+    WeatherSystem.init();
 
     // Java Edition 準拠の JSON モデル＆BlockState アセットを並列ロードし高速テーブルを再同期
     const jsonUpdatedBlocks = await loadBlockAssets();
@@ -6114,12 +6400,14 @@ async function startGame(
 
     ChunkSaveManager.playerModifiedKeys.clear();
     ChunkSaveManager.dirtySaveKeys.clear();
+    ChunkSaveManager.featuresAppliedChunks.clear();
     ChunkSaveManager.decoratedChunks.clear();
 
     if (isLoadedWorld && hasSavedChunks) {
         ChunkSaveManager.modifiedChunks = savedChunks;
         for (const savedKey of savedChunks.keys()) {
             ChunkSaveManager.playerModifiedKeys.add(savedKey);
+            ChunkSaveManager.featuresAppliedChunks.add(savedKey);
             ChunkSaveManager.decoratedChunks.add(savedKey);
         }
     } else {
@@ -6134,6 +6422,7 @@ async function startGame(
     RedstoneEngine.clearAllBurnouts();
     FluidEngine.resetActivatedChunks();
     FlameEngine.reset();
+    WeatherSystem.reset();
     envHurtInvulnTicks = 0;
     isEyeInWater = false;
     BlockEntityManager.clear();
@@ -6201,6 +6490,9 @@ async function startGame(
         }
         if (Array.isArray(savedSimulationState.scheduledTicks)) {
             TickScheduler.importState(savedSimulationState.scheduledTicks);
+        }
+        if (savedSimulationState.weatherState) {
+            WeatherSystem.importState(savedSimulationState.weatherState);
         }
     }
 
@@ -6319,7 +6611,8 @@ async function saveCurrentWorld() {
         const simulationState = {
             scheduledTicks: TickScheduler.exportState(),
             redstoneBurnouts: RedstoneEngine.exportBurnoutState(),
-            pistonState: PistonEngine.exportState(worldTickCount)
+            pistonState: PistonEngine.exportState(worldTickCount),
+            weatherState: WeatherSystem.exportState()
         };
         const worldEntitiesState = {
             playerData: PlayerData.exportNBT(),
@@ -6625,6 +6918,7 @@ const InputController = createInputController({
             : (nextMode === GAME_MODES.SPECTATOR ? "スペクテイター" : "クリエイティブ");
         addChatMessage(`ゲームモードを ${label} に変更しました`, "#55ff55");
     },
+    onCycleWeather: () => WeatherSystem.cycleWeather(),
     getLookSensitivity: () => lookSensitivityScale
 });
 
@@ -6672,6 +6966,9 @@ window.MinecraftEngine = Object.freeze({
         EntityManager.spawn(typeId, x, y, z),
     cycleCameraPerspective,
     getCameraPerspective: () => cameraPerspective,
+    setWeather: (mode, durationTicks) => WeatherSystem.setWeather(mode, durationTicks),
+    cycleWeather: () => WeatherSystem.cycleWeather(),
+    strikeLightning: (wx, wy, wz) => WeatherSystem.strikeLightning(wx, wy, wz),
     on: EngineEvents.on,
     off: EngineEvents.off,
     emit: EngineEvents.emit,

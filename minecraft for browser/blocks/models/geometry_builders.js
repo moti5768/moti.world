@@ -413,19 +413,21 @@ const GEOMETRY_BUILDERS = {
         return geom;
     },
     cactus: () => {
-        // 本体幅 14/16 (1/16..15/16) × 高さ 16/16 の厳密 14x16x14 柱形状（1:1 テクセルマッピング）
+        // Java Edition models/block/cactus.json 完全準拠:
+        // - 上面/底面: [0..1] x [0..1] (UV 0..1)
+        // - 南北側面 (+Z/-Z): Z を 1/16 内側へ配置しつつ X 幅を 0..1 (UV 0..1) にして左右端のトゲを突き出す
+        // - 東西側面 (+X/-X): X を 1/16 内側へ配置しつつ Z 幅を 0..1 (UV 0..1) にして前後端のトゲを突き出す
         const inset = 1 / 16;
         const max = 15 / 16;
-        const sideUvs = [[inset, 1], [max, 1], [max, 0], [inset, 0]];
-        const capUvs = [[inset, max], [max, max], [max, inset], [inset, inset]];
+        const fullUvs = [[0, 1], [1, 1], [1, 0], [0, 0]];
 
         const faces = [
-            { dir: 0, matIdx: 0, n: [1, 0, 0], uvs: sideUvs, c: [[max, 1, max], [max, 1, inset], [max, 0, inset], [max, 0, max]] },
-            { dir: 1, matIdx: 1, n: [-1, 0, 0], uvs: sideUvs, c: [[inset, 1, inset], [inset, 1, max], [inset, 0, max], [inset, 0, inset]] },
-            { dir: 2, matIdx: 2, n: [0, 1, 0], uvs: capUvs, c: [[inset, 1, inset], [max, 1, inset], [max, 1, max], [inset, 1, max]] },
-            { dir: 3, matIdx: 3, n: [0, -1, 0], uvs: capUvs, c: [[inset, 0, max], [max, 0, max], [max, 0, inset], [inset, 0, inset]] },
-            { dir: 4, matIdx: 4, n: [0, 0, 1], uvs: sideUvs, c: [[inset, 1, max], [max, 1, max], [max, 0, max], [inset, 0, max]] },
-            { dir: 5, matIdx: 5, n: [0, 0, -1], uvs: sideUvs, c: [[max, 1, inset], [inset, 1, inset], [inset, 0, inset], [max, 0, inset]] }
+            { dir: 0, matIdx: 0, n: [1, 0, 0], uvs: fullUvs, c: [[max, 1, 1], [max, 1, 0], [max, 0, 0], [max, 0, 1]] },
+            { dir: 1, matIdx: 1, n: [-1, 0, 0], uvs: fullUvs, c: [[inset, 1, 0], [inset, 1, 1], [inset, 0, 1], [inset, 0, 0]] },
+            { dir: 2, matIdx: 2, n: [0, 1, 0], uvs: fullUvs, c: [[0, 1, 0], [1, 1, 0], [1, 1, 1], [0, 1, 1]] },
+            { dir: 3, matIdx: 3, n: [0, -1, 0], uvs: fullUvs, c: [[0, 0, 1], [1, 0, 1], [1, 0, 0], [0, 0, 0]] },
+            { dir: 4, matIdx: 4, n: [0, 0, 1], uvs: fullUvs, c: [[0, 1, max], [1, 1, max], [1, 0, max], [0, 0, max]] },
+            { dir: 5, matIdx: 5, n: [0, 0, -1], uvs: fullUvs, c: [[1, 1, inset], [0, 1, inset], [0, 0, inset], [1, 0, inset]] }
         ];
 
         const pos = new Float32Array(24 * 3);

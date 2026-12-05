@@ -132,7 +132,7 @@ defineBlocks({
             return null;
         },
 
-        onRandomTick: ({ x, y, z, blockId, state, getBlockId, setBlock }) => {
+        onRandomTick: ({ x, y, z, blockId, state, getBlockId, setBlock, isRainingAt }) => {
             const aboveId = getBlockId(x, y + 1, z);
             if (isSolidAboveFarmland(aboveId)) {
                 setBlock(x, y, z, BLOCK_TYPES.DIRT);
@@ -140,7 +140,8 @@ defineBlocks({
             }
 
             const moisture = getBlockStateProp(blockId, state, "moisture") | 0;
-            if (isNearWaterForFarmland(x, y, z, getBlockId)) {
+            const wetByRain = (typeof isRainingAt === "function") && isRainingAt(x, y + 1, z);
+            if (isNearWaterForFarmland(x, y, z, getBlockId) || wetByRain) {
                 if (moisture < 7) {
                     setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "moisture", 7)));
                 }

@@ -1,5 +1,6 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
+import { isTgaPath, decodeTgaToCanvas } from '../blocks/materials.js';
 
 /* ======================================================
    【インベントリ・36スロット持ち物・クラフト・ホットバー統合UI】(ui/inventory_ui.js)
@@ -354,104 +355,9 @@ export function createInventoryUI(deps) {
         sharedCamera.lookAt(0, 0, 0);
     }
 
-    function decodeTgaToCanvas(arrayBuffer) {
-        const bytes = new Uint8Array(arrayBuffer);
-        if (bytes.length < 18) throw new Error("Invalid TGA header");
-
-        const idLength = bytes[0];
-        const colorMapType = bytes[1];
-        const imageType = bytes[2];
-        const colorMapLen = bytes[5] | (bytes[6] << 8);
-        const colorMapDepth = bytes[7];
-        const width = bytes[12] | (bytes[13] << 8);
-        const height = bytes[14] | (bytes[15] << 8);
-        const bpp = bytes[16];
-        const descriptor = bytes[17];
-
-        if (width <= 0 || height <= 0) throw new Error("Invalid TGA dimensions");
-        if (imageType !== 2 && imageType !== 10 && imageType !== 3 && imageType !== 11) {
-            throw new Error(`Unsupported TGA imageType: ${imageType}`);
-        }
-        const bytesPerPixel = bpp >> 3;
-        if (bytesPerPixel !== 1 && bytesPerPixel !== 3 && bytesPerPixel !== 4) {
-            throw new Error(`Unsupported TGA bpp: ${bpp}`);
-        }
-
-        const colorMapBytes = (colorMapType !== 0) ? colorMapLen * Math.ceil(colorMapDepth / 8) : 0;
-        let offset = 18 + idLength + colorMapBytes;
-
-        const totalPixels = width * height;
-        const rgba = new Uint8ClampedArray(totalPixels * 4);
-        const originTop = (descriptor & 0x20) !== 0;
-        const originRight = (descriptor & 0x10) !== 0;
-
-        let r = 0, g = 0, b = 0, a = 255;
-        let hasZeroAlphaColor = false;
-        const readNext = () => {
-            if (bytesPerPixel === 4) {
-                b = bytes[offset++];
-                g = bytes[offset++];
-                r = bytes[offset++];
-                a = bytes[offset++];
-            } else if (bytesPerPixel === 3) {
-                b = bytes[offset++];
-                g = bytes[offset++];
-                r = bytes[offset++];
-                a = 255;
-            } else {
-                r = g = b = bytes[offset++];
-                a = 255;
-            }
-        };
-
-        const writePixel = (pixelIdx) => {
-            const row = (pixelIdx / width) | 0;
-            const col = pixelIdx - row * width;
-            // Canvas 2D は row=0 が上端のため、左下原点(originTop=false)の TGA を上下反転する
-            const dstRow = originTop ? row : (height - 1 - row);
-            const dstCol = originRight ? (width - 1 - col) : col;
-            const di = (dstRow * width + dstCol) * 4;
-            rgba[di] = r;
-            rgba[di + 1] = g;
-            rgba[di + 2] = b;
-            rgba[di + 3] = a;
-            if (a === 0 && (r | g | b) !== 0) hasZeroAlphaColor = true;
-        };
-
-        const isRle = (imageType === 10 || imageType === 11);
-        let pIdx = 0;
-        if (!isRle) {
-            while (pIdx < totalPixels && offset + bytesPerPixel <= bytes.length) {
-                readNext();
-                writePixel(pIdx++);
-            }
-        } else {
-            while (pIdx < totalPixels && offset < bytes.length) {
-                const header = bytes[offset++];
-                const count = (header & 0x7F) + 1;
-                if ((header & 0x80) !== 0) {
-                    readNext();
-                    for (let k = 0; k < count && pIdx < totalPixels; k++) writePixel(pIdx++);
-                } else {
-                    for (let k = 0; k < count && pIdx < totalPixels; k++) {
-                        readNext();
-                        writePixel(pIdx++);
-                    }
-                }
-            }
-        }
-
-        const c = document.createElement("canvas");
-        c.width = width;
-        c.height = height;
-        const ctx = c.getContext("2d");
-        if (ctx) ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-        return c;
-    }
-
     function loadImage(src) {
         if (imageCache.has(src)) return Promise.resolve(imageCache.get(src));
-        if (typeof src === "string" && src.toLowerCase().endsWith(".tga")) {
+        if (isTgaPath(src)) {
             return fetch(src)
                 .then((res) => {
                     if (!res.ok) throw new Error(`HTTP ${res.status}`);

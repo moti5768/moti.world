@@ -95,6 +95,7 @@ export function createInputController(deps) {
         onSpawnDebugMob,
         onClearMobs,
         onToggleGameMode,
+        onCycleWeather = null,
         onCycleCameraMode = null,
         onSwingHand = null,
         getLookSensitivity = () => 1.0
@@ -302,6 +303,11 @@ export function createInputController(deps) {
         if (f3Pressed && code === "KeyN") {
             e.preventDefault();
             if (typeof onToggleGameMode === "function") onToggleGameMode();
+            return;
+        }
+        if (f3Pressed && code === "KeyR") {
+            e.preventDefault();
+            if (!e.repeat && typeof onCycleWeather === "function") onCycleWeather();
             return;
         }
 

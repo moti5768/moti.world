@@ -1,5 +1,5 @@
 import { BLOCK_TYPES } from './blocks.js';
-import { packRawBlock } from './blockstate.js';
+import { packRawBlock, setBlockStateProp } from './blockstate.js';
 
 const ID_SKY = BLOCK_TYPES.SKY;
 const ID_GRASS = BLOCK_TYPES.GRASS;
@@ -16,8 +16,21 @@ const ID_MUSHROOM_BLOCK_RED = BLOCK_TYPES.MUSHROOM_BLOCK_RED;
 const ID_MUSHROOM_BLOCK_BROWN = BLOCK_TYPES.MUSHROOM_BLOCK_BROWN;
 const ID_MUSHROOM_STEM = BLOCK_TYPES.MUSHROOM_STEM;
 const ID_TALLGRASS = BLOCK_TYPES.TALLGRASS;
+const ID_FERN = BLOCK_TYPES.FERN;
 const ID_FLOWER = BLOCK_TYPES.FLOWER;
 const ID_ROSE = BLOCK_TYPES.FLOWER_ROSE;
+const ID_FLOWER_BLUE_ORCHID = BLOCK_TYPES.FLOWER_BLUE_ORCHID;
+const ID_FLOWER_ALLIUM = BLOCK_TYPES.FLOWER_ALLIUM;
+const ID_FLOWER_HOUSTONIA = BLOCK_TYPES.FLOWER_HOUSTONIA;
+const ID_FLOWER_TULIP_RED = BLOCK_TYPES.FLOWER_TULIP_RED;
+const ID_FLOWER_TULIP_ORANGE = BLOCK_TYPES.FLOWER_TULIP_ORANGE;
+const ID_FLOWER_TULIP_WHITE = BLOCK_TYPES.FLOWER_TULIP_WHITE;
+const ID_FLOWER_TULIP_PINK = BLOCK_TYPES.FLOWER_TULIP_PINK;
+const ID_FLOWER_OXEYE_DAISY = BLOCK_TYPES.FLOWER_OXEYE_DAISY;
+const ID_DOUBLE_TALLGRASS = BLOCK_TYPES.DOUBLE_TALLGRASS;
+const ID_LARGE_FERN = BLOCK_TYPES.LARGE_FERN;
+const ID_ROSE_BUSH = BLOCK_TYPES.ROSE_BUSH;
+const ID_PEONY = BLOCK_TYPES.PEONY;
 const ID_MUSHROOM_RED = BLOCK_TYPES.MUSHROOM_RED;
 const ID_MUSHROOM_BROWN = BLOCK_TYPES.MUSHROOM_BROWN;
 const ID_DEADBUSH = BLOCK_TYPES.DEADBUSH;
@@ -27,6 +40,19 @@ const ID_VINE = BLOCK_TYPES.VINE;
 const ID_FARMLAND = BLOCK_TYPES.FARMLAND;
 const ID_SAPLING_OAK = BLOCK_TYPES.SAPLING_OAK;
 const ID_SAPLING_BIRCH = BLOCK_TYPES.SAPLING_BIRCH;
+
+const PLAINS_FLOWER_POOL = [
+    ID_FLOWER, ID_ROSE, ID_FLOWER_HOUSTONIA, ID_FLOWER_OXEYE_DAISY,
+    ID_FLOWER_TULIP_RED, ID_FLOWER_TULIP_ORANGE, ID_FLOWER_TULIP_WHITE, ID_FLOWER_TULIP_PINK
+].filter(Boolean);
+
+const FLOWER_FOREST_POOL = [
+    ID_FLOWER, ID_ROSE, ID_FLOWER_ALLIUM, ID_FLOWER_HOUSTONIA,
+    ID_FLOWER_TULIP_RED, ID_FLOWER_TULIP_ORANGE, ID_FLOWER_TULIP_WHITE, ID_FLOWER_TULIP_PINK,
+    ID_FLOWER_OXEYE_DAISY
+].filter(Boolean);
+
+const DOUBLE_FLOWER_POOL = [ID_ROSE_BUSH, ID_PEONY].filter(Boolean);
 
 function isPassableForSapling(id) {
     return (
@@ -170,6 +196,70 @@ function placePlantPatch(lx, ly, lz, setBlock, getBlock, blockId, tries, spreadX
             if (!validSoil) continue;
         }
         setBlock(wx, wy, wz, blockId, false);
+    }
+}
+
+function placeDoublePlantPatch(lx, ly, lz, setBlock, getBlock, blockId, tries, spreadXZ) {
+    if (!blockId) return;
+    const bx = lx | 0;
+    const by = ly | 0;
+    const bz = lz | 0;
+    const next = makeCoordRng(bx, by, bz, blockId * 131 + tries);
+    const lowerRaw = packRawBlock(blockId, setBlockStateProp(blockId, 0, "half", "lower"));
+    const upperRaw = packRawBlock(blockId, setBlockStateProp(blockId, 0, "half", "upper"));
+
+    for (let i = 0; i < tries; i++) {
+        const rx = ((next() % (spreadXZ * 2 + 1)) | 0) - spreadXZ;
+        const rz = ((next() % (spreadXZ * 2 + 1)) | 0) - spreadXZ;
+        const ry = ((next() % 5) | 0) - 2;
+
+        const wx = bx + rx;
+        const wy = by + ry;
+        const wz = bz + rz;
+        if (wy <= 62 || wy >= 253) continue;
+
+        if (getBlock) {
+            if ((getBlock(wx, wy, wz) & 0xFFF) !== ID_SKY) continue;
+            if ((getBlock(wx, wy + 1, wz) & 0xFFF) !== ID_SKY) continue;
+            const below = getBlock(wx, wy - 1, wz) & 0xFFF;
+            if (below !== ID_GRASS && below !== ID_DIRT) continue;
+        }
+        setBlock(wx, wy, wz, lowerRaw, false);
+        setBlock(wx, wy + 1, wz, upperRaw, false);
+    }
+}
+
+/**
+ * Java Edition Flower Forest / Plains 準拠の空間グラデーション花畑パッチ
+ * 座標ベースの緩やかな波で同種の花が自然な群落を作りつつ多品種へ移り変わる
+ */
+function placeFlowerGradientPatch(lx, ly, lz, setBlock, getBlock, pool, tries, spreadXZ) {
+    if (!pool || pool.length === 0) return;
+    const bx = lx | 0;
+    const by = ly | 0;
+    const bz = lz | 0;
+    const next = makeCoordRng(bx, by, bz, 0xF10BE4 ^ tries);
+    const len = pool.length;
+
+    for (let i = 0; i < tries; i++) {
+        const rx = ((next() % (spreadXZ * 2 + 1)) | 0) - spreadXZ;
+        const rz = ((next() % (spreadXZ * 2 + 1)) | 0) - spreadXZ;
+        const ry = ((next() % 5) | 0) - 2;
+
+        const wx = bx + rx;
+        const wy = by + ry;
+        const wz = bz + rz;
+        if (wy <= 62 || wy >= 254) continue;
+
+        if (getBlock) {
+            if ((getBlock(wx, wy, wz) & 0xFFF) !== ID_SKY) continue;
+            const below = getBlock(wx, wy - 1, wz) & 0xFFF;
+            if (below !== ID_GRASS && below !== ID_DIRT) continue;
+        }
+
+        const wave = 0.5 + 0.5 * Math.sin(wx * 0.08 + Math.cos(wz * 0.08) * 1.4);
+        const idx = Math.min(len - 1, Math.floor(wave * len));
+        setBlock(wx, wy, wz, pool[idx], false);
     }
 }
 
@@ -492,6 +582,21 @@ export const Features = {
         placePlantPatch(lx, ly, lz, setBlock, getBlock, ID_TALLGRASS, 24, 5, false);
     },
 
+    // 🌾 2マス高さの背の高い草パッチ
+    DOUBLE_GRASS_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        placeDoublePlantPatch(lx, ly, lz, setBlock, getBlock, ID_DOUBLE_TALLGRASS, 12, 4);
+    },
+
+    // 🌿 シダパッチ（タイガ用）
+    FERN_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        placePlantPatch(lx, ly, lz, setBlock, getBlock, ID_FERN || ID_TALLGRASS, 18, 5, false);
+    },
+
+    // 🌿 2マス高さの大きなシダパッチ（タイガ用）
+    LARGE_FERN_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        placeDoublePlantPatch(lx, ly, lz, setBlock, getBlock, ID_LARGE_FERN, 8, 4);
+    },
+
     // 🌼 タンポポ群生パッチ（Beta 1.8 WorldGenFlowers 準拠）
     FLOWER_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
         placePlantPatch(lx, ly, lz, setBlock, getBlock, ID_FLOWER, 10, 4, false);
@@ -500,6 +605,28 @@ export const Features = {
     // 🌹 バラ群生パッチ
     ROSE_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
         placePlantPatch(lx, ly, lz, setBlock, getBlock, ID_ROSE, 8, 4, false);
+    },
+
+    // 🌷 平原向け多品種花パッチ（チューリップ4色・フランスギク・ヒナソウ・タンポポ・ポピー）
+    PLAINS_FLOWER_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        placeFlowerGradientPatch(lx, ly, lz, setBlock, getBlock, PLAINS_FLOWER_POOL, 12, 4);
+    },
+
+    // 💐 花の森バイオーム向け高密度グラデーション花畑パッチ
+    FLOWER_FOREST_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        placeFlowerGradientPatch(lx, ly, lz, setBlock, getBlock, FLOWER_FOREST_POOL, 26, 5);
+    },
+
+    // 🪻 沼地専用 ヒスイランパッチ
+    SWAMP_ORCHID_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        placePlantPatch(lx, ly, lz, setBlock, getBlock, ID_FLOWER_BLUE_ORCHID || ID_FLOWER, 10, 4, false);
+    },
+
+    // 🌺 2マス高さの花パッチ（バラの低木 / ボタン / ライラック）
+    DOUBLE_FLOWER_PATCH: (lx, ly, lz, setBlock, rnd, getBlock) => {
+        if (DOUBLE_FLOWER_POOL.length === 0) return;
+        const pick = DOUBLE_FLOWER_POOL[Math.floor(rnd * DOUBLE_FLOWER_POOL.length) % DOUBLE_FLOWER_POOL.length];
+        placeDoublePlantPatch(lx, ly, lz, setBlock, getBlock, pick, 6, 3);
     },
 
     // 🍄 キノコ群生パッチ（沼地・森林用）

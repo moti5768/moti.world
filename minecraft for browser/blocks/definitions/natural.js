@@ -35,6 +35,92 @@ function plant(name, texture, size, offsetY, overwrite = false) {
     };
 }
 
+function isReplaceableForDoublePlant(blockId) {
+    if (blockId === BLOCK_TYPES.SKY) return true;
+    const cfg = getBlockConfiguration(blockId);
+    return !!(cfg && (cfg.overwrite === true || cfg.geometryType === "water"));
+}
+
+// Java Edition DoublePlantBlock 準拠の 2マス高さ植物ヘルパー（上下ペア自動設置＆連鎖破壊）
+function doublePlantBlock(name, bottomTex, topTex, { biomeTint = null, overwrite = false, extra = null } = {}) {
+    return {
+        name,
+        creativeTab: "natural",
+        biomeTint,
+        properties: { half: ['lower', 'upper'] },
+        defaultState: { half: "lower" },
+        previewState: { half: "upper" },
+        previewTexture: topTex,
+        textures: { all: bottomTex },
+        stateVariants: {
+            "half=lower": {
+                biomeTint,
+                textures: { all: bottomTex }
+            },
+            "half=upper": {
+                biomeTint,
+                textures: { all: topTex }
+            }
+        },
+        collision: false,
+        geometryType: "cross",
+        transparent: true,
+        lightOpacity: 0,
+        overwrite,
+        hardness: 0.0,
+        customCollision: () => getCustomCollision("cross"),
+        cullAdjacentFaces: false,
+        screenFill: false,
+        previewType: "2D",
+        selectionSize: { x: 0.8, y: 1.0, z: 0.8 },
+        selectionOffset: { x: 0.5, y: 0.5, z: 0.5 },
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+            const half = getBlockStateProp(cfg.id, meta, "half");
+            if (half === "upper") {
+                if (wy <= 0) return false;
+                if (typeof getRawFn === "function") {
+                    const belowRaw = getRawFn(wx, wy - 1, wz);
+                    if (getRawBlockId(belowRaw) !== cfg.id) return false;
+                    return getBlockStateProp(cfg.id, getRawLocalState(belowRaw), "half") === "lower";
+                }
+                return getBlockIdFn(wx, wy - 1, wz) === cfg.id;
+            }
+
+            if (wy <= 0 || wy >= 255) return false;
+            const belowId = getBlockIdFn(wx, wy - 1, wz);
+            if (
+                belowId !== BLOCK_TYPES.GRASS &&
+                belowId !== BLOCK_TYPES.DIRT &&
+                (!BLOCK_TYPES.FARMLAND || belowId !== BLOCK_TYPES.FARMLAND)
+            ) {
+                return false;
+            }
+
+            const aboveId = getBlockIdFn(wx, wy + 1, wz);
+            const alreadyPlaced = (getBlockIdFn(wx, wy, wz) === cfg.id);
+            if (alreadyPlaced) {
+                if (typeof getRawFn === "function") {
+                    const aboveRaw = getRawFn(wx, wy + 1, wz);
+                    if (getRawBlockId(aboveRaw) !== cfg.id) return false;
+                    return getBlockStateProp(cfg.id, getRawLocalState(aboveRaw), "half") === "upper";
+                }
+                return aboveId === cfg.id;
+            }
+            return aboveId === cfg.id || isReplaceableForDoublePlant(aboveId);
+        },
+        onAfterPlace: ({ x, y, z, blockId, state, setBlock }) => {
+            if (getBlockStateProp(blockId, state, "half") !== "lower") return;
+            if (y + 1 >= 256) return;
+            const upperState = setBlockStateProp(blockId, state, "half", "upper");
+            setBlock(x, y + 1, z, packRawBlock(blockId, upperState), {
+                notifyNC: false,
+                notifyRedstone: false
+            });
+        },
+        ...extra
+    };
+}
+
 function saplingBlock(name, texture, featureName, extra = null) {
     return {
         ...plant(name, texture, 0.8, 0.4, false),
@@ -312,6 +398,48 @@ defineBlocks({
         }
     },
     SNOW: { name: "snow", hardness: 0.2, textures: { all: "textures/blocks/snow.png" } },
+    ICE: {
+        name: "ice",
+        creativeTab: "natural",
+        hardness: 0.5,
+        harvestTool: "pickaxe",
+        requiresTool: false,
+        minToolTier: 0,
+        noDrop: true,
+        slipperiness: 0.98,
+        textures: { all: "textures/blocks/ice.png" },
+        transparent: true,
+        isTranslucent: true,
+        opacity: 0.85,
+        lightOpacity: 2,
+        cullAdjacentFaces: true,
+        screenFill: false,
+        onDestroy: ({ x, y, z, isSurvival, getRaw, setBlock }) => {
+            // Java Edition IceBlock#playerDestroy 準拠: サバイバル破壊時、真下に固体または液体があれば水源化
+            if (!isSurvival || y <= 0 || !BLOCK_TYPES.WATER) return;
+            const belowRaw = getRaw(x, y - 1, z);
+            const belowId = getRawBlockId(belowRaw);
+            if (belowId === BLOCK_TYPES.SKY) return;
+            const belowCfg = getBlockConfiguration(belowId);
+            if (belowCfg && (belowCfg.collision !== false || belowCfg.geometryType === "water")) {
+                setBlock(x, y, z, packRawBlock(BLOCK_TYPES.WATER, 0));
+            }
+        },
+        onRandomTick: ({ x, y, z, getLightLevel, setBlock, setWorldBlock }) => {
+            // Java Edition IceBlock#randomTick 準拠: ブロック光(松明等) 11 以上で水源へ融解（日光では溶けない）
+            const light = getLightLevel(x, y, z);
+            if (light < 0) return;
+            const blockLight = light & 15;
+            if (blockLight > 10 && BLOCK_TYPES.WATER) {
+                const waterRaw = packRawBlock(BLOCK_TYPES.WATER, 0);
+                if (typeof setWorldBlock === "function") {
+                    setWorldBlock(x, y, z, waterRaw, { persist: false });
+                } else {
+                    setBlock(x, y, z, waterRaw);
+                }
+            }
+        }
+    },
     SNOW_LAYER: {
         name: "snow_layer",
         creativeTab: "natural",
@@ -329,6 +457,7 @@ defineBlocks({
         textures: { all: "textures/blocks/snow.png" },
         collision: true,
         transparent: true,
+        overwrite: true,
         lightOpacity: 0,
         cullAdjacentFaces: false,
         screenFill: false,
@@ -348,7 +477,7 @@ defineBlocks({
             }
             const belowCfg = getBlockConfiguration(belowId);
             if (!belowCfg) return false;
-            if (belowCfg.isOpaqueCube === true) return true;
+            if (belowCfg.isOpaqueCube === true || belowCfg.geometryType === "leaves") return true;
             if (belowCfg.isSlab === true && typeof getRawFn === "function") {
                 const belowRaw = getRawFn(wx, wy - 1, wz);
                 const slabType = getBlockStateProp(belowId, getRawLocalState(belowRaw), "type");
@@ -356,13 +485,17 @@ defineBlocks({
             }
             return false;
         },
-        onRandomTick: ({ x, y, z, getLightLevel, setBlock }) => {
+        onRandomTick: ({ x, y, z, getLightLevel, setBlock, setWorldBlock }) => {
             // Java Edition SnowLayerBlock#randomTick 準拠: ブロック光(松明等)が11以上で融解（日光では溶けない）
             const light = getLightLevel(x, y, z);
             if (light < 0) return;
             const blockLight = light & 15;
             if (blockLight > 11) {
-                setBlock(x, y, z, BLOCK_TYPES.SKY);
+                if (typeof setWorldBlock === "function") {
+                    setWorldBlock(x, y, z, BLOCK_TYPES.SKY, { persist: false });
+                } else {
+                    setBlock(x, y, z, BLOCK_TYPES.SKY);
+                }
             }
         }
     },
@@ -429,7 +562,42 @@ defineBlocks({
 
     FLOWER: plant("flower", "textures/blocks/flower.png", 0.4, 0.3, false),
     FLOWER_ROSE: plant("flower_rose", "textures/blocks/flower_rose.png", 0.4, 0.3, false),
+    FLOWER_BLUE_ORCHID: { ...plant("flower_blue_orchid", "textures/blocks/flower_blue_orchid.png", 0.5, 0.35, false), creativeTab: "natural" },
+    FLOWER_ALLIUM: { ...plant("flower_allium", "textures/blocks/flower_allium.png", 0.5, 0.35, false), creativeTab: "natural" },
+    FLOWER_HOUSTONIA: { ...plant("flower_houstonia", "textures/blocks/flower_houstonia.png", 0.5, 0.3, false), creativeTab: "natural" },
+    FLOWER_TULIP_RED: { ...plant("flower_tulip_red", "textures/blocks/flower_tulip_red.png", 0.4, 0.35, false), creativeTab: "natural" },
+    FLOWER_TULIP_ORANGE: { ...plant("flower_tulip_orange", "textures/blocks/flower_tulip_orange.png", 0.4, 0.35, false), creativeTab: "natural" },
+    FLOWER_TULIP_WHITE: { ...plant("flower_tulip_white", "textures/blocks/flower_tulip_white.png", 0.4, 0.35, false), creativeTab: "natural" },
+    FLOWER_TULIP_PINK: { ...plant("flower_tulip_pink", "textures/blocks/flower_tulip_pink.png", 0.4, 0.35, false), creativeTab: "natural" },
+    FLOWER_OXEYE_DAISY: { ...plant("flower_oxeye_daisy", "textures/blocks/flower_oxeye_daisy.png", 0.5, 0.35, false), creativeTab: "natural" },
     TALLGRASS: { ...plant("tallgrass", "textures/blocks/tallgrass.png", 0.8, 0.4, true), biomeTint: "grass" },
+    FERN: { ...plant("fern", "textures/blocks/fern.png", 0.8, 0.4, true), creativeTab: "natural", biomeTint: "grass" },
+    DOUBLE_TALLGRASS: doublePlantBlock(
+        "double_tallgrass",
+        "textures/blocks/double_plant_grass_bottom.png",
+        "textures/blocks/double_plant_grass_top.png",
+        { biomeTint: "grass", overwrite: true }
+    ),
+    LARGE_FERN: doublePlantBlock(
+        "large_fern",
+        "textures/blocks/double_plant_fern_bottom.tga",
+        "textures/blocks/double_plant_fern_top.tga",
+        {
+            biomeTint: "grass",
+            overwrite: true,
+            extra: { previewTexture: "textures/blocks/double_plant_fern_carried.png" }
+        }
+    ),
+    ROSE_BUSH: doublePlantBlock(
+        "rose_bush",
+        "textures/blocks/double_plant_rose_bottom.png",
+        "textures/blocks/double_plant_rose_top.png"
+    ),
+    PEONY: doublePlantBlock(
+        "peony",
+        "textures/blocks/double_plant_paeonia_bottom.png",
+        "textures/blocks/double_plant_paeonia_top.png"
+    ),
     MUSHROOM_RED: plant("mushroom_red", "textures/blocks/mushroom_red.png", 0.5, 0.25, true),
     MUSHROOM_BROWN: plant("mushroom_brown", "textures/blocks/mushroom_brown.png", 0.5, 0.25, true),
     SAPLING_OAK: saplingBlock("sapling_oak", "textures/blocks/sapling_oak.png", "OAK_TREE"),
@@ -442,6 +610,7 @@ defineBlocks({
         hardness: 0.4,
         geometryType: "cactus",
         transparent: true,
+        alphaCutout: true,
         lightOpacity: 0,
         cullAdjacentFaces: false,
         screenFill: false,
@@ -450,9 +619,9 @@ defineBlocks({
         selectionSize: { x: 14 / 16, y: 1, z: 14 / 16 },
         selectionOffset: { x: 0.5, y: 0.5, z: 0.5 },
         textures: {
-            top: "textures/blocks/cactus_top.png",
-            side: "textures/blocks/cactus_side.png",
-            bottom: "textures/blocks/cactus_bottom.png"
+            top: "textures/blocks/cactus_top.tga",
+            side: "textures/blocks/cactus_side.tga",
+            bottom: "textures/blocks/cactus_bottom.tga"
         },
         canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
             if (wy <= 0 || wy >= 255) return false;

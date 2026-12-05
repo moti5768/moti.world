@@ -1,5 +1,6 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
+import { isTgaPath, decodeTgaToCanvas } from '../blocks/materials.js';
 
 /* ======================================================
    【一人称 手持ちアイテム＆素手レンダラー】(ui/first_person_hand.js)
@@ -255,37 +256,56 @@ function loadExtruded2DEntry(iconSpec, onReady) {
         for (let i = 0; i < cbs.length; i++) cbs[i](entry);
     };
 
-    const img = new Image();
-    img.onload = () => {
-        const needsTintOrOverlay = (typeof spec.color === 'number') || !!spec.overlay;
-        if (!needsTintOrOverlay) {
-            let srcDrawable = img;
-            if (img.height > img.width && (img.height % img.width) === 0) {
-                srcDrawable = tintImageLayerCanvas(img, 0xffffff);
-            }
-            finalize(srcDrawable, false);
+    const loadDrawable = (url, onLoad, onError) => {
+        if (isTgaPath(url)) {
+            fetch(url)
+                .then((res) => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    return res.arrayBuffer();
+                })
+                .then((buf) => onLoad(decodeTgaToCanvas(buf)))
+                .catch(onError);
             return;
         }
-
-        const baseCanvas = tintImageLayerCanvas(img, typeof spec.color === 'number' ? spec.color : 0xffffff);
-        if (!spec.overlay) {
-            finalize(baseCanvas, true);
-            return;
-        }
-
-        const ovImg = new Image();
-        ovImg.onload = () => {
-            const ovCanvas = tintImageLayerCanvas(ovImg, typeof spec.overlayColor === 'number' ? spec.overlayColor : 0xffffff);
-            const bCtx = baseCanvas.getContext('2d');
-            bCtx.imageSmoothingEnabled = false;
-            bCtx.drawImage(ovCanvas, 0, 0, baseCanvas.width, baseCanvas.height);
-            finalize(baseCanvas, true);
-        };
-        ovImg.onerror = () => finalize(baseCanvas, true);
-        ovImg.src = spec.overlay;
+        const img = new Image();
+        img.onload = () => onLoad(img);
+        img.onerror = onError;
+        img.src = url;
     };
-    img.onerror = fail;
-    img.src = spec.texture;
+
+    loadDrawable(
+        spec.texture,
+        (img) => {
+            const needsTintOrOverlay = (typeof spec.color === 'number') || !!spec.overlay;
+            if (!needsTintOrOverlay) {
+                let srcDrawable = img;
+                if (img.height > img.width && (img.height % img.width) === 0) {
+                    srcDrawable = tintImageLayerCanvas(img, 0xffffff);
+                }
+                finalize(srcDrawable, false);
+                return;
+            }
+
+            const baseCanvas = tintImageLayerCanvas(img, typeof spec.color === 'number' ? spec.color : 0xffffff);
+            if (!spec.overlay) {
+                finalize(baseCanvas, true);
+                return;
+            }
+
+            loadDrawable(
+                spec.overlay,
+                (ovImg) => {
+                    const ovCanvas = tintImageLayerCanvas(ovImg, typeof spec.overlayColor === 'number' ? spec.overlayColor : 0xffffff);
+                    const bCtx = baseCanvas.getContext('2d');
+                    bCtx.imageSmoothingEnabled = false;
+                    bCtx.drawImage(ovCanvas, 0, 0, baseCanvas.width, baseCanvas.height);
+                    finalize(baseCanvas, true);
+                },
+                () => finalize(baseCanvas, true)
+            );
+        },
+        fail
+    );
     return entry;
 }
 

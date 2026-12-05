@@ -265,6 +265,101 @@ export function createOcclusionCuller(deps) {
         _sceneVersion++;
     }
 
+    function countAndHideChunkSections(chunk) {
+        if (!chunk) return 0;
+        chunk.visible = false;
+        let count = 0;
+        const sections = chunk.userData.sections;
+        if (sections) {
+            for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
+                const sec = sections[sy];
+                if (sec) {
+                    sec.visible = false;
+                    count++;
+                }
+            }
+        }
+        chunk.userData._cullerSecCount = count;
+        return count;
+    }
+
+    function canPatchGridIncrementally() {
+        return !_usingFallback && _gridSpan > 0 && _lastGridVersion === _sceneVersion;
+    }
+
+    function notifyChunkAdded(chunk) {
+        if (!chunk || !canPatchGridIncrementally()) {
+            invalidate();
+            return;
+        }
+        const secCount = countAndHideChunkSections(chunk);
+        _cachedTotalSections += secCount;
+        _lastChunkCount++;
+
+        const gx = chunk.userData.cx - _lastGridStartCx + _gridRadius;
+        const gz = chunk.userData.cz - _lastGridStartCz + _gridRadius;
+        if (gx >= 0 && gx < _gridSpan && gz >= 0 && gz < _gridSpan) {
+            _chunkRefGrid[gx * _gridSpan + gz] = chunk;
+        }
+        _sceneVersion++;
+        _lastGridVersion = _sceneVersion;
+    }
+
+    function notifyChunkReplaced(oldChunk, newChunk) {
+        if (!oldChunk) {
+            notifyChunkAdded(newChunk);
+            return;
+        }
+        if (!newChunk || !canPatchGridIncrementally()) {
+            invalidate();
+            return;
+        }
+        const oldCount = oldChunk.userData._cullerSecCount | 0;
+        const newCount = countAndHideChunkSections(newChunk);
+        _cachedTotalSections = Math.max(0, _cachedTotalSections - oldCount + newCount);
+
+        const gx = newChunk.userData.cx - _lastGridStartCx + _gridRadius;
+        const gz = newChunk.userData.cz - _lastGridStartCz + _gridRadius;
+        if (gx >= 0 && gx < _gridSpan && gz >= 0 && gz < _gridSpan) {
+            _chunkRefGrid[gx * _gridSpan + gz] = newChunk;
+        }
+        _sceneVersion++;
+        _lastGridVersion = _sceneVersion;
+    }
+
+    function notifyChunkRemoved(chunk) {
+        if (!chunk || !canPatchGridIncrementally()) {
+            invalidate();
+            return;
+        }
+        const oldCount = chunk.userData._cullerSecCount | 0;
+        _cachedTotalSections = Math.max(0, _cachedTotalSections - oldCount);
+        _lastChunkCount = Math.max(0, _lastChunkCount - 1);
+
+        const gx = chunk.userData.cx - _lastGridStartCx + _gridRadius;
+        const gz = chunk.userData.cz - _lastGridStartCz + _gridRadius;
+        if (gx >= 0 && gx < _gridSpan && gz >= 0 && gz < _gridSpan) {
+            const cell = gx * _gridSpan + gz;
+            if (_chunkRefGrid[cell] === chunk) {
+                _chunkRefGrid[cell] = null;
+            }
+        }
+        _sceneVersion++;
+        _lastGridVersion = _sceneVersion;
+    }
+
+    function notifyChunkMutated(chunk) {
+        if (!chunk || !canPatchGridIncrementally()) {
+            invalidate();
+            return;
+        }
+        const oldCount = chunk.userData._cullerSecCount | 0;
+        const newCount = countAndHideChunkSections(chunk);
+        _cachedTotalSections = Math.max(0, _cachedTotalSections - oldCount + newCount);
+        _sceneVersion++;
+        _lastGridVersion = _sceneVersion;
+    }
+
     function reset() {
         _sceneVersion++;
         _lastSceneVersion = -1;
@@ -437,17 +532,8 @@ export function createOcclusionCuller(deps) {
             _chunkRefGrid.fill(null);
 
             for (const chunk of loadedChunks.values()) {
-                chunk.visible = false;
-                const sections = chunk.userData.sections;
-                if (sections) {
-                    for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
-                        const sec = sections[sy];
-                        if (sec) {
-                            sec.visible = false;
-                            totalSections++;
-                        }
-                    }
-                }
+                const cSecCount = countAndHideChunkSections(chunk);
+                totalSections += cSecCount;
 
                 const gx = chunk.userData.cx - startCx + gridHalf;
                 const gz = chunk.userData.cz - startCz + gridHalf;
@@ -687,6 +773,10 @@ export function createOcclusionCuller(deps) {
     return {
         update,
         invalidate,
+        notifyChunkAdded,
+        notifyChunkReplaced,
+        notifyChunkRemoved,
+        notifyChunkMutated,
         reset,
         isBoxSectionVisible,
         get stats() { return stats; }
