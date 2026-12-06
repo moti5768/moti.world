@@ -219,12 +219,23 @@ export function isSnowyTemperature(temp) {
 }
 
 /**
+ * 座標 (wx, wy, wz) が降雪・凍結温度かを判定（境界帯 ±0.016 外は三角関数をスキップ）
+ */
+export function isSnowyAt(biome, wy, wx = 0, wz = 0) {
+    const baseTemp = (biome && typeof biome.temperature === "number") ? biome.temperature : 0.8;
+    if (wy <= TEMP_LAPSE_START_Y) return baseTemp < SNOW_TEMPERATURE_THRESHOLD;
+    const rawTemp = baseTemp - ((wy - TEMP_LAPSE_START_Y) * TEMP_LAPSE_PER_BLOCK);
+    if (rawTemp >= SNOW_TEMPERATURE_THRESHOLD + 0.016) return false;
+    if (rawTemp < SNOW_TEMPERATURE_THRESHOLD - 0.016) return true;
+    return (rawTemp + sampleTemperatureNoise2D(wx, wz) * 0.015) < SNOW_TEMPERATURE_THRESHOLD;
+}
+
+/**
  * 指定バイオーム・座標の降水タイプ ("none" | "rain" | "snow") を返す
  */
 export function getPrecipitationAt(biome, wy, wx = 0, wz = 0) {
     if (!biome || biome.hasPrecipitation === false) return "none";
-    const temp = getBiomeTemperatureAt(biome, wy, wx, wz);
-    return isSnowyTemperature(temp) ? "snow" : "rain";
+    return isSnowyAt(biome, wy, wx, wz) ? "snow" : "rain";
 }
 
 export function determineBiome() {

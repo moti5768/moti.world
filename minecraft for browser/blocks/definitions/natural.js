@@ -500,6 +500,73 @@ defineBlocks({
         }
     },
     GRAVEL: { name: "gravel", hardness: 0.6, isFallingBlock: true, textures: { all: "textures/blocks/gravel.png" } },
+    CLAY: {
+        name: "clay",
+        creativeTab: "natural",
+        hardness: 0.6,
+        harvestTool: "shovel",
+        requiresTool: false,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/clay.png" },
+        fallbackTexture: "textures/blocks/gravel.png"
+    },
+    GRANITE: {
+        name: "granite",
+        creativeTab: "natural",
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/stone_granite.png" },
+        fallbackTexture: "textures/blocks/stone.png"
+    },
+    POLISHED_GRANITE: {
+        name: "polished_granite",
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/stone_granite_smooth.png" },
+        fallbackTexture: "textures/blocks/stone_granite.png"
+    },
+    DIORITE: {
+        name: "diorite",
+        creativeTab: "natural",
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/stone_diorite.png" },
+        fallbackTexture: "textures/blocks/stone.png"
+    },
+    POLISHED_DIORITE: {
+        name: "polished_diorite",
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/stone_diorite_smooth.png" },
+        fallbackTexture: "textures/blocks/stone_diorite.png"
+    },
+    ANDESITE: {
+        name: "andesite",
+        creativeTab: "natural",
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/stone_andesite.png" },
+        fallbackTexture: "textures/blocks/stone.png"
+    },
+    POLISHED_ANDESITE: {
+        name: "polished_andesite",
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/stone_andesite_smooth.png" },
+        fallbackTexture: "textures/blocks/stone_andesite.png"
+    },
 
     LOG_OAK: {
         name: "log_oak",

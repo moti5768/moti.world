@@ -23,10 +23,12 @@ const FLAG_CULL_SAME = 1 << 3;
 const FLAG_LEAVES = 1 << 4;
 const FLAG_SNOW_LAYER = 1 << 5;
 const FLAG_CROSS = 1 << 6;
+const FLAG_LIQUID = 1 << 7;
 const AO_BIT_BOTTOM = 1;
 const AO_BIT_TOP = 2;
 
 const FACE_FW = new Float32Array([0.8, 0.8, 1.0, 0.5, 0.65, 0.65]);
+const LIQUID_HEIGHTS = new Float32Array([0.0, 0.12, 0.22, 0.33, 0.44, 0.55, 0.66, 0.77, 0.88, 1.0]);
 const AO_CURVE = new Float32Array([0.52, 0.70, 0.85, 1.0]);
 
 // init でメインスレッドから受領する不変テーブル群
@@ -50,6 +52,8 @@ let styleFaceMats = null;
 let styleLeafCoreMats = null;
 let matBiomeMode = null; // 0:なし, 1:grass, 2:foliage, 3:water
 let matIsTranslucent = null;
+let matGroupMatId = null;
+let matAtlasInfo = null;
 
 // Worker 内再利用スクラッチバッファ（ゼロGC）
 const _secColMinY = new Int16Array(256);
@@ -224,6 +228,7 @@ function acquireBatch() {
         pos: new Float32Array(initV * 3),
         col: new Uint8Array(initV * 3),
         bCol: new Uint8Array(initV * 3),
+        atlas: new Uint8Array(initV * 4),
         uv: new Float32Array(initV * 2),
         idx: new Uint32Array(initI),
         vCap: initV,
@@ -241,18 +246,22 @@ function ensureBatchCap(batch, addV, addI) {
         const nPos = new Float32Array(nextV * 3);
         const nCol = new Uint8Array(nextV * 3);
         const nBCol = new Uint8Array(nextV * 3);
+        const nAtlas = new Uint8Array(nextV * 4);
         const nUv = new Float32Array(nextV * 2);
         const curV3 = batch.vCount * 3;
+        const curV4 = batch.vCount * 4;
         const curV2 = batch.vCount * 2;
         if (curV3 > 0) {
             nPos.set(batch.pos.subarray(0, curV3));
             nCol.set(batch.col.subarray(0, curV3));
             nBCol.set(batch.bCol.subarray(0, curV3));
+            nAtlas.set(batch.atlas.subarray(0, curV4));
             nUv.set(batch.uv.subarray(0, curV2));
         }
         batch.pos = nPos;
         batch.col = nCol;
         batch.bCol = nBCol;
+        batch.atlas = nAtlas;
         batch.uv = nUv;
         batch.vCap = nextV;
     }
@@ -478,6 +487,7 @@ function buildChunkInWorker(msg) {
         let opaqueCount = 0;
         let hasAnyGreedy = false;
         let hasAnySnow = false;
+        let hasAnyLiquid = false;
 
         for (let x = 0; x < CH_S; x = (x + 1) | 0) {
             const xOff = x << 12;
@@ -508,6 +518,8 @@ function buildChunkInWorker(msg) {
                         hasAnyGreedy = true;
                     } else if ((fl & FLAG_SNOW_LAYER) !== 0) {
                         hasAnySnow = true;
+                    } else if ((fl & FLAG_LIQUID) !== 0) {
+                        hasAnyLiquid = true;
                     } else if ((fl & FLAG_CROSS) !== 0) {
                         _crossIdxScratch[crossCount++] = vIdx;
                     } else if ((fl & FLAG_CUSTOM_OR_ROTLOG) !== 0) {
@@ -530,8 +542,9 @@ function buildChunkInWorker(msg) {
 
         let cubePayload = null;
         let translucentPayload = null;
+        let waterPayload = null;
 
-        if (hasAnyGreedy || hasAnySnow) {
+        if (hasAnyGreedy || hasAnySnow || hasAnyLiquid) {
             if (hasAnyGreedy) {
                 _innerLeafStamp += 2;
                 if (_innerLeafStamp >= 0x7FFFFFF0) {
@@ -581,8 +594,19 @@ function buildChunkInWorker(msg) {
                     const aoPack = (key >>> 8) & 0xFF;
                     const light = key & 0xFF;
 
-                    const batch = getOrAcquireMatBatch(matId);
+                    const groupMatId = (matGroupMatId && matGroupMatId[matId] > 0) ? matGroupMatId[matId] : matId;
+                    const batch = getOrAcquireMatBatch(groupMatId);
                     ensureBatchCap(batch, 4, 6);
+                    if (matAtlasInfo) {
+                        const a0 = batch.vCount * 4;
+                        const mOff = matId << 2;
+                        const ax = matAtlasInfo[mOff], ay = matAtlasInfo[mOff + 1], az = matAtlasInfo[mOff + 2], aw = matAtlasInfo[mOff + 3];
+                        const bAtlas = batch.atlas;
+                        bAtlas[a0] = ax; bAtlas[a0 + 1] = ay; bAtlas[a0 + 2] = az; bAtlas[a0 + 3] = aw;
+                        bAtlas[a0 + 4] = ax; bAtlas[a0 + 5] = ay; bAtlas[a0 + 6] = az; bAtlas[a0 + 7] = aw;
+                        bAtlas[a0 + 8] = ax; bAtlas[a0 + 9] = ay; bAtlas[a0 + 10] = az; bAtlas[a0 + 11] = aw;
+                        bAtlas[a0 + 12] = ax; bAtlas[a0 + 13] = ay; bAtlas[a0 + 14] = az; bAtlas[a0 + 15] = aw;
+                    }
 
                     const fw255 = FACE_FW[faceIdx] * 255.0;
                     let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
@@ -1027,8 +1051,19 @@ function buildChunkInWorker(msg) {
             // 1-D. SNOW_LAYER 専用 2D/1D Greedy Meshing（Worker 内で cube へ完全統合）
             if (hasAnySnow && snowMatId > 0 && rawToSnowLayers) {
                 const emitSnowQuad = (faceIdx, layers, aoPack, light, x0, y0, z0, w, h) => {
-                    const batch = getOrAcquireMatBatch(snowMatId);
+                    const groupSnowId = (matGroupMatId && matGroupMatId[snowMatId] > 0) ? matGroupMatId[snowMatId] : snowMatId;
+                    const batch = getOrAcquireMatBatch(groupSnowId);
                     ensureBatchCap(batch, 4, 6);
+                    if (matAtlasInfo) {
+                        const a0 = batch.vCount * 4;
+                        const mOff = snowMatId << 2;
+                        const ax = matAtlasInfo[mOff], ay = matAtlasInfo[mOff + 1], az = matAtlasInfo[mOff + 2], aw = matAtlasInfo[mOff + 3];
+                        const bAtlas = batch.atlas;
+                        bAtlas[a0] = ax; bAtlas[a0 + 1] = ay; bAtlas[a0 + 2] = az; bAtlas[a0 + 3] = aw;
+                        bAtlas[a0 + 4] = ax; bAtlas[a0 + 5] = ay; bAtlas[a0 + 6] = az; bAtlas[a0 + 7] = aw;
+                        bAtlas[a0 + 8] = ax; bAtlas[a0 + 9] = ay; bAtlas[a0 + 10] = az; bAtlas[a0 + 11] = aw;
+                        bAtlas[a0 + 12] = ax; bAtlas[a0 + 13] = ay; bAtlas[a0 + 14] = az; bAtlas[a0 + 15] = aw;
+                    }
 
                     const hVal = layers * 0.125;
                     const fw255 = FACE_FW[faceIdx] * 255.0;
@@ -1176,6 +1211,8 @@ function buildChunkInWorker(msg) {
                     }
                 };
 
+                const getSnowLayers = (r) => (r !== 0 && (rawFlags[r] & FLAG_SNOW_LAYER) !== 0) ? rawToSnowLayers[r] : 0;
+
                 for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
                     let hasTop = false;
                     let hasBot = false;
@@ -1187,7 +1224,7 @@ function buildChunkInWorker(msg) {
                         for (let x = 0; x < CH_S; x = (x + 1) | 0) {
                             const cellIdx = rowOff | x;
                             const vIdx = y | zShift | (x << 12);
-                            const layers = rawToSnowLayers[voxelData[vIdx]];
+                            const layers = getSnowLayers(voxelData[vIdx]);
                             if (layers === 0) {
                                 _greedyMaskPos[cellIdx] = 0;
                                 _greedyMaskNeg[cellIdx] = 0;
@@ -1206,7 +1243,7 @@ function buildChunkInWorker(msg) {
                             }
 
                             const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
-                            if ((rawFlags[dnRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[dnRaw] < 8) {
+                            if ((rawFlags[dnRaw] & FLAG_OPAQUE) === 0 && getSnowLayers(dnRaw) < 8) {
                                 const aoPack = computeFaceAOPack(3, x, y, z);
                                 _greedyMaskNeg[cellIdx] = ((layers << 16) | (aoPack << 8) | getLightPadded(x, y - 1, z)) >>> 0;
                                 hasBot = true;
@@ -1225,21 +1262,21 @@ function buildChunkInWorker(msg) {
                         const xShift = x << 12;
                         for (let z = 0; z < CH_S; z = (z + 1) | 0) {
                             const vIdx = y | (z << 8) | xShift;
-                            const layers = rawToSnowLayers[voxelData[vIdx]];
+                            const layers = getSnowLayers(voxelData[vIdx]);
                             if (layers === 0) {
                                 _greedyMaskPos[z] = 0;
                                 _greedyMaskNeg[z] = 0;
                                 continue;
                             }
                             const pxRaw = (x < 15) ? voxelData[vIdx + STRIDE_X] : getRawPadded(16, y, z);
-                            if ((rawFlags[pxRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[pxRaw] < layers) {
+                            if ((rawFlags[pxRaw] & FLAG_OPAQUE) === 0 && getSnowLayers(pxRaw) < layers) {
                                 _greedyMaskPos[z] = ((layers << 8) | getLightPadded(x + 1, y, z)) >>> 0;
                                 hasPX = true;
                             } else {
                                 _greedyMaskPos[z] = 0;
                             }
                             const nxRaw = (x > 0) ? voxelData[vIdx - STRIDE_X] : getRawPadded(-1, y, z);
-                            if ((rawFlags[nxRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[nxRaw] < layers) {
+                            if ((rawFlags[nxRaw] & FLAG_OPAQUE) === 0 && getSnowLayers(nxRaw) < layers) {
                                 _greedyMaskNeg[z] = ((layers << 8) | getLightPadded(x - 1, y, z)) >>> 0;
                                 hasNX = true;
                             } else {
@@ -1255,21 +1292,21 @@ function buildChunkInWorker(msg) {
                         const zShift = z << 8;
                         for (let x = 0; x < CH_S; x = (x + 1) | 0) {
                             const vIdx = y | zShift | (x << 12);
-                            const layers = rawToSnowLayers[voxelData[vIdx]];
+                            const layers = getSnowLayers(voxelData[vIdx]);
                             if (layers === 0) {
                                 _greedyMaskPos[x] = 0;
                                 _greedyMaskNeg[x] = 0;
                                 continue;
                             }
                             const pzRaw = (z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawPadded(x, y, 16);
-                            if ((rawFlags[pzRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[pzRaw] < layers) {
+                            if ((rawFlags[pzRaw] & FLAG_OPAQUE) === 0 && getSnowLayers(pzRaw) < layers) {
                                 _greedyMaskPos[x] = ((layers << 8) | getLightPadded(x, y, z + 1)) >>> 0;
                                 hasPZ = true;
                             } else {
                                 _greedyMaskPos[x] = 0;
                             }
                             const nzRaw = (z > 0) ? voxelData[vIdx - STRIDE_Z] : getRawPadded(x, y, -1);
-                            if ((rawFlags[nzRaw] & FLAG_OPAQUE) === 0 && rawToSnowLayers[nzRaw] < layers) {
+                            if ((rawFlags[nzRaw] & FLAG_OPAQUE) === 0 && getSnowLayers(nzRaw) < layers) {
                                 _greedyMaskNeg[x] = ((layers << 8) | getLightPadded(x, y, z - 1)) >>> 0;
                                 hasNZ = true;
                             } else {
@@ -1282,14 +1319,370 @@ function buildChunkInWorker(msg) {
                 }
             }
 
-            // マテリアル別バッチを不透明(cubePayload)と半透明(translucentPayload)へ分離パック
-            const packUsedBatches = (wantTranslucent) => {
+            // 1-E. 水・溶岩 (FLAG_LIQUID) 専用 2D Greedy Meshing（上面・底面）＋側面構築（Worker 完結）
+            if (hasAnyLiquid && rawToSnowLayers && rawToCrossMat) {
+                const emitLiquidQuad = (faceIdx, matId, hVal, biomeIdx, light, x0, y0, z0, w, h, h1 = hVal, h2 = hVal, h3 = hVal) => {
+                    const batch = getOrAcquireMatBatch(matId);
+                    ensureBatchCap(batch, 4, 6);
+
+                    let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                    let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
+                    let fwByte = (FACE_FW[faceIdx] * 255.0 + 0.5) | 0;
+                    if (sByte > 255) sByte = 255;
+                    if (bByte > 255) bByte = 255;
+                    if (fwByte > 255) fwByte = 255;
+
+                    const vBase = batch.vCount;
+                    const p0 = vBase * 3;
+                    const u0 = vBase * 2;
+                    const i0 = batch.iCount;
+                    const pos = batch.pos;
+                    const col = batch.col;
+                    const bCol = batch.bCol;
+                    const uv = batch.uv;
+                    const idx = batch.idx;
+                    const uvH2 = (faceIdx === 2 || faceIdx === 3) ? h : hVal;
+                    const uvH3 = (faceIdx === 2 || faceIdx === 3) ? h : h1;
+
+                    if (faceIdx === 2) {
+                        pos[p0] = x0; pos[p0 + 1] = y0 + h3; pos[p0 + 2] = z0 + h;
+                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0 + h2; pos[p0 + 5] = z0 + h;
+                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0 + h1; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + hVal; pos[p0 + 11] = z0;
+                    } else if (faceIdx === 3) {
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0; pos[p0 + 8] = z0 + h;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = y0; pos[p0 + 11] = z0 + h;
+                    } else if (faceIdx === 0) {
+                        const xRight = x0 + 1;
+                        pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + 1;
+                        pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = xRight; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = xRight; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0 + 1;
+                    } else if (faceIdx === 1) {
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + 1;
+                        pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0 + 1;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
+                    } else if (faceIdx === 4) {
+                        const zFront = z0 + 1;
+                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
+                        pos[p0 + 3] = x0 + 1; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
+                        pos[p0 + 6] = x0 + 1; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = zFront;
+                        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = zFront;
+                    } else {
+                        pos[p0] = x0 + 1; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                        pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
+                        pos[p0 + 9] = x0 + 1; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
+                    }
+
+                    for (let k = 0; k < 12; k += 3) {
+                        col[p0 + k] = sByte;
+                        col[p0 + k + 1] = bByte;
+                        col[p0 + k + 2] = fwByte;
+                    }
+
+                    if (biomeIdx === 15) {
+                        const bm = matBiomeMode[matId];
+                        const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
+                        if (verts) {
+                            const lx = x0 - baseX;
+                            const lz = z0 - baseZ;
+                            let k0, k1, k2, k3;
+                            if (faceIdx === 2) {
+                                k0 = ((lz + 1) * 17 + lx) * 3;
+                                k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                                k2 = (lz * 17 + (lx + 1)) * 3;
+                                k3 = (lz * 17 + lx) * 3;
+                            } else if (faceIdx === 3) {
+                                k0 = (lz * 17 + lx) * 3;
+                                k1 = (lz * 17 + (lx + 1)) * 3;
+                                k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                                k3 = ((lz + 1) * 17 + lx) * 3;
+                            } else if (faceIdx === 0) {
+                                k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                                k1 = (lz * 17 + (lx + 1)) * 3;
+                                k2 = k1;
+                                k3 = k0;
+                            } else if (faceIdx === 1) {
+                                k0 = (lz * 17 + lx) * 3;
+                                k1 = ((lz + 1) * 17 + lx) * 3;
+                                k2 = k1;
+                                k3 = k0;
+                            } else if (faceIdx === 4) {
+                                k0 = ((lz + 1) * 17 + lx) * 3;
+                                k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                                k2 = k1;
+                                k3 = k0;
+                            } else {
+                                k0 = (lz * 17 + (lx + 1)) * 3;
+                                k1 = (lz * 17 + lx) * 3;
+                                k2 = k1;
+                                k3 = k0;
+                            }
+                            bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
+                            bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
+                            bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
+                            bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
+                        } else {
+                            for (let k = 0; k < 12; k++) bCol[p0 + k] = 255;
+                        }
+                    } else {
+                        let br = 255, bg = 255, bb = 255;
+                        if (biomeIdx > 0) {
+                            const bm = matBiomeMode[matId];
+                            const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
+                            const pi = (biomeIdx - 1) * 3;
+                            if (palette && pi + 2 < palette.length) {
+                                br = palette[pi];
+                                bg = palette[pi + 1];
+                                bb = palette[pi + 2];
+                            }
+                        }
+                        for (let k = 0; k < 12; k += 3) {
+                            bCol[p0 + k] = br;
+                            bCol[p0 + k + 1] = bg;
+                            bCol[p0 + k + 2] = bb;
+                        }
+                    }
+
+                    uv[u0] = 0; uv[u0 + 1] = 0;
+                    uv[u0 + 2] = w; uv[u0 + 3] = 0;
+                    uv[u0 + 4] = w; uv[u0 + 5] = uvH2;
+                    uv[u0 + 6] = 0; uv[u0 + 7] = uvH3;
+
+                    idx[i0] = vBase;
+                    idx[i0 + 1] = vBase + 1;
+                    idx[i0 + 2] = vBase + 2;
+                    idx[i0 + 3] = vBase;
+                    idx[i0 + 4] = vBase + 2;
+                    idx[i0 + 5] = vBase + 3;
+
+                    batch.vCount = vBase + 4;
+                    batch.iCount = i0 + 6;
+                };
+
+                const runLiquidSlice2D = (mask, faceIdx, yVal) => {
+                    for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                        const rowOff = z << 4;
+                        for (let x = 0; x < CH_S;) {
+                            const key = mask[rowOff | x];
+                            if (key === 0) { x++; continue; }
+
+                            const biomeIdx = (key >>> 8) & 15;
+                            const isGrad = (biomeIdx === 15);
+                            let w = 1;
+                            if (!isGrad) {
+                                while (x + w < CH_S && mask[rowOff | (x + w)] === key) w++;
+                            }
+                            let h = 1;
+                            if (!isGrad) {
+                                outerLiqW: while (z + h < CH_S) {
+                                    const nextRow = (z + h) << 4;
+                                    for (let k = 0; k < w; k++) {
+                                        if (mask[nextRow | (x + k)] !== key) break outerLiqW;
+                                    }
+                                    h++;
+                                }
+                            }
+                            for (let dz = 0; dz < h; dz++) {
+                                const clrRow = (z + dz) << 4;
+                                for (let dx = 0; dx < w; dx++) mask[clrRow | (x + dx)] = 0;
+                            }
+
+                            const matId = key >>> 16;
+                            const rank = (key >>> 12) & 15;
+                            const hVal = LIQUID_HEIGHTS[rank] || 0.88;
+                            emitLiquidQuad(faceIdx, matId, hVal, biomeIdx, key & 0xFF, baseX + x, bedrockLevel + yVal, baseZ + z, w, h);
+                            x += w;
+                        }
+                    }
+                };
+
+                const isFullCubeLiquidOccluding = (r) => {
+                    if (r === 0) return false;
+                    const fl = rawFlags[r];
+                    return (fl & FLAG_OPAQUE) !== 0 || ((fl & FLAG_GREEDY_CUBE) !== 0 && (fl & FLAG_LEAVES) === 0);
+                };
+
+                const computeLiquidCornerHeight = (cxCorner, yVal, czCorner, myType) => {
+                    let sum = 0.0;
+                    let count = 0;
+                    for (let dx = -1; dx <= 0; dx++) {
+                        const nx = cxCorner + dx;
+                        for (let dz = -1; dz <= 0; dz++) {
+                            const nz = czCorner + dz;
+                            if (nx < 0 || nx > 15 || nz < 0 || nz > 15) {
+                                if ((nx < 0 || nx > 15) && (nz < 0 || nz > 15)) {
+                                    const cIdx = (nx > 15 ? 2 : 0) | (nz > 15 ? 1 : 0);
+                                    if (!voxCorners || ((cornerMask >> cIdx) & 1) === 0) continue;
+                                } else {
+                                    if (nx < 0 && voxNX === null) continue;
+                                    if (nx > 15 && voxPX === null) continue;
+                                    if (nz < 0 && voxNZ === null) continue;
+                                    if (nz > 15 && voxPZ === null) continue;
+                                }
+                            }
+                            if (yVal < H_MAX) {
+                                const aboveR = getRawPadded(nx, yVal + 1, nz);
+                                if (aboveR !== 0 && rawToBlockId[aboveR] === myType) return 1.0;
+                            }
+                            const r = getRawPadded(nx, yVal, nz);
+                            if (r !== 0 && rawToBlockId[r] === myType) {
+                                const rk = rawToSnowLayers[r];
+                                const h = LIQUID_HEIGHTS[rk] || 0.88;
+                                if (rk >= 8) {
+                                    sum += h * 10.0;
+                                    count += 10;
+                                } else {
+                                    sum += h;
+                                    count += 1;
+                                }
+                            } else if (!isFullCubeLiquidOccluding(r)) {
+                                count += 1;
+                            }
+                        }
+                    }
+                    return count > 0 ? (sum / count) : 0.88;
+                };
+
+                const shouldShowLiquidSide = (myType, nRaw) => {
+                    if (nRaw === 0) return true;
+                    if (isFullCubeLiquidOccluding(nRaw)) return false;
+                    if (rawToBlockId[nRaw] === myType) return false;
+                    return true;
+                };
+
+                for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
+                    let hasTop = false;
+                    let hasBot = false;
+                    const wyWorld = bedrockLevel + y;
+
+                    for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                        const rowOff = z << 4;
+                        const zShift = z << 8;
+                        const wzWorld = baseZ + z;
+                        for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                            const cellIdx = rowOff | x;
+                            const vIdx = y | zShift | (x << 12);
+                            const raw = voxelData[vIdx];
+                            if (raw === 0 || (rawFlags[raw] & FLAG_LIQUID) === 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
+
+                            const matId = rawToCrossMat[raw];
+                            if (matId <= 0) {
+                                _greedyMaskPos[cellIdx] = 0;
+                                _greedyMaskNeg[cellIdx] = 0;
+                                continue;
+                            }
+
+                            const myType = rawToBlockId[raw];
+                            const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
+                            const upSame = (upRaw !== 0 && rawToBlockId[upRaw] === myType);
+                            const upOccludes = isFullCubeLiquidOccluding(upRaw);
+                            const myRank = (upSame || upOccludes) ? 9 : rawToSnowLayers[raw];
+
+                            const bIdxVal = (matBiomeMode[matId] > 0 && biomeIds)
+                                ? ((biomePure && biomePure[cellIdx] === 0) ? 15 : ((biomeIds[cellIdx] + 1) & 15))
+                                : 0;
+
+                            const wxWorld = baseX + x;
+                            let h00, h10, h11, h01;
+                            if (upSame || upOccludes) {
+                                h00 = h10 = h11 = h01 = 1.0;
+                                _greedyMaskPos[cellIdx] = 0;
+                            } else {
+                                h00 = computeLiquidCornerHeight(x, y, z, myType);
+                                h10 = computeLiquidCornerHeight(x + 1, y, z, myType);
+                                h11 = computeLiquidCornerHeight(x + 1, y, z + 1, myType);
+                                h01 = computeLiquidCornerHeight(x, y, z + 1, myType);
+
+                                const flatRef = LIQUID_HEIGHTS[myRank] || 0.88;
+                                const isFlatTop = (
+                                    Math.abs(h00 - flatRef) < 1e-4 &&
+                                    Math.abs(h10 - flatRef) < 1e-4 &&
+                                    Math.abs(h11 - flatRef) < 1e-4 &&
+                                    Math.abs(h01 - flatRef) < 1e-4
+                                );
+                                if (isFlatTop) {
+                                    _greedyMaskPos[cellIdx] = ((matId << 16) | (myRank << 12) | (bIdxVal << 8) | getLightPadded(x, y + 1, z)) >>> 0;
+                                    hasTop = true;
+                                } else {
+                                    _greedyMaskPos[cellIdx] = 0;
+                                    emitLiquidQuad(2, matId, h00, bIdxVal, getLightPadded(x, y + 1, z), wxWorld, wyWorld, wzWorld, 1, 1, h10, h11, h01);
+                                }
+                            }
+
+                            // 底面 (-Y)
+                            const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
+                            if (dnRaw === 0 || (!isFullCubeLiquidOccluding(dnRaw) && rawToBlockId[dnRaw] !== myType)) {
+                                _greedyMaskNeg[cellIdx] = ((matId << 16) | (myRank << 12) | (bIdxVal << 8) | getLightPadded(x, y - 1, z)) >>> 0;
+                                hasBot = true;
+                            } else {
+                                _greedyMaskNeg[cellIdx] = 0;
+                            }
+
+                            // 水平4側面（隣接チャンク未ロード境界は壁を出さない）
+                            if (x < 15) {
+                                if (shouldShowLiquidSide(myType, voxelData[vIdx + STRIDE_X])) {
+                                    emitLiquidQuad(0, matId, h10, bIdxVal, getLightPadded(x + 1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h11);
+                                }
+                            } else if (voxPX !== null) {
+                                if (shouldShowLiquidSide(myType, getRawPadded(16, y, z))) {
+                                    emitLiquidQuad(0, matId, h10, bIdxVal, getLightPadded(16, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h11);
+                                }
+                            }
+
+                            if (x > 0) {
+                                if (shouldShowLiquidSide(myType, voxelData[vIdx - STRIDE_X])) {
+                                    emitLiquidQuad(1, matId, h01, bIdxVal, getLightPadded(x - 1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h00);
+                                }
+                            } else if (voxNX !== null) {
+                                if (shouldShowLiquidSide(myType, getRawPadded(-1, y, z))) {
+                                    emitLiquidQuad(1, matId, h01, bIdxVal, getLightPadded(-1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h00);
+                                }
+                            }
+
+                            if (z < 15) {
+                                if (shouldShowLiquidSide(myType, voxelData[vIdx + STRIDE_Z])) {
+                                    emitLiquidQuad(4, matId, h11, bIdxVal, getLightPadded(x, y, z + 1), wxWorld, wyWorld, wzWorld, 1, 1, h01);
+                                }
+                            } else if (voxPZ !== null) {
+                                if (shouldShowLiquidSide(myType, getRawPadded(x, y, 16))) {
+                                    emitLiquidQuad(4, matId, h11, bIdxVal, getLightPadded(x, y, 16), wxWorld, wyWorld, wzWorld, 1, 1, h01);
+                                }
+                            }
+
+                            if (z > 0) {
+                                if (shouldShowLiquidSide(myType, voxelData[vIdx - STRIDE_Z])) {
+                                    emitLiquidQuad(5, matId, h00, bIdxVal, getLightPadded(x, y, z - 1), wxWorld, wyWorld, wzWorld, 1, 1, h10);
+                                }
+                            } else if (voxNZ !== null) {
+                                if (shouldShowLiquidSide(myType, getRawPadded(x, y, -1))) {
+                                    emitLiquidQuad(5, matId, h00, bIdxVal, getLightPadded(x, y, -1), wxWorld, wyWorld, wzWorld, 1, 1, h10);
+                                }
+                            }
+                        }
+                    }
+
+                    if (hasTop) runLiquidSlice2D(_greedyMaskPos, 2, y);
+                    if (hasBot) runLiquidSlice2D(_greedyMaskNeg, 3, y);
+                }
+            }
+
+            // マテリアル別バッチを 不透明(0) / 半透明キューブ(1) / 水(2) の 3 バケットへ分離パック
+            const packUsedBatches = (wantBucket) => {
                 let totalVerts = 0;
                 let totalIndices = 0;
                 for (let i = 0; i < _usedMatIds.length; i++) {
                     const mid = _usedMatIds[i];
-                    const isTrans = !!(matIsTranslucent && matIsTranslucent[mid] === 1);
-                    if (isTrans !== wantTranslucent) continue;
+                    const bucket = matIsTranslucent ? matIsTranslucent[mid] : 0;
+                    if (bucket !== wantBucket) continue;
                     const b = _matBatches[mid];
                     if (b && b.vCount > 0 && b.iCount > 0) {
                         totalVerts += b.vCount;
@@ -1301,6 +1694,7 @@ function buildChunkInWorker(msg) {
                 const finalPos = new Float32Array(totalVerts * 3);
                 const finalCol = new Uint8Array(totalVerts * 3);
                 const finalBCol = new Uint8Array(totalVerts * 3);
+                const finalAtlas = new Uint8Array(totalVerts * 4);
                 const finalUv = new Float32Array(totalVerts * 2);
                 const useUint16Idx = (totalVerts <= 65535);
                 const finalIdx = useUint16Idx ? new Uint16Array(totalIndices) : new Uint32Array(totalIndices);
@@ -1311,8 +1705,8 @@ function buildChunkInWorker(msg) {
 
                 for (let i = 0; i < _usedMatIds.length; i++) {
                     const mid = _usedMatIds[i];
-                    const isTrans = !!(matIsTranslucent && matIsTranslucent[mid] === 1);
-                    if (isTrans !== wantTranslucent) continue;
+                    const bucket = matIsTranslucent ? matIsTranslucent[mid] : 0;
+                    if (bucket !== wantBucket) continue;
                     const b = _matBatches[mid];
                     if (!b || b.vCount === 0 || b.iCount === 0) continue;
 
@@ -1321,6 +1715,7 @@ function buildChunkInWorker(msg) {
                     finalPos.set(b.pos.subarray(0, vc * 3), vOffset * 3);
                     finalCol.set(b.col.subarray(0, vc * 3), vOffset * 3);
                     finalBCol.set(b.bCol.subarray(0, vc * 3), vOffset * 3);
+                    finalAtlas.set(b.atlas.subarray(0, vc * 4), vOffset * 4);
                     finalUv.set(b.uv.subarray(0, vc * 2), vOffset * 2);
 
                     const srcIdx = b.idx;
@@ -1333,11 +1728,12 @@ function buildChunkInWorker(msg) {
                     iOffset += ic;
                 }
 
-                transferables.push(finalPos.buffer, finalCol.buffer, finalBCol.buffer, finalUv.buffer, finalIdx.buffer);
+                transferables.push(finalPos.buffer, finalCol.buffer, finalBCol.buffer, finalAtlas.buffer, finalUv.buffer, finalIdx.buffer);
                 return {
                     pos: finalPos.buffer,
                     col: finalCol.buffer,
                     bCol: finalBCol.buffer,
+                    atlas: finalAtlas.buffer,
                     uv: finalUv.buffer,
                     idx: finalIdx.buffer,
                     isUint16Idx: useUint16Idx,
@@ -1345,8 +1741,9 @@ function buildChunkInWorker(msg) {
                 };
             };
 
-            cubePayload = packUsedBatches(false);
-            translucentPayload = packUsedBatches(true);
+            cubePayload = packUsedBatches(0);
+            translucentPayload = packUsedBatches(1);
+            waterPayload = packUsedBatches(2);
 
             releaseUsedBatches();
         }
@@ -1404,16 +1801,24 @@ function buildChunkInWorker(msg) {
                     }
                 }
 
-                const batch = getOrAcquireMatBatch(matId);
+                const groupCrossId = (matGroupMatId && matGroupMatId[matId] > 0) ? matGroupMatId[matId] : matId;
+                const batch = getOrAcquireMatBatch(groupCrossId);
                 ensureBatchCap(batch, tVc, tIc);
 
                 const vBase = batch.vCount;
                 const bPos = batch.pos;
                 const bCol = batch.col;
                 const bBCol = batch.bCol;
+                const bAtlas = batch.atlas;
                 const bIdx = batch.idx;
+                const mOff = matId << 2;
+                const ax = matAtlasInfo ? matAtlasInfo[mOff] : 0;
+                const ay = matAtlasInfo ? matAtlasInfo[mOff + 1] : 0;
+                const az = matAtlasInfo ? matAtlasInfo[mOff + 2] : 0;
+                const aw = matAtlasInfo ? matAtlasInfo[mOff + 3] : 0;
 
                 let p = vBase * 3;
+                let ap = vBase * 4;
                 for (let o = 0; o < tLen3; o += 3) {
                     bPos[p] = tPos[o] + wx;
                     bPos[p + 1] = tPos[o + 1] + wy;
@@ -1424,6 +1829,10 @@ function buildChunkInWorker(msg) {
                     bBCol[p] = br;
                     bBCol[p + 1] = bg;
                     bBCol[p + 2] = bb;
+                    bAtlas[ap++] = ax;
+                    bAtlas[ap++] = ay;
+                    bAtlas[ap++] = az;
+                    bAtlas[ap++] = aw;
                     p += 3;
                 }
 
@@ -1452,6 +1861,7 @@ function buildChunkInWorker(msg) {
                 const dPos = new Float32Array(dTotalVerts * 3);
                 const dCol = new Uint8Array(dTotalVerts * 3);
                 const dBCol = new Uint8Array(dTotalVerts * 3);
+                const dAtlas = new Uint8Array(dTotalVerts * 4);
                 const dUv = new Float32Array(dTotalVerts * 2);
                 const dUseU16 = (dTotalVerts <= 65535);
                 const dIdx = dUseU16 ? new Uint16Array(dTotalIndices) : new Uint32Array(dTotalIndices);
@@ -1469,6 +1879,7 @@ function buildChunkInWorker(msg) {
                     dPos.set(b.pos.subarray(0, vc * 3), vOff * 3);
                     dCol.set(b.col.subarray(0, vc * 3), vOff * 3);
                     dBCol.set(b.bCol.subarray(0, vc * 3), vOff * 3);
+                    dAtlas.set(b.atlas.subarray(0, vc * 4), vOff * 4);
                     dUv.set(b.uv.subarray(0, vc * 2), vOff * 2);
 
                     const srcIdx = b.idx;
@@ -1481,11 +1892,12 @@ function buildChunkInWorker(msg) {
                     iOff += ic;
                 }
 
-                transferables.push(dPos.buffer, dCol.buffer, dBCol.buffer, dUv.buffer, dIdx.buffer);
+                transferables.push(dPos.buffer, dCol.buffer, dBCol.buffer, dAtlas.buffer, dUv.buffer, dIdx.buffer);
                 detailPayload = {
                     pos: dPos.buffer,
                     col: dCol.buffer,
                     bCol: dBCol.buffer,
+                    atlas: dAtlas.buffer,
                     uv: dUv.buffer,
                     idx: dIdx.buffer,
                     isUint16Idx: dUseU16,
@@ -1503,12 +1915,13 @@ function buildChunkInWorker(msg) {
             customBuf = customArr.buffer;
         }
 
-        if (cubePayload || translucentPayload || detailPayload || customBuf) {
+        if (cubePayload || waterPayload || translucentPayload || detailPayload || customBuf) {
             sectionsOut[sy] = {
                 sy,
                 minY: secMinY,
                 maxY: secMaxY,
                 cube: cubePayload,
+                water: waterPayload,
                 translucent: translucentPayload,
                 detail: detailPayload,
                 customBuf
@@ -1557,6 +1970,8 @@ self.onmessage = function (e) {
         styleLeafCoreMats = new Uint16Array(msg.styleLeafCoreMats);
         matBiomeMode = new Uint8Array(msg.matBiomeMode);
         matIsTranslucent = msg.matIsTranslucent ? new Uint8Array(msg.matIsTranslucent) : null;
+        matGroupMatId = msg.matGroupMatId ? new Uint16Array(msg.matGroupMatId) : null;
+        matAtlasInfo = msg.matAtlasInfo ? new Uint8Array(msg.matAtlasInfo) : null;
         _matBatches = new Array(matBiomeMode.length).fill(null);
         _usedMatIds.length = 0;
         initialized = true;

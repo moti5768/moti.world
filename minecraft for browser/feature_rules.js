@@ -1,120 +1,142 @@
 import { BIOME_TYPES } from './biomes/biomes.js';
 
 /**
- * Minecraft Beta 1.8 BiomeDecorator 準拠のバイオーム別生成ルール
- * ※各バイオームの rules 内 chance 合計は必ず 1.0 以下
+ * Minecraft Java Edition (1.7.10〜1.12.2) BiomeDecorator.java 準拠のバイオーム別生成数テーブル
+ * 実行順: 2マス植物 → 木 → 巨大キノコ → 花 → 草・シダ → 枯れ木 → キノコ → サトウキビ → サボテン → 積雪・凍結
  */
+const JAVA_DECORATOR_BASE = {
+    doubleGrassPerChunk: 0,
+    largeFernPerChunk: 0,
+    doubleFlowerMin: 0,
+    doubleFlowerRange: 0,
+    doubleFlowerPool: null,
+    treesPerChunk: 0,
+    extraTreeChance: 0.1,
+    treePicker: 'oak',
+    bigMushroomsPerChunk: 0,
+    flowersPerChunk: 2,
+    flowerMode: 'default',
+    grassPerChunk: 1,
+    fernChance: 0.0,
+    deadBushPerChunk: 0,
+    mushroomsPerChunk: 0,
+    reedsPerChunk: 10,
+    cactiPerChunk: 0
+};
+
+function decoratorRule(overrides) {
+    return Object.freeze({ ...JAVA_DECORATOR_BASE, ...overrides });
+}
+
 export const FeatureRules = {
-    // 海洋 (Ocean): 植生なし
-    [BIOME_TYPES.OCEAN]: {
-        attempts: 0,
-        rules: []
-    },
+    // 海洋 (Ocean): 小島があれば Java 既定の草・花・サトウキビ・低確率オークが生成
+    [BIOME_TYPES.OCEAN]: decoratorRule({
+        treesPerChunk: 0,
+        extraTreeChance: 0.1,
+        treePicker: 'oak',
+        flowersPerChunk: 2,
+        grassPerChunk: 1,
+        reedsPerChunk: 10
+    }),
 
-    // 川 (River): 植生なし
-    [BIOME_TYPES.RIVER]: {
-        attempts: 0,
-        rules: []
-    },
+    // 川 (River): 河岸の草地にのみ草・花・サトウキビが生成
+    [BIOME_TYPES.RIVER]: decoratorRule({
+        treesPerChunk: -999,
+        extraTreeChance: 0.0,
+        flowersPerChunk: 2,
+        grassPerChunk: 1,
+        reedsPerChunk: 10
+    }),
 
-    // 平原 (Plains): 草・2マス草・チューリップ/フランスギク/ヒナソウ等の多品種花畑＋水辺サトウキビ
-    [BIOME_TYPES.PLAINS]: {
-        attempts: 22,
-        rules: [
-            { feature: 'GRASS_PATCH', chance: 0.42, isStructure: false },
-            { feature: 'DOUBLE_GRASS_PATCH', chance: 0.16, isStructure: false },
-            { feature: 'PLAINS_FLOWER_PATCH', chance: 0.24, isStructure: false },
-            { feature: 'SUGAR_CANE_PATCH', chance: 0.10, isStructure: false }
-        ]
-    },
+    // 平原 (Plains): Java BiomePlains 準拠（ノイズ<-0.8でチューリップ帯、>= -0.8で2マス草7回＋通常花）
+    [BIOME_TYPES.PLAINS]: decoratorRule({
+        doubleGrassPerChunk: 7,
+        treesPerChunk: 0,
+        extraTreeChance: 0.05,
+        treePicker: 'oak',
+        flowersPerChunk: 4,
+        flowerMode: 'plains',
+        grassPerChunk: 10,
+        reedsPerChunk: 10
+    }),
 
-    // 森林 (Forest): オーク＋白樺の混交林 ＋ 下草・2マス草・バラの低木/ボタン/ライラック＋キノコ
-    [BIOME_TYPES.FOREST]: {
-        attempts: 40,
-        rules: [
-            { feature: 'OAK_TREE', chance: 0.34, isStructure: true },
-            { feature: 'BIRCH_TREE', chance: 0.10, isStructure: true },
-            { feature: 'GRASS_PATCH', chance: 0.16, isStructure: false },
-            { feature: 'DOUBLE_GRASS_PATCH', chance: 0.06, isStructure: false },
-            { feature: 'FLOWER_PATCH', chance: 0.05, isStructure: false },
-            { feature: 'ROSE_PATCH', chance: 0.04, isStructure: false },
-            { feature: 'DOUBLE_FLOWER_PATCH', chance: 0.06, isStructure: false },
-            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.03, isStructure: false },
-            { feature: 'MUSHROOM_RED_PATCH', chance: 0.02, isStructure: false },
-            { feature: 'SUGAR_CANE_PATCH', chance: 0.06, isStructure: false }
-        ]
-    },
+    // 森林 (Forest): Java BiomeForest 準拠（木10本: オーク80%/白樺20%、2マス花 nextInt(5)-3）
+    [BIOME_TYPES.FOREST]: decoratorRule({
+        doubleFlowerMin: -3,
+        doubleFlowerRange: 5,
+        doubleFlowerPool: ['ROSE_BUSH', 'PEONY'],
+        treesPerChunk: 10,
+        extraTreeChance: 0.1,
+        treePicker: 'forest',
+        flowersPerChunk: 2,
+        flowerMode: 'default',
+        grassPerChunk: 2,
+        reedsPerChunk: 10
+    }),
 
-    // タイガ (Taiga): 高密度の針葉樹林 ＋ シダ・大きなシダ・下草
-    [BIOME_TYPES.TAIGA]: {
-        attempts: 34,
-        rules: [
-            { feature: 'TAIGA_TREE', chance: 0.44, isStructure: true },
-            { feature: 'FERN_PATCH', chance: 0.14, isStructure: false },
-            { feature: 'LARGE_FERN_PATCH', chance: 0.08, isStructure: false },
-            { feature: 'GRASS_PATCH', chance: 0.08, isStructure: false },
-            { feature: 'FLOWER_PATCH', chance: 0.03, isStructure: false },
-            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.03, isStructure: false }
-        ]
-    },
+    // タイガ (Taiga): Java BiomeTaiga 準拠（針葉樹10本、大きなシダ7回、下草の80%がシダ）
+    [BIOME_TYPES.TAIGA]: decoratorRule({
+        largeFernPerChunk: 7,
+        treesPerChunk: 10,
+        extraTreeChance: 0.1,
+        treePicker: 'taiga',
+        flowersPerChunk: 2,
+        flowerMode: 'default',
+        grassPerChunk: 1,
+        fernChance: 0.8,
+        reedsPerChunk: 10
+    }),
 
-    // 湿地 (Swampland): ツタ付き沼地の木 ＋ 巨大キノコ ＋ ヒスイラン ＋ 下草 ＋ サトウキビ
-    [BIOME_TYPES.SWAMPLAND]: {
-        attempts: 26,
-        rules: [
-            { feature: 'SWAMP_TREE', chance: 0.14, isStructure: true },
-            { feature: 'HUGE_BROWN_MUSHROOM', chance: 0.06, isStructure: true },
-            { feature: 'HUGE_RED_MUSHROOM', chance: 0.05, isStructure: true },
-            { feature: 'MUSHROOM_BROWN_PATCH', chance: 0.16, isStructure: false },
-            { feature: 'MUSHROOM_RED_PATCH', chance: 0.10, isStructure: false },
-            { feature: 'SWAMP_ORCHID_PATCH', chance: 0.10, isStructure: false },
-            { feature: 'GRASS_PATCH', chance: 0.14, isStructure: false },
-            { feature: 'DEADBUSH', chance: 0.05, isStructure: false },
-            { feature: 'SUGAR_CANE_PATCH', chance: 0.14, isStructure: false }
-        ]
-    },
+    // 湿地 (Swampland): Java BiomeSwamp 準拠（沼地の木2本、ヒスイラン1、枯れ木1、キノコ8、サトウキビ20）
+    [BIOME_TYPES.SWAMPLAND]: decoratorRule({
+        treesPerChunk: 2,
+        extraTreeChance: 0.1,
+        treePicker: 'swamp',
+        bigMushroomsPerChunk: 0,
+        flowersPerChunk: 1,
+        flowerMode: 'swamp',
+        grassPerChunk: 1,
+        deadBushPerChunk: 1,
+        mushroomsPerChunk: 8,
+        reedsPerChunk: 20
+    }),
 
-    // 山岳丘陵 (Extreme Hills): 疎らなオークと点在する草・花（Beta 1.8: trees=0〜1, grass=1）
-    [BIOME_TYPES.EXTREME_HILLS]: {
-        attempts: 14,
-        rules: [
-            { feature: 'OAK_TREE', chance: 0.05, isStructure: true },
-            { feature: 'GRASS_PATCH', chance: 0.28, isStructure: false },
-            { feature: 'FLOWER_PATCH', chance: 0.06, isStructure: false },
-            { feature: 'ROSE_PATCH', chance: 0.03, isStructure: false }
-        ]
-    },
+    // 山岳丘陵 (Extreme Hills): Java BiomeHills 準拠（疎らな木: 針葉樹2/3・オーク1/3）
+    [BIOME_TYPES.EXTREME_HILLS]: decoratorRule({
+        treesPerChunk: 0,
+        extraTreeChance: 0.1,
+        treePicker: 'hills',
+        flowersPerChunk: 2,
+        flowerMode: 'default',
+        grassPerChunk: 1,
+        reedsPerChunk: 10
+    }),
 
-    // 砂漠 (Desert): サボテン ＋ 枯れ木 ＋ 水辺サトウキビ（Beta 1.8 の地表実密度準拠）
-    [BIOME_TYPES.DESERT]: {
-        attempts: 16,
-        rules: [
-            { feature: 'CACTUS_PATCH', chance: 0.07, isStructure: true },
-            { feature: 'DEADBUSH_PATCH', chance: 0.14, isStructure: false },
-            { feature: 'SUGAR_CANE_PATCH', chance: 0.12, isStructure: false }
-        ]
-    },
+    // 砂漠 (Desert): Java BiomeDesert 準拠（木なし、枯れ木2、サトウキビ60、サボテン10）
+    [BIOME_TYPES.DESERT]: decoratorRule({
+        treesPerChunk: -999,
+        extraTreeChance: 0.0,
+        flowersPerChunk: 0,
+        grassPerChunk: 0,
+        deadBushPerChunk: 2,
+        reedsPerChunk: 60,
+        cactiPerChunk: 10
+    }),
 
-    // 花の森 (Flower Forest): オーク＆シラカバの疎林 ＋ 高密度グラデーション花畑＆2マス花
-    [BIOME_TYPES.FLOWER_FOREST]: {
-        attempts: 48,
-        rules: [
-            { feature: 'FLOWER_FOREST_PATCH', chance: 0.42, isStructure: false },
-            { feature: 'DOUBLE_FLOWER_PATCH', chance: 0.18, isStructure: false },
-            { feature: 'OAK_TREE', chance: 0.14, isStructure: true },
-            { feature: 'BIRCH_TREE', chance: 0.08, isStructure: true },
-            { feature: 'GRASS_PATCH', chance: 0.08, isStructure: false },
-            { feature: 'DOUBLE_GRASS_PATCH', chance: 0.03, isStructure: false },
-            { feature: 'SUGAR_CANE_PATCH', chance: 0.03, isStructure: false }
-        ]
-    },
+    // 花の森 (Flower Forest): Java BiomeForest(FLOWER) 準拠（木6本、花100回、2マス花 nextInt(5)-1）
+    [BIOME_TYPES.FLOWER_FOREST]: decoratorRule({
+        doubleFlowerMin: -1,
+        doubleFlowerRange: 5,
+        doubleFlowerPool: ['ROSE_BUSH', 'PEONY'],
+        treesPerChunk: 6,
+        extraTreeChance: 0.1,
+        treePicker: 'forest',
+        flowersPerChunk: 100,
+        flowerMode: 'flower_forest',
+        grassPerChunk: 1,
+        reedsPerChunk: 10
+    }),
 
     // フォールバック
-    Default: {
-        attempts: 12,
-        rules: [
-            { feature: 'GRASS_PATCH', chance: 0.25, isStructure: false },
-            { feature: 'FLOWER_PATCH', chance: 0.05, isStructure: false }
-        ]
-    }
+    Default: decoratorRule({})
 };

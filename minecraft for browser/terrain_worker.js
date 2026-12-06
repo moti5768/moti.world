@@ -56,13 +56,15 @@ self.onmessage = (e) => {
         }
 
         const data = new Uint16Array(65536);
+        const biome24 = new Uint8Array(576);
         terrainEngine.generateChunkBaseTerrain(
             cx,
             cz,
             data,
             SEA_LEVEL,
             BLOCK_IDS,
-            BIOME_LIST
+            BIOME_LIST,
+            biome24
         );
         self.postMessage({
             type: "chunk",
@@ -71,7 +73,8 @@ self.onmessage = (e) => {
             cx,
             cz,
             isPrimary: !!msg.isPrimary,
-            buffer: data.buffer
-        }, [data.buffer]);
+            buffer: data.buffer,
+            biome24Buffer: biome24.buffer
+        }, [data.buffer, biome24.buffer]);
     }
 };

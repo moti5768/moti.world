@@ -3,7 +3,10 @@
         {
             "id": "wooden",
             "prefix": "WOODEN",
-            "material": "PLANKS_OAK"
+            "material": [
+                "PLANKS_OAK",
+                "PLANKS_BIRCH"
+            ]
         },
         {
             "id": "stone",
@@ -39,6 +42,17 @@
             }
         },
         {
+            "id": "birch_planks",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "LOG_BIRCH"
+            ],
+            "result": {
+                "key": "PLANKS_BIRCH",
+                "count": 4
+            }
+        },
+        {
             "id": "stick",
             "type": "crafting_shaped",
             "pattern": [
@@ -46,7 +60,10 @@
                 "P"
             ],
             "key": {
-                "P": "PLANKS_OAK"
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ]
             },
             "result": {
                 "key": "STICK",
@@ -61,7 +78,10 @@
                 "PP"
             ],
             "key": {
-                "P": "PLANKS_OAK"
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ]
             },
             "result": {
                 "key": "CRAFTING_TABLE",
@@ -123,7 +143,10 @@
             "id": "oak_button",
             "type": "crafting_shapeless",
             "ingredients": [
-                "PLANKS_OAK"
+                [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ]
             ],
             "result": {
                 "key": "OAK_BUTTON",
@@ -148,7 +171,10 @@
                 "PP"
             ],
             "key": {
-                "P": "PLANKS_OAK"
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ]
             },
             "result": {
                 "key": "OAK_PRESSURE_PLATE",
@@ -214,7 +240,10 @@
             "type": "crafting_shapeless",
             "ingredients": [
                 "COBBLE_STONE",
-                "TALLGRASS"
+                [
+                    "VINE",
+                    "TALLGRASS"
+                ]
             ],
             "result": {
                 "key": "COBBLE_STONE_MOSSY",
@@ -230,7 +259,10 @@
                 "PPP"
             ],
             "key": {
-                "P": "PLANKS_OAK"
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ]
             },
             "result": {
                 "key": "CHEST",
@@ -262,7 +294,10 @@
                 "PP"
             ],
             "key": {
-                "P": "PLANKS_OAK"
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ]
             },
             "result": {
                 "key": "OAK_DOOR",
@@ -277,7 +312,10 @@
                 "PPP"
             ],
             "key": {
-                "P": "PLANKS_OAK"
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ]
             },
             "result": {
                 "key": "OAK_TRAPDOOR",
@@ -526,7 +564,10 @@
                 "CRC"
             ],
             "key": {
-                "P": "PLANKS_OAK",
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ],
                 "C": "COBBLE_STONE",
                 "I": "IRON_INGOT",
                 "R": "REDSTONE_WIRE"
@@ -569,6 +610,217 @@
                 "key": "OBSERVER",
                 "count": 1
             }
+        },
+        {
+            "id": "planks_birch_fence",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PSP",
+                "PSP"
+            ],
+            "key": {
+                "P": "PLANKS_BIRCH",
+                "S": "STICK"
+            },
+            "result": {
+                "key": "PLANKS_BIRCH_FENCE",
+                "count": 3
+            }
+        },
+        {
+            "id": "planks_birch_slab",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PPP"
+            ],
+            "key": {
+                "P": "PLANKS_BIRCH"
+            },
+            "result": {
+                "key": "PLANKS_BIRCH_SLAB",
+                "count": 6
+            }
+        },
+        {
+            "id": "planks_birch_stairs",
+            "type": "crafting_shaped",
+            "pattern": [
+                "P  ",
+                "PP ",
+                "PPP"
+            ],
+            "key": {
+                "P": "PLANKS_BIRCH"
+            },
+            "result": {
+                "key": "PLANKS_BIRCH_STAIRS",
+                "count": 4
+            }
+        },
+        {
+            "id": "iron_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "III",
+                "III",
+                "III"
+            ],
+            "key": {
+                "I": "IRON_INGOT"
+            },
+            "result": {
+                "key": "IRON_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "iron_ingot_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "IRON_BLOCK"
+            ],
+            "result": {
+                "key": "IRON_INGOT",
+                "count": 9
+            }
+        },
+        {
+            "id": "gold_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "GGG",
+                "GGG",
+                "GGG"
+            ],
+            "key": {
+                "G": "GOLD_INGOT"
+            },
+            "result": {
+                "key": "GOLD_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "gold_ingot_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "GOLD_BLOCK"
+            ],
+            "result": {
+                "key": "GOLD_INGOT",
+                "count": 9
+            }
+        },
+        {
+            "id": "diamond_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "DDD",
+                "DDD",
+                "DDD"
+            ],
+            "key": {
+                "D": "DIAMOND"
+            },
+            "result": {
+                "key": "DIAMOND_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "diamond_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "DIAMOND_BLOCK"
+            ],
+            "result": {
+                "key": "DIAMOND",
+                "count": 9
+            }
+        },
+        {
+            "id": "lapis_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "LLL",
+                "LLL",
+                "LLL"
+            ],
+            "key": {
+                "L": [
+                    "LAPIS_LAZULI",
+                    "BLUE_DYE"
+                ]
+            },
+            "result": {
+                "key": "LAPIS_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "lapis_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "LAPIS_BLOCK"
+            ],
+            "result": {
+                "key": "BLUE_DYE",
+                "count": 9
+            }
+        },
+        {
+            "id": "coal_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "CCC",
+                "CCC",
+                "CCC"
+            ],
+            "key": {
+                "C": "COAL"
+            },
+            "result": {
+                "key": "COAL_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "coal_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "COAL_BLOCK"
+            ],
+            "result": {
+                "key": "COAL",
+                "count": 9
+            }
+        },
+        {
+            "id": "emerald_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "EEE",
+                "EEE",
+                "EEE"
+            ],
+            "key": {
+                "E": "EMERALD"
+            },
+            "result": {
+                "key": "EMERALD_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "emerald_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "EMERALD_BLOCK"
+            ],
+            "result": {
+                "key": "EMERALD",
+                "count": 9
+            }
         }
     ],
     "smelting": [
@@ -609,7 +861,10 @@
         },
         {
             "id": "charcoal_from_log",
-            "ingredient": "LOG_OAK",
+            "ingredient": [
+                "LOG_OAK",
+                "LOG_BIRCH"
+            ],
             "result": "CHARCOAL",
             "experience": 0.15,
             "cookingtime": 200
@@ -622,6 +877,27 @@
             "cookingtime": 200
         },
         {
+            "id": "diamond_from_ore",
+            "ingredient": "DIAMOND_ORE",
+            "result": "DIAMOND",
+            "experience": 1.0,
+            "cookingtime": 200
+        },
+        {
+            "id": "emerald_from_ore",
+            "ingredient": "EMERALD_ORE",
+            "result": "EMERALD",
+            "experience": 1.0,
+            "cookingtime": 200
+        },
+        {
+            "id": "brick_from_clay",
+            "ingredient": "CLAY",
+            "result": "BRICK",
+            "experience": 0.3,
+            "cookingtime": 200
+        },
+        {
             "id": "smoothstone_slab_smelt",
             "ingredient": "STONE_SLAB",
             "result": "SMOOTHSTONE_SLAB",
@@ -630,14 +906,19 @@
         }
     ],
     "fuels": {
+        "COAL_BLOCK": 16000,
         "COAL": 1600,
         "CHARCOAL": 1600,
         "LOG_OAK": 300,
+        "LOG_BIRCH": 300,
         "PLANKS_OAK": 300,
+        "PLANKS_BIRCH": 300,
         "CRAFTING_TABLE": 300,
         "CHEST": 300,
         "PLANKS_OAK_FENCE": 300,
+        "PLANKS_BIRCH_FENCE": 300,
         "PLANKS_OAK_STAIRS": 300,
+        "PLANKS_BIRCH_STAIRS": 300,
         "OAK_TRAPDOOR": 300,
         "OAK_PRESSURE_PLATE": 300,
         "LADDER": 300,
@@ -648,9 +929,11 @@
         "WOODEN_SWORD": 200,
         "WOODEN_HOE": 200,
         "PLANKS_OAK_SLAB": 150,
+        "PLANKS_BIRCH_SLAB": 150,
         "STICK": 100,
         "OAK_BUTTON": 100,
         "SAPLING_OAK": 100,
+        "SAPLING_BIRCH": 100,
         "DEADBUSH": 100,
         "WHITE_WOOL": 100,
         "WHITE_WOOL_CARPET": 67

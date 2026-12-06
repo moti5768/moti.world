@@ -51,6 +51,9 @@ const JAVA_LAVA_ACCEL = 0.02;           // LivingEntity#travel (溶岩内水平�
 const JAVA_LAVA_SWIM_UP = 0.04;         // LivingEntity#jumpInLiquid
 const JAVA_LAVA_GRAVITY = 0.02;         // gravity / 4.0 (水より重く沈降)
 const JAVA_LAVA_DRAG = 0.5;             // 溶岩特有の強い粘性ドラッグ
+const JAVA_FLUID_JUMP_THRESHOLD = 0.4;  // Entity#getFluidJumpThreshold (目線>0.4のプレイヤーは0.4)
+const JAVA_WATER_PUSH_SCALE = 0.014;    // Entity#updateFluidHeightAndDoFluidPushing (水流押し流し)
+const JAVA_LAVA_PUSH_SCALE = 0.0023333333; // Overworld 溶岩押し流し (0.007 / 3)
 const JAVA_LADDER_MAX_XZ = 0.15;
 const JAVA_LADDER_MAX_DOWN = -0.15;     // 降下 3.00 blocks/s
 const JAVA_LADDER_CLIMB_Y = 0.2;        // 重力後 0.1176 -> 登り 2.35 blocks/s
@@ -99,6 +102,10 @@ export function createPhysicsEngine(deps) {
     let pendingGroundFriction = JAVA_AIR_DRAG_XZ;
     let pendingOnLadder = false;
     let pendingWaterSprint = false;
+    let stepStartY = 0;
+    let stepStartVelY = 0;
+    let waterFluidHeight = 0;
+    let lavaFluidHeight = 0;
 
     // --- GC防止用 再利用オブジェクト・バッファ群 ---
     const _tempAABB = new THREE.Box3();
@@ -120,8 +127,8 @@ export function createPhysicsEngine(deps) {
     const _swimRight = new THREE.Vector3();
     const _swimVel = new THREE.Vector3();
     const _swimLookDir = new THREE.Vector3();
-    const _waterSamplePoints = Array.from({ length: 6 }, () => new THREE.Vector3());
-    const _waterCellCache = new Map();
+    const _fluidFreeBox = new THREE.Box3();
+    const _flowVecOut = { x: 0, y: 0, z: 0 };
 
     const _rayDirTmp = new THREE.Vector3();
     const _rayRotatedBoxTmp = new THREE.Box3();
@@ -428,6 +435,8 @@ export function createPhysicsEngine(deps) {
     function axisSeparatedCollisionResolve(dt) {
         const pos = player.position;
         const vel = player.velocity;
+        stepStartY = pos.y;
+        stepStartVelY = vel.y;
         lastHorizontalCollision = false;
         lastLandedThisStep = false;
 
@@ -485,7 +494,7 @@ export function createPhysicsEngine(deps) {
         let hitZ = Math.abs(dz - resZ) > 1e-6;
 
         let steppedUp = false;
-        if (allowStep && (player.onGround || hitGround || inFluid) && (hitX || hitZ)) {
+        if (allowStep && (player.onGround || hitGround) && (hitX || hitZ)) {
             const upY = clipAxisY(oMinX, oMinY, oMinZ, oMaxX, oMaxY, oMaxZ, MAX_STEP_HEIGHT, boxCount);
             if (upY > 1e-4) {
                 const upMinY = oMinY + upY;
@@ -861,60 +870,210 @@ export function createPhysicsEngine(deps) {
         player.onGround = checkAABBCollision(_groundProbeBox);
     }
 
-    function isPlayerInFluid(targetBlockId) {
-        if (!targetBlockId) return false;
-        const { min, max } = getPlayerAABB();
-        const midY = (min.y + max.y) / 2;
-        const topY = max.y - 0.1;
+    function getFluidBlockRaw(x, y, z) {
+        if (y < 0 || y >= CHUNK_HEIGHT) return 0;
+        const v = getChunkBlock(x >> 4, z >> 4, x & 15, y, z & 15);
+        return (v !== null && v !== undefined) ? v : getVoxelAtWorld(x, y, z, true);
+    }
 
-        _waterSamplePoints[0].set(min.x, min.y, min.z);
-        _waterSamplePoints[1].set(max.x, min.y, min.z);
-        _waterSamplePoints[2].set(min.x, min.y, max.z);
-        _waterSamplePoints[3].set(max.x, min.y, max.z);
-        _waterSamplePoints[4].set((min.x + max.x) / 2, midY, (min.z + max.z) / 2);
-        _waterSamplePoints[5].set((min.x + max.x) / 2, topY, (min.z + max.z) / 2);
+    function getFluidSurfaceHeight(x, y, z, targetBlockId, rawVal) {
+        if (y + 1 < CHUNK_HEIGHT) {
+            const aboveRaw = getFluidBlockRaw(x, y + 1, z);
+            if (getRawBlockId(aboveRaw) === targetBlockId) return 1.0;
+        }
+        const meta = getRawLocalState(rawVal);
+        if (((meta >> 3) & 1) !== 0) return 8.0 / 9.0;
+        return (8 - (meta & 7)) / 9.0;
+    }
 
-        let fluidCount = 0;
-        let isHeadInFluid = false;
-        _waterCellCache.clear();
+    function getFluidIdAtPoint(wx, wy, wz) {
+        const bx = Math.floor(wx) | 0;
+        const by = Math.floor(wy) | 0;
+        const bz = Math.floor(wz) | 0;
+        if (by < 0 || by >= CHUNK_HEIGHT) return BLOCK_TYPES.SKY;
 
-        for (let i = 0; i < 6; i++) {
-            const point = _waterSamplePoints[i];
-            const x = Math.floor(point.x);
-            const y = Math.floor(point.y);
-            const z = Math.floor(point.z);
+        const raw = getFluidBlockRaw(bx, by, bz);
+        if (raw <= 0) return BLOCK_TYPES.SKY;
+        const id = getRawBlockId(raw);
+        if (id !== BLOCK_TYPES.WATER && id !== BLOCK_TYPES.LAVA) return BLOCK_TYPES.SKY;
 
-            const ox = x + 30000;
-            const oz = z + 30000;
-            const numericKey = ox + oz * 100000 + (y + 100) * 10000000000;
+        const surfY = by + getFluidSurfaceHeight(bx, by, bz, id, raw);
+        return (wy < surfY) ? id : BLOCK_TYPES.SKY;
+    }
 
-            let blockValue = _waterCellCache.get(numericKey);
-            if (blockValue === undefined) {
-                const cx = getChunkCoord(x);
-                const cz = getChunkCoord(z);
-                blockValue = getChunkBlock(cx, cz, x & 15, y, z & 15) ?? getVoxelAtWorld(x, y, z, true);
-                _waterCellCache.set(numericKey, blockValue);
+    function containsAnyFluid(aabb) {
+        const minX = aabb.min.x + 1e-4, maxX = aabb.max.x - 1e-4;
+        const minY = aabb.min.y + 1e-4, maxY = aabb.max.y - 1e-4;
+        const minZ = aabb.min.z + 1e-4, maxZ = aabb.max.z - 1e-4;
+
+        const ix0 = Math.floor(minX) | 0, ix1 = Math.floor(maxX) | 0;
+        const iy0 = Math.floor(minY) | 0, iy1 = Math.floor(maxY) | 0;
+        const iz0 = Math.floor(minZ) | 0, iz1 = Math.floor(maxZ) | 0;
+
+        for (let y = iy0; y <= iy1; y = (y + 1) | 0) {
+            if (y < 0 || y >= CHUNK_HEIGHT) continue;
+            for (let x = ix0; x <= ix1; x = (x + 1) | 0) {
+                for (let z = iz0; z <= iz1; z = (z + 1) | 0) {
+                    const raw = getFluidBlockRaw(x, y, z);
+                    if (raw <= 0) continue;
+                    const id = getRawBlockId(raw);
+                    if (id !== BLOCK_TYPES.WATER && id !== BLOCK_TYPES.LAVA) continue;
+                    const surfY = y + getFluidSurfaceHeight(x, y, z, id, raw);
+                    if (minY < surfY && maxY > y) {
+                        return true;
+                    }
+                }
             }
+        }
+        return false;
+    }
 
-            const blockId = getRawBlockId(blockValue);
-            const matched = (blockId === targetBlockId);
+    function computeFluidFlowAt(x, y, z, targetBlockId, myHeight, myRaw, out) {
+        let fx = 0.0;
+        let fy = 0.0;
+        let fz = 0.0;
 
-            if (i < 5) {
-                if (matched) fluidCount++;
+        const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+        for (let i = 0; i < 4; i++) {
+            const dx = dirs[i][0];
+            const dz = dirs[i][1];
+            const nx = x + dx;
+            const nz = z + dz;
+            const nRaw = getFluidBlockRaw(nx, y, nz);
+            const nId = getRawBlockId(nRaw);
+
+            if (nId === targetBlockId) {
+                const nH = getFluidSurfaceHeight(nx, y, nz, targetBlockId, nRaw);
+                const diff = myHeight - nH;
+                fx += dx * diff;
+                fz += dz * diff;
             } else {
-                isHeadInFluid = matched;
+                const nCfg = nId > 0 ? blockConfigFastArray[nId] : null;
+                if ((!nCfg || nCfg.collision === false) && y > 0) {
+                    const bRaw = getFluidBlockRaw(nx, y - 1, nz);
+                    if (getRawBlockId(bRaw) === targetBlockId) {
+                        const bH = getFluidSurfaceHeight(nx, y - 1, nz, targetBlockId, bRaw);
+                        const diff = myHeight - (bH - (8.0 / 9.0));
+                        fx += dx * diff;
+                        fz += dz * diff;
+                    }
+                }
             }
         }
 
-        return (fluidCount > 0) || isHeadInFluid;
+        if (((getRawLocalState(myRaw) >> 3) & 1) !== 0) {
+            let nearSolid = false;
+            for (let i = 0; i < 4; i++) {
+                const nx = x + dirs[i][0];
+                const nz = z + dirs[i][1];
+                const id0 = getRawBlockId(getFluidBlockRaw(nx, y, nz));
+                const id1 = getRawBlockId(getFluidBlockRaw(nx, y + 1, nz));
+                const c0 = id0 > 0 ? blockConfigFastArray[id0] : null;
+                const c1 = id1 > 0 ? blockConfigFastArray[id1] : null;
+                if ((c0 && c0.collision !== false) || (c1 && c1.collision !== false)) {
+                    nearSolid = true;
+                    break;
+                }
+            }
+            if (nearSolid) {
+                const hLen = Math.hypot(fx, fz);
+                if (hLen > 1e-6) {
+                    fx /= hLen;
+                    fz /= hLen;
+                }
+                fy -= 6.0;
+            }
+        }
+
+        const len = Math.hypot(fx, fy, fz);
+        if (len > 1e-6) {
+            out.x = fx / len;
+            out.y = fy / len;
+            out.z = fz / len;
+        } else {
+            out.x = 0;
+            out.y = 0;
+            out.z = 0;
+        }
+    }
+
+    /**
+     * Java Edition Entity#updateFluidHeightAndDoFluidPushing 完全準拠
+     * - AABB を 0.001 縮小して実水位と交差判定
+     * - 飛行中でなければ水流・溶岩流の押し流しベクトルを velocity へ加算
+     */
+    function updateFluidHeightAndPush(targetBlockId, pushScale) {
+        if (!targetBlockId) return 0;
+        const aabb = getPlayerAABB();
+        const minX = aabb.min.x + 0.001, maxX = aabb.max.x - 0.001;
+        const minY = aabb.min.y + 0.001, maxY = aabb.max.y - 0.001;
+        const minZ = aabb.min.z + 0.001, maxZ = aabb.max.z - 0.001;
+
+        const ix0 = Math.floor(minX) | 0, ix1 = Math.floor(maxX) | 0;
+        const iy0 = Math.floor(minY) | 0, iy1 = Math.floor(maxY) | 0;
+        const iz0 = Math.floor(minZ) | 0, iz1 = Math.floor(maxZ) | 0;
+
+        let maxFluidH = 0;
+        let found = false;
+        let pushX = 0, pushY = 0, pushZ = 0;
+        let pushCount = 0;
+        const canPush = !getFlightMode();
+
+        for (let y = iy0; y <= iy1; y = (y + 1) | 0) {
+            if (y < 0 || y >= CHUNK_HEIGHT) continue;
+            for (let x = ix0; x <= ix1; x = (x + 1) | 0) {
+                for (let z = iz0; z <= iz1; z = (z + 1) | 0) {
+                    const raw = getFluidBlockRaw(x, y, z);
+                    if (raw <= 0 || getRawBlockId(raw) !== targetBlockId) continue;
+
+                    const cellH = getFluidSurfaceHeight(x, y, z, targetBlockId, raw);
+                    const surfY = y + cellH;
+                    if (surfY < minY) continue;
+
+                    found = true;
+                    const overlapH = surfY - minY;
+                    if (overlapH > maxFluidH) maxFluidH = overlapH;
+
+                    if (canPush) {
+                        computeFluidFlowAt(x, y, z, targetBlockId, cellH, raw, _flowVecOut);
+                        const weight = (overlapH < 0.4) ? overlapH : 1.0;
+                        pushX += _flowVecOut.x * weight;
+                        pushY += _flowVecOut.y * weight;
+                        pushZ += _flowVecOut.z * weight;
+                        pushCount++;
+                    }
+                }
+            }
+        }
+
+        if (found && canPush && pushCount > 0) {
+            const len = Math.hypot(pushX, pushY, pushZ);
+            if (len > 1e-6) {
+                const inv = (1.0 / pushCount) * pushScale;
+                player.velocity.x += pushX * inv;
+                player.velocity.y += pushY * inv;
+                player.velocity.z += pushZ * inv;
+            }
+        }
+
+        return found ? maxFluidH : 0;
     }
 
     function isPlayerEntireBodyInWater() {
-        return isPlayerInFluid(BLOCK_TYPES.WATER);
+        waterFluidHeight = updateFluidHeightAndPush(BLOCK_TYPES.WATER, JAVA_WATER_PUSH_SCALE);
+        return waterFluidHeight > 0;
     }
 
     function isPlayerInLava() {
-        return isPlayerInFluid(BLOCK_TYPES.LAVA);
+        lavaFluidHeight = updateFluidHeightAndPush(BLOCK_TYPES.LAVA, JAVA_LAVA_PUSH_SCALE);
+        return lavaFluidHeight > 0;
+    }
+
+    function isFreeForFluidExit(dx, dy, dz) {
+        const aabb = getPlayerAABB(player.position);
+        _fluidFreeBox.min.set(aabb.min.x + dx, aabb.min.y + dy, aabb.min.z + dz);
+        _fluidFreeBox.max.set(aabb.max.x + dx, aabb.max.y + dy, aabb.max.z + dz);
+        return !checkAABBCollision(_fluidFreeBox) && !containsAnyFluid(_fluidFreeBox);
     }
 
     function updateUnderwaterPhysics() {
@@ -923,24 +1082,35 @@ export function createPhysicsEngine(deps) {
         const isUsingItem = getIsUsingItem();
 
         pendingPhysicsMode = "water";
-        pendingOnLadder = false;
+        pendingOnLadder = isOnLadder();
         pendingWaterSprint = dashActive && !sneakActive && !isUsingItem;
-        jumpCooldown = 0;
 
-        // 本家 LivingEntity#travel (水中): 水平加速 0.02、浮上/潜水 ±0.04
-        applyJavaMoveRelative(JAVA_WATER_ACCEL, false, isUsingItem);
-
-        if (pendingWaterSprint && (keys["w"] || keys["arrowup"])) {
-            camera.getWorldDirection(_swimLookDir);
-            player.velocity.y += _swimLookDir.y * 0.024;
+        // 本家 LivingEntity#aiStep: 深水(>0.4)または浮遊中は swim up(+0.04)、浅瀬(<=0.4)接地中は通常ジャンプ(0.42)
+        if (!keys[" "] && !getJumpRequest()) {
+            jumpCooldown = 0;
+        } else if (jumpCooldown > 0) {
+            jumpCooldown--;
         }
 
         if (keys[" "] || getJumpRequest()) {
-            player.velocity.y += JAVA_WATER_SWIM_UP;
+            if (!player.onGround || waterFluidHeight > JAVA_FLUID_JUMP_THRESHOLD) {
+                player.velocity.y += JAVA_WATER_SWIM_UP;
+            } else if (jumpCooldown === 0) {
+                player.velocity.y = JAVA_JUMP_VELOCITY;
+                jumpCooldown = 10;
+            }
         } else if (keys["shift"] || sneakActive) {
             player.velocity.y -= JAVA_WATER_SWIM_UP;
         }
         setJumpRequest(false);
+
+        // 本家 LivingEntity#travel (水中): 水平加速 0.02
+        applyJavaMoveRelative(JAVA_WATER_ACCEL, false, isUsingItem);
+
+        if (pendingWaterSprint && waterFluidHeight > JAVA_FLUID_JUMP_THRESHOLD && (keys["w"] || keys["arrowup"])) {
+            camera.getWorldDirection(_swimLookDir);
+            player.velocity.y += _swimLookDir.y * 0.024;
+        }
     }
 
     function updateLavaPhysics() {
@@ -948,19 +1118,29 @@ export function createPhysicsEngine(deps) {
         const isUsingItem = getIsUsingItem();
 
         pendingPhysicsMode = "lava";
-        pendingOnLadder = false;
+        pendingOnLadder = isOnLadder();
         pendingWaterSprint = false;
-        jumpCooldown = 0;
 
-        // 本家 LivingEntity#travel (溶岩内): 水平加速 0.02、ダッシュ泳ぎなし、浮上/潜水 ±0.04
-        applyJavaMoveRelative(JAVA_LAVA_ACCEL, false, isUsingItem);
+        if (!keys[" "] && !getJumpRequest()) {
+            jumpCooldown = 0;
+        } else if (jumpCooldown > 0) {
+            jumpCooldown--;
+        }
 
         if (keys[" "] || getJumpRequest()) {
-            player.velocity.y += JAVA_LAVA_SWIM_UP;
+            if (!player.onGround || lavaFluidHeight > JAVA_FLUID_JUMP_THRESHOLD) {
+                player.velocity.y += JAVA_LAVA_SWIM_UP;
+            } else if (jumpCooldown === 0) {
+                player.velocity.y = JAVA_JUMP_VELOCITY;
+                jumpCooldown = 10;
+            }
         } else if (keys["shift"] || sneakActive) {
             player.velocity.y -= JAVA_LAVA_SWIM_UP;
         }
         setJumpRequest(false);
+
+        // 本家 LivingEntity#travel (溶岩内): 水平加速 0.02、ダッシュ泳ぎなし
+        applyJavaMoveRelative(JAVA_LAVA_ACCEL, false, isUsingItem);
     }
 
     /**
@@ -974,36 +1154,50 @@ export function createPhysicsEngine(deps) {
             vel.z *= JAVA_AIR_DRAG_XZ;
             vel.y *= JAVA_FLY_VERTICAL_DRAG;
         } else if (pendingPhysicsMode === "water") {
+            if (lastHorizontalCollision && pendingOnLadder) {
+                vel.y = JAVA_LADDER_CLIMB_Y;
+            }
             const dragXZ = pendingWaterSprint ? JAVA_WATER_SPRINT_DRAG : JAVA_WATER_DRAG;
             vel.x *= dragXZ;
             vel.z *= dragXZ;
             vel.y *= JAVA_WATER_DRAG;
 
-            // 本家 getFluidFallingAdjustedMovement: 緩やかな自然沈降
+            // 本家 LivingEntity#getFluidFallingAdjustedMovement (gravity / 16 = 0.005)
             if (!pendingWaterSprint) {
-                vel.y -= JAVA_WATER_GRAVITY;
+                let nextVy = vel.y - JAVA_WATER_GRAVITY;
+                if (stepStartVelY <= 0 && Math.abs(vel.y - JAVA_WATER_GRAVITY) >= JAVA_VELOCITY_EPSILON && Math.abs(nextVy) < JAVA_VELOCITY_EPSILON) {
+                    nextVy = -JAVA_VELOCITY_EPSILON;
+                }
+                vel.y = nextVy;
             }
 
-            // 本家 LivingEntity#travel: 水面で岸の壁にぶつかりながら浮上すると岸へ跳び上がる
-            if (lastHorizontalCollision && (keys[" "] || keys["w"] || keys["arrowup"])) {
-                _moveTempVec.set(player.position.x, player.position.y + 0.6, player.position.z);
-                if (!checkAABBCollision(getPlayerAABB(_moveTempVec))) {
-                    vel.y = JAVA_WATER_EXIT_BOOST;
-                }
+            // 本家 LivingEntity#travel: 水平衝突かつ +0.6 上方が非衝突＆非液体なら 0.3 で岸へ跳び上がる
+            if (lastHorizontalCollision && isFreeForFluidExit(vel.x, vel.y + 0.6 - player.position.y + stepStartY, vel.z)) {
+                vel.y = JAVA_WATER_EXIT_BOOST;
             }
         } else if (pendingPhysicsMode === "lava") {
-            // 本家 LivingEntity#travel (溶岩): 全軸 0.5倍粘性ドラッグ + 重力 0.02
-            vel.x *= JAVA_LAVA_DRAG;
-            vel.y *= JAVA_LAVA_DRAG;
-            vel.z *= JAVA_LAVA_DRAG;
+            if (lastHorizontalCollision && pendingOnLadder) {
+                vel.y = JAVA_LADDER_CLIMB_Y;
+            }
+            // 本家 LivingEntity#travel (溶岩): 浅瀬(<=0.4)は垂直ドラッグ0.8＋緩降下、深部(>0.4)は全軸0.5
+            if (lavaFluidHeight <= JAVA_FLUID_JUMP_THRESHOLD) {
+                vel.x *= JAVA_LAVA_DRAG;
+                vel.y *= JAVA_WATER_DRAG;
+                vel.z *= JAVA_LAVA_DRAG;
+                let nextVy = vel.y - JAVA_WATER_GRAVITY;
+                if (stepStartVelY <= 0 && Math.abs(vel.y - JAVA_WATER_GRAVITY) >= JAVA_VELOCITY_EPSILON && Math.abs(nextVy) < JAVA_VELOCITY_EPSILON) {
+                    nextVy = -JAVA_VELOCITY_EPSILON;
+                }
+                vel.y = nextVy;
+            } else {
+                vel.x *= JAVA_LAVA_DRAG;
+                vel.y *= JAVA_LAVA_DRAG;
+                vel.z *= JAVA_LAVA_DRAG;
+            }
             vel.y -= JAVA_LAVA_GRAVITY;
 
-            // 溶岩池の縁から岸へ這い上がるジャンプ
-            if (lastHorizontalCollision && (keys[" "] || keys["w"] || keys["arrowup"])) {
-                _moveTempVec.set(player.position.x, player.position.y + 0.6, player.position.z);
-                if (!checkAABBCollision(getPlayerAABB(_moveTempVec))) {
-                    vel.y = JAVA_WATER_EXIT_BOOST;
-                }
+            if (lastHorizontalCollision && isFreeForFluidExit(vel.x, vel.y + 0.6 - player.position.y + stepStartY, vel.z)) {
+                vel.y = JAVA_WATER_EXIT_BOOST;
             }
         } else {
             // 通常モード（地上・空中・ハシゴ）
@@ -1257,6 +1451,7 @@ export function createPhysicsEngine(deps) {
         isOnLadder,
         isPlayerEntireBodyInWater,
         isPlayerInLava,
+        getFluidIdAtPoint,
         updateUnderwaterPhysics,
         updateLavaPhysics,
         applyPostMovePhysics,
@@ -1270,6 +1465,10 @@ export function createPhysicsEngine(deps) {
             pendingGroundFriction = JAVA_AIR_DRAG_XZ;
             pendingOnLadder = false;
             pendingWaterSprint = false;
+            stepStartY = 0;
+            stepStartVelY = 0;
+            waterFluidHeight = 0;
+            lavaFluidHeight = 0;
         }
     };
 }

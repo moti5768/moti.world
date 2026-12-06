@@ -348,5 +348,64 @@ defineBlocks({
             bottom: "textures/blocks/tnt_bottom.png",
             side: "textures/blocks/tnt_side.png"
         }
+    },
+    IRON_BLOCK: cube("iron_block", "textures/blocks/iron_block.png", {
+        hardness: 5.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 1,
+        fallbackTexture: "textures/blocks/iron_ore.png"
+    }),
+    GOLD_BLOCK: cube("gold_block", "textures/blocks/gold_block.png", {
+        hardness: 3.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 2,
+        fallbackTexture: "textures/blocks/gold_ore.png"
+    }),
+    DIAMOND_BLOCK: cube("diamond_block", "textures/blocks/diamond_block.png", {
+        hardness: 5.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 2,
+        fallbackTexture: "textures/blocks/diamond_ore.png"
+    }),
+    LAPIS_BLOCK: cube("lapis_block", "textures/blocks/lapis_block.png", {
+        hardness: 3.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 1,
+        fallbackTexture: "textures/blocks/lapis_ore.png"
+    }),
+    COAL_BLOCK: cube("coal_block", "textures/blocks/coal_block.png", {
+        hardness: 5.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/coal_ore.png"
+    }),
+    EMERALD_BLOCK: cube("emerald_block", "textures/blocks/emerald_block.png", {
+        hardness: 5.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 2,
+        fallbackTexture: "textures/blocks/emerald_ore.png"
+    }),
+    MOB_SPAWNER: {
+        name: "mob_spawner",
+        creativeTab: "functional",
+        blockEntityType: "minecraft:mob_spawner",
+        hardness: 5.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        noDrop: true,
+        transparent: true,
+        alphaCutout: true,
+        lightOpacity: 1,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        textures: { all: "textures/blocks/mob_spawner.png" },
+        fallbackTexture: "textures/blocks/cobblestone_mossy.png"
     }
 });

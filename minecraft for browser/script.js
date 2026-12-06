@@ -52,11 +52,12 @@ import {
     BIOME_COUNT,
     getBiomeTemperatureAt,
     isSnowyTemperature,
+    isSnowyAt,
     getPrecipitationAt
 } from './biomes/biomes.js';
 import { createBeta18TerrainEngine } from './world/beta18_terrain.js';
 
-import { Features } from './features.js';
+import { Features, createJavaChunkRandom, pickJavaFlower, sampleJavaPlantNoise } from './features.js';
 import { FeatureRules } from './feature_rules.js';
 
 import {
@@ -238,6 +239,7 @@ function bumpChunkEditVersion(key) {
 export const ChunkSaveManager = {
     modifiedChunks: new Map(),
     workerBaseCache: new Map(),      // Web Worker で事前生成した未装飾ベース地形の一時待機キャッシュ（回路・保存対象から完全隔離）
+    workerBiomeAreaCache: new Map(), // Web Worker / 同期生成で算出済みの 24x24 バイオーム配列キャッシュ
     playerModifiedKeys: new Set(),   // プレイヤー編集済み・セーブ読込済みチャンク（自動回収から保護・永続保存対象）
     dirtySaveKeys: new Set(),        // 前回セーブ以降に新たに編集されたチャンク（高速差分セーブ対象）
     featuresAppliedChunks: new Set(),// Phase 1: 木・草花・構造物配置済みチャンク
@@ -344,14 +346,21 @@ export const ChunkSaveManager = {
 
     // 1. Beta 1.8 準拠 3D密度地形の生成（terrain_worker.js と100%共有）
     generateBaseTerrain: function (cx, cz) {
-        return Beta18Terrain.generateChunkBaseTerrain(
+        const key = encodeChunkKey(cx, cz);
+        const biome24 = new Uint8Array(576);
+        const res = Beta18Terrain.generateChunkBaseTerrain(
             cx,
             cz,
             this._sharedDataBuffer,
             SEA_LEVEL,
             BLOCK_TYPES,
-            BIOME_CONFIG
+            BIOME_CONFIG,
+            biome24
         );
+        if (!chunkBiomeColorCache.has(key)) {
+            this.workerBiomeAreaCache.set(key, biome24);
+        }
+        return res;
     },
 
     // 1. ベース地形（デコレーション無し）のみを安全に確保・取得する
@@ -457,6 +466,8 @@ export const ChunkSaveManager = {
     _decoGridPlayerMod: new Uint8Array(9),
     _decoGridInit: new Uint8Array(9),
     _decoNonSurfaceTable: null,
+    _decoTopY: new Int16Array(256),
+    _decoLandY: new Int16Array(256),
 
     // 4-A. Phase 1: 木・草花・構造物のみを配置（積雪は全隣接3x3のFeatures完了後に別パスで実行）
     applyFeaturesOnly: function (cx, cz) {
@@ -472,15 +483,22 @@ export const ChunkSaveManager = {
         const centerData = this.getOrCreateBaseTerrain(cx, cz);
         if (this.playerModifiedKeys.has(selfKey)) return;
 
-        const sampleBiome = _getBiomeAt(baseX + 8, baseZ + 8);
-        const biomeRuleConfig = FeatureRules[sampleBiome.id] ?? FeatureRules[sampleBiome.name] ?? FeatureRules['Default'];
+        const cachedBiomeEntry = chunkBiomeColorCache.get(selfKey);
+        const cachedBiomeIds = cachedBiomeEntry ? cachedBiomeEntry.ids : null;
+        const cachedBiome24 = cachedBiomeIds ? null : this.workerBiomeAreaCache.get(selfKey);
+        const getLocalBiomeId = (lx, lz) => {
+            if (cachedBiomeIds) return cachedBiomeIds[(lz << 4) | lx];
+            if (cachedBiome24) return cachedBiome24[((lz + 4) * 24) + (lx + 4)];
+            return _getBiomeAt(baseX + lx, baseZ + lz).id;
+        };
 
-        const attempts = biomeRuleConfig.attempts;
-        const rules = biomeRuleConfig.rules;
-        if (attempts === 0 || rules.length === 0) return;
+        const sampleBiome = BIOME_CONFIG[getLocalBiomeId(8, 8)] || BIOME_CONFIG[0];
+        const biomeRuleConfig = FeatureRules[sampleBiome.id] ?? FeatureRules[sampleBiome.name] ?? FeatureRules['Default'];
+        if (!biomeRuleConfig) return;
 
         const {
-            SKY, WATER, LAVA, LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH,
+            SKY, WATER, LAVA, DIRT, SAND, GRAVEL, CLAY, GRANITE, DIORITE, ANDESITE,
+            LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH,
             MUSHROOM_BLOCK_RED, MUSHROOM_BLOCK_BROWN, MUSHROOM_STEM,
             TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN, DEADBUSH, CACTUS,
             SUGAR_CANE, VINE, SNOW_LAYER
@@ -535,6 +553,11 @@ export const ChunkSaveManager = {
 
         const getBlockWorld = (wx, wy, wz) => {
             if (wy < 0 || wy >= CHUNK_HEIGHT) return SKY;
+            const lx = wx - baseX;
+            const lz = wz - baseZ;
+            if (((lx | lz) & ~15) === 0) {
+                return getRawBlockId(centerData[wy | (lz << 8) | (lx << 12)]);
+            }
             const dx = (wx >> 4) - cx + 1;
             const dz = (wz >> 4) - cz + 1;
             if (dx < 0 || dx > 2 || dz < 0 || dz > 2) {
@@ -545,8 +568,70 @@ export const ChunkSaveManager = {
             return getRawBlockId(gridData[slot][idx]);
         };
 
+        // 16x16 列の最上段高度と陸地高度を 1 回だけ事前算出（毎回の縦スキャンをゼロ化）
+        const topYArr = this._decoTopY;
+        const landYArr = this._decoLandY;
+        let hasAnyLand = false;
+        for (let lz = 0; lz < 16; lz++) {
+            const zOff = lz << 8;
+            const rowOff = lz << 4;
+            for (let lx = 0; lx < 16; lx++) {
+                const colBase = zOff | (lx << 12);
+                let topY = seaLevel + 1;
+                let landY = -1;
+                let foundTop = false;
+
+                let y = 191;
+                while (y >= 7) {
+                    if (
+                        (centerData[colBase | y] | centerData[colBase | (y - 1)] | centerData[colBase | (y - 2)] | centerData[colBase | (y - 3)] |
+                            centerData[colBase | (y - 4)] | centerData[colBase | (y - 5)] | centerData[colBase | (y - 6)] | centerData[colBase | (y - 7)]) !== 0
+                    ) {
+                        break;
+                    }
+                    y -= 8;
+                }
+                for (; y >= 1; y--) {
+                    const raw = centerData[colBase | y];
+                    if (raw === 0) continue;
+                    if (!foundTop) {
+                        topY = y + 1;
+                        foundTop = true;
+                    }
+                    if (y < seaLevel) break;
+                    const block = getRawBlockId(raw);
+                    if (block === WATER || block === LAVA) break;
+                    if (nonSurface[block] === 0) {
+                        landY = y + 1;
+                        if (landY > seaLevel) hasAnyLand = true;
+                        break;
+                    }
+                }
+                topYArr[rowOff | lx] = topY;
+                landYArr[rowOff | lx] = landY;
+            }
+        }
+
         const setBlockFast = (wx, wy, wz, blockId, allowOverwrite, allowLeafOverwrite) => {
             if (wy < 0 || wy >= CHUNK_HEIGHT) return;
+            const lxLocal = wx - baseX;
+            const lzLocal = wz - baseZ;
+            if (((lxLocal | lzLocal) & ~15) === 0) {
+                const idx = (wy | (lzLocal << 8) | (lxLocal << 12)) | 0;
+                const oldRaw = centerData[idx];
+                const currentId = getRawBlockId(oldRaw);
+                if (currentId === SKY || (allowLeafOverwrite && repTbl[currentId] === 1) || allowOverwrite) {
+                    const packed = blockId & 0xFFFF;
+                    if (oldRaw === packed) return;
+                    centerData[idx] = packed;
+                    if (packed !== 0) {
+                        const cIdx = (lzLocal << 4) | lxLocal;
+                        if ((wy + 1) > topYArr[cIdx]) topYArr[cIdx] = wy + 1;
+                    }
+                }
+                return;
+            }
+
             const dx = (wx >> 4) - cx + 1;
             const dz = (wz >> 4) - cz + 1;
             if (dx < 0 || dx > 2 || dz < 0 || dz > 2) {
@@ -557,7 +642,9 @@ export const ChunkSaveManager = {
             if (gridMod[slot] !== 0) return;
 
             const dataArray = gridData[slot];
-            const idx = (wy | ((wz & 15) << 8) | ((wx & 15) << 12)) | 0;
+            const lxW = wx & 15;
+            const lzW = wz & 15;
+            const idx = (wy | (lzW << 8) | (lxW << 12)) | 0;
             const oldRaw = dataArray[idx];
             const currentId = getRawBlockId(oldRaw);
 
@@ -565,65 +652,450 @@ export const ChunkSaveManager = {
                 const packed = blockId & 0xFFFF;
                 if (oldRaw === packed) return;
                 dataArray[idx] = packed;
-                if (slot !== 4) {
-                    const nKey = gridKey[slot];
-                    this._markByKey(nKey, wy);
-                    if (chunkLightCache.has(nKey) || loadedChunks.has(nKey) || LightWorkerPool.isPending(nKey) || MeshWorkerPool.isPending(nKey)) {
-                        bumpChunkEditVersion(nKey);
-                        _decoTouchedNeighbors.add(nKey);
-                    }
+                const nKey = gridKey[slot];
+                this._markByKey(nKey, wy);
+                if (chunkLightCache.has(nKey) || loadedChunks.has(nKey) || LightWorkerPool.isPending(nKey) || MeshWorkerPool.isPending(nKey)) {
+                    bumpChunkEditVersion(nKey);
+                    _decoTouchedNeighbors.add(nKey);
                 }
             }
+        };
+
+        // キノコの日陰判定を自チャンク内 O(1) 早期リターン化
+        const isShadedFast = (wx, wy, wz) => {
+            if (wy < 60) return true;
+            const lx = wx - baseX;
+            const lz = wz - baseZ;
+            if (((lx | lz) & ~15) === 0) {
+                const topY = topYArr[(lz << 4) | lx];
+                if (wy + 1 >= topY) return false;
+                const colBase = (lz << 8) | (lx << 12);
+                const maxY = (topY - 1 < wy + 24) ? (topY - 1) : (wy + 24);
+                for (let y = wy + 1; y <= maxY; y++) {
+                    if (centerData[colBase | y] !== 0) return true;
+                }
+                return false;
+            }
+            const maxY = (wy + 24 < 254) ? (wy + 24) : 254;
+            for (let y = wy + 1; y <= maxY; y++) {
+                if (getBlockWorld(wx, y, wz) !== SKY) return true;
+            }
+            return false;
         };
 
         // 木・構造物は葉・草花・雪の上書きを許可し、草花はSKYのみ配置する
         const setBlockStructure = (wx, wy, wz, bid, ow) => setBlockFast(wx, wy, wz, bid, ow, true);
         const setBlockPlant = (wx, wy, wz, bid, ow) => setBlockFast(wx, wy, wz, bid, ow, false);
 
-        for (let i = 0; i < attempts; i = (i + 1) | 0) {
-            let h = Math.imul(baseX ^ (baseZ << 16), 16777619);
-            h = Math.imul(h ^ (currentSeed + i), 16777619);
-            h = (h ^ (h >>> 16)) >>> 0;
+        const rng = createJavaChunkRandom(currentSeed, cx, cz);
+        const geoRng = createJavaChunkRandom((currentSeed ^ 0x51A7E1) >>> 0, cx, cz);
+        const isOpaqueForLake = (bid) => _isOpaqueBlock[bid] === 1;
 
-            const lx = ((h & 0xFFFF) * 16) >> 16;
-            const lz = (((h >>> 16) & 0xFFFF) * 16) >> 16;
-            const worldX = baseX + lx;
-            const worldZ = baseZ + lz;
-
-            let rnd = ((Math.imul(h, 31) >>> 0) / 4294967296);
-
-            // 自然地形は Y<=128 のため 144 から走査し無駄な空ループを削減
-            const colBase = (lz << 8) | (lx << 12);
-            let surfaceY = -1;
-            for (let y = 144; y >= seaLevel; y--) {
-                const raw = centerData[colBase | y];
-                if (raw === 0) continue;
-                const block = getRawBlockId(raw);
-                if (block === WATER || block === LAVA) {
-                    break;
-                }
-                if (nonSurface[block] === 0) {
-                    surfaceY = y + 1;
-                    break;
+        // 0-A. 地表・地下の小池パス（Java ChunkProviderOverworld#populate: 水池 1/4, 溶岩池 1/8）
+        let lakeCarved = false;
+        if (WATER && sampleBiome.hasPrecipitation !== false && geoRng.nextInt(4) === 0) {
+            const lx = geoRng.nextInt(16);
+            const ly = geoRng.nextInt(256);
+            const lz = geoRng.nextInt(16);
+            if (Features.JAVA_LAKE(baseX + lx, ly, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, WATER, isOpaqueForLake)) {
+                lakeCarved = true;
+            }
+        }
+        if (LAVA && geoRng.nextInt(8) === 0) {
+            const lx = geoRng.nextInt(16);
+            const ly = geoRng.nextInt(geoRng.nextInt(248) + 8);
+            const lz = geoRng.nextInt(16);
+            if (ly < seaLevel || geoRng.nextInt(10) === 0) {
+                if (Features.JAVA_LAKE(baseX + lx, ly, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, LAVA, isOpaqueForLake)) {
+                    lakeCarved = true;
                 }
             }
+        }
 
-            if (surfaceY <= seaLevel || surfaceY >= CHUNK_HEIGHT) continue;
-
-            for (let j = 0; j < rules.length; j = (j + 1) | 0) {
-                const rule = rules[j];
-                const chance = rule.chance;
-
-                if (rnd < chance) {
-                    const featureFunc = Features[rule.feature];
-                    if (featureFunc) {
-                        const setter = rule.isStructure ? setBlockStructure : setBlockPlant;
-                        featureFunc(worldX, surfaceY, worldZ, setter, rnd / chance, getBlockWorld, worldX, worldZ);
+        // 池が生成されたチャンクのみ 16x16 の地表高さを再同期（池の水面への木生成を防止）
+        if (lakeCarved) {
+            hasAnyLand = false;
+            for (let lz = 0; lz < 16; lz++) {
+                const zOff = lz << 8;
+                const rowOff = lz << 4;
+                for (let lx = 0; lx < 16; lx++) {
+                    const colBase = zOff | (lx << 12);
+                    let topY = seaLevel + 1;
+                    let landY = -1;
+                    let foundTop = false;
+                    let y = 191;
+                    while (y >= 7) {
+                        if (
+                            (centerData[colBase | y] | centerData[colBase | (y - 1)] | centerData[colBase | (y - 2)] | centerData[colBase | (y - 3)] |
+                                centerData[colBase | (y - 4)] | centerData[colBase | (y - 5)] | centerData[colBase | (y - 6)] | centerData[colBase | (y - 7)]) !== 0
+                        ) {
+                            break;
+                        }
+                        y -= 8;
                     }
-                    break;
+                    for (; y >= 1; y--) {
+                        const raw = centerData[colBase | y];
+                        if (raw === 0) continue;
+                        if (!foundTop) {
+                            topY = y + 1;
+                            foundTop = true;
+                        }
+                        if (y < seaLevel) break;
+                        const block = getRawBlockId(raw);
+                        if (block === WATER || block === LAVA) break;
+                        if (nonSurface[block] === 0) {
+                            landY = y + 1;
+                            if (landY > seaLevel) hasAnyLand = true;
+                            break;
+                        }
+                    }
+                    topYArr[rowOff | lx] = topY;
+                    landYArr[rowOff | lx] = landY;
                 }
-                rnd -= chance;
-                if (rnd < 0) break;
+            }
+        }
+
+        // 0-A2. 地下ダンジョンパス（Java Edition 1.6.4以前 WorldGenDungeons 準拠: 8回試行）
+        if (BLOCK_TYPES.COBBLE_STONE && BLOCK_TYPES.CHEST && BLOCK_TYPES.MOB_SPAWNER) {
+            const chestId = BLOCK_TYPES.CHEST;
+            const chestHasFacing = hasBlockStateProp(chestId, "facing");
+            if (!this._dungeonLootPool) {
+                const rawPool = [
+                    { key: "IRON_INGOT", min: 1, max: 4 },
+                    { key: "BREAD", min: 1, max: 1 },
+                    { key: "WHEAT", min: 1, max: 4 },
+                    { key: "GUNPOWDER", min: 1, max: 4 },
+                    { key: "STRING", min: 1, max: 4 },
+                    { key: "BUCKET", min: 1, max: 1 },
+                    { key: "REDSTONE_WIRE", min: 1, max: 4 },
+                    { key: "COAL", min: 1, max: 4 },
+                    { key: "BONE", min: 1, max: 4 },
+                    { key: "GOLD_INGOT", min: 1, max: 3 },
+                    { key: "LEATHER", min: 1, max: 3 },
+                    { key: "APPLE", min: 1, max: 1 }
+                ];
+                this._dungeonLootPool = rawPool.filter((item) => keyToId(item.key) > 0);
+            }
+            const lootPool = this._dungeonLootPool;
+
+            const dungeonCallbacks = {
+                makeChestRaw: (facing) => chestHasFacing
+                    ? packRawBlock(chestId, setBlockStateProp(chestId, 0, "facing", facing))
+                    : chestId,
+                onPlaceChest: (wx, wy, wz, dRng) => {
+                    if (BlockEntityManager.get(wx, wy, wz)) return;
+                    const slots = new Array(27).fill(null);
+                    if (lootPool.length > 0) {
+                        for (let r = 0; r < 8; r++) {
+                            const entry = lootPool[dRng.nextInt(lootPool.length)];
+                            const count = entry.min + dRng.nextInt(entry.max - entry.min + 1);
+                            const slotIdx = dRng.nextInt(27);
+                            slots[slotIdx] = { key: entry.key, count };
+                        }
+                    }
+                    BlockEntityManager.create(wx, wy, wz, "minecraft:chest", { slots });
+                },
+                onPlaceSpawner: (wx, wy, wz, dRng) => {
+                    if (BlockEntityManager.get(wx, wy, wz)) return;
+                    const pick = dRng.nextInt(4);
+                    const mobType = (pick === 0)
+                        ? MOB_TYPES.SKELETON
+                        : ((pick === 3) ? MOB_TYPES.SPIDER : MOB_TYPES.ZOMBIE);
+                    BlockEntityManager.create(wx, wy, wz, "minecraft:mob_spawner", { mobType, delay: 20 });
+                }
+            };
+
+            let maxDungeonY = seaLevel;
+            for (let i = 0; i < 256; i++) {
+                if (topYArr[i] > maxDungeonY) maxDungeonY = topYArr[i];
+            }
+
+            for (let d = 0; d < 8; d++) {
+                const lx = geoRng.nextInt(16);
+                const ly = geoRng.nextInt(128);
+                const lz = geoRng.nextInt(16);
+                if (ly <= 6 || ly >= maxDungeonY - 4) continue;
+                Features.JAVA_DUNGEON(
+                    baseX + lx, ly, baseZ + lz,
+                    setBlockStructure, geoRng, getBlockWorld, isOpaqueForLake, dungeonCallbacks
+                );
+            }
+        }
+
+        // 0-B. 水底の砂・砂利・粘土ディスクパス（Java BiomeDecorator: 砂3回・粘土1回・砂利1回）
+        if (WATER) {
+            const findWaterBedY = (lx, lz) => {
+                const colBase = (lz << 8) | (lx << 12);
+                const startY = Math.min(CHUNK_HEIGHT - 2, topYArr[(lz << 4) | lx] - 1);
+                if (startY <= 1 || getRawBlockId(centerData[colBase | startY]) !== WATER) return -1;
+                const minY = Math.max(1, startY - 24);
+                for (let y = startY; y >= minY; y--) {
+                    if (getRawBlockId(centerData[colBase | y]) !== WATER) {
+                        return y + 1;
+                    }
+                }
+                return -1;
+            };
+
+            if (SAND) {
+                for (let i = 0; i < 3; i++) {
+                    const lx = geoRng.nextInt(16);
+                    const lz = geoRng.nextInt(16);
+                    const bedWaterY = findWaterBedY(lx, lz);
+                    if (bedWaterY > 0) {
+                        Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, SAND, 7, 2, true);
+                    }
+                }
+            }
+            if (CLAY) {
+                const lx = geoRng.nextInt(16);
+                const lz = geoRng.nextInt(16);
+                const bedWaterY = findWaterBedY(lx, lz);
+                if (bedWaterY > 0) {
+                    Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, CLAY, 4, 1, false);
+                }
+            }
+            if (GRAVEL) {
+                const lx = geoRng.nextInt(16);
+                const lz = geoRng.nextInt(16);
+                const bedWaterY = findWaterBedY(lx, lz);
+                if (bedWaterY > 0) {
+                    Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, GRAVEL, 7, 2, true);
+                }
+            }
+        }
+
+        const findLandSurfaceY = (lx, lz) => landYArr[(lz << 4) | lx];
+        const findHeightValue = (lx, lz) => topYArr[(lz << 4) | lx];
+
+        // 1. 2マス植物パス（Java BiomePlains / BiomeForest / BiomeTaiga の decorate 前置処理）
+        if (biomeRuleConfig.doubleGrassPerChunk > 0 && BLOCK_TYPES.DOUBLE_TALLGRASS) {
+            const plainsNoise = sampleJavaPlantNoise((baseX + 8) / 200.0, (baseZ + 8) / 200.0);
+            if (plainsNoise >= -0.8) {
+                for (let i = 0; i < biomeRuleConfig.doubleGrassPerChunk; i++) {
+                    const lx = rng.nextInt(16);
+                    const lz = rng.nextInt(16);
+                    const topY = findHeightValue(lx, lz);
+                    const y = rng.nextInt(topY + 32);
+                    if (Math.abs(y - topY) > 10) continue;
+                    Features.JAVA_DOUBLE_PLANT_PATCH(
+                        baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld, BLOCK_TYPES.DOUBLE_TALLGRASS
+                    );
+                }
+            }
+        }
+
+        if (biomeRuleConfig.largeFernPerChunk > 0 && BLOCK_TYPES.LARGE_FERN) {
+            for (let i = 0; i < biomeRuleConfig.largeFernPerChunk; i++) {
+                const lx = rng.nextInt(16);
+                const lz = rng.nextInt(16);
+                const topY = findHeightValue(lx, lz);
+                const y = rng.nextInt(topY + 32);
+                if (Math.abs(y - topY) > 10) continue;
+                Features.JAVA_DOUBLE_PLANT_PATCH(
+                    baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld, BLOCK_TYPES.LARGE_FERN
+                );
+            }
+        }
+
+        if (biomeRuleConfig.doubleFlowerPool && biomeRuleConfig.doubleFlowerPool.length > 0 && biomeRuleConfig.doubleFlowerRange > 0) {
+            const dfCount = rng.nextInt(biomeRuleConfig.doubleFlowerRange) + biomeRuleConfig.doubleFlowerMin;
+            const pool = biomeRuleConfig.doubleFlowerPool;
+            for (let i = 0; i < dfCount; i++) {
+                const keyName = pool[rng.nextInt(pool.length)];
+                const blockId = BLOCK_TYPES[keyName];
+                if (!blockId) continue;
+                for (let retry = 0; retry < 5; retry++) {
+                    const lx = rng.nextInt(16);
+                    const lz = rng.nextInt(16);
+                    const topY = findHeightValue(lx, lz);
+                    const y = rng.nextInt(topY + 32);
+                    if (Math.abs(y - topY) > 10) continue;
+                    if (Features.JAVA_DOUBLE_PLANT_PATCH(baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld, blockId)) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. 樹木パス（Java BiomeDecorator: treesPerChunk + extraTreeChance）
+        if (biomeRuleConfig.treesPerChunk >= 0) {
+            let treeCount = biomeRuleConfig.treesPerChunk;
+            if (biomeRuleConfig.extraTreeChance > 0 && rng.nextFloat() < biomeRuleConfig.extraTreeChance) {
+                treeCount++;
+            }
+            if (!hasAnyLand) {
+                if (treeCount > 0) rng.skip(treeCount * 2);
+            } else {
+                const picker = biomeRuleConfig.treePicker;
+                for (let i = 0; i < treeCount; i++) {
+                    const lx = rng.nextInt(16);
+                    const lz = rng.nextInt(16);
+                    const surfaceY = findLandSurfaceY(lx, lz);
+                    if (surfaceY <= seaLevel || surfaceY >= CHUNK_HEIGHT) continue;
+
+                    const wx = baseX + lx;
+                    const wz = baseZ + lz;
+                    let treeKey = "OAK_TREE";
+                    if (picker === "forest") {
+                        treeKey = (rng.nextInt(5) === 0)
+                            ? "BIRCH_TREE"
+                            : ((rng.nextInt(10) === 0) ? "BIG_OAK_TREE" : "OAK_TREE");
+                    } else if (picker === "taiga") {
+                        treeKey = (rng.nextInt(3) === 0) ? "PINE_TREE" : "TAIGA_TREE";
+                    } else if (picker === "swamp") {
+                        treeKey = "SWAMP_TREE";
+                    } else if (picker === "hills") {
+                        treeKey = (rng.nextInt(3) > 0)
+                            ? ((rng.nextInt(3) === 0) ? "PINE_TREE" : "TAIGA_TREE")
+                            : ((rng.nextInt(10) === 0) ? "BIG_OAK_TREE" : "OAK_TREE");
+                    } else if (rng.nextInt(10) === 0) {
+                        treeKey = "BIG_OAK_TREE";
+                    }
+                    const treeFn = Features[treeKey];
+                    if (treeFn) {
+                        treeFn(wx, surfaceY, wz, setBlockStructure, rng.nextFloat(), getBlockWorld, wx, wz);
+                    }
+                }
+            }
+        }
+
+        // 3. 巨大キノコパス（Java BiomeDecorator: bigMushroomsPerChunk）
+        const bigMushroomCount = biomeRuleConfig.bigMushroomsPerChunk || 0;
+        if (bigMushroomCount > 0) {
+            if (!hasAnyLand) {
+                rng.skip(bigMushroomCount * 2);
+            } else {
+                for (let i = 0; i < bigMushroomCount; i++) {
+                    const lx = rng.nextInt(16);
+                    const lz = rng.nextInt(16);
+                    const surfaceY = findLandSurfaceY(lx, lz);
+                    if (surfaceY <= seaLevel || surfaceY >= CHUNK_HEIGHT) continue;
+                    const wx = baseX + lx;
+                    const wz = baseZ + lz;
+                    const mushFn = (rng.nextInt(2) === 0) ? Features.HUGE_RED_MUSHROOM : Features.HUGE_BROWN_MUSHROOM;
+                    if (mushFn) {
+                        mushFn(wx, surfaceY, wz, setBlockStructure, rng.nextFloat(), getBlockWorld, wx, wz);
+                    }
+                }
+            }
+        }
+
+        // 4. 花パス（Java BiomeDecorator: flowersPerChunk）
+        for (let i = 0; i < (biomeRuleConfig.flowersPerChunk || 0); i++) {
+            const lx = rng.nextInt(16);
+            const lz = rng.nextInt(16);
+            const topY = findHeightValue(lx, lz);
+            const y = rng.nextInt(topY + 32);
+            if (Math.abs(y - topY) > 10) continue;
+
+            const wx = baseX + lx;
+            const wz = baseZ + lz;
+            const localBiomeId = getLocalBiomeId(lx, lz);
+            const localRule = FeatureRules[localBiomeId] ?? biomeRuleConfig;
+            const flowerId = pickJavaFlower(localRule.flowerMode || "default", wx, wz, rng);
+            if (flowerId) {
+                Features.JAVA_FLOWER_PATCH(wx, y, wz, setBlockPlant, rng, getBlockWorld, flowerId);
+            }
+        }
+
+        // 5. 草・シダパス（Java BiomeDecorator: grassPerChunk）
+        for (let i = 0; i < (biomeRuleConfig.grassPerChunk || 0); i++) {
+            const lx = rng.nextInt(16);
+            const lz = rng.nextInt(16);
+            const topY = findHeightValue(lx, lz);
+            const y = rng.nextInt(Math.max(1, topY * 2));
+            const grassId = (biomeRuleConfig.fernChance > 0 && rng.nextFloat() < biomeRuleConfig.fernChance)
+                ? (BLOCK_TYPES.FERN || TALLGRASS)
+                : TALLGRASS;
+            Features.JAVA_GRASS_PATCH(baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld, grassId, topY);
+        }
+
+        // 6. 枯れ木パス（Java BiomeDecorator: deadBushPerChunk）
+        for (let i = 0; i < (biomeRuleConfig.deadBushPerChunk || 0); i++) {
+            const lx = rng.nextInt(16);
+            const lz = rng.nextInt(16);
+            const topY = findHeightValue(lx, lz);
+            const y = rng.nextInt(Math.max(1, topY * 2));
+            Features.JAVA_DEADBUSH_PATCH(baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld, topY);
+        }
+
+        // 7. キノコパス（Java BiomeDecorator: mushroomsPerChunk + チャンク共通 茶1/4・赤1/8）
+        for (let i = 0; i < (biomeRuleConfig.mushroomsPerChunk || 0); i++) {
+            if (rng.nextInt(4) === 0) {
+                const lx = rng.nextInt(16);
+                const lz = rng.nextInt(16);
+                const topY = findHeightValue(lx, lz);
+                Features.JAVA_MUSHROOM_PATCH(baseX + lx, topY, baseZ + lz, setBlockPlant, rng, getBlockWorld, MUSHROOM_BROWN, isShadedFast);
+            }
+            if (rng.nextInt(8) === 0) {
+                const lx = rng.nextInt(16);
+                const lz = rng.nextInt(16);
+                const topY = findHeightValue(lx, lz);
+                const y = rng.nextInt(Math.max(1, topY * 2));
+                Features.JAVA_MUSHROOM_PATCH(baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld, MUSHROOM_RED, isShadedFast);
+            }
+        }
+        if (rng.nextInt(4) === 0) {
+            const lx = rng.nextInt(16);
+            const lz = rng.nextInt(16);
+            const topY = findHeightValue(lx, lz);
+            const y = rng.nextInt(Math.max(1, topY * 2));
+            Features.JAVA_MUSHROOM_PATCH(baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld, MUSHROOM_BROWN, isShadedFast);
+        }
+        if (rng.nextInt(8) === 0) {
+            const lx = rng.nextInt(16);
+            const lz = rng.nextInt(16);
+            const topY = findHeightValue(lx, lz);
+            const y = rng.nextInt(Math.max(1, topY * 2));
+            Features.JAVA_MUSHROOM_PATCH(baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld, MUSHROOM_RED, isShadedFast);
+        }
+
+        // 8. サトウキビパス（Java BiomeDecorator: reedsPerChunk）
+        for (let i = 0; i < (biomeRuleConfig.reedsPerChunk || 0); i++) {
+            const lx = rng.nextInt(16);
+            const lz = rng.nextInt(16);
+            const topY = findHeightValue(lx, lz);
+            const y = rng.nextInt(Math.max(1, topY * 2));
+            if (Math.abs(y - topY) > 10) continue;
+            Features.JAVA_REED_PATCH(baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld);
+        }
+
+        // 9. サボテンパス（Java BiomeDecorator: cactiPerChunk）
+        for (let i = 0; i < (biomeRuleConfig.cactiPerChunk || 0); i++) {
+            const lx = rng.nextInt(16);
+            const lz = rng.nextInt(16);
+            const topY = findHeightValue(lx, lz);
+            const y = rng.nextInt(Math.max(1, topY * 2));
+            if (Math.abs(y - topY) > 10) continue;
+            Features.JAVA_CACTUS_PATCH(baseX + lx, y, baseZ + lz, setBlockPlant, rng, getBlockWorld);
+        }
+
+        // 10. 湧き水・溶岩の滝パス（Java Edition BiomeDecorator / WorldGenLiquids: 水50回・溶岩20回）
+        if (WATER || LAVA) {
+            const springRng = createJavaChunkRandom((currentSeed ^ 0x59A176) >>> 0, cx, cz);
+            let maxSpringY = seaLevel;
+            for (let i = 0; i < 256; i++) {
+                if (topYArr[i] > maxSpringY) maxSpringY = topYArr[i];
+            }
+
+            if (WATER) {
+                for (let i = 0; i < 50; i++) {
+                    const lx = springRng.nextInt(16);
+                    const y = springRng.nextInt(springRng.nextInt(248) + 8);
+                    const lz = springRng.nextInt(16);
+                    if (y > maxSpringY) continue;
+                    Features.JAVA_SPRING(baseX + lx, y, baseZ + lz, setBlockStructure, getBlockWorld, WATER);
+                }
+            }
+            if (LAVA) {
+                for (let i = 0; i < 20; i++) {
+                    const lx = springRng.nextInt(16);
+                    const y = springRng.nextInt(springRng.nextInt(springRng.nextInt(240) + 8) + 8);
+                    const lz = springRng.nextInt(16);
+                    if (y > maxSpringY) continue;
+                    Features.JAVA_SPRING(baseX + lx, y, baseZ + lz, setBlockStructure, getBlockWorld, LAVA);
+                }
             }
         }
 
@@ -687,15 +1159,24 @@ export const ChunkSaveManager = {
 
                 const wx = baseX + lx;
                 const colBase = (lz << 8) | (lx << 12);
-                for (let y = 148; y >= seaLevel; y--) {
+                let y = 192;
+                while (y >= seaLevel + 7) {
+                    if (
+                        (centerData[colBase | y] | centerData[colBase | (y - 1)] | centerData[colBase | (y - 2)] | centerData[colBase | (y - 3)] |
+                            centerData[colBase | (y - 4)] | centerData[colBase | (y - 5)] | centerData[colBase | (y - 6)] | centerData[colBase | (y - 7)]) !== 0
+                    ) {
+                        break;
+                    }
+                    y -= 8;
+                }
+                for (; y >= seaLevel; y--) {
                     const raw = centerData[colBase | y];
                     if (raw === 0) continue;
 
                     const topId = getRawBlockId(raw);
                     // Java Edition FreezeTopLayerFeature 準拠: 寒冷地・高地の露出水源を氷へ凍結
                     if (ICE && topId === WATER && (getRawLocalState(raw) & 15) === 0) {
-                        const waterTemp = getBiomeTemperatureAt(bCfg, y, wx, wz);
-                        if (isSnowyTemperature(waterTemp)) {
+                        if (isSnowyAt(bCfg, y, wx, wz)) {
                             centerData[colBase | y] = ICE;
                         }
                         break;
@@ -703,8 +1184,7 @@ export const ChunkSaveManager = {
 
                     const snowY = y + 1;
                     if (snowY < CHUNK_HEIGHT && centerData[colBase | snowY] === 0) {
-                        const temp = getBiomeTemperatureAt(bCfg, snowY, wx, wz);
-                        if (isSnowyTemperature(temp)) {
+                        if (isSnowyAt(bCfg, snowY, wx, wz)) {
                             if (_isOpaqueBlock[topId] === 1 || _isLeavesBlock[topId] === 1) {
                                 centerData[colBase | snowY] = snowLayerRaw;
                                 if (topId === GRASS && snowyGrassRaw !== 0) {
@@ -1140,10 +1620,16 @@ function updateScreenOverlay() {
         return;
     }
 
-    const headY = player.position.y + getCurrentPlayerHeight() * 0.85;
-    _sharedHeadPos.set(player.position.x, headY, player.position.z);
-
-    const voxelID = getPreciseHeadBlockType(_sharedHeadPos);
+    const camFluidId = PhysicsEngine.getFluidIdAtPoint(camera.position.x, camera.position.y, camera.position.z);
+    let voxelID = camFluidId;
+    if (voxelID === BLOCK_TYPES.SKY) {
+        const headY = player.position.y + getCurrentPlayerHeight() * 0.85;
+        _sharedHeadPos.set(player.position.x, headY, player.position.z);
+        const headId = getPreciseHeadBlockType(_sharedHeadPos);
+        if (headId !== BLOCK_TYPES.WATER && headId !== BLOCK_TYPES.LAVA) {
+            voxelID = headId;
+        }
+    }
     const config = getBlockConfiguration(voxelID);
 
     // --- 🟢 判定ロジック ---
@@ -2064,6 +2550,7 @@ function evictDistantChunkCaches(pCx, pCz) {
         ChunkSaveManager.modifiedChunks.size +
         chunkReadOnlyCache.size +
         ChunkSaveManager.workerBaseCache.size +
+        ChunkSaveManager.workerBiomeAreaCache.size +
         chunkBiomeColorCache.size;
 
     if (
@@ -2128,6 +2615,16 @@ function evictDistantChunkCaches(pCx, pCz) {
         }
     }
 
+    // 4.5. 遠方の未消費 24x24 バイオーム配列キャッシュを回収
+    let evictedWorkerBiomes = 0;
+    for (const key of ChunkSaveManager.workerBiomeAreaCache.keys()) {
+        decodeChunkKey(key, _evictCoordTmp);
+        if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
+            ChunkSaveManager.workerBiomeAreaCache.delete(key);
+            if (++evictedWorkerBiomes >= MAX_EVICT_PER_MAP) break;
+        }
+    }
+
     // 5. 遠方のバイオーム色ブレンドキャッシュを回収
     let evictedBiomeColors = 0;
     for (const key of chunkBiomeColorCache.keys()) {
@@ -2139,7 +2636,7 @@ function evictDistantChunkCaches(pCx, pCz) {
         }
     }
 
-    const evictedAny = (evictedLight | evictedVoxels | evictedReadOnly | evictedWorkerBase | evictedBiomeColors) !== 0;
+    const evictedAny = (evictedLight | evictedVoxels | evictedReadOnly | evictedWorkerBase | evictedWorkerBiomes | evictedBiomeColors) !== 0;
     _lastEvictCx = pCx;
     _lastEvictCz = pCz;
     _lastEvictRD = CHUNK_VISIBLE_DISTANCE;
@@ -2148,6 +2645,7 @@ function evictDistantChunkCaches(pCx, pCz) {
         ChunkSaveManager.modifiedChunks.size +
         chunkReadOnlyCache.size +
         ChunkSaveManager.workerBaseCache.size +
+        ChunkSaveManager.workerBiomeAreaCache.size +
         chunkBiomeColorCache.size;
     _evictAllClean = !evictedAny;
 }
@@ -2332,7 +2830,12 @@ function getChunkBiomeColors(cx, cz) {
     }
 
     // 各頂点 (0..16) の周囲 8x8 (dx=-4..+3, dz=-4..+3) を対称サンプルする 24x24 エリア
-    const area = Beta18Terrain.getBiomeArea((cx << 4) - 4, (cz << 4) - 4, 24, 24);
+    let area = ChunkSaveManager.workerBiomeAreaCache.get(key);
+    if (area !== undefined) {
+        ChunkSaveManager.workerBiomeAreaCache.delete(key);
+    } else {
+        area = Beta18Terrain.getBiomeArea((cx << 4) - 4, (cz << 4) - 4, 24, 24);
+    }
     const ids = new Uint8Array(256);
     const pureFlags = new Uint8Array(256);
     const grassVerts = new Uint8Array(289 * 3);
@@ -4541,7 +5044,7 @@ const EntityManager = createEntityManager({
         if (_getWorldBlockIdLoaded(bx, by, bz) === BLOCK_TYPES.GRASS && BLOCK_TYPES.DIRT) {
             _particleCenterTmp.set(bx + 0.5, by + 0.85, bz + 0.5);
             createMinecraftBreakParticles(_particleCenterTmp, BLOCK_TYPES.GRASS, 0.7, 0);
-            setWorldBlock(bx, by, bz, BLOCK_TYPES.DIRT);
+            setWorldBlock(bx, by, bz, BLOCK_TYPES.DIRT, { persist: false });
         }
     },
     onPickupArrow: () => {
@@ -4706,7 +5209,37 @@ const BlockEntityManager = createBlockEntityManager({
     },
     onInventoryChanged: (wx, wy, wz) => {
         RedstoneEngine.onBlockChanged(wx, wy, wz);
-    }
+    },
+    getPlayerPosition: () => (player ? player.position : null),
+    getWorldLightCell: _getWorldLightCell,
+    getSkyLightFactor: () => SHARED_SKY_UNIFORM.value,
+    isSolidAt: (wx, wy, wz) => {
+        const bid = _getWorldBlockIdLoaded(wx, wy, wz);
+        if (bid < 0) return true;
+        if (bid === BLOCK_TYPES.SKY) return false;
+        const cfg = _blockConfigFastArray[bid];
+        return !!(cfg && cfg.collision !== false);
+    },
+    countNearbyMobs: (mobType, cx, cy, cz, range) => {
+        const ents = EntityManager.entities;
+        let count = 0;
+        for (let i = 0; i < ents.length; i++) {
+            const e = ents[i];
+            if (!e || e.deathTime > 0) continue;
+            const eType = e.type || (e.def && e.def.id);
+            if (eType !== mobType) continue;
+            if (
+                Math.abs(e.x - cx) <= range &&
+                Math.abs(e.y - cy) <= range &&
+                Math.abs(e.z - cz) <= range
+            ) {
+                count++;
+            }
+        }
+        return count;
+    },
+    spawnMob: (mobType, sx, sy, sz) => !!EntityManager.spawn(mobType, sx, sy, sz),
+    spawnEffectParticle
 });
 
 const PistonAnimator = createPistonAnimator({
@@ -4994,7 +5527,18 @@ function getRainBlockingTopY(wx, wz) {
     const colBase = ((wz & 15) << 8) | ((wx & 15) << 12);
     const { WATER, LAVA } = BLOCK_TYPES;
 
-    for (let y = CHUNK_HEIGHT - 1; y >= 0; y--) {
+    let y = CHUNK_HEIGHT - 1;
+    while (y >= 7) {
+        if (
+            (vData[colBase | y] | vData[colBase | (y - 1)] | vData[colBase | (y - 2)] | vData[colBase | (y - 3)] |
+                vData[colBase | (y - 4)] | vData[colBase | (y - 5)] | vData[colBase | (y - 6)] | vData[colBase | (y - 7)]) !== 0
+        ) {
+            break;
+        }
+        y -= 8;
+    }
+
+    for (; y >= 0; y--) {
         const raw = vData[colBase | y];
         if (raw === 0) continue;
         const id = getRawBlockId(raw);
@@ -5210,8 +5754,8 @@ const _randomTickCtx = {
     isRainingAt: (wx, wy, wz) => WeatherSystem.isRainingAt(wx, wy, wz)
 };
 
-// Java Edition randomTickSpeed=3 準拠 (Y=1..128 の 8セクション × 3 = 24)
-const RANDOM_TICKS_PER_CHUNK = 24;
+// Java Edition ServerLevel#tickChunk 準拠: 実ブロックが存在する 16x16x16 セクションごとに randomTickSpeed=3 回サンプル (全高度 Y=1..255 対応)
+const RANDOM_TICK_SPEED = 3;
 let _randomTickCursor = 0;
 
 function processRandomTicks(pCx, pCz) {
@@ -5230,38 +5774,55 @@ function processRandomTicks(pCx, pCz) {
         const cz = pCz + ((idx % span) - simDist);
         const key = encodeChunkKey(cx, cz);
 
-        if (!loadedChunks.has(key)) continue;
+        const chunkObj = loadedChunks.get(key);
+        if (!chunkObj) continue;
         const vData = ChunkSaveManager.modifiedChunks.get(key);
         if (!vData) continue;
 
         const baseX = cx << 4;
         const baseZ = cz << 4;
+        const sections = chunkObj.userData.sections;
+        const isMergedFar = !!chunkObj.userData.mergedFar;
 
-        for (let s = 0; s < RANDOM_TICKS_PER_CHUNK; s++) {
-            const r = nextTickRng();
-            const lx = r & 15;
-            const lz = (r >>> 4) & 15;
-            const ly = 1 + ((r >>> 8) & 127); // Y=1..128 帯を高速サンプル
+        let syMin = 0;
+        let syMax = SECTIONS_PER_CHUNK - 1;
+        if (isMergedFar && chunkObj.userData.boundingBox) {
+            const bbox = chunkObj.userData.boundingBox;
+            syMin = Math.max(0, Math.floor((bbox.min.y - BEDROCK_LEVEL) / SECTION_HEIGHT));
+            syMax = Math.min(SECTIONS_PER_CHUNK - 1, Math.floor((bbox.max.y - 1 - BEDROCK_LEVEL) / SECTION_HEIGHT));
+        }
 
-            const raw = vData[ly | (lz << 8) | (lx << 12)];
-            if (raw === 0) continue;
+        for (let sy = syMin; sy <= syMax; sy++) {
+            if (!isMergedFar && sections && !sections[sy]) continue;
+            const yBase = sy << 4;
 
-            const blockId = getRawBlockId(raw);
-            const cfg = _blockConfigFastArray[blockId];
-            if (cfg && typeof cfg.onRandomTick === "function") {
-                _randomTickCtx.x = baseX + lx;
-                _randomTickCtx.y = ly;
-                _randomTickCtx.z = baseZ + lz;
-                _randomTickCtx.blockId = blockId;
-                _randomTickCtx.state = getRawLocalState(raw);
-                _randomTickCtx.raw = raw;
-                cfg.onRandomTick(_randomTickCtx);
-                continue;
-            }
+            for (let s = 0; s < RANDOM_TICK_SPEED; s++) {
+                const r = nextTickRng();
+                const lx = r & 15;
+                const lz = (r >>> 4) & 15;
+                const ly = yBase | ((r >>> 8) & 15);
+                if (ly <= 0) continue;
 
-            const handler = RANDOM_TICK_HANDLERS[blockId];
-            if (handler) {
-                handler(baseX + lx, ly, baseZ + lz, raw);
+                const raw = vData[ly | (lz << 8) | (lx << 12)];
+                if (raw === 0) continue;
+
+                const blockId = getRawBlockId(raw);
+                const cfg = _blockConfigFastArray[blockId];
+                if (cfg && typeof cfg.onRandomTick === "function") {
+                    _randomTickCtx.x = baseX + lx;
+                    _randomTickCtx.y = ly;
+                    _randomTickCtx.z = baseZ + lz;
+                    _randomTickCtx.blockId = blockId;
+                    _randomTickCtx.state = getRawLocalState(raw);
+                    _randomTickCtx.raw = raw;
+                    cfg.onRandomTick(_randomTickCtx);
+                    continue;
+                }
+
+                const handler = RANDOM_TICK_HANDLERS[blockId];
+                if (handler) {
+                    handler(baseX + lx, ly, baseZ + lz, raw);
+                }
             }
         }
 
@@ -5557,7 +6118,7 @@ function runPhysicsStep() {
         const sz0 = Math.floor(player.position.z - 0.22) | 0;
         const sz1 = Math.floor(player.position.z + 0.22) | 0;
         let isSuffocating = false;
-        let eyeInWater = false;
+        const eyeInWater = (PhysicsEngine.getFluidIdAtPoint(player.position.x, eyeY, player.position.z) === BLOCK_TYPES.WATER);
 
         wallScan: for (let y = sy0; y <= sy1; y++) {
             for (let x = sx0; x <= sx1; x++) {
@@ -5565,10 +6126,6 @@ function runPhysicsStep() {
                     const raw = _getWorldRawLoaded(x, y, z);
                     if (raw <= 0) continue;
                     const bid = getRawBlockId(raw);
-                    if (bid === BLOCK_TYPES.WATER) {
-                        eyeInWater = true;
-                        continue;
-                    }
                     if (_isOpaqueBlock[bid] === 1) {
                         isSuffocating = true;
                         break wallScan;
@@ -5727,7 +6284,7 @@ function spawnAmbientBlockParticles() {
     const pz = Math.floor(player.position.z) | 0;
 
     const {
-        TORCH, FURNACE, LAVA, FIRE, SKY,
+        TORCH, FURNACE, LAVA, FIRE, SKY, MOB_SPAWNER,
         REDSTONE_TORCH, REDSTONE_WIRE, REDSTONE_REPEATER_ON, REDSTONE_BLOCK
     } = BLOCK_TYPES;
 
@@ -5810,6 +6367,14 @@ function spawnAmbientBlockParticles() {
                     wz + Math.random(),
                     0, 0.03, 0, 1.2
                 );
+            }
+        } else if (MOB_SPAWNER && id === MOB_SPAWNER) {
+            if (Math.random() < 0.45) {
+                const sx = wx + Math.random();
+                const sy = wy + Math.random();
+                const sz = wz + Math.random();
+                spawnEffectParticle("smoke", sx, sy, sz, 0, 0, 0, 0.9);
+                spawnEffectParticle("flame", sx, sy, sz, 0, 0, 0, 0.9);
             }
         }
     }

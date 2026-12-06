@@ -14,6 +14,7 @@ import {
     getLogRotationMatrixReadOnly
 } from '../blocks.js';
 import { computeSectionVisibilityMask, VIS_ALL } from './occlusion_culler.js';
+import { getRuntimeAtlasBinding } from '../blocks/materials.js';
 
 /* ======================================================
    【16x16x16 セクション チャンクメッシャー】(world/chunk_mesher.js)
@@ -32,6 +33,7 @@ export const NEIGHBOR_BIT_PZ = 1 << 2; // +Z (cx, cz + 1)
 export const NEIGHBOR_BIT_NZ = 1 << 3; // -Z (cx, cz - 1)
 
 const FACE_FW = new Float32Array([0.8, 0.8, 1.0, 0.5, 0.65, 0.65]);
+const LIQUID_HEIGHTS = new Float32Array([0.0, 0.12, 0.22, 0.33, 0.44, 0.55, 0.66, 0.77, 0.88, 1.0]);
 // Java Edition 準拠の4段階 Ambient Occlusion 減衰係数 (0:両側+角遮蔽 〜 3:遮蔽なし)
 const AO_CURVE = new Float32Array([0.52, 0.70, 0.85, 1.0]);
 
@@ -401,6 +403,7 @@ export function createChunkMesher(deps) {
             pos: new Float32Array(initV * 3),
             col: new Uint8Array(initV * 3),
             bCol: new Uint8Array(initV * 3),
+            atlas: new Uint8Array(initV * 4),
             uv: new Float32Array(initV * 2),
             idx: new Uint32Array(initI),
             vCap: initV,
@@ -408,6 +411,19 @@ export function createChunkMesher(deps) {
             vCount: 0,
             iCount: 0
         };
+    }
+
+    function fillBatchAtlas(batch, vBase, count, binding) {
+        if (!binding) return;
+        const arr = batch.atlas;
+        const ax = binding.col, ay = binding.row, az = binding.mode, aw = binding.aux;
+        let p = vBase * 4;
+        for (let i = 0; i < count; i++) {
+            arr[p++] = ax;
+            arr[p++] = ay;
+            arr[p++] = az;
+            arr[p++] = aw;
+        }
     }
 
     function ensureBatchCapacity(batch, addVerts, addIndices) {
@@ -418,18 +434,22 @@ export function createChunkMesher(deps) {
             const nPos = new Float32Array(nextV * 3);
             const nCol = new Uint8Array(nextV * 3);
             const nBCol = new Uint8Array(nextV * 3);
+            const nAtlas = new Uint8Array(nextV * 4);
             const nUv = new Float32Array(nextV * 2);
             const curV3 = batch.vCount * 3;
+            const curV4 = batch.vCount * 4;
             const curV2 = batch.vCount * 2;
             if (curV3 > 0) {
                 nPos.set(batch.pos.subarray(0, curV3));
                 nCol.set(batch.col.subarray(0, curV3));
                 nBCol.set(batch.bCol.subarray(0, curV3));
+                nAtlas.set(batch.atlas.subarray(0, curV4));
                 nUv.set(batch.uv.subarray(0, curV2));
             }
             batch.pos = nPos;
             batch.col = nCol;
             batch.bCol = nBCol;
+            batch.atlas = nAtlas;
             batch.uv = nUv;
             batch.vCap = nextV;
         }
@@ -749,6 +769,7 @@ export function createChunkMesher(deps) {
         const finalPos = new Float32Array(totalVerts * 3);
         const finalCol = new Uint8Array(totalVerts * 3);
         const finalBCol = new Uint8Array(totalVerts * 3);
+        const finalAtlas = new Uint8Array(totalVerts * 4);
         const finalUv = new Float32Array(totalVerts * 2);
         const finalIdx = (totalVerts <= 65535)
             ? new Uint16Array(totalIndices)
@@ -766,10 +787,12 @@ export function createChunkMesher(deps) {
             if (vc === 0 || ic === 0) continue;
 
             const v3 = vc * 3;
+            const v4 = vc * 4;
             const v2 = vc * 2;
             finalPos.set(batch.pos.subarray(0, v3), vOffset * 3);
             finalCol.set(batch.col.subarray(0, v3), vOffset * 3);
             finalBCol.set(batch.bCol.subarray(0, v3), vOffset * 3);
+            finalAtlas.set(batch.atlas.subarray(0, v4), vOffset * 4);
             finalUv.set(batch.uv.subarray(0, v2), vOffset * 2);
 
             const srcIdx = batch.idx;
@@ -777,6 +800,10 @@ export function createChunkMesher(deps) {
                 finalIdx[iOffset + k] = srcIdx[k] + vOffset;
             }
 
+            if ((renderOrder === 10 || renderOrder === 11) && originMat.transparent && !originMat.depthWrite) {
+                originMat.depthWrite = true;
+                originMat.needsUpdate = true;
+            }
             const matIndex = materials.length;
             materials.push(useFadeIn ? createFadeCloneMaterial(originMat) : originMat);
             geom.addGroup(iOffset, ic, matIndex);
@@ -788,6 +815,7 @@ export function createChunkMesher(deps) {
         geom.setAttribute('position', new THREE.BufferAttribute(finalPos, 3).onUpload(releaseUploadedTypedArray));
         geom.setAttribute('color', new THREE.BufferAttribute(finalCol, 3, true).onUpload(releaseUploadedTypedArray));
         geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(finalBCol, 3, true).onUpload(releaseUploadedTypedArray));
+        geom.setAttribute('aAtlas', new THREE.BufferAttribute(finalAtlas, 4, false).onUpload(releaseUploadedTypedArray));
         geom.setAttribute('uv', new THREE.BufferAttribute(finalUv, 2).onUpload(releaseUploadedTypedArray));
         geom.setIndex(new THREE.BufferAttribute(finalIdx, 1).onUpload(releaseUploadedTypedArray));
 
@@ -1155,8 +1183,10 @@ export function createChunkMesher(deps) {
             const biomeIdx = (key >>> 16) & 15;
             const aoPack = (key >>> 8) & 0xFF;
 
-            const batch = getOrAcquireBatch(mat.transparent ? _translucentBatchMap : _opaqueBatchMap, mat);
+            const atlasBind = mat.transparent ? null : getRuntimeAtlasBinding(mat);
+            const batch = getOrAcquireBatch(mat.transparent ? _translucentBatchMap : _opaqueBatchMap, atlasBind ? atlasBind.atlasMat : mat);
             ensureBatchCapacity(batch, 4, 6);
+            if (atlasBind) fillBatchAtlas(batch, batch.vCount, 4, atlasBind);
 
             const light = key & 0xFF;
             const fw255 = FACE_FW[faceIdx] * 255.0;
@@ -1582,9 +1612,11 @@ export function createChunkMesher(deps) {
                         return getBlockStateProp(SNOW_LAYER_ID, getRawLocalState(rawVal), "layers") | 0;
                     };
 
+                    const snowAtlasBind = getRuntimeAtlasBinding(snowMat);
                     const emitSnowQuad = (faceIdx, layers, aoPack, light, x0, y0, z0, w, h) => {
-                        const batch = getOrAcquireBatch(_opaqueBatchMap, snowMat);
+                        const batch = getOrAcquireBatch(_opaqueBatchMap, snowAtlasBind ? snowAtlasBind.atlasMat : snowMat);
                         ensureBatchCapacity(batch, 4, 6);
+                        if (snowAtlasBind) fillBatchAtlas(batch, batch.vCount, 4, snowAtlasBind);
 
                         const hVal = layers * 0.125;
                         const fw255 = FACE_FW[faceIdx] * 255.0;
@@ -1848,6 +1880,175 @@ export function createChunkMesher(deps) {
             }
         }
 
+        const isLiquidOccludedById = (nId) => (
+            nId !== 0 && (isOpaqueBlock[nId] === 1 || (isGreedyCubeBlock[nId] === 1 && (!isLeavesBlock || isLeavesBlock[nId] === 0)))
+        );
+
+        const isLiquidBoundaryLoaded = (nx, nz) => {
+            if (((nx | nz) & ~15) === 0) return true;
+            const dx = (nx >> 4) + 1;
+            const dz = (nz >> 4) + 1;
+            if (dx < 0 || dx > 2 || dz < 0 || dz > 2) return false;
+            return _boundaryVoxelGrid[dx * 3 + dz] !== null;
+        };
+
+        const computeLiquidCornerHeightSync = (cxCorner, yVal, czCorner, myType) => {
+            let sum = 0.0;
+            let count = 0;
+            const maxYIdx = CH_H - 1;
+            for (let dx = -1; dx <= 0; dx++) {
+                const nx = cxCorner + dx;
+                for (let dz = -1; dz <= 0; dz++) {
+                    const nz = czCorner + dz;
+                    if (!isLiquidBoundaryLoaded(nx, nz)) continue;
+                    if (yVal < maxYIdx && get(nx, yVal + 1, nz) === myType) return 1.0;
+                    const r = getRawLocal(nx, yVal, nz);
+                    const id = getRawBlockId(r);
+                    if (id === myType) {
+                        const m = getRawLocalState(r);
+                        const rk = (((m >> 3) & 1) !== 0) ? 9 : (8 - (m & 7));
+                        const h = LIQUID_HEIGHTS[rk] || 0.88;
+                        if (rk >= 8) {
+                            sum += h * 10.0;
+                            count += 10;
+                        } else {
+                            sum += h;
+                            count += 1;
+                        }
+                    } else if (!isLiquidOccludedById(id)) {
+                        count += 1;
+                    }
+                }
+            }
+            return count > 0 ? (sum / count) : 0.88;
+        };
+
+        const emitLiquidQuadSync = (batchMap, targetMat, faceIdx, hVal, biomeIdx, light, x0, y0, z0, h1 = hVal, h2 = hVal, h3 = hVal) => {
+            const batch = getOrAcquireBatch(batchMap, targetMat);
+            ensureBatchCapacity(batch, 4, 6);
+
+            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+            let fwByte = (FACE_FW[faceIdx] * 255.0 + 0.5) | 0;
+            if (sByte > 255) sByte = 255;
+            if (bByte > 255) bByte = 255;
+            if (fwByte > 255) fwByte = 255;
+
+            const vBase = batch.vCount;
+            const p0 = vBase * 3;
+            const u0 = vBase * 2;
+            const i0 = batch.iCount;
+            const pos = batch.pos;
+            const col = batch.col;
+            const bCol = batch.bCol;
+            const uv = batch.uv;
+            const idx = batch.idx;
+            const uvH2 = (faceIdx === 2 || faceIdx === 3) ? 1.0 : hVal;
+            const uvH3 = (faceIdx === 2 || faceIdx === 3) ? 1.0 : h1;
+
+            if (faceIdx === 2) {
+                pos[p0] = x0; pos[p0 + 1] = y0 + h3; pos[p0 + 2] = z0 + 1;
+                pos[p0 + 3] = x0 + 1; pos[p0 + 4] = y0 + h2; pos[p0 + 5] = z0 + 1;
+                pos[p0 + 6] = x0 + 1; pos[p0 + 7] = y0 + h1; pos[p0 + 8] = z0;
+                pos[p0 + 9] = x0; pos[p0 + 10] = y0 + hVal; pos[p0 + 11] = z0;
+            } else if (faceIdx === 0) {
+                const xRight = x0 + 1;
+                pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + 1;
+                pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                pos[p0 + 6] = xRight; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
+                pos[p0 + 9] = xRight; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0 + 1;
+            } else if (faceIdx === 1) {
+                pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + 1;
+                pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0 + 1;
+                pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
+            } else if (faceIdx === 4) {
+                const zFront = z0 + 1;
+                pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
+                pos[p0 + 3] = x0 + 1; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
+                pos[p0 + 6] = x0 + 1; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = zFront;
+                pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = zFront;
+            } else {
+                pos[p0] = x0 + 1; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+                pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+                pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
+                pos[p0 + 9] = x0 + 1; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
+            }
+
+            for (let k = 0; k < 12; k += 3) {
+                col[p0 + k] = sByte;
+                col[p0 + k + 1] = bByte;
+                col[p0 + k + 2] = fwByte;
+            }
+
+            if (biomeIdx === 15 && biomeTintTable && biomeTintTable.waterVerts) {
+                const wv = biomeTintTable.waterVerts;
+                const lx = x0 - baseX;
+                const lz = z0 - baseZ;
+                let k0, k1, k2, k3;
+                if (faceIdx === 2) {
+                    k0 = ((lz + 1) * 17 + lx) * 3;
+                    k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                    k2 = (lz * 17 + (lx + 1)) * 3;
+                    k3 = (lz * 17 + lx) * 3;
+                } else if (faceIdx === 0) {
+                    k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                    k1 = (lz * 17 + (lx + 1)) * 3;
+                    k2 = k1;
+                    k3 = k0;
+                } else if (faceIdx === 1) {
+                    k0 = (lz * 17 + lx) * 3;
+                    k1 = ((lz + 1) * 17 + lx) * 3;
+                    k2 = k1;
+                    k3 = k0;
+                } else if (faceIdx === 4) {
+                    k0 = ((lz + 1) * 17 + lx) * 3;
+                    k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+                    k2 = k1;
+                    k3 = k0;
+                } else {
+                    k0 = (lz * 17 + (lx + 1)) * 3;
+                    k1 = (lz * 17 + lx) * 3;
+                    k2 = k1;
+                    k3 = k0;
+                }
+                bCol[p0] = wv[k0]; bCol[p0 + 1] = wv[k0 + 1]; bCol[p0 + 2] = wv[k0 + 2];
+                bCol[p0 + 3] = wv[k1]; bCol[p0 + 4] = wv[k1 + 1]; bCol[p0 + 5] = wv[k1 + 2];
+                bCol[p0 + 6] = wv[k2]; bCol[p0 + 7] = wv[k2 + 1]; bCol[p0 + 8] = wv[k2 + 2];
+                bCol[p0 + 9] = wv[k3]; bCol[p0 + 10] = wv[k3 + 1]; bCol[p0 + 11] = wv[k3 + 2];
+            } else {
+                let br = 255, bg = 255, bb = 255;
+                if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
+                    const pi = (biomeIdx - 1) * 3;
+                    if (pi + 2 < biomeTintTable.waterPalette.length) {
+                        br = biomeTintTable.waterPalette[pi];
+                        bg = biomeTintTable.waterPalette[pi + 1];
+                        bb = biomeTintTable.waterPalette[pi + 2];
+                    }
+                }
+                for (let k = 0; k < 12; k += 3) {
+                    bCol[p0 + k] = br;
+                    bCol[p0 + k + 1] = bg;
+                    bCol[p0 + k + 2] = bb;
+                }
+            }
+
+            uv[u0] = 0; uv[u0 + 1] = 0;
+            uv[u0 + 2] = 1; uv[u0 + 3] = 0;
+            uv[u0 + 4] = 1; uv[u0 + 5] = uvH2;
+            uv[u0 + 6] = 0; uv[u0 + 7] = uvH3;
+
+            idx[i0] = vBase;
+            idx[i0 + 1] = vBase + 1;
+            idx[i0 + 2] = vBase + 2;
+            idx[i0 + 3] = vBase;
+            idx[i0 + 4] = vBase + 2;
+            idx[i0 + 5] = vBase + 3;
+
+            batch.vCount = vBase + 4;
+            batch.iCount = i0 + 6;
+        };
+
         // PASS 2: カスタム形状＆横向き原木（このセクション内のみ）
         for (let x = 0; x < CH_S; x = (x + 1) | 0) {
             const wx = baseX + x;
@@ -1877,6 +2078,98 @@ export function createChunkMesher(deps) {
 
                         const gType = cfg.geometryType;
                         const isLiquid = (gType === "water");
+                        if (isLiquid) {
+                            const allMats = getBlockMaterialsFast(type, meta);
+                            const targetMat = allMats ? allMats[0] : null;
+                            if (!targetMat) continue;
+
+                            const isWaterBlock = (type === BLOCK_TYPES.WATER || cfg.isWater === true);
+                            const targetBatchMap = isWaterBlock ? _waterBatchMap : _opaqueBatchMap;
+                            const wy = BEDROCK_LEVEL + y;
+                            const lySec = y - yStart;
+                            const aboveType = (y < CH_H - 1) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
+                            const upSame = (aboveType === type);
+                            const upOccludes = isLiquidOccludedById(aboveType);
+                            const myRank = (upSame || upOccludes) ? 9 : ((((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)));
+
+                            const bLiqIdx = (z << 4) | x;
+                            const bIdxVal = (biomeTintTable && cfg.biomeTint)
+                                ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bLiqIdx] === 0)
+                                    ? 15
+                                    : ((biomeTintTable.ids[bLiqIdx] + 1) & 15))
+                                : 0;
+
+                            let h00, h10, h11, h01;
+                            if (upSame || upOccludes) {
+                                h00 = h10 = h11 = h01 = 1.0;
+                            } else {
+                                h00 = computeLiquidCornerHeightSync(x, y, z, type);
+                                h10 = computeLiquidCornerHeightSync(x + 1, y, z, type);
+                                h11 = computeLiquidCornerHeightSync(x + 1, y, z + 1, type);
+                                h01 = computeLiquidCornerHeightSync(x, y, z + 1, type);
+
+                                const flatRef = LIQUID_HEIGHTS[myRank] || 0.88;
+                                const isFlatTop = (
+                                    Math.abs(h00 - flatRef) < 1e-4 &&
+                                    Math.abs(h10 - flatRef) < 1e-4 &&
+                                    Math.abs(h11 - flatRef) < 1e-4 &&
+                                    Math.abs(h01 - flatRef) < 1e-4
+                                );
+                                if (isFlatTop) {
+                                    const sid = getLiquidStyleId(targetMat, flatRef, FACE_FW[2] * 255.0, isWaterBlock);
+                                    _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y + 1, z);
+                                    liquidTopLayerMask |= (1 << lySec);
+                                } else {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 2, h00, bIdxVal, getLightLevel(x, y + 1, z), wx, wy, wz, h10, h11, h01);
+                                }
+                            }
+
+                            const belowType = (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0;
+                            if (belowType !== type && !isLiquidOccludedById(belowType)) {
+                                const sid = getLiquidStyleId(targetMat, 0.0, FACE_FW[3] * 255.0, isWaterBlock);
+                                _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y - 1, z);
+                                liquidBotLayerMask |= (1 << lySec);
+                            }
+
+                            const showSide = (nId) => (nId !== type && !isLiquidOccludedById(nId));
+                            if (x < 15) {
+                                if (showSide(getRawBlockId(voxelData[vIdx + STRIDE_X]))) {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(x + 1, y, z), wx, wy, wz, h11);
+                                }
+                            } else if (_boundaryVoxelGrid[7] !== null) {
+                                if (showSide(get(16, y, z))) {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(16, y, z), wx, wy, wz, h11);
+                                }
+                            }
+                            if (x > 0) {
+                                if (showSide(getRawBlockId(voxelData[vIdx - STRIDE_X]))) {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 1, h01, bIdxVal, getLightLevel(x - 1, y, z), wx, wy, wz, h00);
+                                }
+                            } else if (_boundaryVoxelGrid[1] !== null) {
+                                if (showSide(get(-1, y, z))) {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 1, h01, bIdxVal, getLightLevel(-1, y, z), wx, wy, wz, h00);
+                                }
+                            }
+                            if (z < 15) {
+                                if (showSide(getRawBlockId(voxelData[vIdx + STRIDE_Z]))) {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 4, h11, bIdxVal, getLightLevel(x, y, z + 1), wx, wy, wz, h01);
+                                }
+                            } else if (_boundaryVoxelGrid[5] !== null) {
+                                if (showSide(get(x, y, 16))) {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 4, h11, bIdxVal, getLightLevel(x, y, 16), wx, wy, wz, h01);
+                                }
+                            }
+                            if (z > 0) {
+                                if (showSide(getRawBlockId(voxelData[vIdx - STRIDE_Z]))) {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 5, h00, bIdxVal, getLightLevel(x, y, z - 1), wx, wy, wz, h10);
+                                }
+                            } else if (_boundaryVoxelGrid[3] !== null) {
+                                if (showSide(get(x, y, -1))) {
+                                    emitLiquidQuadSync(targetBatchMap, targetMat, 5, h00, bIdxVal, getLightLevel(x, y, -1), wx, wy, wz, h10);
+                                }
+                            }
+                            continue;
+                        }
                         const cullAdj = cfg.cullAdjacentFaces !== false;
                         const aboveType = (y < 255) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
                         let visMask = 63;
@@ -1884,8 +2177,11 @@ export function createChunkMesher(deps) {
                         if (cullAdj) {
                             const myOp = isOpaqueBlock[type];
                             const myCs = cullSameBlock[type];
+                            const isLiquidOccludedBy = (nType) => (
+                                isLiquid && nType !== 0 && isGreedyCubeBlock[nType] === 1 && (!isLeavesBlock || isLeavesBlock[nType] === 0)
+                            );
                             const myLiquidRank = isLiquid
-                                ? ((aboveType === type || ((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)))
+                                ? ((aboveType === type || isLiquidOccludedBy(aboveType) || ((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)))
                                 : 0;
 
                             const showHorizFace = (nx, nz, nRaw) => {
@@ -1893,9 +2189,10 @@ export function createChunkMesher(deps) {
                                 if (isLiquid && nType === type) {
                                     const nMeta = getRawLocalState(nRaw);
                                     const nAboveType = (y < 255) ? get(nx, y + 1, nz) : 0;
-                                    const nRank = (nAboveType === type || ((nMeta >> 3) & 1) !== 0) ? 9 : (8 - (nMeta & 7));
+                                    const nRank = (nAboveType === type || isLiquidOccludedBy(nAboveType) || ((nMeta >> 3) & 1) !== 0) ? 9 : (8 - (nMeta & 7));
                                     return myLiquidRank > nRank;
                                 }
+                                if (isLiquidOccludedBy(nType)) return false;
                                 return shouldShowFace(type, myOp, myCs, nType);
                             };
 
@@ -1913,8 +2210,9 @@ export function createChunkMesher(deps) {
                                 if (showHorizFace(-1, z, getRawLocal(-1, y, z))) visMask |= 2;
                             }
 
-                            if (shouldShowFace(type, myOp, myCs, aboveType)) visMask |= 4;
-                            if (shouldShowFace(type, myOp, myCs, (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0)) visMask |= 8;
+                            const belowType = (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0;
+                            if (!isLiquidOccludedBy(aboveType) && shouldShowFace(type, myOp, myCs, aboveType)) visMask |= 4;
+                            if (!isLiquidOccludedBy(belowType) && shouldShowFace(type, myOp, myCs, belowType)) visMask |= 8;
 
                             if (z < 15) {
                                 if (showHorizFace(x, z + 1, voxelData[vIdx + STRIDE_Z])) visMask |= 16;
@@ -1988,10 +2286,12 @@ export function createChunkMesher(deps) {
                                 }
                             }
 
-                            const batch = getOrAcquireBatch(targetBatchMap, targetMat);
+                            const customAtlasBind = isWaterBlock ? null : getRuntimeAtlasBinding(targetMat);
+                            const batch = getOrAcquireBatch(targetBatchMap, customAtlasBind ? customAtlasBind.atlasMat : targetMat);
                             const vc = grp.vertCount;
                             const ic = grp.idxCount;
                             ensureBatchCapacity(batch, vc, ic);
+                            if (customAtlasBind) fillBatchAtlas(batch, batch.vCount, vc, customAtlasBind);
 
                             let light;
                             if (grp.useSelfLight) {
@@ -2118,8 +2418,10 @@ export function createChunkMesher(deps) {
                             const targetMat = baseMats[faceIdx] || baseMats[0];
                             if (!targetMat) continue;
 
-                            const batch = getOrAcquireBatch(_opaqueBatchMap, targetMat);
+                            const logAtlasBind = getRuntimeAtlasBinding(targetMat);
+                            const batch = getOrAcquireBatch(_opaqueBatchMap, logAtlasBind ? logAtlasBind.atlasMat : targetMat);
                             ensureBatchCapacity(batch, 4, 6);
+                            if (logAtlasBind) fillBatchAtlas(batch, batch.vCount, 4, logAtlasBind);
 
                             const fw255 = ((wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65) * 255.0;
                             const light = getLightLevel(x + wNX, y + wNY, z + wNZ);
@@ -2416,11 +2718,23 @@ export function createChunkMesher(deps) {
         const matList = [null];
         const matBiomeModes = [0]; // 0:なし, 1:grass, 2:foliage, 3:water
         const matIsTranslucentList = [0];
+        const matGroupMatIdList = [0];
+        const matAtlasInfoList = [0, 0, 0, 0];
 
-        const registerMat = (mat) => {
+        // matIsTranslucentList の値: 0=不透明(renderOrder 0), 1=半透明キューブ(氷等・renderOrder 11), 2=水(renderOrder 10)
+        const registerMat = (mat, bucketOverride = -1) => {
             if (!mat) return 0;
             let id = matToId.get(mat);
-            if (id !== undefined) return id;
+            if (id !== undefined) {
+                if (bucketOverride >= 0) {
+                    matIsTranslucentList[id] = bucketOverride;
+                    if ((bucketOverride === 1 || bucketOverride === 2) && mat.transparent && !mat.depthWrite) {
+                        mat.depthWrite = true;
+                        mat.needsUpdate = true;
+                    }
+                }
+                return id;
+            }
             id = matList.length;
             matList.push(mat);
             matToId.set(mat, id);
@@ -2432,8 +2746,22 @@ export function createChunkMesher(deps) {
                 else if (su.biomeTintType === "foliage" || (su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F)) bMode = 2;
                 else bMode = 1;
             }
+            const bucket = bucketOverride >= 0 ? bucketOverride : (mat.transparent === true ? 1 : 0);
+            if ((bucket === 1 || bucket === 2) && mat.transparent && !mat.depthWrite) {
+                mat.depthWrite = true;
+                mat.needsUpdate = true;
+            }
+
+            const atlasBind = (bucket === 0) ? getRuntimeAtlasBinding(mat) : null;
             matBiomeModes.push(bMode);
-            matIsTranslucentList.push(mat.transparent === true ? 1 : 0);
+            matIsTranslucentList.push(bucket);
+            matGroupMatIdList.push(id);
+            if (atlasBind) {
+                matAtlasInfoList.push(atlasBind.col, atlasBind.row, atlasBind.mode, atlasBind.aux);
+                matGroupMatIdList[id] = registerMat(atlasBind.atlasMat, 0);
+            } else {
+                matAtlasInfoList.push(0, 0, 0, 0);
+            }
             return id;
         };
 
@@ -2458,7 +2786,7 @@ export function createChunkMesher(deps) {
                     sMat.map.wrapT = THREE.RepeatWrapping;
                     sMat.map.needsUpdate = true;
                 }
-                snowMatId = registerMat(sMat);
+                snowMatId = registerMat(sMat, 0);
             }
         }
 
@@ -2519,15 +2847,33 @@ export function createChunkMesher(deps) {
                 if (crossTemplatePos) {
                     const cMats = getBlockMaterialsFast(id, cfg.hasStateMaterials ? meta : 0);
                     const cMat = Array.isArray(cMats) ? cMats[0] : cMats;
-                    crossMatId = registerMat(cMat);
+                    crossMatId = registerMat(cMat, 0);
+                }
+            }
+
+            // 水・溶岩（geometryType === "water"）も Worker 内 2D Greedy Meshing 対象へ登録
+            const canWorkerLiquid = (!cfg.customGeometry && cfg.geometryType === "water");
+            let liquidMatId = 0;
+            if (canWorkerLiquid) {
+                const lMats = getBlockMaterialsFast(id, cfg.hasStateMaterials ? meta : 0);
+                const lMat = Array.isArray(lMats) ? lMats[0] : lMats;
+                if (lMat) {
+                    if (lMat.map && (lMat.map.wrapS !== THREE.RepeatWrapping || lMat.map.wrapT !== THREE.RepeatWrapping)) {
+                        lMat.map.wrapS = THREE.RepeatWrapping;
+                        lMat.map.wrapT = THREE.RepeatWrapping;
+                        lMat.map.needsUpdate = true;
+                    }
+                    const isWaterBlock = (id === BLOCK_TYPES.WATER || cfg.isWater === true);
+                    liquidMatId = registerMat(lMat, isWaterBlock ? 2 : 0);
                 }
             }
 
             const isSnowLayer = (SNOW_LAYER_ID > 0 && id === SNOW_LAYER_ID && snowMatId > 0);
             const isWorkerCross = (canWorkerCross && crossMatId > 0);
+            const isWorkerLiquid = (canWorkerLiquid && liquidMatId > 0);
             const isLogRot = (isLogBlock[id] === 1 && meta !== 0);
             const isGreedy = (isGreedyCubeBlock[id] === 1 && !isLogRot);
-            const isCustom = (!isSnowLayer && !isWorkerCross && (isCustomGeometryBlock[id] === 1 || isLogRot));
+            const isCustom = (!isSnowLayer && !isWorkerCross && !isWorkerLiquid && (isCustomGeometryBlock[id] === 1 || isLogRot));
             const isLeaf = (isLeavesBlock && isLeavesBlock[id] === 1);
 
             let fl = 0;
@@ -2543,6 +2889,11 @@ export function createChunkMesher(deps) {
             if (isWorkerCross) {
                 fl |= 64;
                 rawToCrossMat[raw] = crossMatId;
+            }
+            if (isWorkerLiquid) {
+                fl |= 128;
+                rawToCrossMat[raw] = liquidMatId;
+                rawToSnowLayers[raw] = (((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7));
             }
             rawFlags[raw] = fl;
 
@@ -2587,7 +2938,9 @@ export function createChunkMesher(deps) {
             styleFaceMats: new Uint16Array(styleFaceMatsList),
             styleLeafCoreMats: new Uint16Array(styleLeafCoreMatsList),
             matBiomeMode: new Uint8Array(matBiomeModes),
-            matIsTranslucent: new Uint8Array(matIsTranslucentList)
+            matIsTranslucent: new Uint8Array(matIsTranslucentList),
+            matGroupMatId: new Uint16Array(matGroupMatIdList),
+            matAtlasInfo: new Uint8Array(matAtlasInfoList)
         };
     }
 
@@ -2755,12 +3108,16 @@ export function createChunkMesher(deps) {
         const pos = new Float32Array(cube.pos);
         const col = new Uint8Array(cube.col);
         const bCol = new Uint8Array(cube.bCol);
+        const atlas = cube.atlas ? new Uint8Array(cube.atlas) : null;
         const uv = new Float32Array(cube.uv);
         const idx = cube.isUint16Idx ? new Uint16Array(cube.idx) : new Uint32Array(cube.idx);
 
         geom.setAttribute('position', new THREE.BufferAttribute(pos, 3).onUpload(releaseUploadedTypedArray));
         geom.setAttribute('color', new THREE.BufferAttribute(col, 3, true).onUpload(releaseUploadedTypedArray));
         geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(bCol, 3, true).onUpload(releaseUploadedTypedArray));
+        if (atlas) {
+            geom.setAttribute('aAtlas', new THREE.BufferAttribute(atlas, 4, false).onUpload(releaseUploadedTypedArray));
+        }
         geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2).onUpload(releaseUploadedTypedArray));
         geom.setIndex(new THREE.BufferAttribute(idx, 1).onUpload(releaseUploadedTypedArray));
 
@@ -2817,6 +3174,7 @@ export function createChunkMesher(deps) {
             const pos = new Float32Array(cube.pos);
             const col = new Uint8Array(cube.col);
             const bCol = new Uint8Array(cube.bCol);
+            const atlas = cube.atlas ? new Uint8Array(cube.atlas) : null;
             const uv = new Float32Array(cube.uv);
             const idx = cube.isUint16Idx ? new Uint16Array(cube.idx) : new Uint32Array(cube.idx);
             const g = cube.groups;
@@ -2846,7 +3204,7 @@ export function createChunkMesher(deps) {
                     list = [];
                     matPieces.set(matId, list);
                 }
-                list.push({ pos, col, bCol, uv, idx, iStart, iCount, vStart: minV, vc });
+                list.push({ pos, col, bCol, atlas, uv, idx, iStart, iCount, vStart: minV, vc });
                 totalVerts += vc;
                 totalIndices += iCount;
             }
@@ -2857,6 +3215,7 @@ export function createChunkMesher(deps) {
         const finalPos = new Float32Array(totalVerts * 3);
         const finalCol = new Uint8Array(totalVerts * 3);
         const finalBCol = new Uint8Array(totalVerts * 3);
+        const finalAtlas = new Uint8Array(totalVerts * 4);
         const finalUv = new Float32Array(totalVerts * 2);
         const finalIdx = (totalVerts <= 65535)
             ? new Uint16Array(totalIndices)
@@ -2876,12 +3235,17 @@ export function createChunkMesher(deps) {
                 const piece = list[p];
                 const v3Start = piece.vStart * 3;
                 const v3End = (piece.vStart + piece.vc) * 3;
+                const v4Start = piece.vStart * 4;
+                const v4End = (piece.vStart + piece.vc) * 4;
                 const v2Start = piece.vStart * 2;
                 const v2End = (piece.vStart + piece.vc) * 2;
 
                 finalPos.set(piece.pos.subarray(v3Start, v3End), vOffset * 3);
                 finalCol.set(piece.col.subarray(v3Start, v3End), vOffset * 3);
                 finalBCol.set(piece.bCol.subarray(v3Start, v3End), vOffset * 3);
+                if (piece.atlas) {
+                    finalAtlas.set(piece.atlas.subarray(v4Start, v4End), vOffset * 4);
+                }
                 finalUv.set(piece.uv.subarray(v2Start, v2End), vOffset * 2);
 
                 const srcIdx = piece.idx;
@@ -2912,6 +3276,7 @@ export function createChunkMesher(deps) {
         geom.setAttribute('position', new THREE.BufferAttribute(finalPos, 3).onUpload(releaseUploadedTypedArray));
         geom.setAttribute('color', new THREE.BufferAttribute(finalCol, 3, true).onUpload(releaseUploadedTypedArray));
         geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(finalBCol, 3, true).onUpload(releaseUploadedTypedArray));
+        geom.setAttribute('aAtlas', new THREE.BufferAttribute(finalAtlas, 4, false).onUpload(releaseUploadedTypedArray));
         geom.setAttribute('uv', new THREE.BufferAttribute(finalUv, 2).onUpload(releaseUploadedTypedArray));
         geom.setIndex(new THREE.BufferAttribute(finalIdx, 1).onUpload(releaseUploadedTypedArray));
 
@@ -3027,8 +3392,11 @@ export function createChunkMesher(deps) {
                 if (cullAdj) {
                     const myOp = isOpaqueBlock[type];
                     const myCs = cullSameBlock[type];
+                    const isLiquidOccludedBy = (nType) => (
+                        isLiquid && nType !== 0 && isGreedyCubeBlock[nType] === 1 && (!isLeavesBlock || isLeavesBlock[nType] === 0)
+                    );
                     const myLiquidRank = isLiquid
-                        ? ((aboveType === type || ((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)))
+                        ? ((aboveType === type || isLiquidOccludedBy(aboveType) || ((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)))
                         : 0;
 
                     const showHorizFace = (nx, nz, nRaw) => {
@@ -3036,9 +3404,10 @@ export function createChunkMesher(deps) {
                         if (isLiquid && nType === type) {
                             const nMeta = getRawLocalState(nRaw);
                             const nAboveType = (y < 255) ? get(nx, y + 1, nz) : 0;
-                            const nRank = (nAboveType === type || ((nMeta >> 3) & 1) !== 0) ? 9 : (8 - (nMeta & 7));
+                            const nRank = (nAboveType === type || isLiquidOccludedBy(nAboveType) || ((nMeta >> 3) & 1) !== 0) ? 9 : (8 - (nMeta & 7));
                             return myLiquidRank > nRank;
                         }
+                        if (isLiquidOccludedBy(nType)) return false;
                         return shouldShowFaceSimple(type, myOp, myCs, nType);
                     };
 
@@ -3053,8 +3422,9 @@ export function createChunkMesher(deps) {
                     } else if (!isLiquid || _boundaryVoxelGrid[1] !== null) {
                         if (showHorizFace(-1, z, getRawLocal(-1, y, z))) visMask |= 2;
                     }
-                    if (shouldShowFaceSimple(type, myOp, myCs, aboveType)) visMask |= 4;
-                    if (shouldShowFaceSimple(type, myOp, myCs, (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0)) visMask |= 8;
+                    const belowType = (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0;
+                    if (!isLiquidOccludedBy(aboveType) && shouldShowFaceSimple(type, myOp, myCs, aboveType)) visMask |= 4;
+                    if (!isLiquidOccludedBy(belowType) && shouldShowFaceSimple(type, myOp, myCs, belowType)) visMask |= 8;
                     if (z < 15) {
                         if (showHorizFace(x, z + 1, voxelData[vIdx + STRIDE_Z])) visMask |= 16;
                     } else if (!isLiquid || _boundaryVoxelGrid[5] !== null) {
@@ -3121,10 +3491,12 @@ export function createChunkMesher(deps) {
                         }
                     }
 
-                    const batch = getOrAcquireBatch(targetBatchMap, targetMat);
+                    const customAtlasBind = isWaterBlock ? null : getRuntimeAtlasBinding(targetMat);
+                    const batch = getOrAcquireBatch(targetBatchMap, customAtlasBind ? customAtlasBind.atlasMat : targetMat);
                     const vc = grp.vertCount;
                     const ic = grp.idxCount;
                     ensureBatchCapacity(batch, vc, ic);
+                    if (customAtlasBind) fillBatchAtlas(batch, batch.vCount, vc, customAtlasBind);
 
                     let light;
                     if (grp.useSelfLight) {
@@ -3226,8 +3598,10 @@ export function createChunkMesher(deps) {
                     const targetMat = baseMats[faceIdx] || baseMats[0];
                     if (!targetMat) continue;
 
-                    const batch = getOrAcquireBatch(_opaqueBatchMap, targetMat);
+                    const logAtlasBind = getRuntimeAtlasBinding(targetMat);
+                    const batch = getOrAcquireBatch(_opaqueBatchMap, logAtlasBind ? logAtlasBind.atlasMat : targetMat);
                     ensureBatchCapOrAlias(batch, 4, 6);
+                    if (logAtlasBind) fillBatchAtlas(batch, batch.vCount, 4, logAtlasBind);
 
                     const fw255 = ((wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65) * 255.0;
                     const light = getLightLevel(x + wNX, y + wNY, z + wNZ);
@@ -3426,6 +3800,9 @@ export function createChunkMesher(deps) {
             const cubeMesh = ws.cube
                 ? buildCubeMeshFromWorkerPayload(ws.cube, useFadeIn, baseX, baseZ, ws.minY, ws.maxY, 0)
                 : null;
+            const workerWaterMesh = ws.water
+                ? buildCubeMeshFromWorkerPayload(ws.water, useFadeIn, baseX, baseZ, ws.minY, ws.maxY, 10)
+                : null;
             const translucentMesh = ws.translucent
                 ? buildCubeMeshFromWorkerPayload(ws.translucent, useFadeIn, baseX, baseZ, ws.minY, ws.maxY, 11)
                 : null;
@@ -3447,7 +3824,7 @@ export function createChunkMesher(deps) {
                 waterMesh = built.waterMesh;
             }
 
-            if (!cubeMesh && !translucentMesh && !detailMesh && !customOpaqueMesh && !waterMesh) return;
+            if (!cubeMesh && !workerWaterMesh && !translucentMesh && !detailMesh && !customOpaqueMesh && !waterMesh) return;
 
             const boxMinY = BEDROCK_LEVEL + ws.minY;
             const boxMaxY = BEDROCK_LEVEL + ((ws.maxY + 1) < CH_H ? (ws.maxY + 1) : CH_H);
@@ -3457,9 +3834,7 @@ export function createChunkMesher(deps) {
             if (cubeMesh) secGroup.add(cubeMesh);
             if (detailMesh) secGroup.add(detailMesh);
             if (customOpaqueMesh) secGroup.add(customOpaqueMesh);
-            if (detailMesh || customOpaqueMesh) {
-                secGroup.userData.customDetailMesh = detailMesh || customOpaqueMesh;
-            }
+            if (workerWaterMesh) secGroup.add(workerWaterMesh);
             if (waterMesh) secGroup.add(waterMesh);
             if (translucentMesh) secGroup.add(translucentMesh);
 
@@ -3486,9 +3861,8 @@ export function createChunkMesher(deps) {
                 buildNormalSection(sy);
             }
 
-            // 2. 地表〜樹木帯 (sy=3..15) のキューブはマテリアル別に 1 つの BufferGeometry へ本物の結合
+            // 2. 地表〜樹木帯 (sy=3..15) のキューブ・草花・水・半透明をマテリアル別に 1 つの BufferGeometry へ結合
             let mergedGroup = null;
-            let mergedDetailGroup = null;
             let mergedMinY = CH_H;
             let mergedMaxY = -1;
 
@@ -3511,13 +3885,31 @@ export function createChunkMesher(deps) {
                 if (mergedCube.maxY > mergedMaxY) mergedMaxY = mergedCube.maxY;
             }
 
+            const mergedDetail = buildMergedCubeMeshFromWorkerSections(
+                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "detail", 0
+            );
+            if (mergedDetail && mergedDetail.mesh) {
+                ensureMergedGroup().add(mergedDetail.mesh);
+                if (mergedDetail.minY < mergedMinY) mergedMinY = mergedDetail.minY;
+                if (mergedDetail.maxY > mergedMaxY) mergedMaxY = mergedDetail.maxY;
+            }
+
+            const mergedWater = buildMergedCubeMeshFromWorkerSections(
+                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "water", 10
+            );
+            if (mergedWater && mergedWater.mesh) {
+                ensureMergedGroup().add(mergedWater.mesh);
+                if (mergedWater.minY < mergedMinY) mergedMinY = mergedWater.minY;
+                if (mergedWater.maxY > mergedMaxY) mergedMaxY = mergedWater.maxY;
+            }
+
             const mergedTranslucent = buildMergedCubeMeshFromWorkerSections(
                 workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "translucent", 11
             );
             if (mergedTranslucent && mergedTranslucent.mesh) {
                 ensureMergedGroup().add(mergedTranslucent.mesh);
                 if (mergedTranslucent.minY < mergedMinY) mergedMinY = mergedTranslucent.minY;
-                if (mergedTranslucent.maxY > mergedMaxY) mergedMaxY = mergedTranslucent.maxY;
+                if (mergedTranslucent.maxY > mergedMaxY) mergedMaxY = mergedMaxY;
             }
 
             for (let sy = MERGE_SURFACE_START_SY; sy < SECTIONS_PER_CHUNK; sy++) {
@@ -3529,20 +3921,11 @@ export function createChunkMesher(deps) {
                 }
                 const customCoords = new Uint16Array(ws.customBuf);
                 const built = buildCustomOnlySectionMeshes(
-                    cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, chunkBiomeColors, ws.minY, ws.maxY, true
+                    cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, chunkBiomeColors, ws.minY, ws.maxY, false
                 );
 
                 if (built.customOpaqueMesh) {
-                    const mg = ensureMergedGroup();
-                    if (!mergedDetailGroup) {
-                        mergedDetailGroup = new THREE.Object3D();
-                        mergedDetailGroup.matrixAutoUpdate = false;
-                        mergedDetailGroup.updateMatrix();
-                        mergedDetailGroup.visible = false;
-                        mg.add(mergedDetailGroup);
-                        mg.userData.customDetailMesh = mergedDetailGroup;
-                    }
-                    mergedDetailGroup.add(built.customOpaqueMesh);
+                    ensureMergedGroup().add(built.customOpaqueMesh);
                 }
                 if (built.waterMesh) {
                     ensureMergedGroup().add(built.waterMesh);

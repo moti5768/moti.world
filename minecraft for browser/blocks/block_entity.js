@@ -209,6 +209,107 @@ registerBlockEntityType("minecraft:furnace", {
     }
 });
 
+registerBlockEntityType("minecraft:mob_spawner", {
+    createData: () => ({
+        mobType: "zombie",
+        delay: 20
+    }),
+    deserialize: (saved) => {
+        const s = saved || {};
+        return {
+            mobType: (typeof s.mobType === "string" && s.mobType) ? s.mobType : "zombie",
+            delay: Math.max(0, (s.delay | 0) || 20)
+        };
+    },
+    tick: (be, ctx) => {
+        const d = be.data;
+        if (!d || typeof ctx.getPlayerPosition !== "function") return;
+
+        const pPos = ctx.getPlayerPosition();
+        if (!pPos) return;
+
+        const cx = be.x + 0.5;
+        const cy = be.y + 0.5;
+        const cz = be.z + 0.5;
+        const dx = pPos.x - cx;
+        const dy = pPos.y - cy;
+        const dz = pPos.z - cz;
+        // Java Edition MobSpawnerBaseLogic#isNearPlayer 準拠: 16ブロック以内でのみ稼働
+        if (dx * dx + dy * dy + dz * dz > 256.0) return;
+
+        if (typeof ctx.spawnEffectParticle === "function" && Math.random() < 0.25) {
+            const px = be.x + Math.random();
+            const py = be.y + Math.random();
+            const pz = be.z + Math.random();
+            ctx.spawnEffectParticle("smoke", px, py, pz, 0, 0, 0, 0.9);
+            ctx.spawnEffectParticle("flame", px, py, pz, 0, 0, 0, 0.9);
+        }
+
+        if (d.delay > 0) {
+            d.delay--;
+            return;
+        }
+
+        if (typeof ctx.spawnMob !== "function") {
+            d.delay = 200;
+            return;
+        }
+
+        // Java Edition 準拠: 周囲 9x9x9 に同種モブが 6 体以上いる場合は待機リセット
+        const nearby = (typeof ctx.countNearbyMobs === "function")
+            ? ctx.countNearbyMobs(d.mobType, cx, cy, cz, 4.5)
+            : 0;
+        if (nearby >= 6) {
+            d.delay = 200 + ((Math.random() * 600) | 0);
+            return;
+        }
+
+        let spawnedAny = false;
+        const skyFactor = (typeof ctx.getSkyLightFactor === "function") ? ctx.getSkyLightFactor() : 1.0;
+
+        for (let i = 0; i < 4; i++) {
+            const sx = be.x + (Math.random() - Math.random()) * 4.0 + 0.5;
+            const sy = be.y + ((Math.random() * 3) | 0) - 1;
+            const sz = be.z + (Math.random() - Math.random()) * 4.0 + 0.5;
+            const bx = Math.floor(sx);
+            const by = Math.floor(sy);
+            const bz = Math.floor(sz);
+
+            if (typeof ctx.isSolidAt === "function") {
+                if (ctx.isSolidAt(bx, by, bz) || ctx.isSolidAt(bx, by + 1, bz)) continue;
+            }
+
+            if (typeof ctx.getWorldLightCell === "function") {
+                const cell = ctx.getWorldLightCell(bx, by, bz);
+                if (cell >= 0) {
+                    const blkLight = cell & 15;
+                    const effSkyLight = ((cell >> 4) & 15) * skyFactor;
+                    if (blkLight > 7 || effSkyLight > 7.5) continue;
+                }
+            }
+
+            if (ctx.spawnMob(d.mobType, sx, sy, sz)) {
+                spawnedAny = true;
+                if (typeof ctx.spawnEffectParticle === "function") {
+                    for (let p = 0; p < 5; p++) {
+                        ctx.spawnEffectParticle(
+                            "flame",
+                            sx + (Math.random() - 0.5) * 0.8,
+                            sy + Math.random() * 1.2,
+                            sz + (Math.random() - 0.5) * 0.8,
+                            0, 0.03, 0, 1.0
+                        );
+                    }
+                }
+            }
+        }
+
+        d.delay = spawnedAny
+            ? (200 + ((Math.random() * 600) | 0))
+            : (100 + ((Math.random() * 100) | 0));
+    }
+});
+
 export function createBlockEntityManager(deps) {
     const {
         isChunkLoaded,
@@ -220,7 +321,14 @@ export function createBlockEntityManager(deps) {
         onDropItem = null,
         onRemovedEntity = null,
         onMessage = null,
-        onInventoryChanged = null
+        onInventoryChanged = null,
+        getPlayerPosition = null,
+        getWorldLightCell = null,
+        getSkyLightFactor = null,
+        isSolidAt = null,
+        countNearbyMobs = null,
+        spawnMob = null,
+        spawnEffectParticle = null
     } = deps;
 
     const entitiesByKey = new Map();
@@ -262,7 +370,14 @@ export function createBlockEntityManager(deps) {
             if (typeof onDropItem === "function") onDropItem(key, wx, wy, wz, count);
         },
         onMessage,
-        onInventoryChanged
+        onInventoryChanged,
+        getPlayerPosition,
+        getWorldLightCell,
+        getSkyLightFactor,
+        isSolidAt,
+        countNearbyMobs,
+        spawnMob,
+        spawnEffectParticle
     };
 
     /**

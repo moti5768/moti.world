@@ -121,11 +121,15 @@ export function createChunkWorkerPools(deps) {
             const pCx = getChunkCoord(pPos.x);
             const pCz = getChunkCoord(pPos.z);
 
+            if (!isChunkWithinDataRetainDistance(msg.cx, msg.cz, pCx, pCz)) {
+                return;
+            }
+            if (msg.biome24Buffer && ChunkSaveManager.workerBiomeAreaCache) {
+                ChunkSaveManager.workerBiomeAreaCache.set(key, new Uint8Array(msg.biome24Buffer));
+            }
+
             // 上書き禁止ガード: 待機中に同期生成・プレイヤー編集されたチャンクは既存データを絶対優先
             if (!ChunkSaveManager.modifiedChunks.has(key) && !ChunkSaveManager.playerModifiedKeys.has(key)) {
-                if (!isChunkWithinDataRetainDistance(msg.cx, msg.cz, pCx, pCz)) {
-                    return;
-                }
                 ChunkSaveManager.workerBaseCache.set(key, new Uint16Array(msg.buffer));
             }
 
@@ -194,6 +198,9 @@ export function createChunkWorkerPools(deps) {
                 inFlight.clear();
                 workerLoads.fill(0);
                 ChunkSaveManager.workerBaseCache.clear();
+                if (ChunkSaveManager.workerBiomeAreaCache) {
+                    ChunkSaveManager.workerBiomeAreaCache.clear();
+                }
                 ensureWorkers();
                 if (!available) return;
                 const payload = buildInitPayload(seed);
@@ -372,7 +379,7 @@ export function createChunkWorkerPools(deps) {
             if (typeof Worker === "undefined") return;
 
             const hwCores = navigator.hardwareConcurrency || 4;
-            const count = Math.min(2, Math.max(1, Math.floor(hwCores * 0.2)));
+            const count = Math.min(3, Math.max(2, Math.floor(hwCores * 0.3)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./world/light_worker.js");
@@ -517,7 +524,7 @@ export function createChunkWorkerPools(deps) {
             if (typeof Worker === "undefined") return;
 
             const hwCores = navigator.hardwareConcurrency || 4;
-            const count = Math.min(2, Math.max(1, Math.floor(hwCores * 0.2)));
+            const count = Math.min(3, Math.max(2, Math.floor(hwCores * 0.3)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./world/mesh_worker.js");
@@ -565,11 +572,14 @@ export function createChunkWorkerPools(deps) {
                 const cLeaf = new Uint16Array(initData.styleLeafCoreMats);
                 const cBiome = new Uint8Array(initData.matBiomeMode);
                 const cTrans = new Uint8Array(initData.matIsTranslucent);
+                const cGroupMat = new Uint16Array(initData.matGroupMatId);
+                const cAtlasInfo = new Uint8Array(initData.matAtlasInfo);
 
                 const transferList = [
                     cLight.buffer, cGrass.buffer, cFol.buffer, cWater.buffer,
                     cRawId.buffer, cRawFl.buffer, cAoBits.buffer, cStyle.buffer, cSnowL.buffer, cCrossMat.buffer,
-                    cFace.buffer, cLeaf.buffer, cBiome.buffer, cTrans.buffer
+                    cFace.buffer, cLeaf.buffer, cBiome.buffer, cTrans.buffer,
+                    cGroupMat.buffer, cAtlasInfo.buffer
                 ];
                 let cCrossPosBuf = null;
                 let cCrossUvBuf = null;
@@ -605,7 +615,9 @@ export function createChunkWorkerPools(deps) {
                         styleFaceMats: cFace.buffer,
                         styleLeafCoreMats: cLeaf.buffer,
                         matBiomeMode: cBiome.buffer,
-                        matIsTranslucent: cTrans.buffer
+                        matIsTranslucent: cTrans.buffer,
+                        matGroupMatId: cGroupMat.buffer,
+                        matAtlasInfo: cAtlasInfo.buffer
                     },
                     transferList
                 );

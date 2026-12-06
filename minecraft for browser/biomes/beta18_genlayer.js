@@ -22,52 +22,128 @@ export const BETA18_IDS = Object.freeze({
     FLOWER_FOREST: 8
 });
 
-const LAND_BIOMES = new Int32Array([
+// Java Edition 1.7〜1.12 気候帯別バイオームプール（現在定義済みの9バイオーム枠へ厳密マッピング）
+const WARM_BIOMES = new Int32Array([
     BETA18_IDS.DESERT,
+    BETA18_IDS.DESERT,
+    BETA18_IDS.DESERT,
+    BETA18_IDS.PLAINS,
+    BETA18_IDS.PLAINS
+]);
+const TEMPERATE_BIOMES = new Int32Array([
+    BETA18_IDS.FOREST,
     BETA18_IDS.FOREST,
     BETA18_IDS.EXTREME_HILLS,
-    BETA18_IDS.SWAMPLAND,
     BETA18_IDS.PLAINS,
+    BETA18_IDS.FOREST,
+    BETA18_IDS.SWAMPLAND
+]);
+const COOL_BIOMES = new Int32Array([
+    BETA18_IDS.FOREST,
+    BETA18_IDS.EXTREME_HILLS,
+    BETA18_IDS.TAIGA,
+    BETA18_IDS.PLAINS
+]);
+const FREEZING_BIOMES = new Int32Array([
     BETA18_IDS.TAIGA
 ]);
 
-// --- 32bit 高速決定論的座標PRNG（GenLayer の chunkSeed 相当） ---
-function mixBaseSeed(worldSeed, salt) {
-    let s = (worldSeed ^ Math.imul(salt | 0, 0x9E3779B1)) | 0;
-    s = Math.imul(s ^ (s >>> 16), 0x85EBCA6B);
-    s = Math.imul(s ^ (s >>> 13), 0xC2B2AE35);
-    return (s ^ (s >>> 16)) | 0;
+// --- Java Edition GenLayer.java 完全準拠 64bit 符号付き LCG（BigInt レス・ゼロ GC 実装） ---
+// 6364136223846793005 = 0x5851F42D_4C957F2D / 1442695040888963407 = 0x14057B7E_F767814F
+const JAVA_LCG_MUL_HI = 0x5851F42D | 0;
+const JAVA_LCG_MUL_LO = 0x4C957F2D >>> 0;
+const JAVA_LCG_ADD_HI = 0x14057B7E | 0;
+const JAVA_LCG_ADD_LO = 0xF767814F >>> 0;
+
+let _lcgHi = 0;
+let _lcgLo = 0;
+
+function mulAdd64(ah, al, bh, bl, ch, cl) {
+    const a0 = al & 0xFFFF;
+    const a1 = al >>> 16;
+    const b0 = bl & 0xFFFF;
+    const b1 = bl >>> 16;
+
+    const c00 = a0 * b0;
+    const c01 = a0 * b1;
+    const c10 = a1 * b0;
+    const c11 = a1 * b1;
+
+    const mid = (c00 >>> 16) + (c01 & 0xFFFF) + (c10 & 0xFFFF);
+    const prodLo = ((c00 & 0xFFFF) | ((mid & 0xFFFF) << 16)) >>> 0;
+    const prodHi = ((mid >>> 16) + (c01 >>> 16) + (c10 >>> 16) + c11 + Math.imul(ah, bl) + Math.imul(al, bh)) | 0;
+
+    const sumLo = prodLo + (cl >>> 0);
+    _lcgLo = sumLo >>> 0;
+    _lcgHi = (prodHi + ch + (sumLo >= 4294967296 ? 1 : 0)) | 0;
+}
+
+function stepJavaLayerSeed(sh, sl, addH, addL) {
+    mulAdd64(sh, sl, JAVA_LCG_MUL_HI, JAVA_LCG_MUL_LO, JAVA_LCG_ADD_HI, JAVA_LCG_ADD_LO);
+    mulAdd64(sh, sl, _lcgHi, _lcgLo, addH, addL);
 }
 
 class GenLayerBase {
     constructor(salt, parent = null) {
-        this.salt = salt | 0;
+        const s = salt | 0;
+        const sHi = s >> 31;
+        const sLo = s >>> 0;
+        stepJavaLayerSeed(sHi, sLo, sHi, sLo);
+        stepJavaLayerSeed(_lcgHi, _lcgLo, sHi, sLo);
+        stepJavaLayerSeed(_lcgHi, _lcgLo, sHi, sLo);
+        this.baseSeedHi = _lcgHi;
+        this.baseSeedLo = _lcgLo;
         this.parent = parent;
-        this.worldGenSeed = 0;
-        this.chunkSeed = 0;
+        this.worldGenSeedHi = 0;
+        this.worldGenSeedLo = 0;
+        this.chunkSeedHi = 0;
+        this.chunkSeedLo = 0;
     }
 
     initWorldGenSeed(worldSeed) {
-        this.worldGenSeed = mixBaseSeed(worldSeed | 0, this.salt);
+        let wsHi, wsLo;
+        if (typeof worldSeed === "bigint") {
+            wsLo = Number(worldSeed & 0xFFFFFFFFn) >>> 0;
+            wsHi = Number((worldSeed >> 32n) & 0xFFFFFFFFn) | 0;
+        } else {
+            const ws = Math.trunc(worldSeed || 0);
+            wsHi = Math.floor(ws / 4294967296) | 0;
+            wsLo = ws >>> 0;
+        }
+        const bHi = this.baseSeedHi;
+        const bLo = this.baseSeedLo;
+        stepJavaLayerSeed(wsHi, wsLo, bHi, bLo);
+        stepJavaLayerSeed(_lcgHi, _lcgLo, bHi, bLo);
+        stepJavaLayerSeed(_lcgHi, _lcgLo, bHi, bLo);
+        this.worldGenSeedHi = _lcgHi;
+        this.worldGenSeedLo = _lcgLo;
         if (this.parent) {
             this.parent.initWorldGenSeed(worldSeed);
         }
     }
 
     initChunkSeed(x, z) {
-        let s = this.worldGenSeed;
-        s = Math.imul(s ^ (x | 0), 0x27D4EB2D);
-        s = Math.imul(s ^ (z | 0), 0x165667B1);
-        s = Math.imul(s ^ (x | 0), 0x9E3779B1);
-        s = Math.imul(s ^ (z | 0), 0x85EBCA6B);
-        this.chunkSeed = (s ^ (s >>> 15)) | 0;
+        const bx = x | 0;
+        const bz = z | 0;
+        const bxHi = bx >> 31;
+        const bxLo = bx >>> 0;
+        const bzHi = bz >> 31;
+        const bzLo = bz >>> 0;
+        stepJavaLayerSeed(this.worldGenSeedHi, this.worldGenSeedLo, bxHi, bxLo);
+        stepJavaLayerSeed(_lcgHi, _lcgLo, bzHi, bzLo);
+        stepJavaLayerSeed(_lcgHi, _lcgLo, bxHi, bxLo);
+        stepJavaLayerSeed(_lcgHi, _lcgLo, bzHi, bzLo);
+        this.chunkSeedHi = _lcgHi;
+        this.chunkSeedLo = _lcgLo;
     }
 
     nextInt(bound) {
-        let s = this.chunkSeed;
-        s = (Math.imul(s, 0x19660D) + 0x3C6EF35F) | 0;
-        this.chunkSeed = s;
-        return ((s >>> 8) % bound) | 0;
+        let i = (this.chunkSeedHi * 256 + (this.chunkSeedLo >>> 24)) % bound;
+        if (i < 0) i += bound;
+        stepJavaLayerSeed(this.chunkSeedHi, this.chunkSeedLo, this.worldGenSeedHi, this.worldGenSeedLo);
+        this.chunkSeedHi = _lcgHi;
+        this.chunkSeedLo = _lcgLo;
+        return i | 0;
     }
 }
 
@@ -194,7 +270,7 @@ class GenLayerZoom extends GenLayerBase {
 }
 
 /**
- * 3. GenLayerAddIsland: 斜め4近傍から海岸線を侵食・拡張し自然な大陸形状を作る
+ * 3. GenLayerAddIsland: 斜め4近傍から海岸線を侵食・拡張し自然な大陸形状を作る（Java 1.7〜1.12 準拠）
  */
 class GenLayerAddIsland extends GenLayerBase {
     getInts(areaX, areaZ, areaW, areaH) {
@@ -227,9 +303,11 @@ class GenLayerAddIsland extends GenLayerBase {
                     if (ne !== 0 && this.nextInt(k++) === 0) val = ne;
                     if (sw !== 0 && this.nextInt(k++) === 0) val = sw;
                     if (se !== 0 && this.nextInt(k++) === 0) val = se;
-                    out[dstRow + x] = (this.nextInt(3) === 0) ? val : 0;
+                    if (this.nextInt(3) === 0) out[dstRow + x] = val;
+                    else if (val === 4) out[dstRow + x] = 4;
+                    else out[dstRow + x] = 0;
                 } else if (c > 0 && (nw === 0 || ne === 0 || sw === 0 || se === 0)) {
-                    out[dstRow + x] = (this.nextInt(5) === 0) ? 0 : c;
+                    out[dstRow + x] = (this.nextInt(5) === 0) ? (c === 4 ? 4 : 0) : c;
                 } else {
                     out[dstRow + x] = c;
                 }
@@ -240,84 +318,9 @@ class GenLayerAddIsland extends GenLayerBase {
 }
 
 /**
- * 4. GenLayerBiome (Beta 1.8 GenLayerVillageLandscape): 陸地に6種の陸上バイオームを等確率割当
+ * 3.1. GenLayerRemoveTooMuchOcean: 周囲4近傍とも海なら 1/2 で陸地化し過度な外洋を抑制
  */
-class GenLayerBiomeBeta18 extends GenLayerBase {
-    getInts(areaX, areaZ, areaW, areaH) {
-        const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
-        const out = new Int32Array(areaW * areaH);
-
-        for (let z = 0; z < areaH; z++) {
-            const row = z * areaW;
-            const wz = areaZ + z;
-            for (let x = 0; x < areaW; x++) {
-                const v = p[row + x];
-                if (v === 0) {
-                    out[row + x] = BETA18_IDS.OCEAN;
-                } else {
-                    this.initChunkSeed(areaX + x, wz);
-                    out[row + x] = LAND_BIOMES[this.nextInt(LAND_BIOMES.length)];
-                }
-            }
-        }
-        return out;
-    }
-}
-
-/**
- * 4.5. GenLayerFlowerForest: Java Edition 準拠で Forest 領域の一部 (25%) を Flower Forest へ変異
- */
-class GenLayerFlowerForest extends GenLayerBase {
-    getInts(areaX, areaZ, areaW, areaH) {
-        const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
-        const out = new Int32Array(areaW * areaH);
-
-        for (let z = 0; z < areaH; z++) {
-            const row = z * areaW;
-            const wz = areaZ + z;
-            for (let x = 0; x < areaW; x++) {
-                const v = p[row + x];
-                if (v === BETA18_IDS.FOREST) {
-                    this.initChunkSeed(areaX + x, wz);
-                    out[row + x] = (this.nextInt(4) === 0) ? BETA18_IDS.FLOWER_FOREST : v;
-                } else {
-                    out[row + x] = v;
-                }
-            }
-        }
-        return out;
-    }
-}
-
-/**
- * 5. GenLayerRiverInit: 陸地セルを 2 / 3 にランダム色分け（後の川境界の元）
- */
-class GenLayerRiverInit extends GenLayerBase {
-    getInts(areaX, areaZ, areaW, areaH) {
-        const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
-        const out = new Int32Array(areaW * areaH);
-
-        for (let z = 0; z < areaH; z++) {
-            const row = z * areaW;
-            const wz = areaZ + z;
-            for (let x = 0; x < areaW; x++) {
-                const v = p[row + x];
-                if (v > 0) {
-                    this.initChunkSeed(areaX + x, wz);
-                    out[row + x] = this.nextInt(2) + 2;
-                } else {
-                    out[row + x] = 0;
-                }
-            }
-        }
-        return out;
-    }
-}
-
-/**
- * 6. GenLayerRiver: 上下左右と値が異なる境界線だけを RIVER として抽出
- */
-class GenLayerRiver extends GenLayerBase {
+class GenLayerRemoveTooMuchOcean extends GenLayerBase {
     getInts(areaX, areaZ, areaW, areaH) {
         const px = areaX - 1;
         const pz = areaZ - 1;
@@ -334,10 +337,274 @@ class GenLayerRiver extends GenLayerBase {
 
             for (let x = 0; x < areaW; x++) {
                 const c = p[pRow1 + x + 1];
-                const l = p[pRow1 + x];
-                const r = p[pRow1 + x + 2];
                 const u = p[pRow0 + x + 1];
                 const d = p[pRow2 + x + 1];
+                const l = p[pRow1 + x];
+                const r = p[pRow1 + x + 2];
+
+                out[dstRow + x] = c;
+                this.initChunkSeed(areaX + x, areaZ + z);
+                if (c === 0 && u === 0 && d === 0 && l === 0 && r === 0 && this.nextInt(2) === 0) {
+                    out[dstRow + x] = 1;
+                }
+            }
+        }
+        return out;
+    }
+}
+
+/**
+ * 3.2. GenLayerAddSnow: 陸地へ気候帯を割当 (1=温暖 4/6, 3=冷涼 1/6, 4=寒冷 1/6)
+ */
+class GenLayerAddSnow extends GenLayerBase {
+    getInts(areaX, areaZ, areaW, areaH) {
+        const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
+        const out = new Int32Array(areaW * areaH);
+
+        for (let z = 0; z < areaH; z++) {
+            const row = z * areaW;
+            const wz = areaZ + z;
+            for (let x = 0; x < areaW; x++) {
+                const v = p[row + x];
+                if (v === 0) {
+                    out[row + x] = 0;
+                } else {
+                    this.initChunkSeed(areaX + x, wz);
+                    const r = this.nextInt(6);
+                    out[row + x] = (r === 0) ? 4 : ((r === 1) ? 3 : 1);
+                }
+            }
+        }
+        return out;
+    }
+}
+
+/**
+ * 3.3. GenLayerEdge: 温暖(1)と寒冷(4)の境界へ温帯(2)・冷涼(3)の緩衝帯を自動挿入
+ */
+class GenLayerEdge extends GenLayerBase {
+    constructor(salt, parent, mode) {
+        super(salt, parent);
+        this.mode = mode; // "COOL_WARM" | "HEAT_ICE" | "SPECIAL"
+    }
+
+    getInts(areaX, areaZ, areaW, areaH) {
+        if (this.mode === "SPECIAL") {
+            const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
+            const out = new Int32Array(areaW * areaH);
+            for (let z = 0; z < areaH; z++) {
+                const row = z * areaW;
+                const wz = areaZ + z;
+                for (let x = 0; x < areaW; x++) {
+                    let v = p[row + x];
+                    if (v !== 0) {
+                        this.initChunkSeed(areaX + x, wz);
+                        if (this.nextInt(13) === 0) {
+                            v |= ((1 + this.nextInt(15)) << 8);
+                        }
+                    }
+                    out[row + x] = v;
+                }
+            }
+            return out;
+        }
+
+        const px = areaX - 1;
+        const pz = areaZ - 1;
+        const pw = areaW + 2;
+        const ph = areaH + 2;
+        const p = this.parent.getInts(px, pz, pw, ph);
+        const out = new Int32Array(areaW * areaH);
+        const isCoolWarm = (this.mode === "COOL_WARM");
+
+        for (let z = 0; z < areaH; z++) {
+            const pRow0 = z * pw;
+            const pRow1 = pRow0 + pw;
+            const pRow2 = pRow1 + pw;
+            const dstRow = z * areaW;
+
+            for (let x = 0; x < areaW; x++) {
+                let c = p[pRow1 + x + 1];
+                if (isCoolWarm && c === 1) {
+                    const u = p[pRow0 + x + 1];
+                    const d = p[pRow2 + x + 1];
+                    const l = p[pRow1 + x];
+                    const r = p[pRow1 + x + 2];
+                    if (u === 3 || u === 4 || d === 3 || d === 4 || l === 3 || l === 4 || r === 3 || r === 4) {
+                        c = 2;
+                    }
+                } else if (!isCoolWarm && c === 4) {
+                    const u = p[pRow0 + x + 1];
+                    const d = p[pRow2 + x + 1];
+                    const l = p[pRow1 + x];
+                    const r = p[pRow1 + x + 2];
+                    if (u === 1 || u === 2 || d === 1 || d === 2 || l === 1 || l === 2 || r === 1 || r === 2) {
+                        c = 3;
+                    }
+                }
+                out[dstRow + x] = c;
+            }
+        }
+        return out;
+    }
+}
+
+/**
+ * 4. GenLayerBiomeJava: 気候帯(1=温暖, 2=温帯, 3=冷涼, 4=寒冷)ごとに Java 1.7〜1.12 準拠でバイオーム割当
+ */
+class GenLayerBiomeJava extends GenLayerBase {
+    getInts(areaX, areaZ, areaW, areaH) {
+        const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
+        const out = new Int32Array(areaW * areaH);
+
+        for (let z = 0; z < areaH; z++) {
+            const row = z * areaW;
+            const wz = areaZ + z;
+            for (let x = 0; x < areaW; x++) {
+                const raw = p[row + x];
+                const climate = raw & ~0xF00;
+                this.initChunkSeed(areaX + x, wz);
+
+                if (climate === 0) {
+                    out[row + x] = BETA18_IDS.OCEAN;
+                } else if (climate === 1) {
+                    out[row + x] = WARM_BIOMES[this.nextInt(WARM_BIOMES.length)];
+                } else if (climate === 2) {
+                    out[row + x] = TEMPERATE_BIOMES[this.nextInt(TEMPERATE_BIOMES.length)];
+                } else if (climate === 3) {
+                    out[row + x] = COOL_BIOMES[this.nextInt(COOL_BIOMES.length)];
+                } else if (climate === 4) {
+                    out[row + x] = FREEZING_BIOMES[this.nextInt(FREEZING_BIOMES.length)];
+                } else {
+                    out[row + x] = BETA18_IDS.OCEAN;
+                }
+            }
+        }
+        return out;
+    }
+}
+
+/**
+ * 4.5. GenLayerHills: Java Edition 1.7〜1.12 準拠のサブバイオーム＆変異生成
+ * - (r - 2) % 29 === 1 で Forest -> Flower Forest 変異
+ * - Plains 内部へ 1/3 確率（周囲3近傍以上が同バイオーム）で小森林ポケットを生成
+ */
+class GenLayerHills extends GenLayerBase {
+    constructor(salt, biomeParent, riverParent) {
+        super(salt, biomeParent);
+        this.riverLayer = riverParent;
+    }
+
+    initWorldGenSeed(worldSeed) {
+        super.initWorldGenSeed(worldSeed);
+        if (this.riverLayer) {
+            this.riverLayer.initWorldGenSeed(worldSeed);
+        }
+    }
+
+    getInts(areaX, areaZ, areaW, areaH) {
+        const px = areaX - 1;
+        const pz = areaZ - 1;
+        const pw = areaW + 2;
+        const ph = areaH + 2;
+        const b = this.parent.getInts(px, pz, pw, ph);
+        const r = this.riverLayer.getInts(px, pz, pw, ph);
+        const out = new Int32Array(areaW * areaH);
+
+        for (let z = 0; z < areaH; z++) {
+            const pRow0 = z * pw;
+            const pRow1 = pRow0 + pw;
+            const pRow2 = pRow1 + pw;
+            const dstRow = z * areaW;
+
+            for (let x = 0; x < areaW; x++) {
+                this.initChunkSeed(areaX + x, areaZ + z);
+                const bi = b[pRow1 + x + 1];
+                const ri = r[pRow1 + x + 1];
+                const isSpecial = (ri >= 2 && (ri - 2) % 29 === 0);
+
+                if (bi !== BETA18_IDS.OCEAN && ri >= 2 && (ri - 2) % 29 === 1) {
+                    out[dstRow + x] = (bi === BETA18_IDS.FOREST) ? BETA18_IDS.FLOWER_FOREST : bi;
+                } else if (this.nextInt(3) !== 0 && !isSpecial) {
+                    out[dstRow + x] = bi;
+                } else {
+                    let sub = bi;
+                    if (bi === BETA18_IDS.PLAINS) {
+                        sub = (this.nextInt(3) === 0) ? BETA18_IDS.FOREST : BETA18_IDS.PLAINS;
+                    } else if (bi === BETA18_IDS.FOREST && isSpecial) {
+                        sub = BETA18_IDS.FLOWER_FOREST;
+                    }
+
+                    if (sub === bi) {
+                        out[dstRow + x] = bi;
+                    } else {
+                        let same = 0;
+                        if (b[pRow0 + x + 1] === bi) same++;
+                        if (b[pRow2 + x + 1] === bi) same++;
+                        if (b[pRow1 + x] === bi) same++;
+                        if (b[pRow1 + x + 2] === bi) same++;
+                        out[dstRow + x] = (same >= 3) ? sub : bi;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+}
+
+/**
+ * 5. GenLayerRiverInit: Java 1.7〜1.12 準拠（2..300000 のIDで川境界と GenLayerHills 変異を共通駆動）
+ */
+class GenLayerRiverInit extends GenLayerBase {
+    getInts(areaX, areaZ, areaW, areaH) {
+        const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
+        const out = new Int32Array(areaW * areaH);
+
+        for (let z = 0; z < areaH; z++) {
+            const row = z * areaW;
+            const wz = areaZ + z;
+            for (let x = 0; x < areaW; x++) {
+                const v = p[row + x];
+                if (v > 0) {
+                    this.initChunkSeed(areaX + x, wz);
+                    out[row + x] = this.nextInt(299999) + 2;
+                } else {
+                    out[row + x] = 0;
+                }
+            }
+        }
+        return out;
+    }
+}
+
+/**
+ * 6. GenLayerRiver: riverFilter (2 + (v & 1)) 後に上下左右と値が異なる境界線だけを RIVER として抽出
+ */
+class GenLayerRiver extends GenLayerBase {
+    _riverFilter(v) {
+        return v >= 2 ? (2 + (v & 1)) : v;
+    }
+
+    getInts(areaX, areaZ, areaW, areaH) {
+        const px = areaX - 1;
+        const pz = areaZ - 1;
+        const pw = areaW + 2;
+        const ph = areaH + 2;
+        const p = this.parent.getInts(px, pz, pw, ph);
+        const out = new Int32Array(areaW * areaH);
+
+        for (let z = 0; z < areaH; z++) {
+            const pRow0 = z * pw;
+            const pRow1 = pRow0 + pw;
+            const pRow2 = pRow1 + pw;
+            const dstRow = z * areaW;
+
+            for (let x = 0; x < areaW; x++) {
+                const c = this._riverFilter(p[pRow1 + x + 1]);
+                const l = this._riverFilter(p[pRow1 + x]);
+                const r = this._riverFilter(p[pRow1 + x + 2]);
+                const u = this._riverFilter(p[pRow0 + x + 1]);
+                const d = this._riverFilter(p[pRow2 + x + 1]);
 
                 if (c === 0 || l === 0 || r === 0 || u === 0 || d === 0) {
                     out[dstRow + x] = -1;
@@ -523,31 +790,41 @@ class GenLayerVoronoiZoom extends GenLayerBase {
  * Beta 1.8 GenLayer バイオームパイプラインを生成する（チャンク領域キャッシュ付き）
  */
 export function createBeta18BiomeGenerator(seed = 0, biomeSize = 4) {
-    // 1. 大陸・海洋の土台生成（本家 Beta 1.8 と同一ステップ）
+    // 1. 大陸・海洋・気候帯の土台生成（Java Edition 1.7〜1.12 initializeAllBiomeGenerators 準拠）
     let continent = new GenLayerIsland(1);
     continent = new GenLayerZoom(2000, continent, true); // FuzzyZoom
     continent = new GenLayerAddIsland(1, continent);
     continent = new GenLayerZoom(2001, continent, false);
     continent = new GenLayerAddIsland(2, continent);
-    continent = new GenLayerZoom(2002, continent, false);
+    continent = new GenLayerAddIsland(50, continent);
+    continent = new GenLayerAddIsland(70, continent);
+    continent = new GenLayerRemoveTooMuchOcean(2, continent);
+    continent = new GenLayerAddSnow(2, continent);
     continent = new GenLayerAddIsland(3, continent);
+    continent = new GenLayerEdge(2, continent, "COOL_WARM");
+    continent = new GenLayerEdge(2, continent, "HEAT_ICE");
+    continent = new GenLayerEdge(3, continent, "SPECIAL");
+    continent = new GenLayerZoom(2002, continent, false);
     continent = new GenLayerZoom(2003, continent, false);
     continent = new GenLayerAddIsland(4, continent);
 
-    // 2. バイオームブランチ（陸地を6種へ分割し、2段ズーム後に一部森林を花の森へ変異 → 残りズーム＋Smooth）
-    let biomeLayer = new GenLayerBiomeBeta18(200, continent);
+    // 2. 川＆変異共通シード層 (riverInit)
+    const riverInit = new GenLayerRiverInit(100, continent);
+    const riverZoom2 = GenLayerZoom.magnify(1000, riverInit, 2);
+
+    // 3. バイオームブランチ（気候帯割当 → 2段ズーム → GenLayerHills変異 → biomeSize段ズーム → Smooth）
+    let biomeLayer = new GenLayerBiomeJava(200, continent);
     biomeLayer = GenLayerZoom.magnify(1000, biomeLayer, 2);
-    biomeLayer = new GenLayerFlowerForest(300, biomeLayer);
-    biomeLayer = GenLayerZoom.magnify(1002, biomeLayer, biomeSize);
+    biomeLayer = new GenLayerHills(1000, biomeLayer, riverZoom2);
+    biomeLayer = GenLayerZoom.magnify(1000, biomeLayer, biomeSize);
     biomeLayer = new GenLayerSmooth(1000, biomeLayer);
 
-    // 3. 川ブランチ（2 + biomeSize = 6回ズームで領域境界に沿って蛇行する川を生成）
-    let riverLayer = new GenLayerRiverInit(100, continent);
-    riverLayer = GenLayerZoom.magnify(1000, riverLayer, 2 + biomeSize);
+    // 4. 川ブランチ（riverZoom2 からさらに biomeSize 段ズーム → 境界川抽出 → Smooth）
+    let riverLayer = GenLayerZoom.magnify(1000, riverZoom2, biomeSize);
     riverLayer = new GenLayerRiver(1, riverLayer);
     riverLayer = new GenLayerSmooth(1000, riverLayer);
 
-    // 4. 合成 ＋ 4倍ボロノイ補間
+    // 5. 合成 ＋ 4倍ボロノイ補間
     const riverMix = new GenLayerRiverMix(100, biomeLayer, riverLayer);
     const finalLayer = new GenLayerVoronoiZoom(10, riverMix);
 
@@ -556,7 +833,7 @@ export function createBeta18BiomeGenerator(seed = 0, biomeSize = 4) {
     const chunkCache = new Map();
 
     function setSeed(newSeed) {
-        finalLayer.initWorldGenSeed(newSeed | 0);
+        finalLayer.initWorldGenSeed(Math.trunc(newSeed || 0));
         chunkCache.clear();
     }
 

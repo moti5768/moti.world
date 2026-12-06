@@ -166,7 +166,53 @@ export function decodeTgaToCanvas(arrayBuffer) {
     return canvas;
 }
 
-function applyImageToBlockTexture(targetTex, image) {
+// ======================================================
+// 【ランタイムテクスチャアトラス】(手元 PNG 無改変で 512x512 メモリ結合)
+// ======================================================
+const ATLAS_TILE_SIZE = 16;
+const ATLAS_GRID = 32; // 32x32 = 最大 1,024 タイル (512x512px)
+const ATLAS_SIZE = ATLAS_TILE_SIZE * ATLAS_GRID;
+const ATLAS_INV_GRID = 1.0 / ATLAS_GRID;
+
+const _atlasCanvas = document.createElement('canvas');
+_atlasCanvas.width = ATLAS_SIZE;
+_atlasCanvas.height = ATLAS_SIZE;
+const _atlasCtx = _atlasCanvas.getContext('2d');
+if (_atlasCtx) {
+    _atlasCtx.imageSmoothingEnabled = false;
+}
+
+const RUNTIME_ATLAS_TEXTURE = new THREE.CanvasTexture(_atlasCanvas);
+RUNTIME_ATLAS_TEXTURE.magFilter = THREE.NearestFilter;
+RUNTIME_ATLAS_TEXTURE.minFilter = THREE.NearestFilter;
+RUNTIME_ATLAS_TEXTURE.generateMipmaps = false;
+RUNTIME_ATLAS_TEXTURE.wrapS = THREE.ClampToEdgeWrapping;
+RUNTIME_ATLAS_TEXTURE.wrapT = THREE.ClampToEdgeWrapping;
+RUNTIME_ATLAS_TEXTURE.needsUpdate = true;
+
+const ATLAS_HAS_OVERLAY_UNIFORM = { value: 0.0 };
+const _atlasPathToSlot = new Map();
+const _atlasOverlayPathToSlot = new Map();
+let _atlasNextSlot = 1; // 0 は未割当予約
+
+function drawImageToAtlasSlot(slot, img) {
+    if (!_atlasCtx || !img || slot <= 0 || slot >= ATLAS_GRID * ATLAS_GRID) return;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if (w <= 0 || h <= 0) return;
+
+    const col = slot & (ATLAS_GRID - 1);
+    const row = slot >> 5;
+    const dstX = col * ATLAS_TILE_SIZE;
+    const dstY = (ATLAS_GRID - 1 - row) * ATLAS_TILE_SIZE;
+    const srcH = (h > w && (h % w) === 0) ? w : h;
+
+    _atlasCtx.clearRect(dstX, dstY, ATLAS_TILE_SIZE, ATLAS_TILE_SIZE);
+    _atlasCtx.drawImage(img, 0, 0, w, srcH, dstX, dstY, ATLAS_TILE_SIZE, ATLAS_TILE_SIZE);
+    RUNTIME_ATLAS_TEXTURE.needsUpdate = true;
+}
+
+function applyImageToBlockTexture(targetTex, image, texPath = null) {
     const w = image ? (image.naturalWidth || image.width || 0) : 0;
     const h = image ? (image.naturalHeight || image.height || 0) : 0;
     const isPot = w > 0 && h > 0 && (w & (w - 1)) === 0 && (h & (h - 1)) === 0;
@@ -178,6 +224,13 @@ function applyImageToBlockTexture(targetTex, image) {
     targetTex.wrapS = THREE.RepeatWrapping;
     targetTex.wrapT = THREE.RepeatWrapping;
     targetTex.needsUpdate = true;
+
+    if (texPath) {
+        const slot = _atlasPathToSlot.get(texPath);
+        if (slot !== undefined) {
+            drawImageToAtlasSlot(slot, image);
+        }
+    }
 }
 
 function loadBlockImageByPath(path, onLoaded, onError) {
@@ -231,7 +284,7 @@ export function cachedLoadTexture(path, fallback = null) {
     loadBlockImageByPath(
         path,
         (img) => {
-            applyImageToBlockTexture(placeholder, img);
+            applyImageToBlockTexture(placeholder, img, path);
         },
         () => {
             console.error(`[Texture] Failed to load: ${path}`);
@@ -241,7 +294,7 @@ export function cachedLoadTexture(path, fallback = null) {
                 loadBlockImageByPath(
                     fallback,
                     (fbImg) => {
-                        applyImageToBlockTexture(placeholder, fbImg);
+                        applyImageToBlockTexture(placeholder, fbImg, path);
                     },
                     () => {
                         failedTextureCache.add(fallback);
@@ -285,6 +338,11 @@ function loadOptionalOverlayTexture(path) {
             applyImageToBlockTexture(tex, img);
             entry.texUniform.value = tex;
             entry.ready.value = 1.0;
+            const ovSlot = _atlasOverlayPathToSlot.get(path);
+            if (ovSlot !== undefined) {
+                drawImageToAtlasSlot(ovSlot, img);
+                ATLAS_HAS_OVERLAY_UNIFORM.value = 1.0;
+            }
         },
         () => {
             // 未配置時は grass_side.png 緑領域の自動オーバーレイへフォールバック
@@ -476,12 +534,279 @@ export function getOrCreateSharedBlockMaterial(texPath, config, props, override 
         overlayEntry
     };
     mat.userData.biomeTint = (biomeTintMode === 1) ? biomeTintType : null;
+    mat.userData.texPath = (texPath && texPath !== "none") ? texPath : null;
+    mat.userData.sideOverlayPath = sideOverlayPath || null;
+    mat.userData.isLightSource = !!isLightSource;
+    mat.userData.noRuntimeAtlas = (
+        config.geometryType === "chest" ||
+        config.blockEntityType === "minecraft:chest" ||
+        config.noRuntimeAtlas === true
+    );
     mat.userData.isShared = true;
     mat.customProgramCacheKey = (biomeTintMode === 2) ? _shaderKeyOverlay : ((biomeTintMode === 1) ? _shaderKeyTint : _shaderKeyNone);
     mat.onBeforeCompile = (shader) => onBeforeCompileBlock(shader, mat);
 
     GLOBAL_BLOCK_MATERIAL_POOL.set(poolKey, mat);
     return mat;
+}
+
+function onBeforeCompileAtlasBlock(shader) {
+    shader.uniforms.u_skyFactor = SHARED_SKY_UNIFORM;
+    shader.uniforms.u_gamma = SHARED_GAMMA_UNIFORM;
+    shader.uniforms.u_defaultBiomeTint = { value: DEFAULT_GRASS_TINT };
+    shader.uniforms.u_atlasInvGrid = { value: ATLAS_INV_GRID };
+    shader.uniforms.u_atlasGrid = { value: ATLAS_GRID };
+    shader.uniforms.u_hasAtlasOverlay = ATLAS_HAS_OVERLAY_UNIFORM;
+
+    const vertexHeader = `
+        uniform float u_skyFactor;
+        uniform float u_gamma;
+        attribute vec3 aBiomeColor;
+        attribute vec4 aAtlas;
+        uniform vec3 u_defaultBiomeTint;
+        varying vec3 vBiomeTint;
+        varying vec4 vAtlas;
+    `;
+
+    const vertexInjection = `
+        #include <color_vertex>
+        float skyRaw = vColor.r;
+        float blockRaw = vColor.g;
+        float dirShade = (vColor.b > 0.004) ? vColor.b : 1.0;
+        float atlasMode = floor(aAtlas.z + 0.5);
+
+        if (atlasMode > 4.5 && atlasMode < 5.5) {
+            vColor.rgb = vec3(mix(0.88, 1.0, dirShade));
+        } else {
+            vec3 skyTint = mix(vec3(0.76, 0.84, 1.0), vec3(1.0), u_skyFactor);
+            vec3 blkTint = vec3(1.0, 0.93, 0.82);
+            vec3 baseCol = max(skyTint * (skyRaw * u_skyFactor), blkTint * blockRaw);
+            baseCol = clamp(baseCol * 0.96 + vec3(0.03), 0.0, 1.0);
+            vec3 invCol = vec3(1.0) - baseCol;
+            vec3 notGamma = vec3(1.0) - invCol * invCol * invCol * invCol;
+            vec3 litCol = mix(baseCol, notGamma, clamp(u_gamma, 0.0, 1.0));
+            litCol = clamp(litCol * 0.96 + vec3(0.03), 0.0, 1.0);
+            vColor.rgb = litCol * dirShade;
+        }
+        vBiomeTint = (dot(aBiomeColor, aBiomeColor) > 0.0001) ? aBiomeColor : u_defaultBiomeTint;
+        vAtlas = aAtlas;
+    `;
+
+    shader.vertexShader = (vertexHeader + shader.vertexShader)
+        .replace('#include <color_vertex>', vertexInjection)
+        .replace(
+            '#include <fog_vertex>',
+            `#ifdef USE_FOG
+                fogDepth = length( mvPosition.xyz );
+            #endif`
+        );
+
+    shader.fragmentShader = `
+        varying vec3 vBiomeTint;
+        varying vec4 vAtlas;
+        uniform float u_atlasInvGrid;
+        uniform float u_atlasGrid;
+        uniform float u_hasAtlasOverlay;
+        ${shader.fragmentShader}
+    `.replace(
+        '#include <map_fragment>',
+        `#ifdef USE_MAP
+        vec2 tileCoord = floor(vAtlas.xy + 0.5);
+        float atlasMode = floor(vAtlas.z + 0.5);
+        float overlaySlot = floor(vAtlas.w + 0.5);
+        vec2 localUv = clamp(fract(vUv), 0.001, 0.999);
+        vec2 atlasUv = (tileCoord + localUv) * u_atlasInvGrid;
+        vec4 texelColor = texture2D( map, atlasUv );
+        texelColor = mapTexelToLinear( texelColor );
+
+        if (atlasMode > 0.5 && atlasMode < 1.5) {
+            float maxC = max(texelColor.r, max(texelColor.g, texelColor.b));
+            float minC = min(texelColor.r, min(texelColor.g, texelColor.b));
+            float isGray = step(maxC - minC, 0.04);
+            float lum = clamp(maxC * 1.35, 0.0, 1.0);
+            vec3 tinted = mix(vec3(lum) * vBiomeTint, texelColor.rgb * vBiomeTint, isGray);
+            diffuseColor.rgb = diffuse * tinted;
+            diffuseColor.a *= texelColor.a;
+        } else if (atlasMode > 1.5 && atlasMode < 2.5) {
+            if (u_hasAtlasOverlay > 0.5 && overlaySlot > 0.5) {
+                float ovCol = mod(overlaySlot, u_atlasGrid);
+                float ovRow = floor((overlaySlot + 0.5) * u_atlasInvGrid);
+                vec2 ovUv = (vec2(ovCol, ovRow) + localUv) * u_atlasInvGrid;
+                vec4 ov = texture2D( map, ovUv );
+                ov = mapTexelToLinear( ov );
+                vec3 ovColRgb = ov.rgb * vBiomeTint;
+                diffuseColor.rgb = diffuse * mix(texelColor.rgb, ovColRgb, ov.a);
+            } else {
+                float isGreenEdge = step(texelColor.r * 1.06, texelColor.g) * step(texelColor.b * 1.06, texelColor.g);
+                if (isGreenEdge > 0.5) {
+                    float lum = clamp(dot(texelColor.rgb, vec3(0.32, 0.58, 0.10)) * 1.35, 0.0, 1.0);
+                    diffuseColor.rgb = diffuse * (vec3(lum) * vBiomeTint);
+                } else {
+                    diffuseColor.rgb = diffuse * texelColor.rgb;
+                }
+            }
+            diffuseColor.a *= texelColor.a;
+        } else if (atlasMode > 2.5 && atlasMode < 3.5) {
+            if (texelColor.a < 0.5) {
+                diffuseColor.rgb = diffuse * (vBiomeTint * 0.16);
+            } else {
+                float maxC = max(texelColor.r, max(texelColor.g, texelColor.b));
+                float minC = min(texelColor.r, min(texelColor.g, texelColor.b));
+                float isGray = step(maxC - minC, 0.04);
+                float lum = clamp(maxC * 1.35, 0.0, 1.0);
+                vec3 tinted = mix(vec3(lum) * vBiomeTint, texelColor.rgb * vBiomeTint, isGray);
+                diffuseColor.rgb = diffuse * tinted;
+            }
+            diffuseColor.a = opacity;
+        } else if (atlasMode > 3.5 && atlasMode < 4.5) {
+            if (texelColor.a < 0.5) {
+                diffuseColor.rgb = diffuse * vec3(0.05, 0.11, 0.03);
+            } else {
+                diffuseColor.rgb = diffuse * texelColor.rgb;
+            }
+            diffuseColor.a = opacity;
+        } else {
+            diffuseColor *= texelColor;
+        }
+        #endif`
+    );
+}
+
+const _atlasShaderKey = () => 'mc_block_runtime_atlas_v1';
+
+function createRuntimeAtlasMaterial(alphaTest, side) {
+    const mat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: false,
+        opacity: 1.0,
+        vertexColors: true,
+        side,
+        depthWrite: true,
+        alphaTest,
+        map: RUNTIME_ATLAS_TEXTURE
+    });
+    mat.userData.isShared = true;
+    mat.userData.isRuntimeAtlas = true;
+    mat.customProgramCacheKey = _atlasShaderKey;
+    mat.onBeforeCompile = onBeforeCompileAtlasBlock;
+    return mat;
+}
+
+const RUNTIME_ATLAS_MATERIALS = {
+    opaque: createRuntimeAtlasMaterial(0, THREE.FrontSide),
+    cutoutFront: createRuntimeAtlasMaterial(0.5, THREE.FrontSide),
+    cutoutDouble: createRuntimeAtlasMaterial(0.5, THREE.DoubleSide)
+};
+
+function registerRuntimeAtlasTile(texPath) {
+    let slot = _atlasPathToSlot.get(texPath);
+    if (slot !== undefined) return slot;
+    if (_atlasNextSlot >= ATLAS_GRID * ATLAS_GRID) return 0;
+
+    slot = _atlasNextSlot++;
+    _atlasPathToSlot.set(texPath, slot);
+    const cachedTex = textureCache.get(texPath);
+    if (cachedTex && cachedTex.image) {
+        drawImageToAtlasSlot(slot, cachedTex.image);
+    }
+    return slot;
+}
+
+function registerRuntimeAtlasOverlayTile(ovPath) {
+    let slot = _atlasOverlayPathToSlot.get(ovPath);
+    if (slot !== undefined) return slot;
+    if (_atlasNextSlot >= 256) return 0;
+
+    slot = _atlasNextSlot++;
+    _atlasOverlayPathToSlot.set(ovPath, slot);
+    const ovEntry = optionalOverlayCache.get(ovPath);
+    if (ovEntry && ovEntry.ready.value > 0.5 && ovEntry.texUniform.value && ovEntry.texUniform.value.image) {
+        drawImageToAtlasSlot(slot, ovEntry.texUniform.value.image);
+        ATLAS_HAS_OVERLAY_UNIFORM.value = 1.0;
+    }
+    return slot;
+}
+
+const _matToAtlasBindingCache = new WeakMap();
+
+/**
+ * 静的ブロックマテリアルをランタイムアトラスへバインドする（水・氷・溶岩・アニメ・着色材は null で既存維持）
+ */
+export function getRuntimeAtlasBinding(mat) {
+    if (!mat || !mat.map || !mat.userData || !mat.userData.isShared || mat.userData.isRuntimeAtlas || mat.userData.noRuntimeAtlas) return null;
+    if (_matToAtlasBindingCache.has(mat)) return _matToAtlasBindingCache.get(mat);
+
+    const texPath = mat.userData.texPath;
+    if (!texPath || !/^textures\/blocks\//i.test(texPath) || /chest/i.test(texPath)) {
+        _matToAtlasBindingCache.set(mat, null);
+        return null;
+    }
+    if (mat.transparent === true || mat.opacity !== 1.0) {
+        _matToAtlasBindingCache.set(mat, null);
+        return null;
+    }
+    if (mat.color && mat.color.getHex() !== 0xffffff) {
+        _matToAtlasBindingCache.set(mat, null);
+        return null;
+    }
+
+    const cachedTex = textureCache.get(texPath);
+    if (
+        !cachedTex ||
+        mat.map !== cachedTex ||
+        mat.map.repeat.x !== 1 || mat.map.repeat.y !== 1 ||
+        mat.map.offset.x !== 0 || mat.map.offset.y !== 0
+    ) {
+        _matToAtlasBindingCache.set(mat, null);
+        return null;
+    }
+    if (cachedTex.image && cachedTex.image !== ERROR_TEXTURE.image) {
+        const imgW = cachedTex.image.naturalWidth || cachedTex.image.width || 0;
+        const imgH = cachedTex.image.naturalHeight || cachedTex.image.height || 0;
+        if (imgW > ATLAS_TILE_SIZE || (imgH > ATLAS_TILE_SIZE && (imgH % imgW) !== 0)) {
+            _matToAtlasBindingCache.set(mat, null);
+            return null;
+        }
+    }
+
+    const slot = registerRuntimeAtlasTile(texPath);
+    if (slot <= 0) {
+        _matToAtlasBindingCache.set(mat, null);
+        return null;
+    }
+
+    const su = mat.userData.shaderUniforms;
+    const biomeTintMode = (su && su.biomeTintMode) ? su.biomeTintMode : 0;
+    let mode = biomeTintMode;
+    if (mat.userData.isOpaqueLeafCore) {
+        mode = (biomeTintMode > 0) ? 3 : 4;
+    } else if (mat.userData.isLightSource) {
+        mode = 5;
+    }
+
+    let aux = 0;
+    if (mode === 2 && mat.userData.sideOverlayPath) {
+        aux = registerRuntimeAtlasOverlayTile(mat.userData.sideOverlayPath);
+    }
+
+    let atlasMat;
+    if (mat.userData.isOpaqueLeafCore || mat.alphaTest <= 0) {
+        atlasMat = RUNTIME_ATLAS_MATERIALS.opaque;
+    } else if (mat.side === THREE.DoubleSide) {
+        atlasMat = RUNTIME_ATLAS_MATERIALS.cutoutDouble;
+    } else {
+        atlasMat = RUNTIME_ATLAS_MATERIALS.cutoutFront;
+    }
+
+    const binding = {
+        atlasMat,
+        col: slot & (ATLAS_GRID - 1),
+        row: slot >> 5,
+        mode,
+        aux
+    };
+    _matToAtlasBindingCache.set(mat, binding);
+    return binding;
 }
 
 /**
@@ -493,7 +818,7 @@ export function createMaterialsFromBlockConfig(config, stateOverride = null) {
     const isTranslucent = config.isTranslucent === true;
     const effOpacity = (stateOverride && stateOverride.opacity !== undefined) ? stateOverride.opacity : (config.opacity ?? 1.0);
     const isBlendTransparent = isTranslucent || (isWater && (effOpacity < 1.0));
-    const isDoubleSide = (gType === "cross" || gType === "leaves" || gType === "ladder" || gType === "wire" || gType === "vine");
+    const isDoubleSide = (gType === "cross" || gType === "ladder" || gType === "wire" || gType === "vine");
 
     const isAlphaCutout = !isWater && !isTranslucent && (
         config.alphaCutout === true ||

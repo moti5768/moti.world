@@ -151,6 +151,21 @@ export function createEntityManager(deps) {
     const projectiles = [];
     const _entLightRgb = { r: 1.0, g: 1.0, b: 1.0 };
 
+    // A* 経路探索用 固定長再利用バッファ（文字列キー・Map・Set・ノード生成を完全ゼロ化）
+    const PF_HALF_XZ = 23;
+    const PF_SPAN_XZ = PF_HALF_XZ * 2 + 1; // 47
+    const PF_HALF_Y = 16;
+    const PF_SPAN_Y = 32;
+    const PF_CELLS = PF_SPAN_XZ * PF_SPAN_XZ * PF_SPAN_Y; // 70,688
+    const PF_HEAP_CAP = 4096;
+    const _pfStamp = new Uint32Array(PF_CELLS);
+    const _pfState = new Uint8Array(PF_CELLS); // 1: open, 2: closed
+    const _pfG = new Float32Array(PF_CELLS);
+    const _pfParent = new Int32Array(PF_CELLS);
+    const _pfHeapIdx = new Int32Array(PF_HEAP_CAP);
+    const _pfHeapF = new Float32Array(PF_HEAP_CAP);
+    let _pfStampVal = 1;
+
     function sampleEntityLightRgb(wx, wy, wz) {
         if (typeof getLightColorAt === "function") {
             return getLightColorAt(wx, wy, wz, _entLightRgb);
@@ -745,6 +760,15 @@ export function createEntityManager(deps) {
         if (id <= 0) return false;
         const cfg = blockConfigFastArray[id];
         return !!(cfg && cfg.collision !== false);
+    }
+
+    function getGroundSlipperiness(ent) {
+        const by = Math.floor(ent.y - 0.2);
+        if (by < 0 || by >= chunkHeight) return JAVA_BLOCK_FRICTION;
+        const id = getWorldBlockIdLoaded(Math.floor(ent.x), by, Math.floor(ent.z));
+        if (id <= 0) return JAVA_BLOCK_FRICTION;
+        const cfg = blockConfigFastArray[id];
+        return (cfg && typeof cfg.slipperiness === "number") ? cfg.slipperiness : JAVA_BLOCK_FRICTION;
     }
 
     /**
@@ -1759,7 +1783,6 @@ export function createEntityManager(deps) {
         const needH = Math.max(1, Math.ceil(ent.def.height));
         const isWide = ent.def.width > 1.0;
 
-        const keyOf = (x, y, z) => `${x},${y},${z}`;
         const heuristic = (x, y, z) => Math.hypot(goalX - x, goalZ - z) + Math.abs(goalY - y);
 
         // すでに目標マスの真上・縁に引っかかっている場合も、中心まで踏み込んで確実に水へ落とす
@@ -1774,7 +1797,6 @@ export function createEntityManager(deps) {
             return null;
         }
 
-        const startKey = keyOf(sx, sy, sz);
         const startH = heuristic(sx, sy, sz);
         if (startH < 0.5) return null;
 
@@ -1810,63 +1832,115 @@ export function createEntityManager(deps) {
             return Number.isFinite(top) ? top : by;
         };
 
-        const open = [{ x: sx, y: sy, z: sz, g: 0, f: startH, parent: null }];
-        const gScores = new Map([[startKey, 0]]);
-        const closed = new Set();
+        if (++_pfStampVal >= 0x7FFFFFF0) {
+            _pfStamp.fill(0);
+            _pfStampVal = 1;
+        }
+        const stamp = _pfStampVal;
 
-        let bestNode = open[0];
+        const startIdx = ((PF_HALF_XZ * PF_SPAN_XZ) + PF_HALF_XZ) * PF_SPAN_Y + PF_HALF_Y;
+        _pfStamp[startIdx] = stamp;
+        _pfState[startIdx] = 1;
+        _pfG[startIdx] = 0;
+        _pfParent[startIdx] = -1;
+
+        let heapSize = 0;
+        const heapPush = (cellIdx, fVal) => {
+            if (heapSize >= PF_HEAP_CAP) return;
+            let pos = heapSize++;
+            while (pos > 0) {
+                const parentPos = (pos - 1) >> 1;
+                if (_pfHeapF[parentPos] <= fVal) break;
+                _pfHeapIdx[pos] = _pfHeapIdx[parentPos];
+                _pfHeapF[pos] = _pfHeapF[parentPos];
+                pos = parentPos;
+            }
+            _pfHeapIdx[pos] = cellIdx;
+            _pfHeapF[pos] = fVal;
+        };
+
+        const heapPop = () => {
+            const topIdx = _pfHeapIdx[0];
+            heapSize--;
+            if (heapSize > 0) {
+                const lastIdx = _pfHeapIdx[heapSize];
+                const lastF = _pfHeapF[heapSize];
+                let pos = 0;
+                const half = heapSize >> 1;
+                while (pos < half) {
+                    let child = (pos << 1) + 1;
+                    const right = child + 1;
+                    if (right < heapSize && _pfHeapF[right] < _pfHeapF[child]) {
+                        child = right;
+                    }
+                    if (lastF <= _pfHeapF[child]) break;
+                    _pfHeapIdx[pos] = _pfHeapIdx[child];
+                    _pfHeapF[pos] = _pfHeapF[child];
+                    pos = child;
+                }
+                _pfHeapIdx[pos] = lastIdx;
+                _pfHeapF[pos] = lastF;
+            }
+            return topIdx;
+        };
+
+        heapPush(startIdx, startH);
+
+        let bestNodeIdx = startIdx;
         let bestH = startH;
         let expanded = 0;
         const baseMaxExpand = exactGoal ? 380 : 260;
         const MAX_EXPAND = (pathExpandBudgetUsed >= MAX_PATH_EXPAND_PER_TICK) ? 64 : baseMaxExpand;
 
-        while (open.length > 0 && expanded < MAX_EXPAND) {
-            let bestIdx = 0;
-            for (let i = 1; i < open.length; i++) {
-                if (open[i].f < open[bestIdx].f) bestIdx = i;
-            }
-            const cur = open[bestIdx];
-            open.splice(bestIdx, 1);
-
-            const ck = keyOf(cur.x, cur.y, cur.z);
-            if (closed.has(ck)) continue;
-            closed.add(ck);
+        while (heapSize > 0 && expanded < MAX_EXPAND) {
+            const curIdx = heapPop();
+            if (_pfState[curIdx] === 2) continue;
+            _pfState[curIdx] = 2;
             expanded++;
             pathExpandBudgetUsed++;
 
-            const ch = heuristic(cur.x, cur.y, cur.z);
+            const cDy = curIdx & 31;
+            const cRem = curIdx >>> 5;
+            const cDz = cRem % PF_SPAN_XZ;
+            const cDx = (cRem - cDz) / PF_SPAN_XZ;
+            const curX = sx + cDx - PF_HALF_XZ;
+            const curY = sy + cDy - PF_HALF_Y;
+            const curZ = sz + cDz - PF_HALF_XZ;
+            const curG = _pfG[curIdx];
+
+            const ch = heuristic(curX, curY, curZ);
             if (ch < bestH) {
                 bestH = ch;
-                bestNode = cur;
+                bestNodeIdx = curIdx;
             }
             const reached = exactGoal
-                ? (cur.x === goalX && cur.z === goalZ && Math.abs(goalY - cur.y) <= 1)
-                : (Math.abs(goalX - cur.x) <= 1 && Math.abs(goalZ - cur.z) <= 1 && Math.abs(goalY - cur.y) <= 1);
+                ? (curX === goalX && curZ === goalZ && Math.abs(goalY - curY) <= 1)
+                : (Math.abs(goalX - curX) <= 1 && Math.abs(goalZ - curZ) <= 1 && Math.abs(goalY - curY) <= 1);
             if (reached) {
-                bestNode = cur;
+                bestNodeIdx = curIdx;
                 break;
             }
 
-            const curFloorTop = getNodeFloorY(cur.x, cur.y, cur.z);
+            const curFloorTop = getNodeFloorY(curX, curY, curZ);
 
             for (let d = 0; d < 8; d++) {
                 const ddx = PATH_DIR_DX[d];
                 const ddz = PATH_DIR_DZ[d];
-                const nx = cur.x + ddx;
-                const nz = cur.z + ddz;
+                const nx = curX + ddx;
+                const nz = curZ + ddz;
                 if (Math.abs(nx - sx) > 22 || Math.abs(nz - sz) > 22) continue;
 
                 const isDiag = d >= 4;
                 if (isDiag) {
-                    const sideA = evalNodeForPath(cur.x + ddx, cur.y, cur.z);
-                    const sideB = evalNodeForPath(cur.x, cur.y, cur.z + ddz);
+                    const sideA = evalNodeForPath(curX + ddx, curY, curZ);
+                    const sideB = evalNodeForPath(curX, curY, curZ + ddz);
                     if (!canUseNode(sideA) || !canUseNode(sideB) || (!allowFire && (sideA === NODE_DANGER || sideB === NODE_DANGER))) {
                         continue;
                     }
                     // 斜め角のどちらかに実段差0.6m超のブロックがある場合は角擦り防止で禁止
                     if (
-                        (getNodeFloorY(cur.x + ddx, cur.y, cur.z) - curFloorTop) > ENTITY_STEP_HEIGHT + 0.02 ||
-                        (getNodeFloorY(cur.x, cur.y, cur.z + ddz) - curFloorTop) > ENTITY_STEP_HEIGHT + 0.02
+                        (getNodeFloorY(curX + ddx, curY, curZ) - curFloorTop) > ENTITY_STEP_HEIGHT + 0.02 ||
+                        (getNodeFloorY(curX, curY, curZ + ddz) - curFloorTop) > ENTITY_STEP_HEIGHT + 0.02
                     ) {
                         continue;
                     }
@@ -1876,64 +1950,81 @@ export function createEntityManager(deps) {
                 let ny = -1;
                 let nType = NODE_BLOCKED;
 
-                const sameType = evalNodeForPath(nx, cur.y, nz);
-                if (canUseNode(sameType) && (getNodeFloorY(nx, cur.y, nz) - curFloorTop) <= 1.25) {
-                    ny = cur.y;
+                const sameType = evalNodeForPath(nx, curY, nz);
+                if (canUseNode(sameType) && (getNodeFloorY(nx, curY, nz) - curFloorTop) <= 1.25) {
+                    ny = curY;
                     nType = sameType;
                 } else {
-                    const headClear = !isSolidBlockAt(cur.x, cur.y + needH, cur.z);
+                    const headClear = !isSolidBlockAt(curX, curY + needH, curZ);
                     if (headClear) {
-                        const upType = evalNodeForPath(nx, cur.y + 1, nz);
+                        const upType = evalNodeForPath(nx, curY + 1, nz);
                         if (canUseNode(upType)) {
-                            const upFloorTop = getNodeFloorY(nx, cur.y + 1, nz);
+                            const upFloorTop = getNodeFloorY(nx, curY + 1, nz);
                             if ((upFloorTop - curFloorTop) <= 1.25) {
-                                if (!isDiag || (!isSolidBlockAt(cur.x + ddx, cur.y + 1, cur.z) && !isSolidBlockAt(cur.x, cur.y + 1, cur.z + ddz))) {
-                                    ny = cur.y + 1;
+                                if (!isDiag || (!isSolidBlockAt(curX + ddx, curY + 1, curZ) && !isSolidBlockAt(curX, curY + 1, curZ + ddz))) {
+                                    ny = curY + 1;
                                     nType = upType;
                                 }
                             }
                         }
                     }
 
-                    if (ny < 0 && !isSolidBlockAt(nx, cur.y, nz)) {
+                    if (ny < 0 && !isSolidBlockAt(nx, curY, nz)) {
                         for (let drop = 1; drop <= 3; drop++) {
-                            const dy = cur.y - drop;
-                            const dropType = evalNodeForPath(nx, dy, nz);
+                            const dyVal = curY - drop;
+                            const dropType = evalNodeForPath(nx, dyVal, nz);
                             if (canUseNode(dropType)) {
-                                ny = dy;
+                                ny = dyVal;
                                 nType = dropType;
                                 break;
                             }
-                            if (isSolidBlockAt(nx, dy, nz)) break;
+                            if (isSolidBlockAt(nx, dyVal, nz)) break;
                         }
                     }
                 }
 
                 if (ny < 0) continue;
-                const nk = keyOf(nx, ny, nz);
-                if (closed.has(nk)) continue;
+                const nDy = ny - sy + PF_HALF_Y;
+                if (nDy < 0 || nDy >= PF_SPAN_Y) continue;
+                const nDx = nx - sx + PF_HALF_XZ;
+                const nDz = nz - sz + PF_HALF_XZ;
+                const nIdx = ((nDx * PF_SPAN_XZ) + nDz) * PF_SPAN_Y + nDy;
 
-                let stepCost = PATH_DIR_COST[d] + (ny > cur.y ? 0.3 : 0.0);
+                const visitedNow = (_pfStamp[nIdx] === stamp);
+                if (visitedNow && _pfState[nIdx] === 2) continue;
+
+                let stepCost = PATH_DIR_COST[d] + (ny > curY ? 0.3 : 0.0);
                 if (nType === NODE_WATER) stepCost += (preferWater ? 0.0 : 8.0);
                 else if (nType === NODE_DANGER) stepCost += 16.0;
                 else if (nType === NODE_LEAVES) stepCost += 1.5;
 
-                const tentativeG = cur.g + stepCost;
-                const prevG = gScores.get(nk);
-                if (prevG !== undefined && tentativeG >= prevG) continue;
+                const tentativeG = curG + stepCost;
+                if (visitedNow && tentativeG >= _pfG[nIdx]) continue;
 
-                gScores.set(nk, tentativeG);
+                _pfStamp[nIdx] = stamp;
+                _pfState[nIdx] = 1;
+                _pfG[nIdx] = tentativeG;
+                _pfParent[nIdx] = curIdx;
+
                 const nh = heuristic(nx, ny, nz) * 1.001;
-                open.push({ x: nx, y: ny, z: nz, g: tentativeG, f: tentativeG + nh, parent: cur });
+                heapPush(nIdx, tentativeG + nh);
             }
         }
 
-        if (!bestNode || !bestNode.parent) return null;
+        if (bestNodeIdx < 0 || _pfParent[bestNodeIdx] < 0) return null;
         const pts = [];
-        let node = bestNode;
-        while (node && node.parent) {
-            pts.push({ x: node.x + 0.5, y: node.y, z: node.z + 0.5 });
-            node = node.parent;
+        let nodeIdx = bestNodeIdx;
+        while (nodeIdx >= 0 && _pfParent[nodeIdx] >= 0) {
+            const pDy = nodeIdx & 31;
+            const pRem = nodeIdx >>> 5;
+            const pDz = pRem % PF_SPAN_XZ;
+            const pDx = (pRem - pDz) / PF_SPAN_XZ;
+            pts.push({
+                x: sx + pDx - PF_HALF_XZ + 0.5,
+                y: sy + pDy - PF_HALF_Y,
+                z: sz + pDz - PF_HALF_XZ + 0.5
+            });
+            nodeIdx = _pfParent[nodeIdx];
         }
         pts.reverse();
         return smoothGridPath(ent, pts, allowWater);
@@ -2620,7 +2711,8 @@ export function createEntityManager(deps) {
             if (ent.inWater || ent.inLava) {
                 accel = JAVA_WATER_ACCEL;
             } else if (ent.onGround) {
-                accel = effSpeed * effSpeed * 0.98;
+                const slip = getGroundSlipperiness(ent);
+                accel = effSpeed * effSpeed * 0.98 * (0.21600002 / (slip * slip * slip));
             } else {
                 accel = JAVA_MOB_AIR_ACCEL;
             }
@@ -2921,7 +3013,9 @@ export function createEntityManager(deps) {
             if (ent.def.slowFall && ent.deathTime === 0 && !ent.onGround && ent.vy < 0) {
                 ent.vy *= 0.6;
             }
-            const dragXZ = wasOnGroundBeforeMove ? JAVA_GROUND_DRAG_XZ : JAVA_AIR_DRAG_XZ;
+            const dragXZ = wasOnGroundBeforeMove
+                ? (getGroundSlipperiness(ent) * JAVA_AIR_DRAG_XZ)
+                : JAVA_AIR_DRAG_XZ;
             ent.vx *= dragXZ;
             ent.vz *= dragXZ;
         }

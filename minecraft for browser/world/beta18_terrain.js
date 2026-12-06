@@ -18,25 +18,21 @@ for (let dx = -2; dx <= 2; dx++) {
     }
 }
 
-const CAVE_SCALE_XZ = 0.02;
-const CAVE_SCALE_Y = 0.025;
-const CAVE_THRESHOLD = 0.08;
-const OFF_X = 1234 * CAVE_SCALE_XZ;
-const OFF_Y = 5678 * CAVE_SCALE_Y;
-const OFF_Z = 9101 * CAVE_SCALE_XZ;
-
 const D_SX = 5;
 const D_SY = 17; // 0..16 -> Y=0..128 (8ブロック間隔)
 const D_SZ = 5;
 
-const C_SX = 5;
-const C_SY = 33; // 0..32 -> Y=0..128 (4ブロック間隔・洞窟ノイズ補間用)
-const C_SZ = 5;
+// Java Edition MapGenCaves / MapGenRavine 準拠: 周囲 ±8 チャンクから貫通するワーム型洞窟＆渓谷
+const CAVE_CARVE_RANGE = 8;
+const _ravineWallScale = new Float32Array(128);
 
-// Minecraft Java Edition (BiomeDecorator / WorldGenMinable) 準拠の鉱脈・地下ポケット設定
+// Minecraft Java Edition 1.8〜1.12.2 (BiomeDecorator / WorldGenMinable) 準拠の鉱脈・地下ポケット設定
 const ORE_VEIN_SPECS = [
     { key: "DIRT", size: 33, count: 10, minY: 0, maxY: 128, triangular: false, salt: 0x10101 },
     { key: "GRAVEL", size: 33, count: 8, minY: 0, maxY: 128, triangular: false, salt: 0x20203 },
+    { key: "GRANITE", size: 33, count: 10, minY: 0, maxY: 80, triangular: false, salt: 0x24205 },
+    { key: "DIORITE", size: 33, count: 10, minY: 0, maxY: 80, triangular: false, salt: 0x28207 },
+    { key: "ANDESITE", size: 33, count: 10, minY: 0, maxY: 80, triangular: false, salt: 0x2C209 },
     { key: "COAL_ORE", size: 17, count: 20, minY: 0, maxY: 128, triangular: false, salt: 0x30305 },
     { key: "IRON_ORE", size: 9, count: 20, minY: 0, maxY: 64, triangular: false, salt: 0x40407 },
     { key: "GOLD_ORE", size: 9, count: 2, minY: 0, maxY: 32, triangular: false, salt: 0x5050B },
@@ -138,6 +134,474 @@ function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size
     }
 }
 
+let _carveOuterRng = 0;
+
+function nextCarveHash(s) {
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+}
+
+function seedCarveOuterRng(cx, cz, seedMix, salt) {
+    _carveOuterRng = (Math.imul(cx | 0, 374761393) ^ Math.imul(cz | 0, 668265263) ^ (seedMix | 0) ^ (salt | 0)) | 0;
+}
+
+function nextCarveOuterU32() {
+    _carveOuterRng = (_carveOuterRng + 0x6D2B79F5) | 0;
+    return nextCarveHash(_carveOuterRng);
+}
+
+/**
+ * Java Edition MapGenCaves 準拠: 分岐トンネル＆円形ドーム空洞のゼロGCカービング
+ */
+function carveCaveTunnel(
+    outData, baseX, baseZ, tunnelSeed,
+    startX, startY, startZ, width, yaw, pitch,
+    startStep, maxSteps, heightScale,
+    skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+    snowId = 0, gravelId = 0, forceSteep = false
+) {
+    let s = tunnelSeed | 0;
+    const chunkCenterX = baseX + 8.0;
+    const chunkCenterZ = baseZ + 8.0;
+    let curX = startX;
+    let curY = startY;
+    let curZ = startZ;
+    let yawVel = 0.0;
+    let pitchVel = 0.0;
+
+    if (maxSteps <= 0) {
+        const j = CAVE_CARVE_RANGE * 16 - 16;
+        s = (s + 0x6D2B79F5) | 0;
+        maxSteps = j - ((nextCarveHash(s) % (j >> 2)) | 0);
+    }
+
+    let isRoom = false;
+    if (startStep === -1) {
+        startStep = maxSteps >> 1;
+        isRoom = true;
+    }
+
+    s = (s + 0x6D2B79F5) | 0;
+    const splitStep = ((nextCarveHash(s) % Math.max(1, maxSteps >> 1)) | 0) + (maxSteps >> 2);
+    s = (s + 0x6D2B79F5) | 0;
+    const steepFlag = forceSteep || (nextCarveHash(s) % 6) === 0;
+
+    for (let step = startStep; step < maxSteps; step++) {
+        const horizR = 1.5 + Math.sin((step * Math.PI) / maxSteps) * width;
+        const vertR = horizR * heightScale;
+        const cosP = Math.cos(pitch);
+        curX += Math.cos(yaw) * cosP;
+        curY += Math.sin(pitch);
+        curZ += Math.sin(yaw) * cosP;
+
+        pitch *= steepFlag ? 0.92 : 0.7;
+        pitch += pitchVel * 0.1;
+        yaw += yawVel * 0.1;
+        pitchVel *= 0.9;
+        yawVel *= 0.75;
+
+        s = (s + 0x6D2B79F5) | 0; const rP1 = nextCarveHash(s) * INV_2_32;
+        s = (s + 0x6D2B79F5) | 0; const rP2 = nextCarveHash(s) * INV_2_32;
+        s = (s + 0x6D2B79F5) | 0; const rP3 = nextCarveHash(s) * INV_2_32;
+        pitchVel += (rP1 - rP2) * rP3 * 2.0;
+
+        s = (s + 0x6D2B79F5) | 0; const rY1 = nextCarveHash(s) * INV_2_32;
+        s = (s + 0x6D2B79F5) | 0; const rY2 = nextCarveHash(s) * INV_2_32;
+        s = (s + 0x6D2B79F5) | 0; const rY3 = nextCarveHash(s) * INV_2_32;
+        yawVel += (rY1 - rY2) * rY3 * 4.0;
+
+        if (!isRoom && step === splitStep && width > 1.0 && maxSteps > 0) {
+            s = (s + 0x6D2B79F5) | 0; const seedL = nextCarveHash(s) | 0;
+            s = (s + 0x6D2B79F5) | 0; const widthL = nextCarveHash(s) * INV_2_32 * 0.5 + 0.5;
+            s = (s + 0x6D2B79F5) | 0; const seedR = nextCarveHash(s) | 0;
+            s = (s + 0x6D2B79F5) | 0; const widthR = nextCarveHash(s) * INV_2_32 * 0.5 + 0.5;
+
+            carveCaveTunnel(
+                outData, baseX, baseZ, seedL,
+                curX, curY, curZ, widthL, yaw - Math.PI * 0.5, pitch / 3.0,
+                step, maxSteps, 1.0,
+                skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+                snowId, gravelId, false
+            );
+            carveCaveTunnel(
+                outData, baseX, baseZ, seedR,
+                curX, curY, curZ, widthR, yaw + Math.PI * 0.5, pitch / 3.0,
+                step, maxSteps, 1.0,
+                skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+                snowId, gravelId, false
+            );
+            return;
+        }
+
+        let doCarve = isRoom;
+        if (!doCarve) {
+            s = (s + 0x6D2B79F5) | 0;
+            doCarve = (nextCarveHash(s) & 3) !== 0;
+        }
+        if (!doCarve) continue;
+
+        const dcx = curX - chunkCenterX;
+        const dcz = curZ - chunkCenterZ;
+        const rem = maxSteps - step;
+        const maxReach = width + 2.0 + 16.0;
+        if (dcx * dcx + dcz * dcz - rem * rem > maxReach * maxReach) {
+            return;
+        }
+
+        if (
+            curX < chunkCenterX - 16.0 - horizR * 2.0 ||
+            curZ < chunkCenterZ - 16.0 - horizR * 2.0 ||
+            curX > chunkCenterX + 16.0 + horizR * 2.0 ||
+            curZ > chunkCenterZ + 16.0 + horizR * 2.0
+        ) {
+            continue;
+        }
+
+        let minX = Math.floor(curX - horizR) - baseX - 1;
+        let maxX = Math.floor(curX + horizR) - baseX + 1;
+        let minY = Math.floor(curY - vertR) - 1;
+        let maxY = Math.floor(curY + vertR) + 1;
+        let minZ = Math.floor(curZ - horizR) - baseZ - 1;
+        let maxZ = Math.floor(curZ + horizR) - baseZ + 1;
+
+        if (minX < 0) minX = 0;
+        if (maxX > 16) maxX = 16;
+        if (minY < 1) minY = 1;
+        if (maxY > 127) maxY = 127;
+        if (minZ < 0) minZ = 0;
+        if (maxZ > 16) maxZ = 16;
+
+        if (minX >= maxX || minY >= maxY || minZ >= maxZ) {
+            if (isRoom) break;
+            continue;
+        }
+
+        let hitWater = false;
+        waterCheckC: for (let lx = minX; lx < maxX; lx++) {
+            const xOff = lx << 12;
+            for (let lz = minZ; lz < maxZ; lz++) {
+                const colBase = xOff | (lz << 8);
+                const isEdge = (lx === minX || lx === maxX - 1 || lz === minZ || lz === maxZ - 1);
+                for (let y = maxY; y >= minY - 1; y--) {
+                    if (y >= 0 && y < 128 && outData[colBase | y] === waterId) {
+                        hitWater = true;
+                        break waterCheckC;
+                    }
+                    if (y !== minY - 1 && !isEdge) {
+                        y = minY;
+                    }
+                }
+            }
+        }
+
+        if (!hitWater) {
+            const invH = 1.0 / horizR;
+            const invV = 1.0 / vertR;
+            for (let lx = minX; lx < maxX; lx++) {
+                const nx = (lx + baseX + 0.5 - curX) * invH;
+                const nx2 = nx * nx;
+                if (nx2 >= 1.0) continue;
+                const xOff = lx << 12;
+
+                for (let lz = minZ; lz < maxZ; lz++) {
+                    const nz = (lz + baseZ + 0.5 - curZ) * invH;
+                    const nxz2 = nx2 + nz * nz;
+                    if (nxz2 >= 1.0) continue;
+                    const colBase = xOff | (lz << 8);
+
+                    let dugGrass = false;
+                    for (let y = maxY - 1; y >= minY; y--) {
+                        const ny = (y + 0.5 - curY) * invV;
+                        if (ny > -0.7 && nxz2 + ny * ny < 1.0) {
+                            const idx = colBase | y;
+                            const cur = outData[idx];
+                            if (cur === grassId) dugGrass = true;
+                            if (
+                                cur === stoneId || cur === dirtId || cur === grassId ||
+                                cur === sandId || cur === sandstoneId ||
+                                (snowId !== 0 && cur === snowId) || (gravelId !== 0 && cur === gravelId)
+                            ) {
+                                if (y < 11) {
+                                    outData[idx] = lavaId;
+                                } else {
+                                    outData[idx] = skyId;
+                                    if (dugGrass && y > 1 && outData[colBase | (y - 1)] === dirtId) {
+                                        outData[colBase | (y - 1)] = grassId;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isRoom) break;
+    }
+}
+
+/**
+ * Java Edition MapGenRavine 準拠: 段々壁面プロファイル付きの深い渓谷カービング
+ */
+function carveRavineTunnel(
+    outData, baseX, baseZ, ravineSeed,
+    startX, startY, startZ, width, yaw, pitch,
+    maxSteps, heightScale,
+    skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+    snowId = 0, gravelId = 0
+) {
+    let s = ravineSeed | 0;
+    const chunkCenterX = baseX + 8.0;
+    const chunkCenterZ = baseZ + 8.0;
+    let curX = startX;
+    let curY = startY;
+    let curZ = startZ;
+    let yawVel = 0.0;
+    let pitchVel = 0.0;
+
+    if (maxSteps <= 0) {
+        const j = CAVE_CARVE_RANGE * 16 - 16;
+        s = (s + 0x6D2B79F5) | 0;
+        maxSteps = j - ((nextCarveHash(s) % (j >> 2)) | 0);
+    }
+
+    let ledgeScale = 1.0;
+    for (let y = 0; y < 128; y++) {
+        s = (s + 0x6D2B79F5) | 0;
+        if (y === 0 || (nextCarveHash(s) % 3) === 0) {
+            s = (s + 0x6D2B79F5) | 0; const f1 = nextCarveHash(s) * INV_2_32;
+            s = (s + 0x6D2B79F5) | 0; const f2 = nextCarveHash(s) * INV_2_32;
+            ledgeScale = 1.0 + f1 * f2;
+        }
+        _ravineWallScale[y] = ledgeScale * ledgeScale;
+    }
+
+    for (let step = 0; step < maxSteps; step++) {
+        let horizR = 1.5 + Math.sin((step * Math.PI) / maxSteps) * width;
+        let vertR = horizR * heightScale;
+        s = (s + 0x6D2B79F5) | 0; horizR *= nextCarveHash(s) * INV_2_32 * 0.25 + 0.75;
+        s = (s + 0x6D2B79F5) | 0; vertR *= nextCarveHash(s) * INV_2_32 * 0.25 + 0.75;
+
+        const cosP = Math.cos(pitch);
+        curX += Math.cos(yaw) * cosP;
+        curY += Math.sin(pitch);
+        curZ += Math.sin(yaw) * cosP;
+
+        pitch *= 0.7;
+        pitch += pitchVel * 0.05;
+        yaw += yawVel * 0.05;
+        pitchVel *= 0.8;
+        yawVel *= 0.5;
+
+        s = (s + 0x6D2B79F5) | 0; const rP1 = nextCarveHash(s) * INV_2_32;
+        s = (s + 0x6D2B79F5) | 0; const rP2 = nextCarveHash(s) * INV_2_32;
+        s = (s + 0x6D2B79F5) | 0; const rP3 = nextCarveHash(s) * INV_2_32;
+        pitchVel += (rP1 - rP2) * rP3 * 2.0;
+
+        s = (s + 0x6D2B79F5) | 0; const rY1 = nextCarveHash(s) * INV_2_32;
+        s = (s + 0x6D2B79F5) | 0; const rY2 = nextCarveHash(s) * INV_2_32;
+        s = (s + 0x6D2B79F5) | 0; const rY3 = nextCarveHash(s) * INV_2_32;
+        yawVel += (rY1 - rY2) * rY3 * 4.0;
+
+        const dcx = curX - chunkCenterX;
+        const dcz = curZ - chunkCenterZ;
+        const rem = maxSteps - step;
+        const maxReach = width + 2.0 + 16.0;
+        if (dcx * dcx + dcz * dcz - rem * rem > maxReach * maxReach) {
+            return;
+        }
+
+        if (
+            curX < chunkCenterX - 16.0 - horizR * 2.0 ||
+            curZ < chunkCenterZ - 16.0 - horizR * 2.0 ||
+            curX > chunkCenterX + 16.0 + horizR * 2.0 ||
+            curZ > chunkCenterZ + 16.0 + horizR * 2.0
+        ) {
+            continue;
+        }
+
+        let minX = Math.floor(curX - horizR) - baseX - 1;
+        let maxX = Math.floor(curX + horizR) - baseX + 1;
+        let minY = Math.floor(curY - vertR) - 1;
+        let maxY = Math.floor(curY + vertR * 1.75) + 1;
+        let minZ = Math.floor(curZ - horizR) - baseZ - 1;
+        let maxZ = Math.floor(curZ + horizR) - baseZ + 1;
+
+        if (minX < 0) minX = 0;
+        if (maxX > 16) maxX = 16;
+        if (minY < 1) minY = 1;
+        if (maxY > 127) maxY = 127;
+        if (minZ < 0) minZ = 0;
+        if (maxZ > 16) maxZ = 16;
+
+        if (minX >= maxX || minY >= maxY || minZ >= maxZ) continue;
+
+        let hitWater = false;
+        waterCheckR: for (let lx = minX; lx < maxX; lx++) {
+            const xOff = lx << 12;
+            for (let lz = minZ; lz < maxZ; lz++) {
+                const colBase = xOff | (lz << 8);
+                const isEdge = (lx === minX || lx === maxX - 1 || lz === minZ || lz === maxZ - 1);
+                for (let y = maxY; y >= minY - 1; y--) {
+                    if (y >= 0 && y < 128 && outData[colBase | y] === waterId) {
+                        hitWater = true;
+                        break waterCheckR;
+                    }
+                    if (y !== minY - 1 && !isEdge) {
+                        y = minY;
+                    }
+                }
+            }
+        }
+
+        if (!hitWater) {
+            const invH = 1.0 / horizR;
+            const invV = 1.0 / vertR;
+            for (let lx = minX; lx < maxX; lx++) {
+                const nx = (lx + baseX + 0.5 - curX) * invH;
+                const nx2 = nx * nx;
+                if (nx2 >= 1.0) continue;
+                const xOff = lx << 12;
+
+                for (let lz = minZ; lz < maxZ; lz++) {
+                    const nz = (lz + baseZ + 0.5 - curZ) * invH;
+                    const nxz2 = nx2 + nz * nz;
+                    if (nxz2 >= 1.0) continue;
+                    const colBase = xOff | (lz << 8);
+
+                    let dugGrass = false;
+                    for (let y = maxY - 1; y >= minY; y--) {
+                        const ny = (y + 0.5 - curY) * invV;
+                        if (nxz2 * _ravineWallScale[y] + (ny * ny) * (1.0 / 6.0) < 1.0) {
+                            const idx = colBase | y;
+                            const cur = outData[idx];
+                            if (cur === grassId) dugGrass = true;
+                            if (
+                                cur === stoneId || cur === dirtId || cur === grassId ||
+                                cur === sandId || cur === sandstoneId ||
+                                (snowId !== 0 && cur === snowId) || (gravelId !== 0 && cur === gravelId)
+                            ) {
+                                if (y < 11) {
+                                    outData[idx] = lavaId;
+                                } else {
+                                    outData[idx] = skyId;
+                                    if (dugGrass && y > 1 && outData[colBase | (y - 1)] === dirtId) {
+                                        outData[colBase | (y - 1)] = grassId;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+function carveCavesAndRavinesForChunk(
+    outData, cx, cz, seedMix, seaLevel,
+    skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+    snowId = 0, gravelId = 0
+) {
+    const baseX = cx << 4;
+    const baseZ = cz << 4;
+
+    for (let ox = -CAVE_CARVE_RANGE; ox <= CAVE_CARVE_RANGE; ox++) {
+        const ncx = cx + ox;
+        const nBaseX = ncx << 4;
+        for (let oz = -CAVE_CARVE_RANGE; oz <= CAVE_CARVE_RANGE; oz++) {
+            const ncz = cz + oz;
+            const nBaseZ = ncz << 4;
+
+            // 1. Java Edition 1.7.10〜1.12.2 MapGenCaves (1/7 チャンクで地下洞窟系発生)
+            seedCarveOuterRng(ncx, ncz, seedMix, 0xCA7E1);
+            const r1 = (nextCarveOuterU32() % 15) + 1;
+            const r2 = (nextCarveOuterU32() % r1) + 1;
+            let caveCount = (nextCarveOuterU32() % r2) | 0;
+            if ((nextCarveOuterU32() % 7) !== 0) caveCount = 0;
+
+            for (let i = 0; i < caveCount; i++) {
+                const sx = nBaseX + (nextCarveOuterU32() & 15);
+                const syMax = (nextCarveOuterU32() % 120) + 8;
+                const sy = (nextCarveOuterU32() % syMax) | 0;
+                const sz = nBaseZ + (nextCarveOuterU32() & 15);
+                let tunnels = 1;
+
+                if ((nextCarveOuterU32() & 3) === 0) {
+                    const roomSeed = nextCarveOuterU32() | 0;
+                    const roomW = 1.0 + nextCarveOuterU32() * INV_2_32 * 6.0;
+                    carveCaveTunnel(
+                        outData, baseX, baseZ, roomSeed,
+                        sx, sy, sz, roomW, 0.0, 0.0, -1, -1, 0.5,
+                        skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+                        snowId, gravelId, false
+                    );
+                    tunnels += (nextCarveOuterU32() & 3);
+                }
+
+                for (let j = 0; j < tunnels; j++) {
+                    const yaw = nextCarveOuterU32() * INV_2_32 * Math.PI * 2.0;
+                    const pitch = (nextCarveOuterU32() * INV_2_32 - 0.5) * 0.25;
+                    let width = nextCarveOuterU32() * INV_2_32 * 2.0 + nextCarveOuterU32() * INV_2_32;
+                    if ((nextCarveOuterU32() % 10) === 0) {
+                        const f1 = nextCarveOuterU32() * INV_2_32;
+                        const f2 = nextCarveOuterU32() * INV_2_32;
+                        width *= f1 * f2 * 3.0 + 1.0;
+                    }
+                    const tunnelSeed = nextCarveOuterU32() | 0;
+                    carveCaveTunnel(
+                        outData, baseX, baseZ, tunnelSeed,
+                        sx, sy, sz, width, yaw, pitch, 0, 0, 1.0,
+                        skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+                        snowId, gravelId, false
+                    );
+                }
+            }
+
+            // 1-B. 地表洞窟口（地表帯 Y=seaLevel+3..+20 から斜め下へ潜り込む自然洞窟入口・1/12チャンク）
+            seedCarveOuterRng(ncx, ncz, seedMix, 0x50FC4);
+            if ((nextCarveOuterU32() % 12) === 0) {
+                const sx = nBaseX + (nextCarveOuterU32() & 15);
+                const sy = seaLevel + 3 + ((nextCarveOuterU32() % 18) | 0);
+                const sz = nBaseZ + (nextCarveOuterU32() & 15);
+                const yaw = nextCarveOuterU32() * INV_2_32 * Math.PI * 2.0;
+                const pitch = -(0.35 + nextCarveOuterU32() * INV_2_32 * 0.35);
+                const width = 1.4 + nextCarveOuterU32() * INV_2_32 * 1.6;
+                const maxSteps = 56 + ((nextCarveOuterU32() % 44) | 0);
+                const entranceSeed = nextCarveOuterU32() | 0;
+                carveCaveTunnel(
+                    outData, baseX, baseZ, entranceSeed,
+                    sx, sy, sz, width, yaw, pitch, 0, maxSteps, 1.0,
+                    skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+                    snowId, gravelId, true
+                );
+            }
+
+            // 2. Java Edition 1.7.10〜1.12.2 MapGenRavine (1/40 チャンク: 地上露出型と地下型を両立)
+            seedCarveOuterRng(ncx, ncz, seedMix, 0x8A71E);
+            if ((nextCarveOuterU32() % 40) === 0) {
+                const sx = nBaseX + (nextCarveOuterU32() & 15);
+                const isSurfaceRavine = (nextCarveOuterU32() & 1) === 0;
+                const sy = isSurfaceRavine
+                    ? (seaLevel - 14 + ((nextCarveOuterU32() % 18) | 0))
+                    : (((nextCarveOuterU32() % ((nextCarveOuterU32() % 40) + 8)) | 0) + 20);
+                const sz = nBaseZ + (nextCarveOuterU32() & 15);
+                const yaw = nextCarveOuterU32() * INV_2_32 * Math.PI * 2.0;
+                const pitch = (nextCarveOuterU32() * INV_2_32 - 0.5) * 0.25;
+                const width = (nextCarveOuterU32() * INV_2_32 * 2.0 + nextCarveOuterU32() * INV_2_32) * 2.0;
+                const ravineSeed = nextCarveOuterU32() | 0;
+                carveRavineTunnel(
+                    outData, baseX, baseZ, ravineSeed,
+                    sx, sy, sz, width, yaw, pitch, 0, 3.0,
+                    skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
+                    snowId, gravelId
+                );
+            }
+        }
+    }
+}
+
 function fade(t) {
     const t3 = t * t * t;
     return t3 * (t * (t * 6 - 15) + 10);
@@ -168,12 +632,8 @@ export function createBeta18TerrainEngine() {
     const p = new Uint8Array(512);
     const biomeGen = createBeta18BiomeGenerator(0, 4);
     const densityGrid = new Float32Array(D_SX * D_SY * D_SZ);
-    const caveN1Grid = new Float32Array(C_SX * C_SY * C_SZ);
-    const caveN2Grid = new Float32Array(C_SX * C_SY * C_SZ);
-    const caveN2Stamp = new Uint32Array(C_SX * C_SY * C_SZ);
-    let caveN2StampVal = 1;
-    const colTopYMap = new Int16Array(256);
-    const colCaveMaxYMap = new Int16Array(256);
+    const colBaseYBuf = new Float32Array(D_SX * D_SZ);
+    const colAmpBuf = new Float32Array(D_SX * D_SZ);
     let currentSeed = 0;
 
     function perlin2D(x, y) {
@@ -268,25 +728,6 @@ export function createBeta18TerrainEngine() {
         return total / maxA;
     }
 
-    function isCave(y, surfaceHeight, nx, ny, nz) {
-        const depth = (surfaceHeight - y) | 0;
-        if (depth <= 0) return false;
-
-        let currentThreshold = CAVE_THRESHOLD;
-        if (depth < 5) {
-            currentThreshold *= (depth * 0.16 + 0.6);
-        }
-
-        const n1 = perlin3D(nx, ny, nz);
-        if (n1 >= currentThreshold || n1 <= -currentThreshold) return false;
-
-        const absN1 = n1 < 0 ? -n1 : n1;
-        const remaining = currentThreshold - absN1;
-        const n2 = perlin3D(nx + OFF_X, ny + OFF_Y, nz + OFF_Z);
-
-        return n2 < remaining && n2 > -remaining;
-    }
-
     function setSeed(seedNum) {
         currentSeed = seedNum >>> 0;
         let s = currentSeed;
@@ -333,20 +774,35 @@ export function createBeta18TerrainEngine() {
     /**
      * 16x256x16 チャンクの基本地形（3D密度地形＋表土置換＋洞窟＋岩盤＋鉱石）を一括生成
      */
-    function generateChunkBaseTerrain(cx, cz, outData, seaLevel, blockIds, biomeList) {
+    function generateChunkBaseTerrain(cx, cz, outData, seaLevel, blockIds, biomeList, outBiome24 = null) {
         outData.fill(0);
 
         const baseX = (cx << 4) | 0;
         const baseZ = (cz << 4) | 0;
         const {
-            SKY, STONE, DIRT, SAND, SANDSTONE, WATER, LAVA, BEDROCK, GRAVEL,
-            COAL_ORE, IRON_ORE, GOLD_ORE, REDSTONE_ORE, LAPIS_ORE, EMERALD_ORE
+            SKY, STONE, DIRT, GRASS, SAND, SANDSTONE, WATER, LAVA, BEDROCK,
+            SNOW, GRAVEL, EMERALD_ORE
         } = blockIds;
+        const grassBlockId = GRASS || (biomeList[0] ? (biomeList[0].topBlock | 0) : 0);
 
         // 1. 33x33 領域の Beta 1.8 バイオームIDを一括取得（5x5パラボリック補間と内部16x16参照を共有）
         const areaBiomes = biomeGen.getArea(baseX - 8, baseZ - 8, 33, 33);
 
-        // 2. 5x17x5 3D密度グリッドの計算（本家 Beta 1.8 initializeNoiseField 準拠）
+        // メインスレッドのバイオーム色ブレンド用 24x24 領域 (baseX-4..baseX+19) を再利用出力
+        if (outBiome24) {
+            for (let rz = 0; rz < 24; rz++) {
+                const srcRow = (rz + 4) * 33 + 4;
+                const dstRow = rz * 24;
+                for (let rx = 0; rx < 24; rx++) {
+                    outBiome24[dstRow + rx] = areaBiomes[srcRow + rx];
+                }
+            }
+        }
+
+        // 2-A. 5x5 各柱の基準高度 baseY・起伏 ampScale とチャンク全体の安全上下限を事前算出
+        let chunkMinSolidY = 128.0;
+        let chunkMaxAirY = 0.0;
+
         for (let gx = 0; gx < D_SX; gx++) {
             const wx = baseX + (gx << 2);
             for (let gz = 0; gz < D_SZ; gz++) {
@@ -383,10 +839,40 @@ export function createBeta18TerrainEngine() {
                 const baseY = 63.0 + blendedMin * 17.0 + depthNoise * (2.5 + blendedMax * 8.0);
                 const ampScale = 3.6 + blendedMax * 16.5;
 
-                const colBase = (gx * D_SZ + gz) * D_SY;
+                const colIdx25 = gx * D_SZ + gz;
+                colBaseYBuf[colIdx25] = baseY;
+                colAmpBuf[colIdx25] = ampScale;
+
+                // |terrainNoise * 1.65| <= 1.65 のため、1.85 倍外側なら符号が数学的に確定
+                const colSolidY = baseY - ampScale * 0.85;
+                const colAirY = baseY + ampScale * 1.85;
+                if (colSolidY < chunkMinSolidY) chunkMinSolidY = colSolidY;
+                if (colAirY > chunkMaxAirY) chunkMaxAirY = colAirY;
+            }
+        }
+
+        // 2-B. 5x17x5 3D密度グリッドの計算（確定固体帯・確定空気帯は 3D ノイズ 7 回/点をスキップ）
+        for (let gx = 0; gx < D_SX; gx++) {
+            const wx = baseX + (gx << 2);
+            for (let gz = 0; gz < D_SZ; gz++) {
+                const wz = baseZ + (gz << 2);
+                const colIdx25 = gx * D_SZ + gz;
+                const baseY = colBaseYBuf[colIdx25];
+                const ampScale = colAmpBuf[colIdx25];
+                const colBase = colIdx25 * D_SY;
 
                 for (let gy = 0; gy < D_SY; gy++) {
                     const wy = gy << 3; // 0, 8, 16, ..., 128
+
+                    // 上下隣接セルも含めチャンク全柱で同符号が確定する帯域は 3D ノイズ計算を省略
+                    if (wy + 8 < chunkMinSolidY) {
+                        densityGrid[colBase + gy] = 10.0;
+                        continue;
+                    }
+                    if (wy - 8 > chunkMaxAirY) {
+                        densityGrid[colBase + gy] = -10.0;
+                        continue;
+                    }
 
                     // 本家 Beta 1.8 の 3D セレクター（大地形 low + 細部崖 high を selector で補間）
                     const nLow = fractal3D(wx * 0.011, wy * 0.020, wz * 0.011, 3);
@@ -507,15 +993,11 @@ export function createBeta18TerrainEngine() {
 
         // 4. Beta 1.8 準拠 replaceBlocksForBiome（上空スキップ ＋ 表土・海底置換 ＋ 岩盤層 Y=0..4）
         const seedMix = currentSeed | 0;
-        const scaleXZ = CAVE_SCALE_XZ;
-        const scaleY = CAVE_SCALE_Y;
-        let chunkMaxCaveY = 0;
         let hasExtremeHills = false;
 
         for (let x = 0; x < 16; x = (x + 1) | 0) {
             const worldX = (baseX + x) | 0;
             const xOff = (x << 12) | 0;
-            const xMap = (x << 4) | 0;
 
             for (let z = 0; z < 16; z = (z + 1) | 0) {
                 const worldZ = (baseZ + z) | 0;
@@ -577,12 +1059,6 @@ export function createBeta18TerrainEngine() {
                     }
                 }
 
-                const colIdx = xMap | z;
-                colTopYMap[colIdx] = topSolidY;
-                const caveMaxY = (topSolidY <= seaLevel) ? (topSolidY - 3) : topSolidY;
-                colCaveMaxYMap[colIdx] = caveMaxY;
-                if (caveMaxY > chunkMaxCaveY) chunkMaxCaveY = caveMaxY;
-
                 // 岩盤層 (Y=0..bedrockTopY)
                 for (let by = 0; by <= bedrockTopY; by = (by + 1) | 0) {
                     outData[xzOff | by] = BEDROCK;
@@ -590,167 +1066,12 @@ export function createBeta18TerrainEngine() {
             }
         }
 
-        // 5. 高速 4x4x4 粗グリッド補間 ＋ 凸包早期スキップ ＋ n2 遅延評価による洞窟カービング（境界シームレス）
-        if (chunkMaxCaveY > 5) {
-            const maxGy = Math.min(32, (chunkMaxCaveY + 3) >> 2);
-
-            // n1 のみ先行計算し、n2 は n1 凸包チェックを通過したセルの頂点だけオンデマンド計算
-            for (let gx = 0; gx < C_SX; gx++) {
-                const nx = (baseX + (gx << 2)) * scaleXZ;
-                for (let gz = 0; gz < C_SZ; gz++) {
-                    const nz = (baseZ + (gz << 2)) * scaleXZ;
-                    const colBase = (gx * C_SZ + gz) * C_SY;
-                    for (let gy = 1; gy <= maxGy; gy++) {
-                        caveN1Grid[colBase + gy] = perlin3D(nx, (gy << 2) * scaleY, nz);
-                    }
-                }
-            }
-
-            if (++caveN2StampVal >= 0x7FFFFFF0) {
-                caveN2Stamp.fill(0);
-                caveN2StampVal = 1;
-            }
-            const n2Stamp = caveN2StampVal;
-
-            const getCaveN2 = (ix, iy, iz, flatIdx) => {
-                if (caveN2Stamp[flatIdx] !== n2Stamp) {
-                    caveN2Stamp[flatIdx] = n2Stamp;
-                    caveN2Grid[flatIdx] = perlin3D(
-                        (baseX + (ix << 2)) * scaleXZ + OFF_X,
-                        (iy << 2) * scaleY + OFF_Y,
-                        (baseZ + (iz << 2)) * scaleXZ + OFF_Z
-                    );
-                }
-                return caveN2Grid[flatIdx];
-            };
-
-            const posThr = CAVE_THRESHOLD;
-            const negThr = -CAVE_THRESHOLD;
-
-            for (let gx = 0; gx < 4; gx++) {
-                const xBase = gx << 2;
-                for (let gz = 0; gz < 4; gz++) {
-                    const zBase = gz << 2;
-
-                    // この 4x4 列の最大 caveMaxY を求め、地表より上のセルを丸ごとスキップ
-                    let cellMaxCaveY = 0;
-                    for (let lx = 0; lx < 4; lx++) {
-                        const xMap = (xBase + lx) << 4;
-                        for (let lz = 0; lz < 4; lz++) {
-                            const cm = colCaveMaxYMap[xMap | (zBase + lz)];
-                            if (cm > cellMaxCaveY) cellMaxCaveY = cm;
-                        }
-                    }
-                    if (cellMaxCaveY <= 5) continue;
-                    const cellMaxGy = Math.min(maxGy, (cellMaxCaveY + 3) >> 2);
-
-                    const c00 = (gx * C_SZ + gz) * C_SY;
-                    const c01 = (gx * C_SZ + (gz + 1)) * C_SY;
-                    const c10 = ((gx + 1) * C_SZ + gz) * C_SY;
-                    const c11 = ((gx + 1) * C_SZ + (gz + 1)) * C_SY;
-
-                    for (let gy = 1; gy < cellMaxGy; gy++) {
-                        const n1_000 = caveN1Grid[c00 + gy];
-                        const n1_001 = caveN1Grid[c01 + gy];
-                        const n1_100 = caveN1Grid[c10 + gy];
-                        const n1_101 = caveN1Grid[c11 + gy];
-                        const n1_010 = caveN1Grid[c00 + gy + 1];
-                        const n1_011 = caveN1Grid[c01 + gy + 1];
-                        const n1_110 = caveN1Grid[c10 + gy + 1];
-                        const n1_111 = caveN1Grid[c11 + gy + 1];
-
-                        // 8隅すべてが閾値外なら、補間結果も必ず閾値外のため 64 ブロックを一括スキップ（n2 計算も回避）
-                        if (
-                            (n1_000 >= posThr && n1_001 >= posThr && n1_100 >= posThr && n1_101 >= posThr &&
-                                n1_010 >= posThr && n1_011 >= posThr && n1_110 >= posThr && n1_111 >= posThr) ||
-                            (n1_000 <= negThr && n1_001 <= negThr && n1_100 <= negThr && n1_101 <= negThr &&
-                                n1_010 <= negThr && n1_011 <= negThr && n1_110 <= negThr && n1_111 <= negThr)
-                        ) {
-                            continue;
-                        }
-
-                        const n2_000 = getCaveN2(gx, gy, gz, c00 + gy);
-                        const n2_001 = getCaveN2(gx, gy, gz + 1, c01 + gy);
-                        const n2_100 = getCaveN2(gx + 1, gy, gz, c10 + gy);
-                        const n2_101 = getCaveN2(gx + 1, gy, gz + 1, c11 + gy);
-                        const n2_010 = getCaveN2(gx, gy + 1, gz, c00 + gy + 1);
-                        const n2_011 = getCaveN2(gx, gy + 1, gz + 1, c01 + gy + 1);
-                        const n2_110 = getCaveN2(gx + 1, gy + 1, gz, c10 + gy + 1);
-                        const n2_111 = getCaveN2(gx + 1, gy + 1, gz + 1, c11 + gy + 1);
-
-                        if (
-                            (n2_000 >= posThr && n2_001 >= posThr && n2_100 >= posThr && n2_101 >= posThr &&
-                                n2_010 >= posThr && n2_011 >= posThr && n2_110 >= posThr && n2_111 >= posThr) ||
-                            (n2_000 <= negThr && n2_001 <= negThr && n2_100 <= negThr && n2_101 <= negThr &&
-                                n2_010 <= negThr && n2_011 <= negThr && n2_110 <= negThr && n2_111 <= negThr)
-                        ) {
-                            continue;
-                        }
-
-                        let d00_1 = n1_000, d01_1 = n1_001, d10_1 = n1_100, d11_1 = n1_101;
-                        const sY00_1 = (n1_010 - n1_000) * 0.25;
-                        const sY01_1 = (n1_011 - n1_001) * 0.25;
-                        const sY10_1 = (n1_110 - n1_100) * 0.25;
-                        const sY11_1 = (n1_111 - n1_101) * 0.25;
-
-                        let d00_2 = n2_000, d01_2 = n2_001, d10_2 = n2_100, d11_2 = n2_101;
-                        const sY00_2 = (n2_010 - n2_000) * 0.25;
-                        const sY01_2 = (n2_011 - n2_001) * 0.25;
-                        const sY10_2 = (n2_110 - n2_100) * 0.25;
-                        const sY11_2 = (n2_111 - n2_101) * 0.25;
-
-                        const yBase = gy << 2;
-                        for (let ly = 0; ly < 4; ly++) {
-                            const y = yBase + ly;
-                            if (y >= 5) {
-                                let dx0_1 = d00_1, dx1_1 = d01_1;
-                                const sX0_1 = (d10_1 - d00_1) * 0.25;
-                                const sX1_1 = (d11_1 - d01_1) * 0.25;
-
-                                let dx0_2 = d00_2, dx1_2 = d01_2;
-                                const sX0_2 = (d10_2 - d00_2) * 0.25;
-                                const sX1_2 = (d11_2 - d01_2) * 0.25;
-
-                                for (let lx = 0; lx < 4; lx++) {
-                                    const x = xBase + lx;
-                                    const xOff = (x << 12) | y;
-                                    const xMap = x << 4;
-
-                                    let val1 = dx0_1;
-                                    const sZ1 = (dx1_1 - dx0_1) * 0.25;
-                                    let val2 = dx0_2;
-                                    const sZ2 = (dx1_2 - dx0_2) * 0.25;
-
-                                    for (let lz = 0; lz < 4; lz++) {
-                                        const z = zBase + lz;
-                                        const colIdx = xMap | z;
-                                        if (y < colCaveMaxYMap[colIdx]) {
-                                            const depth = colTopYMap[colIdx] - y;
-                                            const thresh = (depth < 5) ? (posThr * (depth * 0.16 + 0.6)) : posThr;
-                                            const absN1 = val1 < 0 ? -val1 : val1;
-                                            if (absN1 < thresh) {
-                                                const rem = thresh - absN1;
-                                                if (val2 < rem && val2 > -rem) {
-                                                    outData[xOff | (z << 8)] = (y <= 11) ? LAVA : SKY;
-                                                }
-                                            }
-                                        }
-                                        val1 += sZ1;
-                                        val2 += sZ2;
-                                    }
-                                    dx0_1 += sX0_1;
-                                    dx1_1 += sX1_1;
-                                    dx0_2 += sX0_2;
-                                    dx1_2 += sX1_2;
-                                }
-                            }
-                            d00_1 += sY00_1; d01_1 += sY01_1; d10_1 += sY10_1; d11_1 += sY11_1;
-                            d00_2 += sY00_2; d01_2 += sY01_2; d10_2 += sY10_2; d11_2 += sY11_2;
-                        }
-                    }
-                }
-            }
-        }
+        // 5. Java Edition 1.7.10〜1.12.2 準拠 ワーム型洞窟 (MapGenCaves) ＆ 渓谷 (MapGenRavine)
+        carveCavesAndRavinesForChunk(
+            outData, cx, cz, seedMix, seaLevel,
+            SKY, STONE, DIRT, grassBlockId, SAND, SANDSTONE, WATER, LAVA,
+            SNOW | 0, GRAVEL | 0
+        );
 
         // 6. Java Edition WorldGenMinable 準拠の鉱脈＆地下ポケット生成（クロージャゼロ・事前境界スキップ）
         const baseXMax = baseX + 15;

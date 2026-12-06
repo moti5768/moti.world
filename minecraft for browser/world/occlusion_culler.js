@@ -232,9 +232,6 @@ export function createOcclusionCuller(deps) {
         renderedSections: 0
     };
 
-    // 遠方カスタム詳細メッシュ（草花・松明等）のカリング距離（8チャンク = 128ブロック超で自動非表示）
-    const DETAIL_CULL_DIST_SQ = 8 * 8;
-
     // 差分実行・グリッド再利用・前フレーム表示リスト用キャッシュ（ゼロGC）
     let _sceneVersion = 0;
     let _lastSceneVersion = -1;
@@ -390,10 +387,9 @@ export function createOcclusionCuller(deps) {
         _gridStamp = 1;
     }
 
-    function fallbackFrustumOnly(loadedChunks, startCx = NaN, startCz = NaN) {
+    function fallbackFrustumOnly(loadedChunks) {
         let total = 0;
         let rendered = 0;
-        const hasCenter = Number.isFinite(startCx) && Number.isFinite(startCz);
 
         for (const chunk of loadedChunks.values()) {
             const bbox = chunk.userData.boundingBox;
@@ -401,10 +397,6 @@ export function createOcclusionCuller(deps) {
             chunk.visible = colVisible;
             const sections = chunk.userData.sections;
             if (!sections) continue;
-
-            const dcx = hasCenter ? (chunk.userData.cx - startCx) : 0;
-            const dcz = hasCenter ? (chunk.userData.cz - startCz) : 0;
-            const detailVisible = !hasCenter || (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
 
             for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
                 const sec = sections[sy];
@@ -418,8 +410,6 @@ export function createOcclusionCuller(deps) {
                 const vis = sbox ? _frustum.intersectsBox(sbox) : true;
                 sec.visible = vis;
                 if (vis) {
-                    const detailMesh = sec.userData.customDetailMesh;
-                    if (detailMesh) detailMesh.visible = detailVisible;
                     rendered++;
                 }
             }
@@ -585,9 +575,6 @@ export function createOcclusionCuller(deps) {
                 _prevVisibleChunks.push(startChunk);
             }
             startSec.visible = true;
-            if (startSec.userData.customDetailMesh) {
-                startSec.userData.customDetailMesh.visible = true;
-            }
             _prevVisibleSections.push(startSec);
             renderedSections++;
         }
@@ -703,12 +690,6 @@ export function createOcclusionCuller(deps) {
                             _prevVisibleChunks.push(nChunk);
                         }
                         targetSec.visible = true;
-                        const detailMesh = targetSec.userData.customDetailMesh;
-                        if (detailMesh) {
-                            const dcx = ncx - startCx;
-                            const dcz = ncz - startCz;
-                            detailMesh.visible = (dcx * dcx + dcz * dcz) <= DETAIL_CULL_DIST_SQ;
-                        }
                         _prevVisibleSections.push(targetSec);
                         renderedSections++;
                     }

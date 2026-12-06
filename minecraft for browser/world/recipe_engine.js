@@ -379,6 +379,16 @@ export function createRecipeEngine(deps) {
         const dyeCraftRecipes = [
             { id: "builtin_dye_yellow_from_flower", ingredients: ["FLOWER"], result: { key: "YELLOW_DYE", count: 1 } },
             { id: "builtin_dye_red_from_rose", ingredients: ["FLOWER_ROSE"], result: { key: "RED_DYE", count: 1 } },
+            { id: "builtin_dye_light_blue_from_orchid", ingredients: ["FLOWER_BLUE_ORCHID"], result: { key: "LIGHT_BLUE_DYE", count: 1 } },
+            { id: "builtin_dye_magenta_from_allium", ingredients: ["FLOWER_ALLIUM"], result: { key: "MAGENTA_DYE", count: 1 } },
+            { id: "builtin_dye_light_gray_from_houstonia", ingredients: ["FLOWER_HOUSTONIA"], result: { key: "LIGHT_GRAY_DYE", count: 1 } },
+            { id: "builtin_dye_red_from_tulip_red", ingredients: ["FLOWER_TULIP_RED"], result: { key: "RED_DYE", count: 1 } },
+            { id: "builtin_dye_orange_from_tulip_orange", ingredients: ["FLOWER_TULIP_ORANGE"], result: { key: "ORANGE_DYE", count: 1 } },
+            { id: "builtin_dye_light_gray_from_tulip_white", ingredients: ["FLOWER_TULIP_WHITE"], result: { key: "LIGHT_GRAY_DYE", count: 1 } },
+            { id: "builtin_dye_pink_from_tulip_pink", ingredients: ["FLOWER_TULIP_PINK"], result: { key: "PINK_DYE", count: 1 } },
+            { id: "builtin_dye_light_gray_from_oxeye_daisy", ingredients: ["FLOWER_OXEYE_DAISY"], result: { key: "LIGHT_GRAY_DYE", count: 1 } },
+            { id: "builtin_dye_red_from_rose_bush", ingredients: ["ROSE_BUSH"], result: { key: "RED_DYE", count: 2 } },
+            { id: "builtin_dye_pink_from_peony", ingredients: ["PEONY"], result: { key: "PINK_DYE", count: 2 } },
             { id: "builtin_dye_white_from_bone", ingredients: ["BONE"], result: { key: "WHITE_DYE", count: 3 } },
             { id: "builtin_dye_orange", ingredients: ["RED_DYE", "YELLOW_DYE"], result: { key: "ORANGE_DYE", count: 2 } },
             { id: "builtin_dye_pink", ingredients: ["RED_DYE", "WHITE_DYE"], result: { key: "PINK_DYE", count: 2 } },
@@ -466,7 +476,10 @@ export function createRecipeEngine(deps) {
                 result: { key: targetCarpet, count: 1 }
             })) added++;
 
-            // 10. カーペット燃料 (Java Edition 準拠: 67 ticks)
+            // 10. 羊毛(100 ticks)＆カーペット(67 ticks)燃料 (Java Edition 準拠)
+            if (!fuelBurnTicks.has(targetWool)) {
+                registerFuel(targetWool, 100);
+            }
             if (!fuelBurnTicks.has(targetCarpet)) {
                 registerFuel(targetCarpet, 67);
             }
@@ -531,6 +544,42 @@ export function createRecipeEngine(deps) {
             pattern: ["SSS"],
             key: { S: "SNOW" },
             result: { key: "SNOW_LAYER", count: 6 }
+        })) added++;
+
+        // 16.6. 磨かれた花崗岩・閃緑岩・安山岩 (2x2 -> ×4) ＆ 石種合成レシピ (Java Edition 1.8〜1.12.2 準拠)
+        const polishedStoneRecipes = [
+            { id: "builtin_polished_granite", raw: "GRANITE", polished: "POLISHED_GRANITE" },
+            { id: "builtin_polished_diorite", raw: "DIORITE", polished: "POLISHED_DIORITE" },
+            { id: "builtin_polished_andesite", raw: "ANDESITE", polished: "POLISHED_ANDESITE" }
+        ];
+        for (let i = 0; i < polishedStoneRecipes.length; i++) {
+            const st = polishedStoneRecipes[i];
+            if (registerRecipe({
+                id: st.id,
+                type: "crafting_shaped",
+                pattern: ["SS", "SS"],
+                key: { S: st.raw },
+                result: { key: st.polished, count: 4 }
+            })) added++;
+        }
+        if (registerRecipe({
+            id: "builtin_andesite_from_diorite",
+            type: "crafting_shapeless",
+            ingredients: ["DIORITE", "COBBLE_STONE"],
+            result: { key: "ANDESITE", count: 2 }
+        })) added++;
+        if (registerRecipe({
+            id: "builtin_diorite_from_quartz",
+            type: "crafting_shaped",
+            pattern: ["CQ", "QC"],
+            key: { C: "COBBLE_STONE", Q: "QUARTZ" },
+            result: { key: "DIORITE", count: 2 }
+        })) added++;
+        if (registerRecipe({
+            id: "builtin_granite_from_diorite",
+            type: "crafting_shapeless",
+            ingredients: ["DIORITE", "QUARTZ"],
+            result: { key: "GRANITE", count: 1 }
         })) added++;
 
         // 17. Java Edition 準拠 防具16種（革・鉄・金・ダイヤ × 頭・胴・脚・足）

@@ -251,34 +251,46 @@ export function createWeatherSystem(deps) {
     let _rainQuadCount = 0;
     let _snowQuadCount = 0;
 
-    // 64x64 列の屋根高度＆バイオームキャッシュ（高速飛行時の毎フレーム6万回縦スキャンを根絶）
+    // 64x64 列の屋根高度＆バイオームキャッシュ（描画＋毎tick判定＋モブ雨判定で共用）
     const COL_CACHE_MASK = 63;
     const COL_CACHE_SIZE = 4096;
-    const COL_CACHE_TTL_SEC = 0.8;
+    const COL_CACHE_TTL_TICKS = 16; // 20 TPS = 0.8 秒
     const _colCacheX = new Int32Array(COL_CACHE_SIZE).fill(0x7FFFFFFF);
     const _colCacheZ = new Int32Array(COL_CACHE_SIZE);
     const _colCacheTopY = new Int16Array(COL_CACHE_SIZE);
-    const _colCacheTime = new Float32Array(COL_CACHE_SIZE);
+    const _colCacheTick = new Int32Array(COL_CACHE_SIZE);
     const _colCacheBiome = new Array(COL_CACHE_SIZE).fill(null);
     const _colLookupOut = { topY: 0, biome: null };
+    let _weatherTickCounter = 0;
 
-    function getCachedColumnInfo(wx, wz, nowSec) {
-        const slot = ((wx & COL_CACHE_MASK) << 6) | (wz & COL_CACHE_MASK);
+    function invalidateColumnCache(wx, wz) {
+        const bx = wx | 0;
+        const bz = wz | 0;
+        const slot = ((bx & COL_CACHE_MASK) << 6) | (bz & COL_CACHE_MASK);
+        if (_colCacheX[slot] === bx && _colCacheZ[slot] === bz) {
+            _colCacheX[slot] = 0x7FFFFFFF;
+        }
+    }
+
+    function getCachedColumnInfo(wx, wz) {
+        const bx = wx | 0;
+        const bz = wz | 0;
+        const slot = ((bx & COL_CACHE_MASK) << 6) | (bz & COL_CACHE_MASK);
         if (
-            _colCacheX[slot] === wx &&
-            _colCacheZ[slot] === wz &&
-            (nowSec - _colCacheTime[slot]) < COL_CACHE_TTL_SEC
+            _colCacheX[slot] === bx &&
+            _colCacheZ[slot] === bz &&
+            (_weatherTickCounter - _colCacheTick[slot]) < COL_CACHE_TTL_TICKS
         ) {
             _colLookupOut.topY = _colCacheTopY[slot];
             _colLookupOut.biome = _colCacheBiome[slot];
             return _colLookupOut;
         }
-        const topY = getRainBlockingTopY(wx, wz);
-        const biome = getBiomeAt(wx, wz);
-        _colCacheX[slot] = wx;
-        _colCacheZ[slot] = wz;
+        const topY = getRainBlockingTopY(bx, bz);
+        const biome = getBiomeAt(bx, bz);
+        _colCacheX[slot] = bx;
+        _colCacheZ[slot] = bz;
         _colCacheTopY[slot] = topY;
-        _colCacheTime[slot] = nowSec;
+        _colCacheTick[slot] = _weatherTickCounter;
         _colCacheBiome[slot] = biome;
         _colLookupOut.topY = topY;
         _colLookupOut.biome = biome;
@@ -617,6 +629,7 @@ export function createWeatherSystem(deps) {
         _rainQuadCount = 0;
         _snowQuadCount = 0;
         _uRainLevel.value = 0.0;
+        _weatherTickCounter = 0;
         _colCacheX.fill(0x7FFFFFFF);
         clearLightningVisual();
         if (rainMesh) rainMesh.visible = false;
@@ -671,16 +684,16 @@ export function createWeatherSystem(deps) {
         const px = Math.floor(pPos.x);
         const pz = Math.floor(pPos.z);
 
-        // 1. 雨の飛沫パーティクル（周囲の露出地表へ毎 tick 最大 2 粒）
+        // 1. 雨の飛沫パーティクル（周囲の露出地表へ毎 tick 最大 2 粒・列キャッシュ共用）
         if (rainLevel > 0.25 && typeof spawnEffectParticle === "function") {
             for (let i = 0; i < 2; i++) {
                 const wx = px + ((Math.random() * 17) | 0) - 8;
                 const wz = pz + ((Math.random() * 17) | 0) - 8;
-                const topY = getRainBlockingTopY(wx, wz);
+                const colInfo = getCachedColumnInfo(wx, wz);
+                const topY = colInfo.topY;
                 if (topY <= 1 || topY >= chunkHeight) continue;
                 if (Math.abs(topY - pPos.y) > 16) continue;
-                const biome = getBiomeAt(wx, wz);
-                if (getPrecipitationAt(biome, topY, wx, wz) !== "rain") continue;
+                if (getPrecipitationAt(colInfo.biome, topY, wx, wz) !== "rain") continue;
 
                 spawnEffectParticle(
                     "splash",
@@ -698,15 +711,16 @@ export function createWeatherSystem(deps) {
         {
             const wx = px + ((Math.random() * 33) | 0) - 16;
             const wz = pz + ((Math.random() * 33) | 0) - 16;
-            const topY = getRainBlockingTopY(wx, wz);
+            const colInfo = getCachedColumnInfo(wx, wz);
+            const topY = colInfo.topY;
             if (topY > 1 && topY < chunkHeight) {
-                const biome = getBiomeAt(wx, wz);
-                const precip = getPrecipitationAt(biome, topY, wx, wz);
+                const precip = getPrecipitationAt(colInfo.biome, topY, wx, wz);
 
                 if (precip === "rain" && FIRE) {
                     const aboveRaw = getWorldRawLoaded(wx, topY, wz);
                     if (aboveRaw > 0 && getRawBlockId(aboveRaw) === FIRE && Math.random() < 0.5) {
                         setWorldBlock(wx, topY, wz, blockTypes.SKY, { persist: false });
+                        invalidateColumnCache(wx, wz);
                     }
                 } else if (precip === "snow" && SNOW_LAYER && Math.random() < 0.035) {
                     const aboveRaw = getWorldRawLoaded(wx, topY, wz);
@@ -724,6 +738,7 @@ export function createWeatherSystem(deps) {
                                     const snowRaw = packRawBlock(SNOW_LAYER, setBlockStateProp(SNOW_LAYER, 0, "layers", 1));
                                     // 下の GRASS の snowy=true は onNeighborChange で自動反映されるため 1 回のみ更新
                                     setWorldBlock(wx, topY, wz, snowRaw, { persist: false });
+                                    invalidateColumnCache(wx, wz);
                                 }
                             }
                         }
@@ -738,10 +753,10 @@ export function createWeatherSystem(deps) {
             const dist = 24 + Math.random() * 48;
             const lx = Math.floor(pPos.x + Math.cos(angle) * dist);
             const lz = Math.floor(pPos.z + Math.sin(angle) * dist);
-            const ly = getRainBlockingTopY(lx, lz);
+            const colInfo = getCachedColumnInfo(lx, lz);
+            const ly = colInfo.topY;
             if (ly > 1 && ly < chunkHeight) {
-                const b = getBiomeAt(lx, lz);
-                if (getPrecipitationAt(b, ly, lx, lz) === "rain") {
+                if (getPrecipitationAt(colInfo.biome, ly, lx, lz) === "rain") {
                     spawnLightningBolt(lx, ly, lz, true);
                 }
             }
@@ -762,7 +777,8 @@ export function createWeatherSystem(deps) {
 
         const wx = Math.floor(pPos.x) + ((Math.random() * 33) | 0) - 16;
         const wz = Math.floor(pPos.z) + ((Math.random() * 33) | 0) - 16;
-        const topY = getRainBlockingTopY(wx, wz);
+        const colInfo = getCachedColumnInfo(wx, wz);
+        const topY = colInfo.topY;
         const waterY = topY - 1;
         if (waterY <= 0 || waterY >= chunkHeight) return;
 
@@ -771,8 +787,7 @@ export function createWeatherSystem(deps) {
         const waterMeta = (typeof getRawLocalState === "function") ? getRawLocalState(waterRaw) : 0;
         if ((waterMeta & 15) !== 0) return;
 
-        const biome = getBiomeAt(wx, wz);
-        if (getPrecipitationAt(biome, waterY, wx, wz) !== "snow") return;
+        if (getPrecipitationAt(colInfo.biome, waterY, wx, wz) !== "snow") return;
 
         if (typeof getWorldLightCell === "function") {
             const lightCell = getWorldLightCell(wx, waterY, wz);
@@ -795,10 +810,12 @@ export function createWeatherSystem(deps) {
 
         if (Math.random() < 0.04) {
             setWorldBlock(wx, waterY, wz, ICE, { persist: false });
+            invalidateColumnCache(wx, wz);
         }
     }
 
     function tick() {
+        _weatherTickCounter++;
         prevRainLevel = rainLevel;
         prevThunderLevel = thunderLevel;
         prevSkyFlashTicks = skyFlashTicks;
@@ -861,7 +878,7 @@ export function createWeatherSystem(deps) {
                 if (distSq === 0 || distSq > radiusSq) continue;
 
                 const wx = originX + dx;
-                const colInfo = getCachedColumnInfo(wx, wz, _animTimeSec);
+                const colInfo = getCachedColumnInfo(wx, wz);
                 const topY = colInfo.topY;
                 if (topY >= baseMaxY) continue;
 
@@ -1065,19 +1082,15 @@ export function createWeatherSystem(deps) {
         }
     }
 
-    /**
-     * 指定ブロック座標 (wx, wy, wz) が屋根に遮られず雨または雪に当たっているか判定する
-     */
     function isPrecipitationAt(wx, wy, wz) {
         if (!isRaining || rainLevel <= 0.2) return false;
         const bx = wx | 0;
         const by = wy | 0;
         const bz = wz | 0;
         if (by < 0 || by >= chunkHeight) return false;
-        const topY = getRainBlockingTopY(bx, bz);
-        if (by < topY) return false;
-        const biome = getBiomeAt(bx, bz);
-        return getPrecipitationAt(biome, by, bx, bz) !== "none";
+        const colInfo = getCachedColumnInfo(bx, bz);
+        if (by < colInfo.topY) return false;
+        return getPrecipitationAt(colInfo.biome, by, bx, bz) !== "none";
     }
 
     /**
@@ -1090,10 +1103,9 @@ export function createWeatherSystem(deps) {
         const by = wy | 0;
         const bz = wz | 0;
         if (by < 0 || by >= chunkHeight) return false;
-        const topY = getRainBlockingTopY(bx, bz);
-        if (by < topY) return false;
-        const biome = getBiomeAt(bx, bz);
-        return getPrecipitationAt(biome, by, bx, bz) === "rain";
+        const colInfo = getCachedColumnInfo(bx, bz);
+        if (by < colInfo.topY) return false;
+        return getPrecipitationAt(colInfo.biome, by, bx, bz) === "rain";
     }
 
     return {
