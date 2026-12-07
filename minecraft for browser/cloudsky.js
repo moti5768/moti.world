@@ -328,53 +328,41 @@ function ensureCloudMesh3D(scene) {
 /**
  * 中心セル (centerCellX, centerCellZ) 周囲の円形領域にある 3D 雲ジオメトリを再利用バッファへ構築
  */
+const CLOUD_3D_SPAN = CLOUD_3D_RADIUS_CELLS * 2 + 1;
+const _cloud3DMask = new Uint8Array(CLOUD_3D_SPAN * CLOUD_3D_SPAN);
+const _cloud3DVisit = new Uint8Array(CLOUD_3D_SPAN * CLOUD_3D_SPAN);
+
 function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
     if (!cloudGrid || !cloudGeo3D) return;
 
     const R = CLOUD_3D_RADIUS_CELLS;
+    const SPAN = CLOUD_3D_SPAN;
     const R2 = R * R;
     const cs = cloudCellSize;
     const y0 = 0.0;
     const y1 = cloudThickness3D;
 
-    // Pass 1: 露出面クワッド数を厳密カウント（動的バッファ確保・オーバーフロー防止）
-    let quadCount = 0;
-    for (let dz = -R; dz <= R; dz++) {
+    // 1. 円形範囲内の雲ビットマップを 1 回だけ抽出
+    let hasAnyCloud = false;
+    for (let iz = 0; iz < SPAN; iz++) {
+        const dz = iz - R;
         const dz2 = dz * dz;
         const gz = centerCellZ + dz;
-        for (let dx = -R; dx <= R; dx++) {
-            if (dx * dx + dz2 > R2) continue;
-            const gx = centerCellX + dx;
-            if (!sampleCloudGrid(gx, gz)) continue;
-
-            quadCount += 2; // 上面(+Y) ＋ 下面(-Y)
-            if (!sampleCloudGrid(gx + 1, gz)) quadCount++;
-            if (!sampleCloudGrid(gx - 1, gz)) quadCount++;
-            if (!sampleCloudGrid(gx, gz + 1)) quadCount++;
-            if (!sampleCloudGrid(gx, gz - 1)) quadCount++;
+        const row = iz * SPAN;
+        for (let ix = 0; ix < SPAN; ix++) {
+            const dx = ix - R;
+            const filled = (dx * dx + dz2 <= R2 && sampleCloudGrid(centerCellX + dx, gz)) ? 1 : 0;
+            _cloud3DMask[row + ix] = filled;
+            if (filled) hasAnyCloud = true;
         }
     }
 
-    const vertCount = quadCount * 4;
-    const indexCount = quadCount * 6;
-    if (vertCount === 0) {
+    if (!hasAnyCloud) {
         cloudGeo3D.setDrawRange(0, 0);
         return;
     }
 
-    const needFloatLen = vertCount * 3;
     let reallocated = false;
-    if (cloud3DPosBuf.length < needFloatLen) {
-        const nextFloatLen = Math.ceil(needFloatLen * 1.35);
-        cloud3DPosBuf = new Float32Array(nextFloatLen);
-        cloud3DColBuf = new Float32Array(nextFloatLen);
-        cloud3DIdxBuf = new Uint32Array(Math.ceil(indexCount * 1.35));
-        reallocated = true;
-    }
-
-    const pos = cloud3DPosBuf;
-    const col = cloud3DColBuf;
-    const idx = cloud3DIdxBuf;
     let vPtr = 0;
     let iPtr = 0;
     let vBase = 0;
@@ -386,59 +374,171 @@ function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
         dx, dy, dz,
         shade
     ) => {
-        pos[vPtr] = ax; pos[vPtr + 1] = ay; pos[vPtr + 2] = az;
-        pos[vPtr + 3] = bx; pos[vPtr + 4] = by; pos[vPtr + 5] = bz;
-        pos[vPtr + 6] = cx; pos[vPtr + 7] = cy; pos[vPtr + 8] = cz;
-        pos[vPtr + 9] = dx; pos[vPtr + 10] = dy; pos[vPtr + 11] = dz;
+        if (cloud3DPosBuf.length < vPtr + 12) {
+            const nextFloatLen = Math.max(vPtr + 12, Math.ceil(cloud3DPosBuf.length * 1.5), 12288);
+            const nPos = new Float32Array(nextFloatLen);
+            const nCol = new Float32Array(nextFloatLen);
+            if (vPtr > 0) {
+                nPos.set(cloud3DPosBuf.subarray(0, vPtr));
+                nCol.set(cloud3DColBuf.subarray(0, vPtr));
+            }
+            cloud3DPosBuf = nPos;
+            cloud3DColBuf = nCol;
+            reallocated = true;
+        }
+        if (cloud3DIdxBuf.length < iPtr + 6) {
+            const nextIdxLen = Math.max(iPtr + 6, Math.ceil(cloud3DIdxBuf.length * 1.5), 6144);
+            const nIdx = new Uint32Array(nextIdxLen);
+            if (iPtr > 0) nIdx.set(cloud3DIdxBuf.subarray(0, iPtr));
+            cloud3DIdxBuf = nIdx;
+            reallocated = true;
+        }
 
-        for (let k = 0; k < 12; k++) col[vPtr + k] = shade;
+        cloud3DPosBuf[vPtr] = ax; cloud3DPosBuf[vPtr + 1] = ay; cloud3DPosBuf[vPtr + 2] = az;
+        cloud3DPosBuf[vPtr + 3] = bx; cloud3DPosBuf[vPtr + 4] = by; cloud3DPosBuf[vPtr + 5] = bz;
+        cloud3DPosBuf[vPtr + 6] = cx; cloud3DPosBuf[vPtr + 7] = cy; cloud3DPosBuf[vPtr + 8] = cz;
+        cloud3DPosBuf[vPtr + 9] = dx; cloud3DPosBuf[vPtr + 10] = dy; cloud3DPosBuf[vPtr + 11] = dz;
+
+        for (let k = 0; k < 12; k++) cloud3DColBuf[vPtr + k] = shade;
         vPtr += 12;
 
-        idx[iPtr] = vBase;
-        idx[iPtr + 1] = vBase + 1;
-        idx[iPtr + 2] = vBase + 2;
-        idx[iPtr + 3] = vBase;
-        idx[iPtr + 4] = vBase + 2;
-        idx[iPtr + 5] = vBase + 3;
+        cloud3DIdxBuf[iPtr] = vBase;
+        cloud3DIdxBuf[iPtr + 1] = vBase + 1;
+        cloud3DIdxBuf[iPtr + 2] = vBase + 2;
+        cloud3DIdxBuf[iPtr + 3] = vBase;
+        cloud3DIdxBuf[iPtr + 4] = vBase + 2;
+        cloud3DIdxBuf[iPtr + 5] = vBase + 3;
         iPtr += 6;
         vBase += 4;
     };
 
-    // Pass 2: 隣接雲セル間の内面をカリングしつつ Java Edition 面別シェーディングで出力
-    for (let dz = -R; dz <= R; dz++) {
-        const dz2 = dz * dz;
+    // 2. 天面(+Y)・底面(-Y) を 2D Greedy Meshing で最大矩形へ結合
+    _cloud3DVisit.set(_cloud3DMask);
+    for (let iz = 0; iz < SPAN; iz++) {
+        const row = iz * SPAN;
+        for (let ix = 0; ix < SPAN;) {
+            if (_cloud3DVisit[row + ix] === 0) {
+                ix++;
+                continue;
+            }
+            let w = 1;
+            while (ix + w < SPAN && _cloud3DVisit[row + ix + w] === 1) w++;
+
+            let h = 1;
+            outerCloud: while (iz + h < SPAN) {
+                const nextRow = (iz + h) * SPAN;
+                for (let k = 0; k < w; k++) {
+                    if (_cloud3DVisit[nextRow + ix + k] === 0) break outerCloud;
+                }
+                h++;
+            }
+
+            for (let dz = 0; dz < h; dz++) {
+                const clrRow = (iz + dz) * SPAN;
+                for (let dx = 0; dx < w; dx++) {
+                    _cloud3DVisit[clrRow + ix + dx] = 0;
+                }
+            }
+
+            const x0 = (ix - R) * cs;
+            const x1 = (ix + w - R) * cs;
+            const z0 = (iz - R) * cs;
+            const z1 = (iz + h - R) * cs;
+
+            pushQuad(x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, 1.0);
+            pushQuad(x0, y0, z1, x0, y0, z0, x1, y0, z0, x1, y0, z1, 0.7);
+            ix += w;
+        }
+    }
+
+    // 3. +X / -X 側面を Z 方向の連続スパンで 1D 結合
+    for (let ix = 0; ix < SPAN; ix++) {
+        const dx = ix - R;
+        const gx = centerCellX + dx;
+        const x0 = dx * cs;
+        const x1 = x0 + cs;
+
+        for (let iz = 0; iz < SPAN;) {
+            if (_cloud3DMask[iz * SPAN + ix] === 0 || sampleCloudGrid(gx + 1, centerCellZ + iz - R)) {
+                iz++;
+                continue;
+            }
+            let h = 1;
+            while (
+                iz + h < SPAN &&
+                _cloud3DMask[(iz + h) * SPAN + ix] === 1 &&
+                !sampleCloudGrid(gx + 1, centerCellZ + iz + h - R)
+            ) h++;
+            const z0 = (iz - R) * cs;
+            const z1 = (iz + h - R) * cs;
+            pushQuad(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 0.9);
+            iz += h;
+        }
+
+        for (let iz = 0; iz < SPAN;) {
+            if (_cloud3DMask[iz * SPAN + ix] === 0 || sampleCloudGrid(gx - 1, centerCellZ + iz - R)) {
+                iz++;
+                continue;
+            }
+            let h = 1;
+            while (
+                iz + h < SPAN &&
+                _cloud3DMask[(iz + h) * SPAN + ix] === 1 &&
+                !sampleCloudGrid(gx - 1, centerCellZ + iz + h - R)
+            ) h++;
+            const z0 = (iz - R) * cs;
+            const z1 = (iz + h - R) * cs;
+            pushQuad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, 0.9);
+            iz += h;
+        }
+    }
+
+    // 4. +Z / -Z 側面を X 方向の連続スパンで 1D 結合
+    for (let iz = 0; iz < SPAN; iz++) {
+        const dz = iz - R;
         const gz = centerCellZ + dz;
+        const row = iz * SPAN;
         const z0 = dz * cs;
         const z1 = z0 + cs;
 
-        for (let dx = -R; dx <= R; dx++) {
-            if (dx * dx + dz2 > R2) continue;
-            const gx = centerCellX + dx;
-            if (!sampleCloudGrid(gx, gz)) continue;
-
-            const x0 = dx * cs;
-            const x1 = x0 + cs;
-
-            // +Y 上面 (1.0)
-            pushQuad(x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, 1.0);
-            // -Y 下面 (0.7)
-            pushQuad(x0, y0, z1, x0, y0, z0, x1, y0, z0, x1, y0, z1, 0.7);
-
-            // +X / -X 側面 (0.9)
-            if (!sampleCloudGrid(gx + 1, gz)) {
-                pushQuad(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 0.9);
+        for (let ix = 0; ix < SPAN;) {
+            if (_cloud3DMask[row + ix] === 0 || sampleCloudGrid(centerCellX + ix - R, gz + 1)) {
+                ix++;
+                continue;
             }
-            if (!sampleCloudGrid(gx - 1, gz)) {
-                pushQuad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, 0.9);
-            }
-            // +Z / -Z 側面 (0.8)
-            if (!sampleCloudGrid(gx, gz + 1)) {
-                pushQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0.8);
-            }
-            if (!sampleCloudGrid(gx, gz - 1)) {
-                pushQuad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0.8);
-            }
+            let w = 1;
+            while (
+                ix + w < SPAN &&
+                _cloud3DMask[row + ix + w] === 1 &&
+                !sampleCloudGrid(centerCellX + ix + w - R, gz + 1)
+            ) w++;
+            const x0 = (ix - R) * cs;
+            const x1 = (ix + w - R) * cs;
+            pushQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0.8);
+            ix += w;
         }
+
+        for (let ix = 0; ix < SPAN;) {
+            if (_cloud3DMask[row + ix] === 0 || sampleCloudGrid(centerCellX + ix - R, gz - 1)) {
+                ix++;
+                continue;
+            }
+            let w = 1;
+            while (
+                ix + w < SPAN &&
+                _cloud3DMask[row + ix + w] === 1 &&
+                !sampleCloudGrid(centerCellX + ix + w - R, gz - 1)
+            ) w++;
+            const x0 = (ix - R) * cs;
+            const x1 = (ix + w - R) * cs;
+            pushQuad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0.8);
+            ix += w;
+        }
+    }
+
+    if (iPtr === 0) {
+        cloudGeo3D.setDrawRange(0, 0);
+        return;
     }
 
     if (reallocated || !cloudGeo3D.attributes.position) {
@@ -446,11 +546,20 @@ function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
         cloudGeo3D.setAttribute('color', new THREE.BufferAttribute(cloud3DColBuf, 3));
         cloudGeo3D.setIndex(new THREE.BufferAttribute(cloud3DIdxBuf, 1));
     } else {
-        cloudGeo3D.attributes.position.needsUpdate = true;
-        cloudGeo3D.attributes.color.needsUpdate = true;
-        cloudGeo3D.index.needsUpdate = true;
+        const posAttr = cloudGeo3D.attributes.position;
+        const colAttr = cloudGeo3D.attributes.color;
+        const idxAttr = cloudGeo3D.index;
+        posAttr.updateRange.offset = 0;
+        posAttr.updateRange.count = vPtr;
+        colAttr.updateRange.offset = 0;
+        colAttr.updateRange.count = vPtr;
+        idxAttr.updateRange.offset = 0;
+        idxAttr.updateRange.count = iPtr;
+        posAttr.needsUpdate = true;
+        colAttr.needsUpdate = true;
+        idxAttr.needsUpdate = true;
     }
-    cloudGeo3D.setDrawRange(0, indexCount);
+    cloudGeo3D.setDrawRange(0, iPtr);
 }
 
 /**

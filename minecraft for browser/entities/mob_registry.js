@@ -71,7 +71,7 @@ function createMinecraftPartGeometry(part, texW, texH) {
  * Three.js BoxGeometry 6面順序 [+X, -X, +Y, -Y, +Z, -Z] へ
  * Minecraft 展開図 (+Z正面基準) の UV を厳密マッピング
  */
-function applyMinecraftBoxUVs(geom, w, h, d, u, v, texW, texH, mirror = false) {
+function applyMinecraftBoxUVs(geom, w, h, d, u, v, texW, texH, mirror = false, vertOffset = 0) {
     const uvAttr = geom.attributes.uv;
 
     // 各面 [px0, py0, px1, py1] (左上原点、Y下向き)
@@ -110,7 +110,7 @@ function applyMinecraftBoxUVs(geom, w, h, d, u, v, texW, texH, mirror = false) {
         if (u1 > u0) { u0 += epsU; u1 -= epsU; } else { u0 -= epsU; u1 += epsU; }
         if (vTop > vBot) { vBot += epsV; vTop -= epsV; } else { vTop += epsV; vBot -= epsV; }
 
-        const baseV = f * 4;
+        const baseV = vertOffset + f * 4;
         for (let k = 0; k < 4; k++) {
             // BoxGeometry の標準各面頂点順: 0:(0,1), 1:(1,1), 2:(0,0), 3:(1,0)
             const isRight = (k === 1 || k === 3);
@@ -119,6 +119,135 @@ function applyMinecraftBoxUVs(geom, w, h, d, u, v, texW, texH, mirror = false) {
         }
     }
     uvAttr.needsUpdate = true;
+}
+
+const _mobGeomCache = new Map();
+
+function mergePartBoxGeometries(partsList, texW, texH) {
+    if (partsList.length === 1) {
+        const p = partsList[0];
+        return {
+            geom: createMinecraftPartGeometry(p, texW, texH),
+            subParts: [{ partDef: p, vertOffset: 0 }]
+        };
+    }
+
+    const tempGeoms = [];
+    const subParts = [];
+    let totalVerts = 0;
+    let totalIndices = 0;
+
+    for (let i = 0; i < partsList.length; i++) {
+        const p = partsList[i];
+        const g = createMinecraftPartGeometry(p, texW, texH);
+        const vc = g.attributes.position.count;
+        const ic = g.index ? g.index.count : vc;
+        subParts.push({ partDef: p, vertOffset: totalVerts });
+        tempGeoms.push(g);
+        totalVerts += vc;
+        totalIndices += ic;
+    }
+
+    const pos = new Float32Array(totalVerts * 3);
+    const norm = new Float32Array(totalVerts * 3);
+    const uv = new Float32Array(totalVerts * 2);
+    const idx = new Uint16Array(totalIndices);
+
+    let vOff = 0;
+    let iOff = 0;
+    for (let i = 0; i < tempGeoms.length; i++) {
+        const g = tempGeoms[i];
+        const vc = g.attributes.position.count;
+        pos.set(g.attributes.position.array, vOff * 3);
+        norm.set(g.attributes.normal.array, vOff * 3);
+        uv.set(g.attributes.uv.array, vOff * 2);
+
+        if (g.index) {
+            const srcIdx = g.index.array;
+            for (let k = 0; k < srcIdx.length; k++) {
+                idx[iOff++] = srcIdx[k] + vOff;
+            }
+        } else {
+            for (let k = 0; k < vc; k++) {
+                idx[iOff++] = vOff + k;
+            }
+        }
+        vOff += vc;
+        g.dispose();
+    }
+
+    const merged = new THREE.BufferGeometry();
+    merged.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    merged.setAttribute("normal", new THREE.BufferAttribute(norm, 3));
+    merged.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    merged.setIndex(new THREE.BufferAttribute(idx, 1));
+    merged.computeBoundingSphere();
+    return { geom: merged, subParts };
+}
+
+function getOrBuildMobGeometryCache(mobDef) {
+    const cacheKey = `${mobDef.id}|${mobDef.texture || ""}|${mobDef.overlayTexture || ""}`;
+    const cached = _mobGeomCache.get(cacheKey);
+    if (cached) return cached;
+
+    const defaultTexW = mobDef.defaultTexSize ? mobDef.defaultTexSize[0] : 64;
+    const defaultTexH = mobDef.defaultTexSize ? mobDef.defaultTexSize[1] : 32;
+    const grouped = new Map();
+    const rootOrder = [];
+
+    for (let i = 0; i < mobDef.parts.length; i++) {
+        const p = mobDef.parts[i];
+        const groupRole = p.parent || p.role;
+        if (!p.parent) rootOrder.push(p);
+
+        const isOverlay = p.overlay === true;
+        const isEmissive = p.emissive === true;
+        const useCutout = isOverlay || isEmissive || mobDef.cutout === true;
+        const alphaTestVal = (p.alphaTest !== undefined) ? p.alphaTest : (useCutout ? 0.5 : 0);
+        const doubleSideVal = (useCutout || p.doubleSide === true);
+        const bucket = isEmissive
+            ? "emissive"
+            : (isOverlay ? "overlay" : ((alphaTestVal > 0 || doubleSideVal) ? "base_cutout" : "base_opaque"));
+
+        const slotKey = `${groupRole}|${bucket}|${alphaTestVal}|${doubleSideVal ? 1 : 0}`;
+        let entry = grouped.get(slotKey);
+        if (!entry) {
+            entry = {
+                groupRole,
+                bucket,
+                alphaTest: alphaTestVal,
+                doubleSide: doubleSideVal,
+                fallbackColor: p.color ?? 0xffffff,
+                parts: []
+            };
+            grouped.set(slotKey, entry);
+        }
+        entry.parts.push(p);
+    }
+
+    const slots = [];
+    for (const entry of grouped.values()) {
+        const built = mergePartBoxGeometries(entry.parts, defaultTexW, defaultTexH);
+        slots.push({
+            groupRole: entry.groupRole,
+            bucket: entry.bucket,
+            alphaTest: entry.alphaTest,
+            doubleSide: entry.doubleSide,
+            fallbackColor: entry.fallbackColor,
+            geom: built.geom,
+            subParts: built.subParts
+        });
+    }
+
+    const record = {
+        rootOrder,
+        slots,
+        baseUvApplied: false,
+        overlayUvApplied: false,
+        emissiveUvApplied: false
+    };
+    _mobGeomCache.set(cacheKey, record);
+    return record;
 }
 
 function decodeTgaToDataTexture(arrayBuffer) {
@@ -906,7 +1035,7 @@ registerMobType(MOB_TYPES.SPIDER, {
         { role: "head", pivot: [0, 9, 3], offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], color: 0x342d27 },
         { role: "eyesHead", parent: "head", overlay: true, emissive: true, offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], inflate: 0.08, color: 0xff2222 },
         { role: "body", pivot: [0, 9, 0], offset: [0, 0, 0], pxSize: [6, 6, 6], uv: [0, 0], color: 0x2e2823 },
-        { role: "body1", pivot: [0, 9, -9], offset: [0, 0, 0], pxSize: [10, 8, 12], uv: [0, 12], color: 0x26211d },
+        { role: "body1", parent: "body", offset: [0, 0, -9], pxSize: [10, 8, 12], uv: [0, 12], color: 0x26211d },
         // 8本脚 (SpiderModel.java 準拠: 右脚 -X / 左脚 +X、YXZ 回転順で接地＆ハの字開き)
         { role: "legR0", pivot: [-4, 9, -2], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 4, rotZ: Math.PI / 4, color: 0x2b2520 },
         { role: "legL0", pivot: [4, 9, -2], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 4, rotZ: -Math.PI / 4, color: 0x2b2520 },
@@ -927,6 +1056,7 @@ export function createMobMesh(mobDef) {
     const visualPivot = new THREE.Group();
     root.add(visualPivot);
 
+    const geomCache = getOrBuildMobGeometryCache(mobDef);
     const partMaterials = [];
     const baseMaterials = [];
     const overlayMaterials = [];
@@ -936,65 +1066,75 @@ export function createMobMesh(mobDef) {
     const emissiveMeshes = [];
     const partGroups = {};
 
-    const defaultTexW = mobDef.defaultTexSize ? mobDef.defaultTexSize[0] : 64;
-    const defaultTexH = mobDef.defaultTexSize ? mobDef.defaultTexSize[1] : 32;
-
-    for (let i = 0; i < mobDef.parts.length; i++) {
-        const p = mobDef.parts[i];
-        const isOverlay = p.overlay === true;
-        const isEmissive = p.emissive === true;
-
-        let container;
-        if (p.parent && partGroups[p.parent]) {
-            container = partGroups[p.parent];
-        } else {
-            container = new THREE.Group();
-            if (p.pivot) {
-                container.position.set(p.pivot[0] / 16, p.pivot[1] / 16, p.pivot[2] / 16);
-            }
-            if (p.rotOrder) {
-                container.rotation.order = p.rotOrder;
-            } else if (p.role === "head") {
-                // 水平旋回(Y) -> 上下首振り(X) の順にして斜め視線時の傾きを防止
-                container.rotation.order = "YXZ";
-            }
-            if (p.rotX) container.rotation.x = p.rotX;
-            if (p.rotY) container.rotation.y = p.rotY;
-            if (p.rotZ) container.rotation.z = p.rotZ;
-            visualPivot.add(container);
-            partGroups[p.role] = container;
+    // 1. 関節ピボット階層を構築
+    for (let i = 0; i < geomCache.rootOrder.length; i++) {
+        const p = geomCache.rootOrder[i];
+        const container = new THREE.Group();
+        if (p.pivot) {
+            container.position.set(p.pivot[0] / 16, p.pivot[1] / 16, p.pivot[2] / 16);
         }
+        if (p.rotOrder) {
+            container.rotation.order = p.rotOrder;
+        } else if (p.role === "head") {
+            // 水平旋回(Y) -> 上下首振り(X) の順にして斜め視線時の傾きを防止
+            container.rotation.order = "YXZ";
+        }
+        if (p.rotX) container.rotation.x = p.rotX;
+        if (p.rotY) container.rotation.y = p.rotY;
+        if (p.rotZ) container.rotation.z = p.rotZ;
+        visualPivot.add(container);
+        partGroups[p.role] = container;
+    }
 
-        const geom = createMinecraftPartGeometry(p, defaultTexW, defaultTexH);
-        const baseColor = new THREE.Color(p.color ?? 0xffffff);
-        const useCutout = isOverlay || isEmissive || mobDef.cutout === true;
-        const mat = new THREE.MeshBasicMaterial({
+    // 2. モブ 1 体内の同種パーツでマテリアルを共有（1体あたり 1〜2 マテリアルへ集約）
+    const matByBucket = new Map();
+    const acquireMobMaterial = (slot) => {
+        const mKey = `${slot.bucket}|${slot.alphaTest}|${slot.doubleSide ? 1 : 0}`;
+        let mat = matByBucket.get(mKey);
+        if (mat) return mat;
+
+        const isEmissive = (slot.bucket === "emissive");
+        const isOverlay = (slot.bucket === "overlay");
+        const baseColor = new THREE.Color(slot.fallbackColor);
+        mat = new THREE.MeshBasicMaterial({
             color: baseColor.clone(),
             transparent: false,
-            alphaTest: (p.alphaTest !== undefined) ? p.alphaTest : (useCutout ? 0.5 : 0),
-            side: (useCutout || p.doubleSide === true) ? THREE.DoubleSide : THREE.FrontSide
+            alphaTest: slot.alphaTest,
+            side: slot.doubleSide ? THREE.DoubleSide : THREE.FrontSide
         });
         mat.userData.baseColor = baseColor;
         mat.userData.emissive = isEmissive;
 
-        const mesh = new THREE.Mesh(geom, mat);
-        mesh.userData.partDef = p;
-        mesh.userData.role = p.role;
-        if (isEmissive) {
+        matByBucket.set(mKey, mat);
+        partMaterials.push(mat);
+        if (isEmissive) emissiveMaterials.push(mat);
+        else if (isOverlay) overlayMaterials.push(mat);
+        else baseMaterials.push(mat);
+        return mat;
+    };
+
+    // 3. マージ＆キャッシュ済みの共有ジオメトリを各関節へマウント
+    for (let i = 0; i < geomCache.slots.length; i++) {
+        const slot = geomCache.slots[i];
+        const container = partGroups[slot.groupRole];
+        if (!container) continue;
+
+        const mat = acquireMobMaterial(slot);
+        const mesh = new THREE.Mesh(slot.geom, mat);
+        mesh.userData.sharedGeometry = true;
+        mesh.userData.subParts = slot.subParts;
+        mesh.userData.role = slot.groupRole;
+
+        if (slot.bucket === "emissive") {
             mesh.visible = false;
-            emissiveMaterials.push(mat);
             emissiveMeshes.push(mesh);
-        } else if (isOverlay) {
+        } else if (slot.bucket === "overlay") {
             mesh.visible = false;
-            overlayMaterials.push(mat);
             overlayMeshes.push(mesh);
         } else {
-            baseMaterials.push(mat);
             baseMeshes.push(mesh);
         }
-
         container.add(mesh);
-        partMaterials.push(mat);
     }
 
     let currentOverlayTintHex = mobDef.overlayTint ?? 0xffffff;
@@ -1007,12 +1147,20 @@ export function createMobMesh(mobDef) {
     const applyOverlayTexture = (tex, texW, texH, useUv64) => {
         if (root.userData.disposed) return;
         overlayReady = true;
+        if (!geomCache.overlayUvApplied) {
+            geomCache.overlayUvApplied = true;
+            for (let i = 0; i < overlayMeshes.length; i++) {
+                const m = overlayMeshes[i];
+                const subs = m.userData.subParts;
+                for (let s = 0; s < subs.length; s++) {
+                    const p = subs[s].partDef;
+                    const uvOrigin = (useUv64 && p.uv64) ? p.uv64 : p.uv;
+                    applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], uvOrigin[0], uvOrigin[1], texW, texH, p.mirror === true, subs[s].vertOffset);
+                }
+            }
+        }
         for (let i = 0; i < overlayMeshes.length; i++) {
-            const m = overlayMeshes[i];
-            const p = m.userData.partDef;
-            const uvOrigin = (useUv64 && p.uv64) ? p.uv64 : p.uv;
-            applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], uvOrigin[0], uvOrigin[1], texW, texH, p.mirror === true);
-            m.visible = !overlayHidden;
+            overlayMeshes[i].visible = !overlayHidden;
         }
         for (let i = 0; i < overlayMaterials.length; i++) {
             const mat = overlayMaterials[i];
@@ -1041,11 +1189,19 @@ export function createMobMesh(mobDef) {
     const applyEmissiveTexture = (tex, texW, texH) => {
         if (root.userData.disposed || emissiveApplied) return;
         emissiveApplied = true;
+        if (!geomCache.emissiveUvApplied) {
+            geomCache.emissiveUvApplied = true;
+            for (let i = 0; i < emissiveMeshes.length; i++) {
+                const m = emissiveMeshes[i];
+                const subs = m.userData.subParts;
+                for (let s = 0; s < subs.length; s++) {
+                    const p = subs[s].partDef;
+                    applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], p.uv[0], p.uv[1], texW, texH, p.mirror === true, subs[s].vertOffset);
+                }
+            }
+        }
         for (let i = 0; i < emissiveMeshes.length; i++) {
-            const m = emissiveMeshes[i];
-            const p = m.userData.partDef;
-            applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], p.uv[0], p.uv[1], texW, texH, p.mirror === true);
-            m.visible = true;
+            emissiveMeshes[i].visible = true;
         }
         for (let i = 0; i < emissiveMaterials.length; i++) {
             const mat = emissiveMaterials[i];
@@ -1103,12 +1259,18 @@ export function createMobMesh(mobDef) {
             if (root.userData.disposed) return;
             loadedBaseTexImg = tex && tex.image ? tex.image : null;
             const use64 = (texH >= 64);
-            for (let i = 0; i < baseMeshes.length; i++) {
-                const m = baseMeshes[i];
-                const p = m.userData.partDef;
-                const uvOrigin = (use64 && p.uv64) ? p.uv64 : p.uv;
-                const mirror = (!use64 && p.mirror32 === true) || (p.mirror === true);
-                applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], uvOrigin[0], uvOrigin[1], texW, texH, mirror);
+            if (!geomCache.baseUvApplied) {
+                geomCache.baseUvApplied = true;
+                for (let i = 0; i < baseMeshes.length; i++) {
+                    const m = baseMeshes[i];
+                    const subs = m.userData.subParts;
+                    for (let s = 0; s < subs.length; s++) {
+                        const p = subs[s].partDef;
+                        const uvOrigin = (use64 && p.uv64) ? p.uv64 : p.uv;
+                        const mirror = (!use64 && p.mirror32 === true) || (p.mirror === true);
+                        applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], uvOrigin[0], uvOrigin[1], texW, texH, mirror, subs[s].vertOffset);
+                    }
+                }
             }
             for (let i = 0; i < baseMaterials.length; i++) {
                 const mat = baseMaterials[i];
@@ -1119,7 +1281,8 @@ export function createMobMesh(mobDef) {
             }
 
             if (overlayMeshes.length > 0) {
-                if (use64 && overlayMeshes[0].userData.partDef.uv64) {
+                const firstOvPart = overlayMeshes[0].userData.subParts[0].partDef;
+                if (use64 && firstOvPart.uv64) {
                     applyOverlayTexture(tex, texW, texH, true);
                 } else if (mobDef.overlayTexture) {
                     loadEntityTexture(mobDef.overlayTexture, (oTex, oW, oH) => {

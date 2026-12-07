@@ -781,35 +781,39 @@ export function createChunkMesher(deps) {
         let vOffset = 0;
         let iOffset = 0;
 
-        for (const [originMat, batch] of batchMap.entries()) {
-            const vc = batch.vCount;
-            const ic = batch.iCount;
-            if (vc === 0 || ic === 0) continue;
+        for (let pass = 0; pass < 2; pass++) {
+            const wantCutout = (pass === 1);
+            for (const [originMat, batch] of batchMap.entries()) {
+                if ((originMat.alphaTest > 0) !== wantCutout) continue;
+                const vc = batch.vCount;
+                const ic = batch.iCount;
+                if (vc === 0 || ic === 0) continue;
 
-            const v3 = vc * 3;
-            const v4 = vc * 4;
-            const v2 = vc * 2;
-            finalPos.set(batch.pos.subarray(0, v3), vOffset * 3);
-            finalCol.set(batch.col.subarray(0, v3), vOffset * 3);
-            finalBCol.set(batch.bCol.subarray(0, v3), vOffset * 3);
-            finalAtlas.set(batch.atlas.subarray(0, v4), vOffset * 4);
-            finalUv.set(batch.uv.subarray(0, v2), vOffset * 2);
+                const v3 = vc * 3;
+                const v4 = vc * 4;
+                const v2 = vc * 2;
+                finalPos.set(batch.pos.subarray(0, v3), vOffset * 3);
+                finalCol.set(batch.col.subarray(0, v3), vOffset * 3);
+                finalBCol.set(batch.bCol.subarray(0, v3), vOffset * 3);
+                finalAtlas.set(batch.atlas.subarray(0, v4), vOffset * 4);
+                finalUv.set(batch.uv.subarray(0, v2), vOffset * 2);
 
-            const srcIdx = batch.idx;
-            for (let k = 0; k < ic; k++) {
-                finalIdx[iOffset + k] = srcIdx[k] + vOffset;
+                const srcIdx = batch.idx;
+                for (let k = 0; k < ic; k++) {
+                    finalIdx[iOffset + k] = srcIdx[k] + vOffset;
+                }
+
+                if ((renderOrder === 10 || renderOrder === 11) && originMat.transparent && !originMat.depthWrite) {
+                    originMat.depthWrite = true;
+                    originMat.needsUpdate = true;
+                }
+                const matIndex = materials.length;
+                materials.push(useFadeIn ? createFadeCloneMaterial(originMat) : originMat);
+                geom.addGroup(iOffset, ic, matIndex);
+
+                vOffset += vc;
+                iOffset += ic;
             }
-
-            if ((renderOrder === 10 || renderOrder === 11) && originMat.transparent && !originMat.depthWrite) {
-                originMat.depthWrite = true;
-                originMat.needsUpdate = true;
-            }
-            const matIndex = materials.length;
-            materials.push(useFadeIn ? createFadeCloneMaterial(originMat) : originMat);
-            geom.addGroup(iOffset, ic, matIndex);
-
-            vOffset += vc;
-            iOffset += ic;
         }
 
         geom.setAttribute('position', new THREE.BufferAttribute(finalPos, 3).onUpload(releaseUploadedTypedArray));
@@ -1062,8 +1066,8 @@ export function createChunkMesher(deps) {
         function shouldShowFace(myType, myOpaque, myCullSame, nType, nx, ny, nz) {
             if (nType === 0) return true;
             if (isOpaqueBlock[nType] === 1) return false;
-            if (isLeavesBlock && isLeavesBlock[nType] === 1 && nx !== undefined && isInnerLeafAt(nx, ny, nz)) {
-                return false;
+            if (isLeavesBlock && isLeavesBlock[nType] === 1 && nx !== undefined) {
+                if (isInnerLeafAt(nx, ny, nz)) return false;
             }
             if (myOpaque === 1) return true;
             if (myCullSame === 1) return nType !== myType;
@@ -1427,7 +1431,8 @@ export function createChunkMesher(deps) {
                             continue;
                         }
 
-                        const isInnerLeaf = (isLeavesBlock && isLeavesBlock[type] === 1) && isInnerLeafAt(x, y, z);
+                        const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
+                        const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
@@ -1439,7 +1444,7 @@ export function createChunkMesher(deps) {
                             : 0;
 
                         const upType = hasPistonAnim ? get(x, y + 1, z) : ((y < H_MAX) ? getRawBlockId(voxelData[vIdx + 1]) : 0);
-                        if (shouldShowFace(type, myOp, myCs, upType, x, y + 1, z) && mats) {
+                        if (shouldShowFace(type, myOp, myCs, upType, x, y + 1, z, isLeaf, 0, 1, 0) && mats) {
                             const baseMat = mats[2] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
@@ -1451,7 +1456,7 @@ export function createChunkMesher(deps) {
                         }
 
                         const dnType = hasPistonAnim ? get(x, y - 1, z) : ((y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0);
-                        if (shouldShowFace(type, myOp, myCs, dnType, x, y - 1, z) && mats) {
+                        if (shouldShowFace(type, myOp, myCs, dnType, x, y - 1, z, isLeaf, 0, -1, 0) && mats) {
                             const baseMat = mats[3] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
@@ -1491,7 +1496,8 @@ export function createChunkMesher(deps) {
                             continue;
                         }
 
-                        const isInnerLeaf = (isLeavesBlock && isLeavesBlock[type] === 1) && isInnerLeafAt(x, y, z);
+                        const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
+                        const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
@@ -1503,7 +1509,7 @@ export function createChunkMesher(deps) {
                             : 0;
 
                         const pxType = hasPistonAnim ? get(x + 1, y, z) : ((x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z));
-                        if (shouldShowFace(type, myOp, myCs, pxType, x + 1, y, z) && mats) {
+                        if (shouldShowFace(type, myOp, myCs, pxType, x + 1, y, z, isLeaf, 1, 0, 0) && mats) {
                             const baseMat = mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
@@ -1515,7 +1521,7 @@ export function createChunkMesher(deps) {
                         }
 
                         const nxType = hasPistonAnim ? get(x - 1, y, z) : ((x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(x - 1, y, z));
-                        if (shouldShowFace(type, myOp, myCs, nxType, x - 1, y, z) && mats) {
+                        if (shouldShowFace(type, myOp, myCs, nxType, x - 1, y, z, isLeaf, -1, 0, 0) && mats) {
                             const baseMat = mats[1] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
@@ -1554,7 +1560,8 @@ export function createChunkMesher(deps) {
                             continue;
                         }
 
-                        const isInnerLeaf = (isLeavesBlock && isLeavesBlock[type] === 1) && isInnerLeafAt(x, y, z);
+                        const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
+                        const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
                         const mats = getBlockMaterialsFast(type, meta);
@@ -1566,7 +1573,7 @@ export function createChunkMesher(deps) {
                             : 0;
 
                         const pzType = hasPistonAnim ? get(x, y, z + 1) : ((z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1));
-                        if (shouldShowFace(type, myOp, myCs, pzType, x, y, z + 1) && mats) {
+                        if (shouldShowFace(type, myOp, myCs, pzType, x, y, z + 1, isLeaf, 0, 0, 1) && mats) {
                             const baseMat = mats[4] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
@@ -1578,7 +1585,7 @@ export function createChunkMesher(deps) {
                         }
 
                         const nzType = hasPistonAnim ? get(x, y, z - 1) : ((z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, z - 1));
-                        if (shouldShowFace(type, myOp, myCs, nzType, x, y, z - 1) && mats) {
+                        if (shouldShowFace(type, myOp, myCs, nzType, x, y, z - 1, isLeaf, 0, 0, -1) && mats) {
                             const baseMat = mats[5] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
@@ -2718,6 +2725,7 @@ export function createChunkMesher(deps) {
         const matList = [null];
         const matBiomeModes = [0]; // 0:なし, 1:grass, 2:foliage, 3:water
         const matIsTranslucentList = [0];
+        const matIsCutoutList = [0];
         const matGroupMatIdList = [0];
         const matAtlasInfoList = [0, 0, 0, 0];
 
@@ -2755,6 +2763,7 @@ export function createChunkMesher(deps) {
             const atlasBind = (bucket === 0) ? getRuntimeAtlasBinding(mat) : null;
             matBiomeModes.push(bMode);
             matIsTranslucentList.push(bucket);
+            matIsCutoutList.push(mat.alphaTest > 0 ? 1 : 0);
             matGroupMatIdList.push(id);
             if (atlasBind) {
                 matAtlasInfoList.push(atlasBind.col, atlasBind.row, atlasBind.mode, atlasBind.aux);
@@ -2872,8 +2881,17 @@ export function createChunkMesher(deps) {
             const isWorkerCross = (canWorkerCross && crossMatId > 0);
             const isWorkerLiquid = (canWorkerLiquid && liquidMatId > 0);
             const isLogRot = (isLogBlock[id] === 1 && meta !== 0);
+            let logAxis = 0;
+            if (isLogRot) {
+                const lMat = getLogRotationMatrixReadOnly(meta);
+                if (lMat && lMat.elements) {
+                    if (Math.abs(lMat.elements[4]) > 0.5) logAxis = 1;
+                    else if (Math.abs(lMat.elements[6]) > 0.5) logAxis = 2;
+                }
+            }
+            const isWorkerRotLog = (logAxis > 0);
             const isGreedy = (isGreedyCubeBlock[id] === 1 && !isLogRot);
-            const isCustom = (!isSnowLayer && !isWorkerCross && !isWorkerLiquid && (isCustomGeometryBlock[id] === 1 || isLogRot));
+            const isCustom = (!isSnowLayer && !isWorkerCross && !isWorkerLiquid && !isWorkerRotLog && (isCustomGeometryBlock[id] === 1 || isLogRot));
             const isLeaf = (isLeavesBlock && isLeavesBlock[id] === 1);
 
             let fl = 0;
@@ -2895,17 +2913,26 @@ export function createChunkMesher(deps) {
                 rawToCrossMat[raw] = liquidMatId;
                 rawToSnowLayers[raw] = (((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7));
             }
+            if (isWorkerRotLog) {
+                rawToSnowLayers[raw] = logAxis;
+            }
             rawFlags[raw] = fl;
 
-            if (isGreedy) {
-                const styleKey = cfg.hasStateMaterials ? ((id << 12) | meta) : (id << 12);
+            if (isGreedy || isWorkerRotLog) {
+                const styleKey = isWorkerRotLog
+                    ? ((id << 12) | 0x800 | logAxis)
+                    : (cfg.hasStateMaterials ? ((id << 12) | meta) : (id << 12));
                 let sid = styleKeyToId.get(styleKey);
                 if (sid === undefined) {
                     sid = ++styleCount;
                     styleKeyToId.set(styleKey, sid);
-                    const mats = getBlockMaterialsFast(id, cfg.hasStateMaterials ? meta : 0);
+                    const mats = getBlockMaterialsFast(id, (!isWorkerRotLog && cfg.hasStateMaterials) ? meta : 0);
+                    const faceRemap = isWorkerRotLog
+                        ? (logAxis === 1 ? [2, 3, 0, 0, 4, 5] : [0, 1, 4, 4, 2, 3])
+                        : [0, 1, 2, 3, 4, 5];
                     for (let f = 0; f < 6; f++) {
-                        const baseMat = Array.isArray(mats) ? (mats[f] || mats[0]) : mats;
+                        const rf = faceRemap[f];
+                        const baseMat = Array.isArray(mats) ? (mats[rf] || mats[0]) : mats;
                         styleFaceMatsList.push(registerMat(baseMat));
                         styleLeafCoreMatsList.push(isLeaf ? registerMat(getOpaqueLeafMaterial(baseMat)) : 0);
                     }
@@ -2939,6 +2966,7 @@ export function createChunkMesher(deps) {
             styleLeafCoreMats: new Uint16Array(styleLeafCoreMatsList),
             matBiomeMode: new Uint8Array(matBiomeModes),
             matIsTranslucent: new Uint8Array(matIsTranslucentList),
+            matIsCutout: new Uint8Array(matIsCutoutList),
             matGroupMatId: new Uint16Array(matGroupMatIdList),
             matAtlasInfo: new Uint8Array(matAtlasInfoList)
         };
@@ -3226,45 +3254,48 @@ export function createChunkMesher(deps) {
         let vOffset = 0;
         let iOffset = 0;
 
-        for (const [matId, list] of matPieces.entries()) {
-            const originMat = _workerMatRegistry[matId];
-            if (!originMat) continue;
-            const groupStart = iOffset;
+        for (let pass = 0; pass < 2; pass++) {
+            const wantCutout = (pass === 1);
+            for (const [matId, list] of matPieces.entries()) {
+                const originMat = _workerMatRegistry[matId];
+                if (!originMat || (originMat.alphaTest > 0) !== wantCutout) continue;
+                const groupStart = iOffset;
 
-            for (let p = 0; p < list.length; p++) {
-                const piece = list[p];
-                const v3Start = piece.vStart * 3;
-                const v3End = (piece.vStart + piece.vc) * 3;
-                const v4Start = piece.vStart * 4;
-                const v4End = (piece.vStart + piece.vc) * 4;
-                const v2Start = piece.vStart * 2;
-                const v2End = (piece.vStart + piece.vc) * 2;
+                for (let p = 0; p < list.length; p++) {
+                    const piece = list[p];
+                    const v3Start = piece.vStart * 3;
+                    const v3End = (piece.vStart + piece.vc) * 3;
+                    const v4Start = piece.vStart * 4;
+                    const v4End = (piece.vStart + piece.vc) * 4;
+                    const v2Start = piece.vStart * 2;
+                    const v2End = (piece.vStart + piece.vc) * 2;
 
-                finalPos.set(piece.pos.subarray(v3Start, v3End), vOffset * 3);
-                finalCol.set(piece.col.subarray(v3Start, v3End), vOffset * 3);
-                finalBCol.set(piece.bCol.subarray(v3Start, v3End), vOffset * 3);
-                if (piece.atlas) {
-                    finalAtlas.set(piece.atlas.subarray(v4Start, v4End), vOffset * 4);
+                    finalPos.set(piece.pos.subarray(v3Start, v3End), vOffset * 3);
+                    finalCol.set(piece.col.subarray(v3Start, v3End), vOffset * 3);
+                    finalBCol.set(piece.bCol.subarray(v3Start, v3End), vOffset * 3);
+                    if (piece.atlas) {
+                        finalAtlas.set(piece.atlas.subarray(v4Start, v4End), vOffset * 4);
+                    }
+                    finalUv.set(piece.uv.subarray(v2Start, v2End), vOffset * 2);
+
+                    const srcIdx = piece.idx;
+                    const iStart = piece.iStart;
+                    const iCount = piece.iCount;
+                    const vDelta = vOffset - piece.vStart;
+                    for (let k = 0; k < iCount; k++) {
+                        finalIdx[iOffset + k] = srcIdx[iStart + k] + vDelta;
+                    }
+
+                    vOffset += piece.vc;
+                    iOffset += iCount;
                 }
-                finalUv.set(piece.uv.subarray(v2Start, v2End), vOffset * 2);
 
-                const srcIdx = piece.idx;
-                const iStart = piece.iStart;
-                const iCount = piece.iCount;
-                const vDelta = vOffset - piece.vStart;
-                for (let k = 0; k < iCount; k++) {
-                    finalIdx[iOffset + k] = srcIdx[iStart + k] + vDelta;
+                const groupCount = iOffset - groupStart;
+                if (groupCount > 0) {
+                    const matIndex = materials.length;
+                    materials.push(useFadeIn ? createFadeCloneMaterial(originMat) : originMat);
+                    geom.addGroup(groupStart, groupCount, matIndex);
                 }
-
-                vOffset += piece.vc;
-                iOffset += iCount;
-            }
-
-            const groupCount = iOffset - groupStart;
-            if (groupCount > 0) {
-                const matIndex = materials.length;
-                materials.push(useFadeIn ? createFadeCloneMaterial(originMat) : originMat);
-                geom.addGroup(groupStart, groupCount, matIndex);
             }
         }
 
@@ -3921,7 +3952,7 @@ export function createChunkMesher(deps) {
                 }
                 const customCoords = new Uint16Array(ws.customBuf);
                 const built = buildCustomOnlySectionMeshes(
-                    cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, chunkBiomeColors, ws.minY, ws.maxY, false
+                    cx, cz, sy, voxelData, lightMap, customCoords, useFadeIn, chunkBiomeColors, ws.minY, ws.maxY, !!workerResult.skipPlants
                 );
 
                 if (built.customOpaqueMesh) {

@@ -102,12 +102,11 @@ function computeInitialLightMap(voxelData) {
             _colTopY[xCol | z] = topY;
 
             // 地表以深は日光判定を一切行わず発光ブロックのみ高速スキャン
-            for (; y >= 0; y = (y - 1) | 0) {
-                const idx = (xzBase | y) | 0;
-                const raw = voxelData[idx];
-                if (raw !== 0) {
-                    const emit = emissionByRaw[raw];
-                    if (emit > 0 && bSeedCount < 4096) {
+            if (y >= 0) {
+                const em = emissionByRaw;
+                for (let idx = (xzBase + y) | 0; idx >= xzBase; idx = (idx - 1) | 0) {
+                    const emit = em[voxelData[idx]];
+                    if (emit !== 0 && bSeedCount < 4096) {
                         _blockSeedIndices[bSeedCount] = idx;
                         _blockSeedLevels[bSeedCount] = emit;
                         bSeedCount++;
@@ -321,6 +320,12 @@ function computeInitialLightMap(voxelData) {
     return lightData;
 }
 
+let lightGen = -1;
+let hasLightCenter = false;
+let lightCenterCx = 0;
+let lightCenterCz = 0;
+let lightMaxR2 = 0;
+
 self.onmessage = function (e) {
     const msg = e.data;
     if (!msg) return;
@@ -328,10 +333,30 @@ self.onmessage = function (e) {
     if (msg.type === "init") {
         opacityByRaw = new Uint8Array(msg.opacityByRaw);
         emissionByRaw = new Uint8Array(msg.emissionByRaw);
+        lightGen = -1;
+        hasLightCenter = false;
+        return;
+    }
+
+    if (msg.type === "center") {
+        lightGen = msg.gen | 0;
+        lightCenterCx = msg.pCx | 0;
+        lightCenterCz = msg.pCz | 0;
+        lightMaxR2 = Number(msg.maxRetainR2) || 0;
+        hasLightCenter = lightMaxR2 > 0;
         return;
     }
 
     if (msg.type === "compute") {
+        if (hasLightCenter && msg.gen === lightGen) {
+            const dx = (msg.cx | 0) - lightCenterCx;
+            const dz = (msg.cz | 0) - lightCenterCz;
+            if ((dx * dx + dz * dz) > lightMaxR2) {
+                self.postMessage({ type: "cancelled", gen: msg.gen, key: msg.key });
+                return;
+            }
+        }
+
         const voxelData = new Uint16Array(msg.voxelBuffer);
         const lightData = computeInitialLightMap(voxelData);
         self.postMessage(

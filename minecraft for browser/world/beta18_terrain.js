@@ -76,6 +76,14 @@ function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size
     const angle = (nextVeinRng() * INV_2_32) * Math.PI;
     const dxSpan = Math.sin(angle) * size * 0.125;
     const dzSpan = Math.cos(angle) * size * 0.125;
+    const scaleBase = size * 0.0625;
+    const maxRad = scaleBase + 1.0;
+
+    const absDx = dxSpan < 0 ? -dxSpan : dxSpan;
+    if (startX + 0.5 + absDx + maxRad < baseX || startX + 0.5 - absDx - maxRad >= baseX + 16) return;
+    const absDz = dzSpan < 0 ? -dzSpan : dzSpan;
+    if (startZ + 0.5 + absDz + maxRad < baseZ || startZ + 0.5 - absDz - maxRad >= baseZ + 16) return;
+
     const x1 = startX + 0.5 + dxSpan;
     const x2 = startX + 0.5 - dxSpan;
     const z1 = startZ + 0.5 + dzSpan;
@@ -84,7 +92,6 @@ function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size
     const y2 = startY + ((nextVeinRng() % 3) | 0) - 2;
     const sinTbl = getOreSinTable(size);
     const invSize = 1.0 / size;
-    const scaleBase = size * 0.0625;
 
     for (let l = 0; l <= size; l++) {
         const t = l * invSize;
@@ -115,16 +122,17 @@ function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size
             if (ndx2 >= 1.0) continue;
             const xOff = (bx - baseX) << 12;
 
-            for (let by = minBy; by <= maxBy; by++) {
-                const ndy = (by + 0.5 - vy) * invRad;
-                const nxy2 = ndx2 + ndy * ndy;
-                if (nxy2 >= 1.0) continue;
+            for (let bz = minBz; bz <= maxBz; bz++) {
+                const ndz = (bz + 0.5 - vz) * invRad;
+                const nxz2 = ndx2 + ndz * ndz;
+                if (nxz2 >= 1.0) continue;
+                const colBase = xOff | ((bz - baseZ) << 8);
 
-                for (let bz = minBz; bz <= maxBz; bz++) {
-                    const ndz = (bz + 0.5 - vz) * invRad;
-                    if (nxy2 + ndz * ndz >= 1.0) continue;
+                for (let by = minBy; by <= maxBy; by++) {
+                    const ndy = (by + 0.5 - vy) * invRad;
+                    if (nxz2 + ndy * ndy >= 1.0) continue;
 
-                    const idx = xOff | ((bz - baseZ) << 8) | by;
+                    const idx = colBase | by;
                     if (outData[idx] === stoneId) {
                         outData[idx] = oreId;
                     }
@@ -182,6 +190,14 @@ function carveCaveTunnel(
         isRoom = true;
     }
 
+    // 開始座標から最大到達可能距離でも自チャンクへ届かない場合は即終了（部屋・遠方トンネルを丸ごと省略）
+    const remInit = isRoom ? 1 : (maxSteps - startStep);
+    const maxHorizR = 1.5 + (width > 1.0 ? width : 1.0);
+    const maxInitAxisDist = remInit + 17.0 + maxHorizR * 2.0;
+    if (Math.abs(startX - chunkCenterX) > maxInitAxisDist || Math.abs(startZ - chunkCenterZ) > maxInitAxisDist) {
+        return;
+    }
+
     s = (s + 0x6D2B79F5) | 0;
     const splitStep = ((nextCarveHash(s) % Math.max(1, maxSteps >> 1)) | 0) + (maxSteps >> 2);
     s = (s + 0x6D2B79F5) | 0;
@@ -212,6 +228,10 @@ function carveCaveTunnel(
         yawVel += (rY1 - rY2) * rY3 * 4.0;
 
         if (!isRoom && step === splitStep && width > 1.0 && maxSteps > 0) {
+            const maxSplitDist = (maxSteps - step) + 22.0;
+            if (Math.abs(curX - chunkCenterX) > maxSplitDist || Math.abs(curZ - chunkCenterZ) > maxSplitDist) {
+                return;
+            }
             s = (s + 0x6D2B79F5) | 0; const seedL = nextCarveHash(s) | 0;
             s = (s + 0x6D2B79F5) | 0; const widthL = nextCarveHash(s) * INV_2_32 * 0.5 + 0.5;
             s = (s + 0x6D2B79F5) | 0; const seedR = nextCarveHash(s) | 0;
@@ -364,6 +384,12 @@ function carveRavineTunnel(
         const j = CAVE_CARVE_RANGE * 16 - 16;
         s = (s + 0x6D2B79F5) | 0;
         maxSteps = j - ((nextCarveHash(s) % (j >> 2)) | 0);
+    }
+
+    // 開始座標から最大到達可能距離でも自チャンクへ届かない場合は壁面生成ごと省略
+    const maxRavineAxisDist = maxSteps + 17.0 + (1.5 + width) * 2.0;
+    if (Math.abs(startX - chunkCenterX) > maxRavineAxisDist || Math.abs(startZ - chunkCenterZ) > maxRavineAxisDist) {
+        return;
     }
 
     let ledgeScale = 1.0;
@@ -637,29 +663,35 @@ export function createBeta18TerrainEngine() {
     let currentSeed = 0;
 
     function perlin2D(x, y) {
-        const xi = x >= 0 ? (x | 0) : (x === (x | 0) ? (x | 0) : (x | 0) - 1);
-        const yi = y >= 0 ? (y | 0) : (y === (y | 0) ? (y | 0) : (y | 0) - 1);
+        let xi = x | 0; if (x < xi) xi--;
+        let yi = y | 0; if (y < yi) yi--;
 
         const X = xi & 255;
         const Y = yi & 255;
         const xf = x - xi;
         const yf = y - yi;
-        const u = fade(xf);
-        const v = fade(yf);
+        const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10);
+        const v = yf * yf * yf * (yf * (yf * 6 - 15) + 10);
 
-        const aa = p[p[X] + Y];
-        const ab = p[p[X] + Y + 1];
-        const ba = p[p[X + 1] + Y];
-        const bb = p[p[X + 1] + Y + 1];
+        const pX = p[X] + Y;
+        const pX1 = p[X + 1] + Y;
+        const g00 = grad2D(p[pX], xf, yf);
+        const g10 = grad2D(p[pX1], xf - 1, yf);
+        const g01 = grad2D(p[pX + 1], xf, yf - 1);
+        const g11 = grad2D(p[pX1 + 1], xf - 1, yf - 1);
 
-        return lerp(
-            lerp(grad2D(aa, xf, yf), grad2D(ba, xf - 1, yf), u),
-            lerp(grad2D(ab, xf, yf - 1), grad2D(bb, xf - 1, yf - 1), u),
-            v
-        );
+        const x0 = g00 + u * (g10 - g00);
+        const x1 = g01 + u * (g11 - g01);
+        return x0 + v * (x1 - x0);
     }
 
     function fractal2D(x, z, octaves = 3, persistence = 0.5) {
+        if (octaves === 2 && persistence === 0.5) {
+            return (perlin2D(x, z) + perlin2D(x * 2.0, z * 2.0) * 0.5) * (1.0 / 1.5);
+        }
+        if (octaves === 3 && persistence === 0.5) {
+            return (perlin2D(x, z) + perlin2D(x * 2.0, z * 2.0) * 0.5 + perlin2D(x * 4.0, z * 4.0) * 0.25) * (1.0 / 1.75);
+        }
         let total = 0.0;
         let amp = 1.0;
         let f = 1.0;
@@ -674,9 +706,9 @@ export function createBeta18TerrainEngine() {
     }
 
     function perlin3D(x, y, z) {
-        const xi = x >= 0 ? (x | 0) : (x === (x | 0) ? (x | 0) : (x | 0) - 1);
-        const yi = y >= 0 ? (y | 0) : (y === (y | 0) ? (y | 0) : (y | 0) - 1);
-        const zi = z >= 0 ? (z | 0) : (z === (z | 0) ? (z | 0) : (z | 0) - 1);
+        let xi = x | 0; if (x < xi) xi--;
+        let yi = y | 0; if (y < yi) yi--;
+        let zi = z | 0; if (z < zi) zi--;
 
         const X = xi & 255;
         const Y = yi & 255;
@@ -685,36 +717,47 @@ export function createBeta18TerrainEngine() {
         const yf = y - yi;
         const zf = z - zi;
 
-        const u = fade(xf);
-        const v = fade(yf);
-        const w = fade(zf);
+        const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10);
+        const v = yf * yf * yf * (yf * (yf * 6 - 15) + 10);
+        const w = zf * zf * zf * (zf * (zf * 6 - 15) + 10);
         const xf1 = xf - 1;
         const yf1 = yf - 1;
         const zf1 = zf - 1;
 
-        const A = (p[X] + Y) & 255;
-        const AA = (p[A] + Z) & 255;
-        const AB = (p[A + 1] + Z) & 255;
-        const B = (p[X + 1] + Y) & 255;
-        const BA = (p[B] + Z) & 255;
-        const BB = (p[B + 1] + Z) & 255;
+        const A = p[X] + Y;
+        const AA = p[A] + Z;
+        const AB = p[A + 1] + Z;
+        const B = p[X + 1] + Y;
+        const BA = p[B] + Z;
+        const BB = p[B + 1] + Z;
 
-        return lerp(
-            lerp(
-                lerp(grad3D(p[AA], xf, yf, zf), grad3D(p[BA], xf1, yf, zf), u),
-                lerp(grad3D(p[AB], xf, yf1, zf), grad3D(p[BB], xf1, yf1, zf), u),
-                v
-            ),
-            lerp(
-                lerp(grad3D(p[AA + 1], xf, yf, zf1), grad3D(p[BA + 1], xf1, yf, zf1), u),
-                lerp(grad3D(p[AB + 1], xf, yf1, zf1), grad3D(p[BB + 1], xf1, yf1, zf1), u),
-                v
-            ),
-            w
-        );
+        const g000 = grad3D(p[AA], xf, yf, zf);
+        const g100 = grad3D(p[BA], xf1, yf, zf);
+        const g010 = grad3D(p[AB], xf, yf1, zf);
+        const g110 = grad3D(p[BB], xf1, yf1, zf);
+        const g001 = grad3D(p[AA + 1], xf, yf, zf1);
+        const g101 = grad3D(p[BA + 1], xf1, yf, zf1);
+        const g011 = grad3D(p[AB + 1], xf, yf1, zf1);
+        const g111 = grad3D(p[BB + 1], xf1, yf1, zf1);
+
+        const x00 = g000 + u * (g100 - g000);
+        const x10 = g010 + u * (g110 - g010);
+        const x01 = g001 + u * (g101 - g001);
+        const x11 = g011 + u * (g111 - g011);
+
+        const y0 = x00 + v * (x10 - x00);
+        const y1 = x01 + v * (x11 - x01);
+        return y0 + w * (y1 - y0);
     }
 
     function fractal3D(x, y, z, octaves = 3, persistence = 0.5) {
+        if (octaves === 3 && persistence === 0.5) {
+            return (
+                perlin3D(x, y, z) +
+                perlin3D(x * 2.0, y * 2.0, z * 2.0) * 0.5 +
+                perlin3D(x * 4.0, y * 4.0, z * 4.0) * 0.25
+            ) * (1.0 / 1.75);
+        }
         let total = 0.0;
         let amp = 1.0;
         let f = 1.0;
@@ -991,9 +1034,11 @@ export function createBeta18TerrainEngine() {
             }
         }
 
-        // 4. Beta 1.8 準拠 replaceBlocksForBiome（上空スキップ ＋ 表土・海底置換 ＋ 岩盤層 Y=0..4）
+        // 4. Beta 1.8 準拠 replaceBlocksForBiome（確定空気帯・確定固体帯スキップ ＋ 表土・海底置換 ＋ 岩盤層 Y=0..4）
         const seedMix = currentSeed | 0;
         let hasExtremeHills = false;
+        const startScanY = Math.min(127, Math.max(seaLevel + 2, ((chunkMaxAirY | 0) + 17)));
+        const solidCutoffY = Math.max(1, (chunkMinSolidY | 0) - 16);
 
         for (let x = 0; x < 16; x = (x + 1) | 0) {
             const worldX = (baseX + x) | 0;
@@ -1017,8 +1062,8 @@ export function createBeta18TerrainEngine() {
                 const topBlock = biome.topBlock | 0;
                 const fillerBlock = biome.fillerBlock | 0;
 
-                // 上空の完全空気帯を一気にスキップ
-                let y = 127;
+                // 上空の確定空気帯を飛ばして地表付近からスキャン開始
+                let y = startScanY;
                 while (y >= 1 && outData[xzOff | y] === SKY) y = (y - 1) | 0;
 
                 let runDepth = -1;
@@ -1055,6 +1100,8 @@ export function createBeta18TerrainEngine() {
                         } else if (sandstoneRemain > 0) {
                             sandstoneRemain--;
                             outData[idx] = SANDSTONE;
+                        } else if (y < solidCutoffY) {
+                            break;
                         }
                     }
                 }

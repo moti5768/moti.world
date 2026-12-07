@@ -247,20 +247,26 @@ export class JavaRandom {
 }
 
 const _JAVA_RND_SKIP_CACHE = new Map();
+const _JAVA_CHUNK_SEED_CACHE = new Map();
 
 /**
  * Java Edition ChunkProviderOverworld#populate 準拠のチャンク装飾シード生成
  */
 export function createJavaChunkRandom(worldSeed, cx, cz) {
-    const ws = (typeof worldSeed === "bigint")
-        ? BigInt.asIntN(64, worldSeed)
-        : BigInt.asIntN(64, BigInt(Math.trunc(worldSeed || 0)));
-    const rng = new JavaRandom(ws);
-    const k = (rng.nextLong() / 2n) * 2n + 1n;
-    const l = (rng.nextLong() / 2n) * 2n + 1n;
-    const chunkSeed = BigInt.asIntN(64, BigInt(cx | 0) * k + BigInt(cz | 0) * l) ^ ws;
-    rng.setSeed(chunkSeed);
-    return rng;
+    let entry = _JAVA_CHUNK_SEED_CACHE.get(worldSeed);
+    if (entry === undefined) {
+        const ws = (typeof worldSeed === "bigint")
+            ? BigInt.asIntN(64, worldSeed)
+            : BigInt.asIntN(64, BigInt(Math.trunc(worldSeed || 0)));
+        const initRng = new JavaRandom(ws);
+        const k = (initRng.nextLong() / 2n) * 2n + 1n;
+        const l = (initRng.nextLong() / 2n) * 2n + 1n;
+        entry = { ws, k, l };
+        if (_JAVA_CHUNK_SEED_CACHE.size >= 16) _JAVA_CHUNK_SEED_CACHE.clear();
+        _JAVA_CHUNK_SEED_CACHE.set(worldSeed, entry);
+    }
+    const chunkSeed = BigInt.asIntN(64, BigInt(cx | 0) * entry.k + BigInt(cz | 0) * entry.l) ^ entry.ws;
+    return new JavaRandom(chunkSeed);
 }
 
 // ======================================================

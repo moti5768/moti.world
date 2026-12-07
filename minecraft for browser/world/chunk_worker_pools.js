@@ -36,7 +36,11 @@ export function createChunkWorkerPools(deps) {
         getBiomePalettes,
         syncBorderLightFromNeighbors,
         requestChunkUpdateMaskByKey = null,
-        enqueueChunkForBuild
+        enqueueChunkForBuild,
+        onLightReady = null,
+        farMergeChunkRadius = 3,
+        fastLeafChunkRadius = 3,
+        farPlantChunkRadius = 6
     } = deps;
 
     // ------------------------------------------------------
@@ -87,12 +91,17 @@ export function createChunkWorkerPools(deps) {
                     SKY: BLOCK_TYPES.SKY,
                     STONE: BLOCK_TYPES.STONE,
                     DIRT: BLOCK_TYPES.DIRT,
+                    GRASS: BLOCK_TYPES.GRASS,
                     SAND: BLOCK_TYPES.SAND,
                     SANDSTONE: BLOCK_TYPES.SANDSTONE,
                     WATER: BLOCK_TYPES.WATER,
                     LAVA: BLOCK_TYPES.LAVA,
                     BEDROCK: BLOCK_TYPES.BEDROCK,
+                    SNOW: BLOCK_TYPES.SNOW,
                     GRAVEL: BLOCK_TYPES.GRAVEL,
+                    GRANITE: BLOCK_TYPES.GRANITE,
+                    DIORITE: BLOCK_TYPES.DIORITE,
+                    ANDESITE: BLOCK_TYPES.ANDESITE,
                     COAL_ORE: BLOCK_TYPES.COAL_ORE,
                     IRON_ORE: BLOCK_TYPES.IRON_ORE,
                     GOLD_ORE: BLOCK_TYPES.GOLD_ORE,
@@ -135,14 +144,20 @@ export function createChunkWorkerPools(deps) {
 
             // Java Edition 準拠の 5x5 依存ウェイクアップ: 3x3 Features 完了待ちの描画範囲内チャンクを漏れなく再投入
             const loadedChunks = getLoadedChunks();
+            const chunkLightCache = getChunkLightCache();
             for (let dx = -2; dx <= 2; dx++) {
                 for (let dz = -2; dz <= 2; dz++) {
                     const ncx = msg.cx + dx;
                     const ncz = msg.cz + dz;
                     if (!isChunkWithinRenderDistance(ncx, ncz, pCx, pCz)) continue;
                     const nKey = encodeChunkKey(ncx, ncz);
-                    if (loadedChunks.has(nKey) || LightWorkerPool.isPending(nKey) || MeshWorkerPool.isPending(nKey)) continue;
-                    if (TerrainWorkerPool.isAreaBaseReady(ncx, ncz)) {
+                    if (
+                        loadedChunks.has(nKey) ||
+                        chunkLightCache.has(nKey) ||
+                        LightWorkerPool.isPending(nKey) ||
+                        MeshWorkerPool.isPending(nKey)
+                    ) continue;
+                    if (ChunkSaveManager.decoratedChunks.has(nKey) || TerrainWorkerPool.isAreaBaseReady(ncx, ncz)) {
                         enqueueChunkForBuild(nKey);
                     }
                 }
@@ -155,7 +170,7 @@ export function createChunkWorkerPools(deps) {
             if (typeof Worker === "undefined") return;
 
             const hwCores = navigator.hardwareConcurrency || 4;
-            const count = Math.min(4, Math.max(2, Math.floor(hwCores * 0.4)));
+            const count = Math.min(6, Math.max(2, Math.floor(hwCores * 0.5)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./terrain_worker.js", { type: "module" });
@@ -229,7 +244,7 @@ export function createChunkWorkerPools(deps) {
             request(cx, cz) {
                 if (!available) return false;
                 dispatchOne(cx, cz, true);
-                if (inFlight.size < 64) {
+                if (inFlight.size < 96) {
                     for (let dx = -1; dx <= 1; dx++) {
                         for (let dz = -1; dz <= 1; dz++) {
                             if (dx === 0 && dz === 0) continue;
@@ -295,9 +310,13 @@ export function createChunkWorkerPools(deps) {
 
         function onWorkerMessage(e, wIdx) {
             const msg = e.data;
-            if (!msg || msg.type !== "light") return;
-            if (msg.gen !== generation) return;
+            if (!msg || msg.gen !== generation) return;
             if (workerLoads[wIdx] > 0) workerLoads[wIdx]--;
+            if (msg.type === "cancelled") {
+                inFlight.delete(msg.key);
+                return;
+            }
+            if (msg.type !== "light") return;
 
             const key = msg.key;
             const job = inFlight.get(key);
@@ -308,8 +327,21 @@ export function createChunkWorkerPools(deps) {
             const pendingChunkUpdates = getPendingChunkUpdates();
 
             const forceRecompute = !!(job && job.forceRecompute);
-            // 計算中にプレイヤー編集が入っていたら最新のインクリメンタルライトを保護するため破棄
-            if (job && job.editVer !== (chunkEditVersions.get(key) || 0)) return;
+            // 計算中に越境デコレーションや編集が入っていた場合は破棄し、取りこぼさないよう再投入
+            if (job && job.editVer !== (chunkEditVersions.get(key) || 0)) {
+                const pPos0 = getPlayerPosition();
+                if (pPos0) {
+                    const pCx0 = getChunkCoord(pPos0.x);
+                    const pCz0 = getChunkCoord(pPos0.z);
+                    if (!loadedChunks.has(key) && isChunkWithinRenderDistance(msg.cx, msg.cz, pCx0, pCz0)) {
+                        enqueueChunkForBuild(key);
+                    } else if (loadedChunks.has(key)) {
+                        const dInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
+                        if (dInfo && dInfo.needsRebuild) pendingChunkUpdates.add(key);
+                    }
+                }
+                return;
+            }
             if (!forceRecompute && chunkLightCache.has(key)) return;
 
             const pPos = getPlayerPosition();
@@ -366,6 +398,9 @@ export function createChunkWorkerPools(deps) {
             }
             _workerLightDirtySet.clear();
 
+            if (typeof onLightReady === "function") {
+                onLightReady(msg.cx, msg.cz);
+            }
             if (loadedChunks.has(key)) {
                 pendingChunkUpdates.add(key);
             } else if (isChunkWithinRenderDistance(msg.cx, msg.cz, pCx, pCz)) {
@@ -379,7 +414,7 @@ export function createChunkWorkerPools(deps) {
             if (typeof Worker === "undefined") return;
 
             const hwCores = navigator.hardwareConcurrency || 4;
-            const count = Math.min(3, Math.max(2, Math.floor(hwCores * 0.3)));
+            const count = Math.min(4, Math.max(2, Math.floor(hwCores * 0.35)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./world/light_worker.js");
@@ -419,12 +454,21 @@ export function createChunkWorkerPools(deps) {
                 }
             },
 
+            updateCenter(pCx, pCz, renderDist) {
+                if (!available) return;
+                const maxR = Math.max(renderDist + 3.0, 6.0);
+                const msg = { type: "center", gen: generation, pCx: pCx | 0, pCz: pCz | 0, maxRetainR2: maxR * maxR };
+                for (let i = 0; i < workers.length; i++) {
+                    workers[i].postMessage(msg);
+                }
+            },
+
             isAvailable() {
                 return available;
             },
 
             hasCapacity() {
-                return available && inFlight.size < 20;
+                return available && inFlight.size < 40;
             },
 
             isPending(key) {
@@ -441,7 +485,7 @@ export function createChunkWorkerPools(deps) {
                 const chunkLightCache = getChunkLightCache();
                 if (inFlight.has(key)) return false;
                 if (!forceRecompute && chunkLightCache.has(key)) return false;
-                if (inFlight.size >= 20) return false;
+                if (inFlight.size >= 40) return false;
 
                 const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
@@ -489,9 +533,13 @@ export function createChunkWorkerPools(deps) {
 
         function onWorkerMessage(e, wIdx) {
             const msg = e.data;
-            if (!msg || msg.type !== "mesh") return;
-            if (msg.gen !== generation) return;
+            if (!msg || msg.gen !== generation) return;
             if (workerLoads[wIdx] > 0) workerLoads[wIdx]--;
+            if (msg.type === "cancelled") {
+                inFlight.delete(msg.key);
+                return;
+            }
+            if (msg.type !== "mesh") return;
 
             const key = msg.key;
             const job = inFlight.get(key);
@@ -499,7 +547,21 @@ export function createChunkWorkerPools(deps) {
 
             const isRebuild = !!(job && job.isRebuild);
             const editVer = job ? job.editVer : 0;
-            if (editVer !== (chunkEditVersions.get(key) || 0)) return;
+            if (editVer !== (chunkEditVersions.get(key) || 0)) {
+                const loadedChunks0 = getLoadedChunks();
+                const pPos0 = getPlayerPosition();
+                if (pPos0) {
+                    const pCx0 = getChunkCoord(pPos0.x);
+                    const pCz0 = getChunkCoord(pPos0.z);
+                    if (!loadedChunks0.has(key) && isChunkWithinRenderDistance(msg.cx, msg.cz, pCx0, pCz0)) {
+                        enqueueChunkForBuild(key);
+                    } else if (loadedChunks0.has(key)) {
+                        const dInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
+                        if (dInfo && dInfo.needsRebuild) getPendingChunkUpdates().add(key);
+                    }
+                }
+                return;
+            }
             if (readyKeys.has(key)) return;
 
             const loadedChunks = getLoadedChunks();
@@ -524,7 +586,7 @@ export function createChunkWorkerPools(deps) {
             if (typeof Worker === "undefined") return;
 
             const hwCores = navigator.hardwareConcurrency || 4;
-            const count = Math.min(3, Math.max(2, Math.floor(hwCores * 0.3)));
+            const count = Math.min(4, Math.max(2, Math.floor(hwCores * 0.4)));
             try {
                 for (let i = 0; i < count; i++) {
                     const w = new Worker("./world/mesh_worker.js");
@@ -572,13 +634,14 @@ export function createChunkWorkerPools(deps) {
                 const cLeaf = new Uint16Array(initData.styleLeafCoreMats);
                 const cBiome = new Uint8Array(initData.matBiomeMode);
                 const cTrans = new Uint8Array(initData.matIsTranslucent);
+                const cCutout = new Uint8Array(initData.matIsCutout);
                 const cGroupMat = new Uint16Array(initData.matGroupMatId);
                 const cAtlasInfo = new Uint8Array(initData.matAtlasInfo);
 
                 const transferList = [
                     cLight.buffer, cGrass.buffer, cFol.buffer, cWater.buffer,
                     cRawId.buffer, cRawFl.buffer, cAoBits.buffer, cStyle.buffer, cSnowL.buffer, cCrossMat.buffer,
-                    cFace.buffer, cLeaf.buffer, cBiome.buffer, cTrans.buffer,
+                    cFace.buffer, cLeaf.buffer, cBiome.buffer, cTrans.buffer, cCutout.buffer,
                     cGroupMat.buffer, cAtlasInfo.buffer
                 ];
                 let cCrossPosBuf = null;
@@ -616,6 +679,7 @@ export function createChunkWorkerPools(deps) {
                         styleLeafCoreMats: cLeaf.buffer,
                         matBiomeMode: cBiome.buffer,
                         matIsTranslucent: cTrans.buffer,
+                        matIsCutout: cCutout.buffer,
                         matGroupMatId: cGroupMat.buffer,
                         matAtlasInfo: cAtlasInfo.buffer
                     },
@@ -635,12 +699,32 @@ export function createChunkWorkerPools(deps) {
                 postInitToWorkers();
             },
 
+            updateCenter(pCx, pCz, renderDist) {
+                if (!available) return;
+                const maxR = renderDist > 0 ? (renderDist + 1.5) : 0.5;
+                const maxR2 = maxR * maxR;
+                const msg = { type: "center", gen: generation, pCx: pCx | 0, pCz: pCz | 0, maxUnloadR2: maxR2 };
+                for (let i = 0; i < workers.length; i++) {
+                    workers[i].postMessage(msg);
+                }
+                for (let i = readyQueue.length - 1; i >= 0; i--) {
+                    const m = readyQueue[i];
+                    const dx = m.cx - pCx;
+                    const dz = m.cz - pCz;
+                    if ((dx * dx + dz * dz) > maxR2) {
+                        readyKeys.delete(m.key);
+                        readyQueue[i] = readyQueue[readyQueue.length - 1];
+                        readyQueue.pop();
+                    }
+                }
+            },
+
             isAvailable() {
                 return available;
             },
 
             hasCapacity() {
-                return available && inFlight.size < 16;
+                return available && inFlight.size < 32;
             },
 
             isPending(key) {
@@ -655,19 +739,27 @@ export function createChunkWorkerPools(deps) {
                 return readyQueue.length;
             },
 
-            shiftReady(pCx, pCz) {
+            shiftReady(pCx, pCz, lookX = 0, lookZ = 0) {
                 const len = readyQueue.length;
                 if (len === 0) return null;
                 let bestIdx = 0;
                 if (len > 1 && Number.isFinite(pCx)) {
-                    let bestD2 = Infinity;
+                    const hasLook = (lookX !== 0 || lookZ !== 0);
+                    let bestScore = Infinity;
                     for (let i = 0; i < len; i++) {
                         const m = readyQueue[i];
                         const dx = m.cx - pCx;
                         const dz = m.cz - pCz;
                         const d2 = dx * dx + dz * dz;
-                        if (d2 < bestD2) {
-                            bestD2 = d2;
+                        let score = d2;
+                        if (d2 <= 4) {
+                            score = d2 * 0.1;
+                        } else if (hasLook) {
+                            const dot = (dx * lookX + dz * lookZ) / Math.sqrt(d2);
+                            score = d2 * (dot >= 0 ? (1.0 - 0.55 * dot) : (1.0 - 1.2 * dot));
+                        }
+                        if (score < bestScore) {
+                            bestScore = score;
                             bestIdx = i;
                         }
                     }
@@ -685,7 +777,7 @@ export function createChunkWorkerPools(deps) {
                 const loadedChunks = getLoadedChunks();
                 if (inFlight.has(key) || readyKeys.has(key)) return false;
                 if (!isRebuild && loadedChunks.has(key)) return false;
-                if (inFlight.size >= 16) return false;
+                if (inFlight.size >= 32) return false;
 
                 const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
@@ -696,6 +788,19 @@ export function createChunkWorkerPools(deps) {
                     cx, cz, voxelData, lightMap, chunkBiomeColors
                 );
 
+                let mergeFar = false;
+                let fastLeaves = false;
+                let skipPlants = false;
+                const pPos = getPlayerPosition();
+                if (pPos) {
+                    const dcx = cx - getChunkCoord(pPos.x);
+                    const dcz = cz - getChunkCoord(pPos.z);
+                    const d2 = dcx * dcx + dcz * dcz;
+                    mergeFar = d2 > (farMergeChunkRadius * farMergeChunkRadius);
+                    fastLeaves = d2 > (fastLeafChunkRadius * fastLeafChunkRadius);
+                    skipPlants = d2 > (farPlantChunkRadius * farPlantChunkRadius);
+                }
+
                 inFlight.set(key, {
                     isRebuild: !!isRebuild,
                     editVer: chunkEditVersions.get(key) || 0
@@ -703,7 +808,7 @@ export function createChunkWorkerPools(deps) {
                 const wIdx = pickLeastBusyIdx();
                 workerLoads[wIdx]++;
                 workers[wIdx].postMessage(
-                    { type: "mesh", gen: generation, key, cx, cz, ...payload },
+                    { type: "mesh", gen: generation, key, cx, cz, mergeFar, fastLeaves, skipPlants, ...payload },
                     transferables
                 );
                 return true;

@@ -139,6 +139,7 @@ registerBlockEntityType("minecraft:furnace", {
     },
     tick: (be, ctx) => {
         const d = be.data;
+        if (d.burnTime <= 0 && d.cookTime <= 0 && (!d.fuel || d.fuel.count <= 0)) return;
         const wasLit = d.burnTime > 0;
         let invChanged = false;
 
@@ -416,7 +417,7 @@ export function createBlockEntityManager(deps) {
         return -1;
     }
 
-    function create(wx, wy, wz, typeId, initialData = null) {
+    function create(wx, wy, wz, typeId, initialData = null, options = null) {
         const spec = _blockEntityTypes.get(typeId);
         if (!spec) {
             console.warn(`[BlockEntity] 未登録のタイプ: ${typeId}`);
@@ -434,11 +435,30 @@ export function createBlockEntityManager(deps) {
             x, y, z,
             type: typeId,
             spec,
+            natural: !!(options && options.natural),
             data: initialData ? spec.deserialize(initialData) : spec.createData()
         };
         entitiesByKey.set(key, be);
         if (spec.tick) tickingSet.add(be);
         return be;
+    }
+
+    function markTouched(be) {
+        if (be) be.natural = false;
+    }
+
+    function evictNaturalInChunk(cx, cz) {
+        if (entitiesByKey.size === 0) return 0;
+        let removed = 0;
+        for (const [key, be] of entitiesByKey.entries()) {
+            if (!be.natural) continue;
+            if ((be.x >> 4) === cx && (be.z >> 4) === cz) {
+                entitiesByKey.delete(key);
+                tickingSet.delete(be);
+                removed++;
+            }
+        }
+        return removed;
     }
 
     function get(wx, wy, wz) {
@@ -505,6 +525,8 @@ export function createBlockEntityManager(deps) {
         create,
         get,
         remove,
+        markTouched,
+        evictNaturalInChunk,
         tick,
         clear,
         getAnalogSignal,

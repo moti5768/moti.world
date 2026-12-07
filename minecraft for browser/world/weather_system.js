@@ -987,6 +987,17 @@ export function createWeatherSystem(deps) {
         _snowQuadCount = snowQuads;
 
         if (rainQuads > 0) {
+            const rVerts = rainQuads * 4;
+            rainGeo.attributes.position.updateRange.offset = 0;
+            rainGeo.attributes.position.updateRange.count = rVerts * 3;
+            rainGeo.attributes.uv.updateRange.offset = 0;
+            rainGeo.attributes.uv.updateRange.count = rVerts * 2;
+            rainGeo.attributes.color.updateRange.offset = 0;
+            rainGeo.attributes.color.updateRange.count = rVerts * 3;
+            rainGeo.attributes.aAlpha.updateRange.offset = 0;
+            rainGeo.attributes.aAlpha.updateRange.count = rVerts;
+            rainGeo.attributes.aUvScroll.updateRange.offset = 0;
+            rainGeo.attributes.aUvScroll.updateRange.count = rVerts * 4;
             rainGeo.attributes.position.needsUpdate = true;
             rainGeo.attributes.uv.needsUpdate = true;
             rainGeo.attributes.color.needsUpdate = true;
@@ -998,6 +1009,17 @@ export function createWeatherSystem(deps) {
         }
 
         if (snowQuads > 0) {
+            const sVerts = snowQuads * 4;
+            snowGeo.attributes.position.updateRange.offset = 0;
+            snowGeo.attributes.position.updateRange.count = sVerts * 3;
+            snowGeo.attributes.uv.updateRange.offset = 0;
+            snowGeo.attributes.uv.updateRange.count = sVerts * 2;
+            snowGeo.attributes.color.updateRange.offset = 0;
+            snowGeo.attributes.color.updateRange.count = sVerts * 3;
+            snowGeo.attributes.aAlpha.updateRange.offset = 0;
+            snowGeo.attributes.aAlpha.updateRange.count = sVerts;
+            snowGeo.attributes.aUvScroll.updateRange.offset = 0;
+            snowGeo.attributes.aUvScroll.updateRange.count = sVerts * 4;
             snowGeo.attributes.position.needsUpdate = true;
             snowGeo.attributes.uv.needsUpdate = true;
             snowGeo.attributes.color.needsUpdate = true;

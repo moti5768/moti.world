@@ -62,7 +62,7 @@ const MOB_CAP_CREATURE = 24;
 const MOB_CAP_CREATURE_TOTAL = 40;          // ワールド全体で同時に保持する動物上限
 const CREATURE_CAP_RADIUS_SQ = 96.0 * 96.0; // プレイヤー周囲96m内の動物密度でキャップ判定
 const CREATURE_CLEANUP_DIST_SQ = 144.0 * 144.0; // 144m超の未保護野生動物を整理
-const ENTITY_RENDER_MAX_DIST = 64.0;        // Java Edition Entity Tracking / Render Distance 準拠 (64m)
+const ENTITY_RENDER_MAX_DIST = 48.0;        // 高高度・遠方モブの過剰Draw callsを抑える実用描画距離 (48m)
 const MONSTER_SPAWN_INTERVAL = 4;           // 4 ticks (0.2秒) ごとに敵湧き抽選
 const CREATURE_SPAWN_INTERVAL = 40;         // 40 ticks (2秒) ごとに動物湧き抽選
 
@@ -3623,6 +3623,7 @@ export function createEntityManager(deps) {
      * 毎フレームの高 FPS 補間描画（Java Edition QuadrupedModel / ZombieModel 完全準拠）
      */
     function updateRenderInterpolation(alpha, camera = null) {
+        if (entities.length === 0 && projectiles.length === 0) return;
         const t = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
         const playerPos = getPlayerPosition();
         const refPos = (camera && camera.position) ? camera.position : playerPos;
