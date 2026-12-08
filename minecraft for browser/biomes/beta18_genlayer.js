@@ -83,6 +83,50 @@ function stepJavaLayerSeed(sh, sl, addH, addL) {
     mulAdd64(sh, sl, _lcgHi, _lcgLo, addH, addL);
 }
 
+/**
+ * Java Edition net.minecraft.world.gen.layer.IntCache 準拠の Int32Array 再利用プール
+ * （GenLayer 22段の毎チャンク配列確保・GCスパイクをゼロ化）
+ */
+function createIntCache() {
+    let largeSize = 256;
+    const freeSmall = [];
+    const inUseSmall = [];
+    const freeLarge = [];
+    const inUseLarge = [];
+
+    return {
+        get(size) {
+            if (size <= 256) {
+                const arr = freeSmall.length > 0 ? freeSmall.pop() : new Int32Array(256);
+                inUseSmall.push(arr);
+                return arr;
+            }
+            if (size > largeSize) {
+                largeSize = size;
+                freeLarge.length = 0;
+                inUseLarge.length = 0;
+                const arr = new Int32Array(largeSize);
+                inUseLarge.push(arr);
+                return arr;
+            }
+            const arr = freeLarge.length > 0 ? freeLarge.pop() : new Int32Array(largeSize);
+            inUseLarge.push(arr);
+            return arr;
+        },
+        reset() {
+            if (freeLarge.length > 32) freeLarge.length = 32;
+            while (inUseSmall.length > 0) {
+                const a = inUseSmall.pop();
+                if (freeSmall.length < 64) freeSmall.push(a);
+            }
+            while (inUseLarge.length > 0) {
+                const a = inUseLarge.pop();
+                if (freeLarge.length < 64) freeLarge.push(a);
+            }
+        }
+    };
+}
+
 class GenLayerBase {
     constructor(salt, parent = null) {
         const s = salt | 0;
@@ -94,10 +138,22 @@ class GenLayerBase {
         this.baseSeedHi = _lcgHi;
         this.baseSeedLo = _lcgLo;
         this.parent = parent;
+        this.intCache = null;
         this.worldGenSeedHi = 0;
         this.worldGenSeedLo = 0;
         this.chunkSeedHi = 0;
         this.chunkSeedLo = 0;
+    }
+
+    initIntCache(cache) {
+        this.intCache = cache;
+        if (this.parent) {
+            this.parent.initIntCache(cache);
+        }
+    }
+
+    _alloc(size) {
+        return this.intCache ? this.intCache.get(size) : new Int32Array(size);
     }
 
     initWorldGenSeed(worldSeed) {
@@ -138,8 +194,13 @@ class GenLayerBase {
     }
 
     nextInt(bound) {
-        let i = (this.chunkSeedHi * 256 + (this.chunkSeedLo >>> 24)) % bound;
-        if (i < 0) i += bound;
+        let i;
+        if ((bound & (bound - 1)) === 0) {
+            i = ((this.chunkSeedHi << 8) | (this.chunkSeedLo >>> 24)) & (bound - 1);
+        } else {
+            i = (this.chunkSeedHi * 256 + (this.chunkSeedLo >>> 24)) % bound;
+            if (i < 0) i += bound;
+        }
         stepJavaLayerSeed(this.chunkSeedHi, this.chunkSeedLo, this.worldGenSeedHi, this.worldGenSeedLo);
         this.chunkSeedHi = _lcgHi;
         this.chunkSeedLo = _lcgLo;
@@ -156,7 +217,7 @@ class GenLayerIsland extends GenLayerBase {
     }
 
     getInts(areaX, areaZ, areaW, areaH) {
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
         for (let z = 0; z < areaH; z++) {
             const wz = areaZ + z;
             const row = z * areaW;
@@ -212,7 +273,7 @@ class GenLayerZoom extends GenLayerBase {
         const parentInts = this.parent.getInts(pxMin, pzMin, pw, ph);
         const tmpW = (pw - 1) << 1;
         const tmpH = (ph - 1) << 1;
-        const tmp = new Int32Array(tmpW * tmpH);
+        const tmp = this._alloc(tmpW * tmpH);
 
         for (let iz = 0; iz < ph - 1; iz++) {
             const pRow0 = iz * pw;
@@ -246,10 +307,13 @@ class GenLayerZoom extends GenLayerBase {
             }
         }
 
-        const out = new Int32Array(areaW * areaH);
         const offX = areaX & 1;
         const offZ = areaZ & 1;
+        if (offX === 0 && offZ === 0 && tmpW === areaW && tmpH === areaH) {
+            return tmp;
+        }
 
+        const out = this._alloc(areaW * areaH);
         for (let z = 0; z < areaH; z++) {
             const srcRow = (z + offZ) * tmpW + offX;
             const dstRow = z * areaW;
@@ -279,7 +343,7 @@ class GenLayerAddIsland extends GenLayerBase {
         const pw = areaW + 2;
         const ph = areaH + 2;
         const p = this.parent.getInts(px, pz, pw, ph);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let z = 0; z < areaH; z++) {
             const pRow0 = z * pw;
@@ -327,7 +391,7 @@ class GenLayerRemoveTooMuchOcean extends GenLayerBase {
         const pw = areaW + 2;
         const ph = areaH + 2;
         const p = this.parent.getInts(px, pz, pw, ph);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let z = 0; z < areaH; z++) {
             const pRow0 = z * pw;
@@ -359,7 +423,7 @@ class GenLayerRemoveTooMuchOcean extends GenLayerBase {
 class GenLayerAddSnow extends GenLayerBase {
     getInts(areaX, areaZ, areaW, areaH) {
         const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let z = 0; z < areaH; z++) {
             const row = z * areaW;
@@ -391,7 +455,7 @@ class GenLayerEdge extends GenLayerBase {
     getInts(areaX, areaZ, areaW, areaH) {
         if (this.mode === "SPECIAL") {
             const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
-            const out = new Int32Array(areaW * areaH);
+            const out = this._alloc(areaW * areaH);
             for (let z = 0; z < areaH; z++) {
                 const row = z * areaW;
                 const wz = areaZ + z;
@@ -414,7 +478,7 @@ class GenLayerEdge extends GenLayerBase {
         const pw = areaW + 2;
         const ph = areaH + 2;
         const p = this.parent.getInts(px, pz, pw, ph);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
         const isCoolWarm = (this.mode === "COOL_WARM");
 
         for (let z = 0; z < areaH; z++) {
@@ -455,7 +519,7 @@ class GenLayerEdge extends GenLayerBase {
 class GenLayerBiomeJava extends GenLayerBase {
     getInts(areaX, areaZ, areaW, areaH) {
         const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let z = 0; z < areaH; z++) {
             const row = z * areaW;
@@ -495,6 +559,13 @@ class GenLayerHills extends GenLayerBase {
         this.riverLayer = riverParent;
     }
 
+    initIntCache(cache) {
+        super.initIntCache(cache);
+        if (this.riverLayer) {
+            this.riverLayer.initIntCache(cache);
+        }
+    }
+
     initWorldGenSeed(worldSeed) {
         super.initWorldGenSeed(worldSeed);
         if (this.riverLayer) {
@@ -509,7 +580,7 @@ class GenLayerHills extends GenLayerBase {
         const ph = areaH + 2;
         const b = this.parent.getInts(px, pz, pw, ph);
         const r = this.riverLayer.getInts(px, pz, pw, ph);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let z = 0; z < areaH; z++) {
             const pRow0 = z * pw;
@@ -558,7 +629,7 @@ class GenLayerHills extends GenLayerBase {
 class GenLayerRiverInit extends GenLayerBase {
     getInts(areaX, areaZ, areaW, areaH) {
         const p = this.parent.getInts(areaX, areaZ, areaW, areaH);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let z = 0; z < areaH; z++) {
             const row = z * areaW;
@@ -591,7 +662,7 @@ class GenLayerRiver extends GenLayerBase {
         const pw = areaW + 2;
         const ph = areaH + 2;
         const p = this.parent.getInts(px, pz, pw, ph);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let z = 0; z < areaH; z++) {
             const pRow0 = z * pw;
@@ -629,7 +700,7 @@ class GenLayerSmooth extends GenLayerBase {
         const pw = areaW + 2;
         const ph = areaH + 2;
         const p = this.parent.getInts(px, pz, pw, ph);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let z = 0; z < areaH; z++) {
             const pRow0 = z * pw;
@@ -670,6 +741,12 @@ class GenLayerRiverMix extends GenLayerBase {
         this.riverParent = riverParent;
     }
 
+    initIntCache(cache) {
+        this.biomeParent.initIntCache(cache);
+        this.riverParent.initIntCache(cache);
+        super.initIntCache(cache);
+    }
+
     initWorldGenSeed(worldSeed) {
         this.biomeParent.initWorldGenSeed(worldSeed);
         this.riverParent.initWorldGenSeed(worldSeed);
@@ -679,7 +756,7 @@ class GenLayerRiverMix extends GenLayerBase {
     getInts(areaX, areaZ, areaW, areaH) {
         const b = this.biomeParent.getInts(areaX, areaZ, areaW, areaH);
         const r = this.riverParent.getInts(areaX, areaZ, areaW, areaH);
-        const out = new Int32Array(areaW * areaH);
+        const out = this._alloc(areaW * areaH);
 
         for (let i = 0, len = areaW * areaH; i < len; i++) {
             if (b[i] === BETA18_IDS.OCEAN) {
@@ -697,6 +774,8 @@ class GenLayerRiverMix extends GenLayerBase {
 /**
  * 9. GenLayerVoronoiZoom: 4ブロック解像度をボロノイ補間で 1ブロック解像度へ有機的に拡大
  */
+const VORONOI_SCALE = 3.6 / 1024.0;
+
 class GenLayerVoronoiZoom extends GenLayerBase {
     getInts(areaX, areaZ, areaW, areaH) {
         const ax = areaX - 2;
@@ -711,7 +790,7 @@ class GenLayerVoronoiZoom extends GenLayerBase {
         const p = this.parent.getInts(pxMin, pzMin, pw, ph);
         const tmpW = (pw - 1) << 2;
         const tmpH = (ph - 1) << 2;
-        const tmp = new Int32Array(tmpW * tmpH);
+        const tmp = this._alloc(tmpW * tmpH);
 
         for (let iz = 0; iz < ph - 1; iz++) {
             const pRow0 = iz * pw;
@@ -730,20 +809,20 @@ class GenLayerVoronoiZoom extends GenLayerBase {
 
                 // 4隅それぞれの決定論的ボロノイ中心点（0..3.6）
                 this.initChunkSeed(wx0, wz0);
-                const x00 = (this.nextInt(1024) / 1024.0 - 0.5) * 3.6;
-                const z00 = (this.nextInt(1024) / 1024.0 - 0.5) * 3.6;
+                const x00 = this.nextInt(1024) * VORONOI_SCALE - 1.8;
+                const z00 = this.nextInt(1024) * VORONOI_SCALE - 1.8;
 
                 this.initChunkSeed(wx1, wz0);
-                const x10 = (this.nextInt(1024) / 1024.0 - 0.5) * 3.6 + 4.0;
-                const z10 = (this.nextInt(1024) / 1024.0 - 0.5) * 3.6;
+                const x10 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
+                const z10 = this.nextInt(1024) * VORONOI_SCALE - 1.8;
 
                 this.initChunkSeed(wx0, wz1);
-                const x01 = (this.nextInt(1024) / 1024.0 - 0.5) * 3.6;
-                const z01 = (this.nextInt(1024) / 1024.0 - 0.5) * 3.6 + 4.0;
+                const x01 = this.nextInt(1024) * VORONOI_SCALE - 1.8;
+                const z01 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
 
                 this.initChunkSeed(wx1, wz1);
-                const x11 = (this.nextInt(1024) / 1024.0 - 0.5) * 3.6 + 4.0;
-                const z11 = (this.nextInt(1024) / 1024.0 - 0.5) * 3.6 + 4.0;
+                const x11 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
+                const z11 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
 
                 const baseTx = ix << 2;
                 const baseTz = iz << 2;
@@ -771,10 +850,13 @@ class GenLayerVoronoiZoom extends GenLayerBase {
             }
         }
 
-        const out = new Int32Array(areaW * areaH);
         const offX = ax & 3;
         const offZ = az & 3;
+        if (offX === 0 && offZ === 0 && tmpW === areaW && tmpH === areaH) {
+            return tmp;
+        }
 
+        const out = this._alloc(areaW * areaH);
         for (let z = 0; z < areaH; z++) {
             const srcRow = (z + offZ) * tmpW + offX;
             const dstRow = z * areaW;
@@ -827,13 +909,16 @@ export function createBeta18BiomeGenerator(seed = 0, biomeSize = 4) {
     // 5. 合成 ＋ 4倍ボロノイ補間
     const riverMix = new GenLayerRiverMix(100, biomeLayer, riverLayer);
     const finalLayer = new GenLayerVoronoiZoom(10, riverMix);
+    const intCache = createIntCache();
+    finalLayer.initIntCache(intCache);
 
-    // 16x16 チャンク単位キャッシュ（単点参照 getBiomeIdAt の高速化用）
+    // 16x16 チャンク単位キャッシュ（Uint8Array で省メモリ保持・IntCache再利用からの完全隔離）
     const MAX_CACHE = 256;
     const chunkCache = new Map();
 
     function setSeed(newSeed) {
         finalLayer.initWorldGenSeed(Math.trunc(newSeed || 0));
+        intCache.reset();
         chunkCache.clear();
     }
 
@@ -847,7 +932,12 @@ export function createBeta18BiomeGenerator(seed = 0, biomeSize = 4) {
          * インデックス = (zLocal * areaW) + xLocal
          */
         getArea(areaX, areaZ, areaW, areaH) {
-            return finalLayer.getInts(areaX | 0, areaZ | 0, areaW | 0, areaH | 0);
+            intCache.reset();
+            const w = areaW | 0;
+            const h = areaH | 0;
+            const raw = finalLayer.getInts(areaX | 0, areaZ | 0, w, h);
+            const len = w * h;
+            return raw.length === len ? raw : raw.subarray(0, len);
         },
 
         /**
@@ -862,7 +952,10 @@ export function createBeta18BiomeGenerator(seed = 0, biomeSize = 4) {
 
             let arr = chunkCache.get(key);
             if (!arr) {
-                arr = finalLayer.getInts(cx << 4, cz << 4, 16, 16);
+                intCache.reset();
+                const pooled = finalLayer.getInts(cx << 4, cz << 4, 16, 16);
+                arr = new Uint8Array(256);
+                for (let i = 0; i < 256; i++) arr[i] = pooled[i];
                 if (chunkCache.size >= MAX_CACHE) {
                     chunkCache.delete(chunkCache.keys().next().value);
                 }

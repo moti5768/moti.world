@@ -503,6 +503,9 @@ export function createFluidEngine(deps) {
 
         const baseX = (cx << 4) | 0;
         const baseZ = (cz << 4) | 0;
+        const v32 = (voxelData.byteOffset === 0 && (voxelData.byteLength & 3) === 0)
+            ? new Uint32Array(voxelData.buffer, 0, voxelData.length >>> 1)
+            : null;
 
         for (let lx = 0; lx < 16; lx++) {
             const xOff = lx << 12;
@@ -510,7 +513,18 @@ export function createFluidEngine(deps) {
             for (let lz = 0; lz < 16; lz++) {
                 const colBase = xOff | (lz << 8);
                 const wz = baseZ + lz;
-                for (let y = 1; y < chunkHeight; y++) {
+                let maxY = chunkHeight - 1;
+                if (v32) {
+                    const minY32 = colBase >>> 1;
+                    let y32 = minY32 + ((chunkHeight >>> 1) - 1);
+                    while (y32 >= minY32 + 3 && (v32[y32] | v32[y32 - 1] | v32[y32 - 2] | v32[y32 - 3]) === 0) {
+                        y32 -= 4;
+                    }
+                    while (y32 >= minY32 && v32[y32] === 0) y32--;
+                    maxY = ((y32 - minY32) << 1) + 1;
+                    if (maxY < 1) continue;
+                }
+                for (let y = 1; y <= maxY; y++) {
                     const raw = voxelData[colBase | y];
                     if (raw === 0) continue;
                     const id = getRawBlockId(raw);

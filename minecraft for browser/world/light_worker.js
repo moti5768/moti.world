@@ -1,9 +1,9 @@
 "use strict";
+import { unpackSparseVoxels, packSparseLight } from './sparse_chunk.js';
 
 /* ======================================================
    【新規チャンク初期ライト計算 Web Worker】(world/light_worker.js)
-   - メインスレッドを止めずに 16x256x16 (65,536セル) の SkyLight / BlockLight を計算
-   - Transferable (ゼロコピー転送) で Uint8Array ライトマップを返却
+   - 疎ボクセルを受信して再利用スクラッチで計算し、疎ライトマップをゼロコピー返却
    ====================================================== */
 
 const CS = 16;
@@ -17,12 +17,15 @@ const _sharedQueue = new Int32Array(LIGHT_RING_SIZE);
 const _blockSeedIndices = new Int32Array(4096);
 const _blockSeedLevels = new Uint8Array(4096);
 const _colTopY = new Int16Array(256);
+const _voxelScratch = new Uint16Array(TOTAL_CELLS);
+const _lightScratch = new Uint8Array(TOTAL_CELLS);
 
 let opacityByRaw = null;
 let emissionByRaw = null;
 
 function computeInitialLightMap(voxelData) {
-    const lightData = new Uint8Array(TOTAL_CELLS);
+    const lightData = _lightScratch;
+    lightData.fill(0);
     if (!opacityByRaw || !emissionByRaw || voxelData.length < TOTAL_CELLS) {
         return lightData;
     }
@@ -357,8 +360,12 @@ self.onmessage = function (e) {
             }
         }
 
-        const voxelData = new Uint16Array(msg.voxelBuffer);
+        const rawIn = new Uint16Array(msg.voxelBuffer);
+        const voxelData = msg.isSparse
+            ? unpackSparseVoxels(rawIn, _voxelScratch)
+            : rawIn;
         const lightData = computeInitialLightMap(voxelData);
+        const packedLight = packSparseLight(lightData);
         self.postMessage(
             {
                 type: "light",
@@ -367,9 +374,10 @@ self.onmessage = function (e) {
                 key: msg.key,
                 cx: msg.cx,
                 cz: msg.cz,
-                buffer: lightData.buffer
+                isSparse: true,
+                buffer: packedLight.buffer
             },
-            [lightData.buffer]
+            [packedLight.buffer]
         );
     }
 };

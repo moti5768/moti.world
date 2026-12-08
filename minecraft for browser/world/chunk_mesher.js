@@ -14,6 +14,7 @@ import {
     getLogRotationMatrixReadOnly
 } from '../blocks.js';
 import { computeSectionVisibilityMask, VIS_ALL } from './occlusion_culler.js';
+import { packSparseVoxels, packSparseLight } from './sparse_chunk.js';
 import { getRuntimeAtlasBinding } from '../blocks/materials.js';
 
 /* ======================================================
@@ -2779,6 +2780,97 @@ export function createChunkMesher(deps) {
         const rawToCubeStyle = new Uint16Array(65536);
         const rawToSnowLayers = new Uint8Array(65536);
         const rawToCrossMat = new Uint16Array(65536);
+        const rawToBakedModel = new Uint16Array(65536);
+
+        const bakedModelKeyToId = new Map();
+        const bakedModelMetaList = [0, 0, 0, 0]; // 1-based: [groupStart, groupCount, modelFlags, biomeTint]
+        const bakedGroupMetaList = [];           // 8 ints/group: [vStart, vCount, iStart, iCount, matId, dir, normalPack, flagsAndFw]
+        const bakedPosList = [];
+        const bakedUvList = [];
+        const bakedIdxList = [];
+        let bakedModelCount = 0;
+
+        const rawConnectMask = new Uint8Array(65536);
+        const connectStyleKeyToId = new Map();
+        const connectBakedModelsList = [];
+        let connectStyleCount = 0;
+
+        const bakeCustomModelVariant = (id, cfg, meta, shapeMeta, transformMeta) => {
+            const bakedGroups = getBakedCustomTemplate(id, cfg, shapeMeta, transformMeta);
+            const allMats = getBlockMaterialsFast(id, meta);
+            if (!bakedGroups || bakedGroups.length === 0 || !allMats) return 0;
+
+            const grpMatIds = new Array(bakedGroups.length);
+            let matKey = "";
+            let validGroups = 0;
+            for (let g = 0; g < bakedGroups.length; g++) {
+                const grp = bakedGroups[g];
+                const targetMat = Array.isArray(allMats) ? (allMats[grp.matIdx] || allMats[0]) : allMats;
+                const mId = registerMat(targetMat);
+                grpMatIds[g] = mId;
+                if (mId > 0) validGroups++;
+                matKey += (g === 0 ? "" : ",") + mId;
+            }
+            if (validGroups === 0) return 0;
+
+            const bKey = `${id}|${shapeMeta}|${transformMeta}|${matKey}`;
+            let bModelId = bakedModelKeyToId.get(bKey);
+            if (bModelId === undefined) {
+                bModelId = ++bakedModelCount;
+                const groupStart = bakedGroupMetaList.length >>> 3;
+                let groupAdded = 0;
+
+                for (let g = 0; g < bakedGroups.length; g++) {
+                    const mId = grpMatIds[g];
+                    if (mId <= 0) continue;
+                    const grp = bakedGroups[g];
+                    const vStart = (bakedPosList.length / 3) | 0;
+                    const iStart = bakedIdxList.length;
+
+                    const gPos = grp.pos;
+                    for (let k = 0; k < gPos.length; k++) bakedPosList.push(gPos[k]);
+                    const gUv = grp.uv;
+                    for (let k = 0; k < gUv.length; k++) bakedUvList.push(gUv[k]);
+                    const gIdx = grp.idx;
+                    for (let k = 0; k < gIdx.length; k++) bakedIdxList.push(gIdx[k]);
+
+                    const normalPack = ((grp.wdx + 1) & 3) | (((grp.wdy + 1) & 3) << 2) | (((grp.wdz + 1) & 3) << 4);
+                    let fwByte = (grp.fw255 + 0.5) | 0;
+                    if (fwByte < 0) fwByte = 0;
+                    else if (fwByte > 255) fwByte = 255;
+                    const flagsAndFw = fwByte | (grp.useSelfLight ? 256 : 0) | (grp.cellReceivesLight ? 512 : 0);
+
+                    bakedGroupMetaList.push(
+                        vStart, grp.vertCount, iStart, grp.idxCount,
+                        mId, grp.dir, normalPack, flagsAndFw
+                    );
+                    groupAdded++;
+                }
+
+                let mFlags = 0;
+                if (cfg.cullAdjacentFaces !== false && !cfg.isLadder) mFlags |= 1;
+                if (
+                    cfg.collision !== false &&
+                    cfg.geometryType !== "cross" &&
+                    cfg.geometryType !== "fire" &&
+                    cfg.geometryType !== "vine" &&
+                    !cfg.isLadder
+                ) mFlags |= 2;
+                if (cfg.isStairs === true) mFlags |= 4;
+                if (cfg.geometryType === "cross" || cfg.geometryType === "vine") mFlags |= 8;
+
+                let mBiomeTint = 0;
+                if (cfg.biomeTint) {
+                    if (cfg.biomeTint === "water") mBiomeTint = 3;
+                    else if (cfg.biomeTint === "foliage") mBiomeTint = 2;
+                    else mBiomeTint = 1;
+                }
+
+                bakedModelMetaList.push(groupStart, groupAdded, mFlags, mBiomeTint);
+                bakedModelKeyToId.set(bKey, bModelId);
+            }
+            return bModelId;
+        };
 
         let crossTemplatePos = null;
         let crossTemplateUv = null;
@@ -2891,8 +2983,59 @@ export function createChunkMesher(deps) {
             }
             const isWorkerRotLog = (logAxis > 0);
             const isGreedy = (isGreedyCubeBlock[id] === 1 && !isLogRot);
-            const isCustom = (!isSnowLayer && !isWorkerCross && !isWorkerLiquid && !isWorkerRotLog && (isCustomGeometryBlock[id] === 1 || isLogRot));
+            let isCustom = (!isSnowLayer && !isWorkerCross && !isWorkerLiquid && !isWorkerRotLog && (isCustomGeometryBlock[id] === 1 || isLogRot));
             const isLeaf = (isLeavesBlock && isLeavesBlock[id] === 1);
+
+            // フェンス・板ガラス用の4近傍接続属性ビット (bit0:不透明/ダブルスラブ, bit1:fence, bit2:pane)
+            let cMaskBits = 0;
+            if (
+                isOpaqueBlock[id] === 1 ||
+                (cfg.isSlab === true && hasBlockStateProp(id, "type") && getBlockStateProp(id, meta, "type") === "double")
+            ) {
+                cMaskBits |= 1;
+            }
+            if (cfg.geometryType === "fence") cMaskBits |= 2;
+            else if (cfg.geometryType === "pane") cMaskBits |= 4;
+            rawConnectMask[raw] = cMaskBits;
+
+            // Java Edition BakedModel 準拠: 静的・状態回転・フェンス・板ガラスをすべて Worker へ自動統合
+            if (isCustom && !isLogRot) {
+                const sMode = cfg.shapeMode;
+                if (!sMode || sMode === "static" || sMode === "raw" || sMode.startsWith("propRaw:")) {
+                    let shapeMeta = 0;
+                    if (sMode === "raw") shapeMeta = meta;
+                    else if (sMode && sMode.startsWith("propRaw:")) shapeMeta = getBlockStateRawProp(id, meta, sMode.slice(8));
+                    const bModelId = bakeCustomModelVariant(id, cfg, meta, shapeMeta, getTransformMeta(id, meta));
+                    if (bModelId > 0) {
+                        rawToBakedModel[raw] = bModelId;
+                        isCustom = false;
+                    }
+                } else if (sMode === "connect_fence" || sMode === "connect_pane") {
+                    const transformMeta = getTransformMeta(id, meta);
+                    const cKey = `${id}|${cfg.hasStateMaterials ? meta : 0}|${transformMeta}`;
+                    let cStyleId = connectStyleKeyToId.get(cKey);
+                    if (cStyleId === undefined) {
+                        const tmpIds = new Array(16);
+                        let ok = true;
+                        for (let cm = 0; cm < 16; cm++) {
+                            const bid = bakeCustomModelVariant(id, cfg, meta, cm, transformMeta);
+                            if (bid <= 0) { ok = false; break; }
+                            tmpIds[cm] = bid;
+                        }
+                        if (ok) {
+                            cStyleId = ++connectStyleCount;
+                            for (let cm = 0; cm < 16; cm++) connectBakedModelsList.push(tmpIds[cm]);
+                            connectStyleKeyToId.set(cKey, cStyleId);
+                        } else {
+                            cStyleId = 0;
+                        }
+                    }
+                    if (cStyleId > 0) {
+                        rawToBakedModel[raw] = 0x8000 | cStyleId;
+                        isCustom = false;
+                    }
+                }
+            }
 
             let fl = 0;
             if (isOpaqueBlock[id] === 1) fl |= 1;
@@ -2968,7 +3111,15 @@ export function createChunkMesher(deps) {
             matIsTranslucent: new Uint8Array(matIsTranslucentList),
             matIsCutout: new Uint8Array(matIsCutoutList),
             matGroupMatId: new Uint16Array(matGroupMatIdList),
-            matAtlasInfo: new Uint8Array(matAtlasInfoList)
+            matAtlasInfo: new Uint8Array(matAtlasInfoList),
+            rawToBakedModel,
+            bakedModelMeta: bakedModelCount > 0 ? new Int32Array(bakedModelMetaList) : null,
+            bakedGroupMeta: bakedModelCount > 0 ? new Int32Array(bakedGroupMetaList) : null,
+            bakedPos: bakedModelCount > 0 ? new Float32Array(bakedPosList) : null,
+            bakedUv: bakedModelCount > 0 ? new Float32Array(bakedUvList) : null,
+            bakedIdx: bakedModelCount > 0 ? new Uint16Array(bakedIdxList) : null,
+            rawConnectMask,
+            connectBakedModels: connectStyleCount > 0 ? new Uint16Array(connectBakedModelsList) : null
         };
     }
 
@@ -2979,16 +3130,22 @@ export function createChunkMesher(deps) {
         const missingNeighborMask = populateChunkBoundaryView(cx, cz, voxelData, lightMap);
         const transferables = [];
 
-        const voxelCopy = new Uint16Array(voxelData);
-        const lightCopy = new Uint8Array(lightMap);
-        transferables.push(voxelCopy.buffer, lightCopy.buffer);
+        const voxelPacked = packSparseVoxels(voxelData);
+        const lightPacked = packSparseLight(lightMap);
+        transferables.push(voxelPacked.buffer, lightPacked.buffer);
 
+        let biome24Buf = null;
         let biomeIdsBuf = null;
         let biomePureBuf = null;
         let grassVertsBuf = null;
         let foliageVertsBuf = null;
         let waterVertsBuf = null;
-        if (chunkBiomeColors && chunkBiomeColors.ids) {
+        if (chunkBiomeColors instanceof Uint8Array && chunkBiomeColors.length >= 576) {
+            const b24Copy = new Uint8Array(576);
+            b24Copy.set(chunkBiomeColors.subarray(0, 576));
+            biome24Buf = b24Copy.buffer;
+            transferables.push(biome24Buf);
+        } else if (chunkBiomeColors && chunkBiomeColors.ids) {
             const bCopy = new Uint8Array(chunkBiomeColors.ids);
             biomeIdsBuf = bCopy.buffer;
             transferables.push(biomeIdsBuf);
@@ -3114,8 +3271,11 @@ export function createChunkMesher(deps) {
             missingNeighborMask,
             transferables,
             payload: {
-                voxelBuf: voxelCopy.buffer,
-                lightBuf: lightCopy.buffer,
+                voxelBuf: voxelPacked.buffer,
+                lightBuf: lightPacked.buffer,
+                isSparseVoxels: true,
+                isSparseLight: true,
+                biome24Buf,
                 biomeIdsBuf,
                 biomePureBuf,
                 grassVertsBuf,

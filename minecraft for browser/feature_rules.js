@@ -1,4 +1,4 @@
-import { BIOME_TYPES } from './biomes/biomes.js';
+import { BETA18_IDS as BIOME_TYPES } from './biomes/beta18_genlayer.js';
 
 /**
  * Minecraft Java Edition (1.7.10〜1.12.2) BiomeDecorator.java 準拠のバイオーム別生成数テーブル

@@ -2,15 +2,24 @@
 import {
     getRawBlockId,
     getRawLocalState,
+    packRawBlock,
+    setBlockStateProp,
+    hasBlockStateProp,
     getBlockLightEmissionForState
 } from '../blockstate.js';
 import { BIOME_CONFIG, BIOME_COUNT } from '../biomes/biomes.js';
+import {
+    packSparseVoxels,
+    unpackSparseVoxels,
+    unpackSparseLight
+} from './sparse_chunk.js';
 
 /* ======================================================
    【チャンク非同期 Web Worker プール統合管理】(world/chunk_worker_pools.js)
-   - TerrainWorkerPool: ベース地形生成 (3x3 先読み＋依存ウェイクアップ)
-   - LightWorkerPool:   初期ライトマップ計算＋隣接4チャンク境界同期
-   - MeshWorkerPool:    チャンクメッシュ並列構築＋至近順オフロード
+   - TerrainWorkerPool:    ベース地形生成 (3x3 先読み＋依存ウェイクアップ)
+   - DecorationWorkerPool: 装飾(木・草花・池・ダンジョン)＋積雪専用バックグラウンドWorker
+   - LightWorkerPool:      初期ライトマップ計算＋隣接4チャンク境界同期
+   - MeshWorkerPool:       チャンクメッシュ並列構築＋至近順オフロード
    ====================================================== */
 
 export function createChunkWorkerPools(deps) {
@@ -20,6 +29,16 @@ export function createChunkWorkerPools(deps) {
         BLOCK_TYPES,
         blockLightOpacity,
         blockMayEmitLight,
+        isOpaqueBlock = null,
+        isLeavesBlock = null,
+        blockConfigFastArray = null,
+        getLogRotationMatrixReadOnly = null,
+        keyToId = null,
+        MOB_TYPES = null,
+        FeatureRules = null,
+        getBlockEntityManager = null,
+        bumpChunkEditVersion = null,
+        invalidateVoxelReadCache = null,
         encodeChunkKey,
         getChunkCoord,
         getPlayerPosition,
@@ -33,6 +52,7 @@ export function createChunkWorkerPools(deps) {
         getPendingChunkUpdates,
         getChunkMesher,
         getChunkBiomeColors,
+        getChunkBiome24 = null,
         getBiomePalettes,
         syncBorderLightFromNeighbors,
         requestChunkUpdateMaskByKey = null,
@@ -133,13 +153,24 @@ export function createChunkWorkerPools(deps) {
             if (!isChunkWithinDataRetainDistance(msg.cx, msg.cz, pCx, pCz)) {
                 return;
             }
-            if (msg.biome24Buffer && ChunkSaveManager.workerBiomeAreaCache) {
-                ChunkSaveManager.workerBiomeAreaCache.set(key, new Uint8Array(msg.biome24Buffer));
+            let biome24ForDeco = null;
+            if (msg.biome24Buffer) {
+                const b24 = new Uint8Array(msg.biome24Buffer);
+                if (ChunkSaveManager.workerBiomeAreaCache) {
+                    ChunkSaveManager.workerBiomeAreaCache.set(key, b24);
+                }
+                if (DecorationWorkerPool.isAvailable()) {
+                    biome24ForDeco = new Uint8Array(b24).buffer;
+                }
             }
 
             // 上書き禁止ガード: 待機中に同期生成・プレイヤー編集されたチャンクは既存データを絶対優先
             if (!ChunkSaveManager.modifiedChunks.has(key) && !ChunkSaveManager.playerModifiedKeys.has(key)) {
-                ChunkSaveManager.workerBaseCache.set(key, new Uint16Array(msg.buffer));
+                if (DecorationWorkerPool.isAvailable()) {
+                    DecorationWorkerPool.ingestBase(msg.cx, msg.cz, key, msg.buffer, biome24ForDeco, !!msg.isSparse);
+                } else {
+                    ChunkSaveManager.workerBaseCache.set(key, new Uint16Array(msg.buffer));
+                }
             }
 
             // Java Edition 準拠の 5x5 依存ウェイクアップ: 3x3 Features 完了待ちの描画範囲内チャンクを漏れなく再投入
@@ -154,6 +185,7 @@ export function createChunkWorkerPools(deps) {
                     if (
                         loadedChunks.has(nKey) ||
                         chunkLightCache.has(nKey) ||
+                        DecorationWorkerPool.isPending(nKey) ||
                         LightWorkerPool.isPending(nKey) ||
                         MeshWorkerPool.isPending(nKey)
                     ) continue;
@@ -196,7 +228,9 @@ export function createChunkWorkerPools(deps) {
             if (
                 inFlight.has(key) ||
                 ChunkSaveManager.modifiedChunks.has(key) ||
-                ChunkSaveManager.workerBaseCache.has(key)
+                (ChunkSaveManager.sparseVoxelArchive && ChunkSaveManager.sparseVoxelArchive.has(key)) ||
+                ChunkSaveManager.workerBaseCache.has(key) ||
+                DecorationWorkerPool.hasBase(key)
             ) {
                 return false;
             }
@@ -259,7 +293,12 @@ export function createChunkWorkerPools(deps) {
                 for (let dx = -1; dx <= 1; dx++) {
                     for (let dz = -1; dz <= 1; dz++) {
                         const k = encodeChunkKey(cx + dx, cz + dz);
-                        if (!ChunkSaveManager.modifiedChunks.has(k) && !ChunkSaveManager.workerBaseCache.has(k)) {
+                        if (
+                            !ChunkSaveManager.modifiedChunks.has(k) &&
+                            !(ChunkSaveManager.sparseVoxelArchive && ChunkSaveManager.sparseVoxelArchive.has(k)) &&
+                            !ChunkSaveManager.workerBaseCache.has(k) &&
+                            !DecorationWorkerPool.hasBase(k)
+                        ) {
                             return false;
                         }
                     }
@@ -365,7 +404,8 @@ export function createChunkWorkerPools(deps) {
                 return;
             }
 
-            const lightData = new Uint8Array(msg.buffer);
+            const rawLight = new Uint8Array(msg.buffer);
+            const lightData = msg.isSparse ? unpackSparseLight(rawLight) : rawLight;
             chunkLightCache.set(key, lightData);
 
             // 隣接4チャンクと双方向境界同期し、影響セクションが少数なら該当セクションだけ差分更新する
@@ -417,7 +457,7 @@ export function createChunkWorkerPools(deps) {
             const count = Math.min(4, Math.max(2, Math.floor(hwCores * 0.35)));
             try {
                 for (let i = 0; i < count; i++) {
-                    const w = new Worker("./world/light_worker.js");
+                    const w = new Worker("./world/light_worker.js", { type: "module" });
                     const wIdx = i;
                     w.onmessage = (e) => onWorkerMessage(e, wIdx);
                     w.onerror = (err) => {
@@ -479,7 +519,7 @@ export function createChunkWorkerPools(deps) {
                 return inFlight.size;
             },
 
-            request(cx, cz, voxelData, forceRecompute = false) {
+            request(cx, cz, voxelData, forceRecompute = false, prepackedSparse = null) {
                 if (!available || !voxelData) return false;
                 const key = encodeChunkKey(cx, cz);
                 const chunkLightCache = getChunkLightCache();
@@ -494,12 +534,12 @@ export function createChunkWorkerPools(deps) {
                     forceRecompute: !!forceRecompute,
                     editVer: chunkEditVersions.get(key) || 0
                 });
-                const copy = new Uint16Array(voxelData);
+                const packedVox = prepackedSparse ? new Uint16Array(prepackedSparse) : packSparseVoxels(voxelData);
                 const wIdx = pickLeastBusyIdx();
                 workerLoads[wIdx]++;
                 workers[wIdx].postMessage(
-                    { type: "compute", gen: generation, reqId: ++reqSeq, key, cx, cz, voxelBuffer: copy.buffer },
-                    [copy.buffer]
+                    { type: "compute", gen: generation, reqId: ++reqSeq, key, cx, cz, isSparse: true, voxelBuffer: packedVox.buffer },
+                    [packedVox.buffer]
                 );
                 return true;
             }
@@ -589,7 +629,7 @@ export function createChunkWorkerPools(deps) {
             const count = Math.min(4, Math.max(2, Math.floor(hwCores * 0.4)));
             try {
                 for (let i = 0; i < count; i++) {
-                    const w = new Worker("./world/mesh_worker.js");
+                    const w = new Worker("./world/mesh_worker.js", { type: "module" });
                     const wIdx = i;
                     w.onmessage = (e) => onWorkerMessage(e, wIdx);
                     w.onerror = (err) => {
@@ -637,13 +677,21 @@ export function createChunkWorkerPools(deps) {
                 const cCutout = new Uint8Array(initData.matIsCutout);
                 const cGroupMat = new Uint16Array(initData.matGroupMatId);
                 const cAtlasInfo = new Uint8Array(initData.matAtlasInfo);
+                const cRawBaked = new Uint16Array(initData.rawToBakedModel);
+                const cRawConn = new Uint8Array(initData.rawConnectMask);
+                let cConnBakedBuf = null;
 
                 const transferList = [
                     cLight.buffer, cGrass.buffer, cFol.buffer, cWater.buffer,
                     cRawId.buffer, cRawFl.buffer, cAoBits.buffer, cStyle.buffer, cSnowL.buffer, cCrossMat.buffer,
                     cFace.buffer, cLeaf.buffer, cBiome.buffer, cTrans.buffer, cCutout.buffer,
-                    cGroupMat.buffer, cAtlasInfo.buffer
+                    cGroupMat.buffer, cAtlasInfo.buffer, cRawBaked.buffer, cRawConn.buffer
                 ];
+                if (initData.connectBakedModels) {
+                    const cb = new Uint16Array(initData.connectBakedModels);
+                    cConnBakedBuf = cb.buffer;
+                    transferList.push(cConnBakedBuf);
+                }
                 let cCrossPosBuf = null;
                 let cCrossUvBuf = null;
                 let cCrossIdxBuf = null;
@@ -655,6 +703,25 @@ export function createChunkWorkerPools(deps) {
                     cCrossUvBuf = cu.buffer;
                     cCrossIdxBuf = ci.buffer;
                     transferList.push(cCrossPosBuf, cCrossUvBuf, cCrossIdxBuf);
+                }
+
+                let cBakedModelMetaBuf = null;
+                let cBakedGroupMetaBuf = null;
+                let cBakedPosBuf = null;
+                let cBakedUvBuf = null;
+                let cBakedIdxBuf = null;
+                if (initData.bakedModelMeta && initData.bakedGroupMeta && initData.bakedPos && initData.bakedUv && initData.bakedIdx) {
+                    const bm = new Int32Array(initData.bakedModelMeta);
+                    const bg = new Int32Array(initData.bakedGroupMeta);
+                    const bp = new Float32Array(initData.bakedPos);
+                    const bu = new Float32Array(initData.bakedUv);
+                    const bi = new Uint16Array(initData.bakedIdx);
+                    cBakedModelMetaBuf = bm.buffer;
+                    cBakedGroupMetaBuf = bg.buffer;
+                    cBakedPosBuf = bp.buffer;
+                    cBakedUvBuf = bu.buffer;
+                    cBakedIdxBuf = bi.buffer;
+                    transferList.push(cBakedModelMetaBuf, cBakedGroupMetaBuf, cBakedPosBuf, cBakedUvBuf, cBakedIdxBuf);
                 }
 
                 workers[i].postMessage(
@@ -681,7 +748,15 @@ export function createChunkWorkerPools(deps) {
                         matIsTranslucent: cTrans.buffer,
                         matIsCutout: cCutout.buffer,
                         matGroupMatId: cGroupMat.buffer,
-                        matAtlasInfo: cAtlasInfo.buffer
+                        matAtlasInfo: cAtlasInfo.buffer,
+                        rawToBakedModel: cRawBaked.buffer,
+                        bakedModelMeta: cBakedModelMetaBuf,
+                        bakedGroupMeta: cBakedGroupMetaBuf,
+                        bakedPos: cBakedPosBuf,
+                        bakedUv: cBakedUvBuf,
+                        bakedIdx: cBakedIdxBuf,
+                        rawConnectMask: cRawConn.buffer,
+                        connectBakedModels: cConnBakedBuf
                     },
                     transferList
                 );
@@ -783,9 +858,11 @@ export function createChunkWorkerPools(deps) {
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
 
                 const ChunkMesher = getChunkMesher();
-                const chunkBiomeColors = getChunkBiomeColors(cx, cz);
+                const biomeInput = (typeof getChunkBiome24 === "function")
+                    ? getChunkBiome24(cx, cz)
+                    : getChunkBiomeColors(cx, cz);
                 const { payload, transferables } = ChunkMesher.packWorkerChunkJob(
-                    cx, cz, voxelData, lightMap, chunkBiomeColors
+                    cx, cz, voxelData, lightMap, biomeInput
                 );
 
                 let mergeFar = false;
@@ -816,8 +893,447 @@ export function createChunkWorkerPools(deps) {
         };
     })();
 
+    // ------------------------------------------------------
+    // 4. 装飾(木・草花・池・ダンジョン)＋積雪専用 Web Worker プール (方式A: 単一Worker)
+    // ------------------------------------------------------
+    const DecorationWorkerPool = (() => {
+        let worker = null;
+        let generation = 0;
+        let initialized = false;
+        let available = false;
+        const inFlight = new Set();
+        const workerBaseKeys = new Set();
+
+        function buildInitPayload(seed) {
+            const biomes = [];
+            for (let i = 0; i < BIOME_COUNT; i++) {
+                const b = BIOME_CONFIG[i];
+                biomes.push({
+                    id: b.id,
+                    name: b.name,
+                    temperature: b.temperature,
+                    hasPrecipitation: b.hasPrecipitation,
+                    topBlock: b.topBlock,
+                    fillerBlock: b.fillerBlock,
+                    minHeight: b.minHeight,
+                    maxHeight: b.maxHeight,
+                    baseHeight: b.baseHeight,
+                    heightVariation: b.heightVariation,
+                    noiseScale: b.noiseScale
+                });
+            }
+
+            const rawToBlockId = new Uint16Array(65536);
+            const rawToLocalState = new Uint16Array(65536);
+            for (let r = 0; r < 65536; r++) {
+                rawToBlockId[r] = getRawBlockId(r);
+                rawToLocalState[r] = getRawLocalState(r);
+            }
+
+            const opaqueCopy = isOpaqueBlock ? new Uint8Array(isOpaqueBlock) : new Uint8Array(MAX_BLOCK_IDS);
+            const leavesCopy = isLeavesBlock ? new Uint8Array(isLeavesBlock) : new Uint8Array(MAX_BLOCK_IDS);
+            const repTbl = new Uint8Array(MAX_BLOCK_IDS);
+            const nonSurfaceTbl = new Uint8Array(MAX_BLOCK_IDS);
+
+            const repIds = [
+                BLOCK_TYPES.LEAVES_OAK, BLOCK_TYPES.LEAVES_BIRCH,
+                BLOCK_TYPES.TALLGRASS, BLOCK_TYPES.FLOWER, BLOCK_TYPES.FLOWER_ROSE,
+                BLOCK_TYPES.MUSHROOM_RED, BLOCK_TYPES.MUSHROOM_BROWN, BLOCK_TYPES.DEADBUSH,
+                BLOCK_TYPES.SNOW_LAYER, BLOCK_TYPES.VINE
+            ];
+            for (let i = 0; i < repIds.length; i++) {
+                const id = repIds[i];
+                if (id > 0 && id < MAX_BLOCK_IDS) repTbl[id] = 1;
+            }
+            const skipIds = [
+                BLOCK_TYPES.LEAVES_OAK, BLOCK_TYPES.LOG_OAK,
+                BLOCK_TYPES.LEAVES_BIRCH, BLOCK_TYPES.LOG_BIRCH,
+                BLOCK_TYPES.MUSHROOM_BLOCK_RED, BLOCK_TYPES.MUSHROOM_BLOCK_BROWN, BLOCK_TYPES.MUSHROOM_STEM,
+                BLOCK_TYPES.TALLGRASS, BLOCK_TYPES.FLOWER, BLOCK_TYPES.FLOWER_ROSE,
+                BLOCK_TYPES.MUSHROOM_RED, BLOCK_TYPES.MUSHROOM_BROWN, BLOCK_TYPES.DEADBUSH,
+                BLOCK_TYPES.CACTUS, BLOCK_TYPES.SUGAR_CANE, BLOCK_TYPES.VINE, BLOCK_TYPES.SNOW_LAYER
+            ];
+            for (let i = 0; i < skipIds.length; i++) {
+                const id = skipIds[i];
+                if (id > 0 && id < MAX_BLOCK_IDS) nonSurfaceTbl[id] = 1;
+            }
+            if (blockConfigFastArray) {
+                for (let id = 1; id < MAX_BLOCK_IDS; id++) {
+                    const cfg = blockConfigFastArray[id];
+                    if (cfg && cfg.geometryType === "cross") {
+                        nonSurfaceTbl[id] = 1;
+                        if (id !== BLOCK_TYPES.SUGAR_CANE) repTbl[id] = 1;
+                    }
+                }
+            }
+
+            const resolveAxisRaw = (logId, axis) => {
+                if (!logId) return 0;
+                if (hasBlockStateProp(logId, "axis")) {
+                    const meta = setBlockStateProp(logId, 0, "axis", axis);
+                    if (meta !== 0) return packRawBlock(logId, meta);
+                }
+                if (typeof getLogRotationMatrixReadOnly === "function") {
+                    for (let m = 1; m <= 15; m++) {
+                        const mat = getLogRotationMatrixReadOnly(m);
+                        if (!mat || !mat.elements) continue;
+                        const e = mat.elements;
+                        if (axis === "x" && Math.abs(e[4]) > 0.5) return packRawBlock(logId, m);
+                        if (axis === "z" && Math.abs(e[6]) > 0.5) return packRawBlock(logId, m);
+                    }
+                }
+                return logId;
+            };
+
+            const logAxisRaw = {};
+            const logIds = [BLOCK_TYPES.LOG_OAK, BLOCK_TYPES.LOG_BIRCH];
+            for (let i = 0; i < logIds.length; i++) {
+                const lid = logIds[i];
+                if (lid > 0) {
+                    logAxisRaw[lid] = { x: resolveAxisRaw(lid, "x"), z: resolveAxisRaw(lid, "z") };
+                }
+            }
+
+            const doublePlantRaw = {};
+            const dpIds = [BLOCK_TYPES.DOUBLE_TALLGRASS, BLOCK_TYPES.LARGE_FERN, BLOCK_TYPES.ROSE_BUSH, BLOCK_TYPES.PEONY];
+            for (let i = 0; i < dpIds.length; i++) {
+                const did = dpIds[i];
+                if (did > 0) {
+                    doublePlantRaw[did] = {
+                        lower: packRawBlock(did, setBlockStateProp(did, 0, "half", "lower")),
+                        upper: packRawBlock(did, setBlockStateProp(did, 0, "half", "upper"))
+                    };
+                }
+            }
+
+            let vineFaceRaw = null;
+            if (BLOCK_TYPES.VINE > 0) {
+                vineFaceRaw = new Array(16).fill(BLOCK_TYPES.VINE);
+                for (let m = 1; m < 16; m++) vineFaceRaw[m] = packRawBlock(BLOCK_TYPES.VINE, m);
+            }
+
+            let chestFacingRaw = null;
+            if (BLOCK_TYPES.CHEST > 0) {
+                const cid = BLOCK_TYPES.CHEST;
+                const hasF = hasBlockStateProp(cid, "facing");
+                chestFacingRaw = {
+                    north: hasF ? packRawBlock(cid, setBlockStateProp(cid, 0, "facing", "north")) : cid,
+                    south: hasF ? packRawBlock(cid, setBlockStateProp(cid, 0, "facing", "south")) : cid,
+                    east: hasF ? packRawBlock(cid, setBlockStateProp(cid, 0, "facing", "east")) : cid,
+                    west: hasF ? packRawBlock(cid, setBlockStateProp(cid, 0, "facing", "west")) : cid
+                };
+            }
+
+            const snowLayerRaw = BLOCK_TYPES.SNOW_LAYER > 0
+                ? packRawBlock(BLOCK_TYPES.SNOW_LAYER, setBlockStateProp(BLOCK_TYPES.SNOW_LAYER, 0, "layers", 1))
+                : 0;
+            const snowyGrassRaw = BLOCK_TYPES.GRASS > 0
+                ? packRawBlock(BLOCK_TYPES.GRASS, setBlockStateProp(BLOCK_TYPES.GRASS, 0, "snowy", true))
+                : 0;
+
+            const rawLootPool = [
+                { key: "IRON_INGOT", min: 1, max: 4 },
+                { key: "BREAD", min: 1, max: 1 },
+                { key: "WHEAT", min: 1, max: 4 },
+                { key: "GUNPOWDER", min: 1, max: 4 },
+                { key: "STRING", min: 1, max: 4 },
+                { key: "BUCKET", min: 1, max: 1 },
+                { key: "REDSTONE_WIRE", min: 1, max: 4 },
+                { key: "COAL", min: 1, max: 4 },
+                { key: "BONE", min: 1, max: 4 },
+                { key: "GOLD_INGOT", min: 1, max: 3 },
+                { key: "LEATHER", min: 1, max: 3 },
+                { key: "APPLE", min: 1, max: 1 }
+            ];
+            const dungeonLootPool = typeof keyToId === "function"
+                ? rawLootPool.filter((item) => keyToId(item.key) > 0)
+                : rawLootPool;
+
+            return {
+                msg: {
+                    type: "init",
+                    gen: generation,
+                    seed: seed >>> 0,
+                    seaLevel: SEA_LEVEL,
+                    blockTypes: { ...BLOCK_TYPES },
+                    biomes,
+                    featureRules: FeatureRules || {},
+                    mobTypes: MOB_TYPES
+                        ? { SKELETON: MOB_TYPES.SKELETON, SPIDER: MOB_TYPES.SPIDER, ZOMBIE: MOB_TYPES.ZOMBIE }
+                        : { SKELETON: "skeleton", SPIDER: "spider", ZOMBIE: "zombie" },
+                    rawToBlockId: rawToBlockId.buffer,
+                    rawToLocalState: rawToLocalState.buffer,
+                    isOpaqueBlock: opaqueCopy.buffer,
+                    isLeavesBlock: leavesCopy.buffer,
+                    repTbl: repTbl.buffer,
+                    nonSurfaceTbl: nonSurfaceTbl.buffer,
+                    logAxisRaw,
+                    doublePlantRaw,
+                    vineFaceRaw,
+                    chestFacingRaw,
+                    snowLayerRaw,
+                    snowyGrassRaw,
+                    dungeonLootPool
+                },
+                transferables: [
+                    rawToBlockId.buffer, rawToLocalState.buffer,
+                    opaqueCopy.buffer, leavesCopy.buffer,
+                    repTbl.buffer, nonSurfaceTbl.buffer
+                ]
+            };
+        }
+
+        function onWorkerMessage(e) {
+            const msg = e.data;
+            if (!msg || msg.gen !== generation) return;
+            if (msg.type === "cancelled") {
+                inFlight.delete(msg.key);
+                return;
+            }
+            if (msg.type !== "decorated") return;
+
+            const key = msg.key;
+            inFlight.delete(key);
+
+            if (Array.isArray(msg.featuresDoneKeys)) {
+                for (let i = 0; i < msg.featuresDoneKeys.length; i++) {
+                    ChunkSaveManager.featuresAppliedChunks.add(msg.featuresDoneKeys[i]);
+                }
+            }
+
+            if (Array.isArray(msg.blockEntities) && msg.blockEntities.length > 0 && typeof getBlockEntityManager === "function") {
+                const bem = getBlockEntityManager();
+                if (bem) {
+                    for (let i = 0; i < msg.blockEntities.length; i++) {
+                        const be = msg.blockEntities[i];
+                        if (!bem.get(be.x, be.y, be.z)) {
+                            bem.create(be.x, be.y, be.z, be.type, be.data, { natural: true });
+                        }
+                    }
+                }
+            }
+
+            const loadedChunks = getLoadedChunks();
+            const chunkLightCache = getChunkLightCache();
+            const pendingChunkUpdates = getPendingChunkUpdates();
+            const pPos = getPlayerPosition();
+            const pCx = pPos ? getChunkCoord(pPos.x) : 0;
+            const pCz = pPos ? getChunkCoord(pPos.z) : 0;
+
+            if (Array.isArray(msg.touchedUpdates)) {
+                for (let i = 0; i < msg.touchedUpdates.length; i++) {
+                    const u = msg.touchedUpdates[i];
+                    if (ChunkSaveManager.playerModifiedKeys.has(u.key)) continue;
+                    const uRaw = new Uint16Array(u.buffer);
+                    const uFlat = msg.isSparse ? unpackSparseVoxels(uRaw) : uRaw;
+                    ChunkSaveManager.modifiedChunks.set(u.key, uFlat);
+                    if (ChunkSaveManager.sparseVoxelArchive) ChunkSaveManager.sparseVoxelArchive.delete(u.key);
+                    if (typeof invalidateVoxelReadCache === "function") invalidateVoxelReadCache(u.key);
+                    if (typeof bumpChunkEditVersion === "function") bumpChunkEditVersion(u.key);
+                    ChunkSaveManager._markByKey(u.key, u.minY);
+                    ChunkSaveManager._markByKey(u.key, u.maxY);
+                    if (loadedChunks.has(u.key)) {
+                        pendingChunkUpdates.add(u.key);
+                    } else {
+                        chunkLightCache.delete(u.key);
+                        if (pPos && isChunkWithinRenderDistance(u.cx, u.cz, pCx, pCz)) {
+                            enqueueChunkForBuild(u.key);
+                        }
+                    }
+                }
+            }
+
+            if (pPos && !isChunkWithinDataRetainDistance(msg.cx, msg.cz, pCx, pCz)) {
+                return;
+            }
+
+            let vData;
+            let prepackedSparse = null;
+            if (!ChunkSaveManager.playerModifiedKeys.has(key) && !ChunkSaveManager.decoratedChunks.has(key)) {
+                const rawMain = new Uint16Array(msg.buffer);
+                if (msg.isSparse) {
+                    prepackedSparse = rawMain;
+                    vData = unpackSparseVoxels(rawMain);
+                } else {
+                    vData = rawMain;
+                }
+                ChunkSaveManager.modifiedChunks.set(key, vData);
+                if (ChunkSaveManager.sparseVoxelArchive) ChunkSaveManager.sparseVoxelArchive.delete(key);
+                if (typeof invalidateVoxelReadCache === "function") invalidateVoxelReadCache(key);
+            } else {
+                vData = ChunkSaveManager.modifiedChunks.get(key);
+            }
+            ChunkSaveManager.decoratedChunks.add(key);
+
+            if (!vData || loadedChunks.has(key)) return;
+            if (pPos && !isChunkWithinRenderDistance(msg.cx, msg.cz, pCx, pCz)) return;
+
+            if (!chunkLightCache.has(key) && LightWorkerPool.isAvailable() && LightWorkerPool.hasCapacity() && !LightWorkerPool.isPending(key)) {
+                if (LightWorkerPool.request(msg.cx, msg.cz, vData, false, prepackedSparse)) {
+                    return;
+                }
+            }
+            enqueueChunkForBuild(key);
+        }
+
+        function ensureWorker() {
+            if (initialized) return;
+            initialized = true;
+            if (typeof Worker === "undefined" || !FeatureRules) return;
+
+            try {
+                const w = new Worker("./world/decoration_worker.js", { type: "module" });
+                w.onmessage = onWorkerMessage;
+                w.onerror = (err) => {
+                    console.warn("[DecorationWorker] エラー発生のためメインスレッド装飾へフォールバック:", err.message || err);
+                    available = false;
+                    inFlight.clear();
+                    workerBaseKeys.clear();
+                };
+                worker = w;
+                available = true;
+            } catch (err) {
+                console.warn("[DecorationWorker] 初期化スキップ（メインスレッド装飾を使用）:", err);
+                available = false;
+            }
+        }
+
+        return {
+            reset(seed) {
+                generation++;
+                inFlight.clear();
+                workerBaseKeys.clear();
+                ensureWorker();
+                if (!available || !worker) return;
+                const { msg, transferables } = buildInitPayload(seed);
+                worker.postMessage(msg, transferables);
+            },
+
+            isAvailable() {
+                return available;
+            },
+
+            hasCapacity() {
+                return available && inFlight.size < 24;
+            },
+
+            isPending(key) {
+                return inFlight.has(key);
+            },
+
+            hasBase(key) {
+                return workerBaseKeys.has(key);
+            },
+
+            get pendingCount() {
+                return inFlight.size;
+            },
+
+            get cachedBaseCount() {
+                return workerBaseKeys.size;
+            },
+
+            updateCenter(pCx, pCz, renderDist) {
+                if (!available || !worker) return;
+                const maxR = Math.max(renderDist + 3.0, 6.0);
+                worker.postMessage({ type: "center", gen: generation, pCx: pCx | 0, pCz: pCz | 0, maxRetainR2: maxR * maxR });
+            },
+
+            ingestBase(cx, cz, key, buffer, biome24Buffer = null, isSparse = false) {
+                if (!available || !worker || workerBaseKeys.has(key)) return;
+                workerBaseKeys.add(key);
+                const transferables = [buffer];
+                if (biome24Buffer) transferables.push(biome24Buffer);
+                worker.postMessage({
+                    type: "ingestBase",
+                    gen: generation,
+                    key,
+                    cx: cx | 0,
+                    cz: cz | 0,
+                    isSparse: !!isSparse,
+                    buffer,
+                    biome24Buffer,
+                    featuresDone: false,
+                    decoratedDone: false,
+                    playerMod: false,
+                    sentToMain: false
+                }, transferables);
+            },
+
+            syncFromMain(cx, cz, key, voxelData, isPlayerMod, featuresDone, decoratedDone) {
+                if (!available || !worker || !voxelData || workerBaseKeys.has(key)) return;
+                workerBaseKeys.add(key);
+                const packed = packSparseVoxels(voxelData);
+                const transferables = [packed.buffer];
+                let biome24Buf = null;
+                const cachedB24 = ChunkSaveManager.workerBiomeAreaCache && ChunkSaveManager.workerBiomeAreaCache.get(key);
+                if (cachedB24) {
+                    const bCopy = new Uint8Array(cachedB24);
+                    biome24Buf = bCopy.buffer;
+                    transferables.push(biome24Buf);
+                }
+                worker.postMessage({
+                    type: "ingestBase",
+                    gen: generation,
+                    key,
+                    cx: cx | 0,
+                    cz: cz | 0,
+                    isSparse: true,
+                    buffer: packed.buffer,
+                    biome24Buffer: biome24Buf,
+                    featuresDone: !!featuresDone,
+                    decoratedDone: !!decoratedDone,
+                    playerMod: !!isPlayerMod,
+                    sentToMain: true
+                }, transferables);
+            },
+
+            markPlayerModified(key) {
+                if (!available || !worker || !workerBaseKeys.has(key)) return;
+                worker.postMessage({ type: "markPlayerMod", gen: generation, key });
+            },
+
+            request(cx, cz) {
+                if (!available || !worker) return false;
+                const key = encodeChunkKey(cx, cz);
+                if (inFlight.has(key) || inFlight.size >= 24) return false;
+                inFlight.add(key);
+                worker.postMessage({ type: "decorate", gen: generation, key, cx: cx | 0, cz: cz | 0 });
+                return true;
+            },
+
+            evictKeys(keys) {
+                if (!available || !worker || !keys || keys.length === 0) return;
+                for (let i = 0; i < keys.length; i++) {
+                    workerBaseKeys.delete(keys[i]);
+                }
+                worker.postMessage({ type: "evict", gen: generation, keys });
+            },
+
+            evictDistant(pCx, pCz, isWithinRetainFn, maxPerCall = 32) {
+                if (!available || !worker || workerBaseKeys.size === 0) return 0;
+                const toEvict = [];
+                const loadedChunks = getLoadedChunks();
+                for (const key of workerBaseKeys) {
+                    if (inFlight.has(key) || loadedChunks.has(key)) continue;
+                    const cx = (key >> 16);
+                    const cz = (key << 16) >> 16;
+                    if (!isWithinRetainFn(cx, cz, pCx, pCz)) {
+                        toEvict.push(key);
+                        if (toEvict.length >= maxPerCall) break;
+                    }
+                }
+                if (toEvict.length > 0) {
+                    this.evictKeys(toEvict);
+                }
+                return toEvict.length;
+            }
+        };
+    })();
+
     return {
         TerrainWorkerPool,
+        DecorationWorkerPool,
         LightWorkerPool,
         MeshWorkerPool
     };

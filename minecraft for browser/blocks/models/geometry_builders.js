@@ -79,6 +79,62 @@ export function mergeGeometriesPreservingGroups(geometries) {
     return merged;
 }
 
+/**
+ * ジオメトリの各三角形を法線方向 (0:+X..5:-Z) × materialIndex ごとに並べ替えて group 分割する
+ * （chunk_mesher / mesh_worker の BakedModel 面別シェーディング＆隣接ライト参照へ完全適合）
+ */
+function splitGroupsByFaceNormal(geom) {
+    if (!geom || !geom.index || !geom.attributes.normal) return geom;
+    const indexArr = geom.index.array;
+    const normArr = geom.attributes.normal.array;
+    const totalIdx = indexArr.length;
+    const origGroups = (geom.groups && geom.groups.length > 0)
+        ? geom.groups
+        : [{ start: 0, count: totalIdx, materialIndex: 0 }];
+
+    const buckets = new Map();
+    for (let g = 0; g < origGroups.length; g++) {
+        const grp = origGroups[g];
+        const end = Math.min(grp.start + grp.count, totalIdx);
+        const matIdx = grp.materialIndex | 0;
+        for (let i = grp.start; i + 2 < end; i += 3) {
+            const vi = indexArr[i] * 3;
+            const nx = normArr[vi];
+            const ny = normArr[vi + 1];
+            const nz = normArr[vi + 2];
+            const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
+            let dir;
+            if (ax >= ay && ax >= az) dir = nx > 0 ? 0 : 1;
+            else if (ay >= ax && ay >= az) dir = ny > 0 ? 2 : 3;
+            else dir = nz > 0 ? 4 : 5;
+
+            const bKey = (dir << 16) | (matIdx & 0xFFFF);
+            let list = buckets.get(bKey);
+            if (!list) {
+                list = [];
+                buckets.set(bKey, list);
+            }
+            list.push(indexArr[i], indexArr[i + 1], indexArr[i + 2]);
+        }
+    }
+
+    const newIdx = (indexArr instanceof Uint32Array)
+        ? new Uint32Array(totalIdx)
+        : new Uint16Array(totalIdx);
+    geom.clearGroups();
+    let offset = 0;
+    for (const [bKey, list] of buckets.entries()) {
+        const count = list.length;
+        if (count === 0) continue;
+        const matIdx = bKey & 0xFFFF;
+        for (let k = 0; k < count; k++) newIdx[offset + k] = list[k];
+        geom.addGroup(offset, count, matIdx);
+        offset += count;
+    }
+    geom.setIndex(new THREE.BufferAttribute(newIdx, 1));
+    return geom;
+}
+
 // 形状ごとのビルダー関数マップ（ストラテジーパターン）
 const GEOMETRY_BUILDERS = {
     cube: () => {
@@ -139,6 +195,8 @@ const GEOMETRY_BUILDERS = {
         upper.translate(0.75, 0.75, 0.5);
 
         const merged = BufferGeometryUtils.mergeBufferGeometries([lower, upper], true);
+        lower.dispose();
+        upper.dispose();
         const posAttr = merged.getAttribute('position');
         const normAttr = merged.getAttribute('normal');
         const uvAttr = merged.getAttribute('uv');
@@ -244,7 +302,7 @@ const GEOMETRY_BUILDERS = {
             uvAttr.setXY(i, u, v);
         }
         uvAttr.needsUpdate = true;
-        return geom;
+        return splitGroupsByFaceNormal(geom);
     },
     pane: (config, meta) => {
         const { n, s, e, w } = getSideConnections(meta);
@@ -694,7 +752,11 @@ const GEOMETRY_BUILDERS = {
         if (upS) geoms.push(makeUpQuad(Math.PI, 0.5, 0.984));
         if (upN) geoms.push(makeUpQuad(0, 0.5, 0.016));
 
-        return mergeGeometriesPreservingGroups(geoms);
+        const mergedWire = mergeGeometriesPreservingGroups(geoms);
+        if (geoms.length > 1) {
+            for (let i = 0; i < geoms.length; i++) geoms[i].dispose();
+        }
+        return mergedWire;
     },
     torch: (config, meta = 0) => {
         const mount = Math.min(meta & 7, 4);
@@ -720,7 +782,7 @@ const GEOMETRY_BUILDERS = {
 
         geom.clearGroups();
         geom.addGroup(0, geom.index.count, 0);
-        return geom;
+        return splitGroupsByFaceNormal(geom);
     },
     redstone_torch: (config, meta = 0) => {
         const mount = Math.min(meta & 7, 4);
@@ -813,6 +875,8 @@ const GEOMETRY_BUILDERS = {
         handle.addGroup(0, handle.index.count, 2);
 
         const merged = mergeGeometriesPreservingGroups([base, handle]);
+        base.dispose();
+        handle.dispose();
 
         if (mount === 0) {
             merged.translate(0.5, 0.0, 0.5);
@@ -836,7 +900,7 @@ const GEOMETRY_BUILDERS = {
             merged.translate(0.5, 1.0, 0.5);
         }
 
-        return merged;
+        return splitGroupsByFaceNormal(merged);
     },
     repeater: (config, meta = 0) => {
         const hasId = !!(config && typeof config.id === "number");

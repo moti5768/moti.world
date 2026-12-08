@@ -1,13 +1,15 @@
 "use strict";
 import { createBeta18TerrainEngine } from './world/beta18_terrain.js';
+import { packSparseVoxels } from './world/sparse_chunk.js';
 
 /* ======================================================
    【基本地形生成 Web Worker】(terrain_worker.js)
    - world/beta18_terrain.js を script.js と 100% 共有
-   - 生成済み Uint16Array(65536) を Transferable でゼロコピー返却
+   - 再利用スクラッチでゼロGC生成 → 疎セクション圧縮して Transferable 返却
    ====================================================== */
 
 const terrainEngine = createBeta18TerrainEngine();
+const _terrainScratch = new Uint16Array(65536);
 let SEA_LEVEL = 62;
 let BLOCK_IDS = null;
 let BIOME_LIST = null;
@@ -55,17 +57,17 @@ self.onmessage = (e) => {
             }
         }
 
-        const data = new Uint16Array(65536);
         const biome24 = new Uint8Array(576);
         terrainEngine.generateChunkBaseTerrain(
             cx,
             cz,
-            data,
+            _terrainScratch,
             SEA_LEVEL,
             BLOCK_IDS,
             BIOME_LIST,
             biome24
         );
+        const packed = packSparseVoxels(_terrainScratch);
         self.postMessage({
             type: "chunk",
             gen: msg.gen,
@@ -73,8 +75,9 @@ self.onmessage = (e) => {
             cx,
             cz,
             isPrimary: !!msg.isPrimary,
-            buffer: data.buffer,
+            isSparse: true,
+            buffer: packed.buffer,
             biome24Buffer: biome24.buffer
-        }, [data.buffer, biome24.buffer]);
+        }, [packed.buffer, biome24.buffer]);
     }
 };

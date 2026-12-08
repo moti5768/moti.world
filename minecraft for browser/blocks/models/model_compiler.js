@@ -229,8 +229,11 @@ function normalToDirIndex(nx, ny, nz) {
  * - boxes（elements の回転後 AABB 配列：選択枠・衝突判定にそのまま利用可能）
  * をコンパイルする
  */
-export function compileJavaModelVariant(resolvedModel, rotXDeg = 0, rotYDeg = 0, fallbackTexture = null) {
-    const { textures, elements } = resolvedModel;
+/**
+ * 複数の { resolvedModel, rotXDeg, rotYDeg } を 1 つの BufferGeometry（(dir, matIdx) 単位グループ）へ統合コンパイルする
+ * （Java Edition の variants 単体モデルと multipart 合成モデルの両方を共通処理）
+ */
+export function compileJavaModelParts(partSpecs, fallbackTexture = null) {
     const matPathToIdx = new Map();
     const materialTextures = [];
 
@@ -245,31 +248,12 @@ export function compileJavaModelVariant(resolvedModel, rotXDeg = 0, rotYDeg = 0,
         return idx;
     };
 
-    // Java Edition blockstate 回転行列: T(+0.5) * Ry(-rotY) * Rx(-rotX) * T(-0.5)
-    const bsMat = new THREE.Matrix4();
-    const bsRotMat = new THREE.Matrix4();
-    const tmpMat = new THREE.Matrix4();
-
-    if (rotXDeg !== 0) {
-        tmpMat.makeRotationX(-THREE.MathUtils.degToRad(rotXDeg));
-        bsRotMat.premultiply(tmpMat);
-    }
-    if (rotYDeg !== 0) {
-        tmpMat.makeRotationY(-THREE.MathUtils.degToRad(rotYDeg));
-        bsRotMat.premultiply(tmpMat);
-    }
-
-    bsMat.makeTranslation(-0.5, -0.5, -0.5);
-    bsMat.premultiply(bsRotMat);
-    tmpMat.makeTranslation(0.5, 0.5, 0.5);
-    bsMat.premultiply(tmpMat);
-
-    // バケットキー: (dir << 16) | matIdx
-    // getBakedCustomTemplate は各 group の先頭頂点法線から dir と面シェーディング(fw)を決めるため、
-    // 同じ法線方向 & 同じマテリアルごとにグループを揃える
     const buckets = new Map();
     const boxes = [];
 
+    const bsMat = new THREE.Matrix4();
+    const bsRotMat = new THREE.Matrix4();
+    const tmpMat = new THREE.Matrix4();
     const vPos = new THREE.Vector3();
     const vNorm = new THREE.Vector3();
     const elemMat = new THREE.Matrix4();
@@ -277,112 +261,133 @@ export function compileJavaModelVariant(resolvedModel, rotXDeg = 0, rotYDeg = 0,
     const combinedMat = new THREE.Matrix4();
     const combinedRotMat = new THREE.Matrix4();
 
-    for (let e = 0; e < elements.length; e++) {
-        const el = elements[e];
-        if (!el || !Array.isArray(el.from) || !Array.isArray(el.to)) continue;
+    for (let pIdx = 0; pIdx < partSpecs.length; pIdx++) {
+        const part = partSpecs[pIdx];
+        if (!part || !part.resolvedModel) continue;
+        const { textures, elements } = part.resolvedModel;
+        const rotXDeg = part.rotXDeg || 0;
+        const rotYDeg = part.rotYDeg || 0;
 
-        const fx = el.from[0], fy = el.from[1], fz = el.from[2];
-        const tx = el.to[0], ty = el.to[1], tz = el.to[2];
-        const x1 = fx / 16, y1 = fy / 16, z1 = fz / 16;
-        const x2 = tx / 16, y2 = ty / 16, z2 = tz / 16;
+        // Java Edition blockstate 回転行列: T(+0.5) * Ry(-rotY) * Rx(-rotX) * T(-0.5)
+        bsRotMat.identity();
+        if (rotXDeg !== 0) {
+            tmpMat.makeRotationX(-THREE.MathUtils.degToRad(rotXDeg));
+            bsRotMat.premultiply(tmpMat);
+        }
+        if (rotYDeg !== 0) {
+            tmpMat.makeRotationY(-THREE.MathUtils.degToRad(rotYDeg));
+            bsRotMat.premultiply(tmpMat);
+        }
 
-        // 要素単体の任意回転 (el.rotation)
-        elemMat.identity();
-        elemRotMat.identity();
-        if (el.rotation && typeof el.rotation.angle === 'number' && el.rotation.angle !== 0) {
-            const ox = (el.rotation.origin?.[0] ?? 8) / 16;
-            const oy = (el.rotation.origin?.[1] ?? 8) / 16;
-            const oz = (el.rotation.origin?.[2] ?? 8) / 16;
-            const rad = THREE.MathUtils.degToRad(el.rotation.angle);
-            if (el.rotation.axis === 'x') elemRotMat.makeRotationX(rad);
-            else if (el.rotation.axis === 'y') elemRotMat.makeRotationY(rad);
-            else if (el.rotation.axis === 'z') elemRotMat.makeRotationZ(rad);
+        bsMat.makeTranslation(-0.5, -0.5, -0.5);
+        bsMat.premultiply(bsRotMat);
+        tmpMat.makeTranslation(0.5, 0.5, 0.5);
+        bsMat.premultiply(tmpMat);
 
-            elemMat.makeTranslation(-ox, -oy, -oz);
-            elemMat.premultiply(elemRotMat);
-            if (el.rotation.rescale) {
-                const s = 1.0 / Math.cos(Math.abs(rad));
-                if (el.rotation.axis === 'x') tmpMat.makeScale(1, s, s);
-                else if (el.rotation.axis === 'y') tmpMat.makeScale(s, 1, s);
-                else if (el.rotation.axis === 'z') tmpMat.makeScale(s, s, 1);
+        for (let e = 0; e < elements.length; e++) {
+            const el = elements[e];
+            if (!el || !Array.isArray(el.from) || !Array.isArray(el.to)) continue;
+
+            const fx = el.from[0], fy = el.from[1], fz = el.from[2];
+            const tx = el.to[0], ty = el.to[1], tz = el.to[2];
+            const x1 = fx / 16, y1 = fy / 16, z1 = fz / 16;
+            const x2 = tx / 16, y2 = ty / 16, z2 = tz / 16;
+
+            elemMat.identity();
+            elemRotMat.identity();
+            if (el.rotation && typeof el.rotation.angle === 'number' && el.rotation.angle !== 0) {
+                const ox = (el.rotation.origin?.[0] ?? 8) / 16;
+                const oy = (el.rotation.origin?.[1] ?? 8) / 16;
+                const oz = (el.rotation.origin?.[2] ?? 8) / 16;
+                const rad = THREE.MathUtils.degToRad(el.rotation.angle);
+                if (el.rotation.axis === 'x') elemRotMat.makeRotationX(rad);
+                else if (el.rotation.axis === 'y') elemRotMat.makeRotationY(rad);
+                else if (el.rotation.axis === 'z') elemRotMat.makeRotationZ(rad);
+
+                elemMat.makeTranslation(-ox, -oy, -oz);
+                elemMat.premultiply(elemRotMat);
+                if (el.rotation.rescale) {
+                    const s = 1.0 / Math.cos(Math.abs(rad));
+                    if (el.rotation.axis === 'x') tmpMat.makeScale(1, s, s);
+                    else if (el.rotation.axis === 'y') tmpMat.makeScale(s, 1, s);
+                    else if (el.rotation.axis === 'z') tmpMat.makeScale(s, s, 1);
+                    elemMat.premultiply(tmpMat);
+                }
+                tmpMat.makeTranslation(ox, oy, oz);
                 elemMat.premultiply(tmpMat);
             }
-            tmpMat.makeTranslation(ox, oy, oz);
-            elemMat.premultiply(tmpMat);
-        }
 
-        combinedMat.copy(elemMat).premultiply(bsMat);
-        combinedRotMat.copy(elemRotMat).premultiply(bsRotMat);
+            combinedMat.copy(elemMat).premultiply(bsMat);
+            combinedRotMat.copy(elemRotMat).premultiply(bsRotMat);
 
-        // 要素の8頂点から回転済み AABB を自動算出（選択枠・衝突判定用）
-        const box = new THREE.Box3();
-        for (let cx = 0; cx < 2; cx++) {
-            for (let cy = 0; cy < 2; cy++) {
-                for (let cz = 0; cz < 2; cz++) {
-                    vPos.set(cx ? x2 : x1, cy ? y2 : y1, cz ? z2 : z1).applyMatrix4(combinedMat);
-                    box.expandByPoint(vPos);
+            const box = new THREE.Box3();
+            for (let cx = 0; cx < 2; cx++) {
+                for (let cy = 0; cy < 2; cy++) {
+                    for (let cz = 0; cz < 2; cz++) {
+                        vPos.set(cx ? x2 : x1, cy ? y2 : y1, cz ? z2 : z1).applyMatrix4(combinedMat);
+                        box.expandByPoint(vPos);
+                    }
                 }
             }
-        }
-        boxes.push(box);
+            boxes.push(box);
 
-        if (!el.faces || typeof el.faces !== 'object') continue;
+            if (!el.faces || typeof el.faces !== 'object') continue;
 
-        for (let fi = 0; fi < FACE_NAMES.length; fi++) {
-            const faceName = FACE_NAMES[fi];
-            const faceDef = el.faces[faceName];
-            if (!faceDef) continue;
+            for (let fi = 0; fi < FACE_NAMES.length; fi++) {
+                const faceName = FACE_NAMES[fi];
+                const faceDef = el.faces[faceName];
+                if (!faceDef) continue;
 
-            const texPath = resolveTextureRef(faceDef.texture, textures);
-            const matIdx = getMatIdx(texPath);
+                const texPath = resolveTextureRef(faceDef.texture, textures);
+                const matIdx = getMatIdx(texPath);
 
-            const corners = getFaceCorners(faceName, x1, y1, z1, x2, y2, z2);
-            const baseNorm = FACE_LOCAL_NORMALS[faceName];
-            vNorm.set(baseNorm[0], baseNorm[1], baseNorm[2]).applyMatrix4(combinedRotMat).normalize();
-            const dir = normalToDirIndex(vNorm.x, vNorm.y, vNorm.z);
+                const corners = getFaceCorners(faceName, x1, y1, z1, x2, y2, z2);
+                const baseNorm = FACE_LOCAL_NORMALS[faceName];
+                vNorm.set(baseNorm[0], baseNorm[1], baseNorm[2]).applyMatrix4(combinedRotMat).normalize();
+                const dir = normalToDirIndex(vNorm.x, vNorm.y, vNorm.z);
 
-            const uvArr = Array.isArray(faceDef.uv)
-                ? faceDef.uv
-                : getDefaultFaceUv(faceName, fx, fy, fz, tx, ty, tz);
+                const uvArr = Array.isArray(faceDef.uv)
+                    ? faceDef.uv
+                    : getDefaultFaceUv(faceName, fx, fy, fz, tx, ty, tz);
 
-            const uMin = uvArr[0] / 16;
-            const vTop = 1.0 - (uvArr[1] / 16);
-            const uMax = uvArr[2] / 16;
-            const vBot = 1.0 - (uvArr[3] / 16);
+                const uMin = uvArr[0] / 16;
+                const vTop = 1.0 - (uvArr[1] / 16);
+                const uMax = uvArr[2] / 16;
+                const vBot = 1.0 - (uvArr[3] / 16);
 
-            const uvCorners = [
-                [uMin, vTop], // TL
-                [uMax, vTop], // TR
-                [uMax, vBot], // BR
-                [uMin, vBot]  // BL
-            ];
-            const uvShift = (((faceDef.rotation | 0) / 90) | 0) & 3;
+                const uvCorners = [
+                    [uMin, vTop], // TL
+                    [uMax, vTop], // TR
+                    [uMax, vBot], // BR
+                    [uMin, vBot]  // BL
+                ];
+                const uvShift = (((faceDef.rotation | 0) / 90) | 0) & 3;
 
-            const bucketKey = (dir << 16) | matIdx;
-            let bucket = buckets.get(bucketKey);
-            if (!bucket) {
-                bucket = { matIdx, pos: [], norm: [], uv: [], idx: [], vCount: 0 };
-                buckets.set(bucketKey, bucket);
+                const bucketKey = (dir << 16) | matIdx;
+                let bucket = buckets.get(bucketKey);
+                if (!bucket) {
+                    bucket = { matIdx, pos: [], norm: [], uv: [], idx: [], vCount: 0 };
+                    buckets.set(bucketKey, bucket);
+                }
+
+                const vBase = bucket.vCount;
+                for (let k = 0; k < 4; k++) {
+                    const c = corners[k];
+                    vPos.set(c[0], c[1], c[2]).applyMatrix4(combinedMat);
+                    bucket.pos.push(vPos.x, vPos.y, vPos.z);
+                    bucket.norm.push(vNorm.x, vNorm.y, vNorm.z);
+
+                    const uvC = uvCorners[(k - uvShift + 4) & 3];
+                    bucket.uv.push(uvC[0], uvC[1]);
+                }
+
+                // CCW 2三角形: (TL, BL, BR) & (TL, BR, TR)
+                bucket.idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
+                bucket.vCount += 4;
             }
-
-            const vBase = bucket.vCount;
-            for (let k = 0; k < 4; k++) {
-                const c = corners[k];
-                vPos.set(c[0], c[1], c[2]).applyMatrix4(combinedMat);
-                bucket.pos.push(vPos.x, vPos.y, vPos.z);
-                bucket.norm.push(vNorm.x, vNorm.y, vNorm.z);
-
-                const uvC = uvCorners[(k - uvShift + 4) & 3];
-                bucket.uv.push(uvC[0], uvC[1]);
-            }
-
-            // CCW 2三角形: (TL, BL, BR) & (TL, BR, TR)
-            bucket.idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
-            bucket.vCount += 4;
         }
     }
 
-    // 全バケットを1つの BufferGeometry へ結合し、各 (dir, matIdx) ごとに group を付与
     let totalVerts = 0;
     let totalIndices = 0;
     for (const b of buckets.values()) {
@@ -427,6 +432,10 @@ export function compileJavaModelVariant(resolvedModel, rotXDeg = 0, rotYDeg = 0,
     };
 }
 
+export function compileJavaModelVariant(resolvedModel, rotXDeg = 0, rotYDeg = 0, fallbackTexture = null) {
+    return compileJavaModelParts([{ resolvedModel, rotXDeg, rotYDeg }], fallbackTexture);
+}
+
 /**
  * blockstates/*.json のキー ("" または "lit=true,facing=east") が指定 (blockId, meta) に一致するか判定
  */
@@ -444,6 +453,42 @@ function matchesBlockstateVariantKey(blockId, meta, keyStr) {
     return true;
 }
 
+/**
+ * Java Edition blockstates/*.json の multipart.when 条件（AND / OR / "|"区切り多値）を評価する
+ */
+function matchesMultipartWhen(blockId, meta, whenDef) {
+    if (!whenDef || typeof whenDef !== 'object') return true;
+    if (Array.isArray(whenDef.OR)) {
+        for (let i = 0; i < whenDef.OR.length; i++) {
+            if (matchesMultipartWhen(blockId, meta, whenDef.OR[i])) return true;
+        }
+        return false;
+    }
+    if (Array.isArray(whenDef.AND)) {
+        for (let i = 0; i < whenDef.AND.length; i++) {
+            if (!matchesMultipartWhen(blockId, meta, whenDef.AND[i])) return false;
+        }
+        return true;
+    }
+    const keys = Object.keys(whenDef);
+    for (let i = 0; i < keys.length; i++) {
+        const propName = keys[i];
+        const actual = getBlockStateProp(blockId, meta, propName);
+        if (actual === undefined) return false;
+        const actualStr = String(actual);
+        const expectedList = String(whenDef[propName]).split('|');
+        let matched = false;
+        for (let j = 0; j < expectedList.length; j++) {
+            if (expectedList[j].trim() === actualStr) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return true;
+}
+
 async function getOrCompileVariant(modelId, rotX, rotY, assetRoot, fallbackTexture) {
     const cacheKey = `${assetRoot}|${modelId}|${rotX}|${rotY}`;
     if (_compiledVariantCache.has(cacheKey)) {
@@ -451,6 +496,31 @@ async function getOrCompileVariant(modelId, rotX, rotY, assetRoot, fallbackTextu
     }
     const resolved = await loadResolvedModelJson(modelId, assetRoot);
     const compiled = compileJavaModelVariant(resolved, rotX, rotY, fallbackTexture);
+    _compiledVariantCache.set(cacheKey, compiled);
+    return compiled;
+}
+
+async function getOrCompileMultipart(applySpecs, assetRoot, fallbackTexture) {
+    let cacheKey = `${assetRoot}|mp`;
+    for (let i = 0; i < applySpecs.length; i++) {
+        const s = applySpecs[i];
+        cacheKey += `|${s.model}:${s.x || 0}:${s.y || 0}`;
+    }
+    if (_compiledVariantCache.has(cacheKey)) {
+        return _compiledVariantCache.get(cacheKey);
+    }
+    const resolvedList = await Promise.all(
+        applySpecs.map((s) => loadResolvedModelJson(s.model, assetRoot))
+    );
+    const partSpecs = new Array(applySpecs.length);
+    for (let i = 0; i < applySpecs.length; i++) {
+        partSpecs[i] = {
+            resolvedModel: resolvedList[i],
+            rotXDeg: applySpecs[i].x || 0,
+            rotYDeg: applySpecs[i].y || 0
+        };
+    }
+    const compiled = compileJavaModelParts(partSpecs, fallbackTexture);
     _compiledVariantCache.set(cacheKey, compiled);
     return compiled;
 }
@@ -469,29 +539,55 @@ export async function applyJavaAssetsToBlockConfig(cfg, assetRoot = DEFAULT_ASSE
         const bsName = resolveBlockstateRelPath(cfg);
         const bsUrl = `${assetRoot}/blockstates/${bsName}.json`;
         const bsJson = await fetchJsonCached(bsUrl, _blockstateJsonCache);
-        const variantEntries = bsJson && bsJson.variants ? Object.entries(bsJson.variants) : [];
 
-        for (let m = 0; m < stateCount; m++) {
-            let matchedSpec = null;
-            for (let v = 0; v < variantEntries.length; v++) {
-                if (matchesBlockstateVariantKey(id, m, variantEntries[v][0])) {
-                    const rawSpec = variantEntries[v][1];
-                    matchedSpec = Array.isArray(rawSpec) ? rawSpec[0] : rawSpec;
-                    break;
+        if (bsJson && Array.isArray(bsJson.multipart)) {
+            const mpList = bsJson.multipart;
+            const tasks = new Array(stateCount);
+            for (let m = 0; m < stateCount; m++) {
+                const matchedApplies = [];
+                for (let p = 0; p < mpList.length; p++) {
+                    const rule = mpList[p];
+                    if (!rule || !rule.apply) continue;
+                    if (!matchesMultipartWhen(id, m, rule.when)) continue;
+                    const rawApply = Array.isArray(rule.apply) ? rule.apply[0] : rule.apply;
+                    if (rawApply && rawApply.model) matchedApplies.push(rawApply);
                 }
+                if (matchedApplies.length === 0) continue;
+                const metaIdx = m;
+                tasks[m] = getOrCompileMultipart(matchedApplies, assetRoot, cfg.fallbackTexture).then((compiled) => {
+                    geomsByMeta[metaIdx] = compiled.geometry;
+                    boxesByMeta[metaIdx] = compiled.boxes;
+                    texturesByMeta[metaIdx] = compiled.materialTextures;
+                });
             }
-            if (!matchedSpec || !matchedSpec.model) continue;
-
-            const compiled = await getOrCompileVariant(
-                matchedSpec.model,
-                matchedSpec.x || 0,
-                matchedSpec.y || 0,
-                assetRoot,
-                cfg.fallbackTexture
-            );
-            geomsByMeta[m] = compiled.geometry;
-            boxesByMeta[m] = compiled.boxes;
-            texturesByMeta[m] = compiled.materialTextures;
+            await Promise.all(tasks);
+        } else {
+            const variantEntries = bsJson && bsJson.variants ? Object.entries(bsJson.variants) : [];
+            const tasks = new Array(stateCount);
+            for (let m = 0; m < stateCount; m++) {
+                let matchedSpec = null;
+                for (let v = 0; v < variantEntries.length; v++) {
+                    if (matchesBlockstateVariantKey(id, m, variantEntries[v][0])) {
+                        const rawSpec = variantEntries[v][1];
+                        matchedSpec = Array.isArray(rawSpec) ? rawSpec[0] : rawSpec;
+                        break;
+                    }
+                }
+                if (!matchedSpec || !matchedSpec.model) continue;
+                const metaIdx = m;
+                tasks[m] = getOrCompileVariant(
+                    matchedSpec.model,
+                    matchedSpec.x || 0,
+                    matchedSpec.y || 0,
+                    assetRoot,
+                    cfg.fallbackTexture
+                ).then((compiled) => {
+                    geomsByMeta[metaIdx] = compiled.geometry;
+                    boxesByMeta[metaIdx] = compiled.boxes;
+                    texturesByMeta[metaIdx] = compiled.materialTextures;
+                });
+            }
+            await Promise.all(tasks);
         }
     } else if (cfg.modelFile) {
         const compiled = await getOrCompileVariant(
