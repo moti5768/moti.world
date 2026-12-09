@@ -6,6 +6,7 @@ import {
     getRawBlockId, getRawLocalState, packRawBlock
 } from './blockstate.js';
 import { BLOCK_TYPES } from './blocks.js';
+import { encodeWorldBlockKey as encodeBlockKey } from './world/tick_scheduler.js';
 
 /* ======================================================
    【レッドストーン信号伝播エンジン】(redstone_engine.js)
@@ -28,13 +29,6 @@ const DIR6_DZ = new Int8Array([0, 0, 0, 0, 1, -1]);
 const WIRE_CONN_DX = new Int8Array([0, 0, 1, -1]); // N, S, E, W
 const WIRE_CONN_DZ = new Int8Array([-1, 1, 0, 0]);
 const WIRE_CONN_BITS = new Int8Array([3, 2, 1, 0]);
-
-function encodeBlockKey(wx, wy, wz) {
-    const ox = (wx + 524288) & 0xFFFFF;
-    const oz = (wz + 524288) & 0xFFFFF;
-    const oy = wy & 0xFF;
-    return ox * 268435456 + (((oz << 8) | oy) >>> 0);
-}
 
 /**
  * ワールド参照・ブロック属性テーブル・TickScheduler を注入してレッドストーンエンジンを生成する

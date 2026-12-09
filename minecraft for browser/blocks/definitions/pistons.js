@@ -6,6 +6,7 @@ import {
 import {
     BLOCK_TYPES, defineBlocks, getBlockConfiguration, isSupportDependentBlock
 } from '../registry.js';
+import { encodeWorldBlockKey } from '../../world/tick_scheduler.js';
 
 // blockstates 配下のサブフォルダ設定
 const PISTON_BLOCKSTATE_FOLDER = "pistons";
@@ -50,7 +51,7 @@ export function registerPistonAnimator(fn) {
 }
 
 function pistonCoordKey(x, y, z) {
-    return `${x},${y},${z}`;
+    return encodeWorldBlockKey(x, y, z);
 }
 
 function isPistonId(id) {

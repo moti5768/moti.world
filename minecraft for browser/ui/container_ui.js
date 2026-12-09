@@ -1336,15 +1336,28 @@ export function createContainerUI(deps) {
         syncFurnaceProgressDOM(be);
     }
 
+    function serializeSlotsHash(slots) {
+        let out = "";
+        for (let i = 0; i < slots.length; i++) {
+            const s = slots[i];
+            if (s) {
+                out += `${s.key}:${s.count}:${s.durability ?? -1},`;
+            } else {
+                out += ",";
+            }
+        }
+        return out;
+    }
+
     function computeItemsHash(be, partnerBE = null) {
         if (!be) return "";
         if (be.type === "minecraft:furnace") {
             const d = be.data;
             return `f|${d.input?.key}:${d.input?.count}|${d.fuel?.key}:${d.fuel?.count}|${d.output?.key}:${d.output?.count}`;
         }
-        const h1 = be.data.slots.map(s => s ? `${s.key}:${s.count}:${s.durability ?? -1}` : "").join(",");
+        const h1 = serializeSlotsHash(be.data.slots);
         if (!partnerBE) return `c|${be.key}|${h1}`;
-        const h2 = partnerBE.data.slots.map(s => s ? `${s.key}:${s.count}:${s.durability ?? -1}` : "").join(",");
+        const h2 = serializeSlotsHash(partnerBE.data.slots);
         return `c2|${be.key}|${partnerBE.key}|${h1}|${h2}`;
     }
 

@@ -146,14 +146,6 @@ function pickPrimaryMaterial(mats) {
     return null;
 }
 
-function computeRedstoneWireHex(power) {
-    const f = Math.max(0, Math.min(15, power | 0)) / 15.0;
-    const r = Math.min(1.0, f * 0.6 + (f > 0 ? 0.4 : 0.3));
-    const g = Math.max(0.0, Math.min(1.0, f * f * 0.7 - 0.5));
-    const b = Math.max(0.0, Math.min(1.0, f * f * 0.6 - 0.7));
-    return ((Math.round(r * 255) & 255) << 16) | ((Math.round(g * 255) & 255) << 8) | (Math.round(b * 255) & 255);
-}
-
 function resolveBlockParticleVisual(blockType, worldX, worldY, worldZ, explicitMeta = null) {
     const id = blockType | 0;
     const cfg = getBlockConfiguration(id);
@@ -192,8 +184,6 @@ function resolveBlockParticleVisual(blockType, worldX, worldY, worldZ, explicitM
         tintHex = cfg._compiledVariants[maskedMeta].defaultColor;
     } else if (cfg && cfg.defaultColor !== undefined && cfg.defaultColor !== 0xffffff) {
         tintHex = cfg.defaultColor;
-    } else if (id === BLOCK_TYPES.REDSTONE_WIRE) {
-        tintHex = computeRedstoneWireHex(maskedMeta & 15);
     } else {
         const matBiomeTint = primaryMat?.userData?.biomeTint || primaryMat?.userData?.tintType || null;
         const cfgBiomeTint = cfg?.biomeTint

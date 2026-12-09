@@ -77,14 +77,6 @@ function isImageGrayscale(img) {
     }
 }
 
-function computeRedstoneWireHex(power) {
-    const f = Math.max(0, Math.min(15, power | 0)) / 15.0;
-    const r = Math.min(1.0, f * 0.6 + (f > 0 ? 0.4 : 0.3));
-    const g = Math.max(0.0, Math.min(1.0, f * f * 0.7 - 0.5));
-    const b = Math.max(0.0, Math.min(1.0, f * f * 0.6 - 0.7));
-    return ((Math.round(r * 255) & 255) << 16) | ((Math.round(g * 255) & 255) << 8) | (Math.round(b * 255) & 255);
-}
-
 function resolvePreviewTintHex(cfg, maskedMeta, origMat, img, faceIdx = -1) {
     if (origMat && origMat.color && origMat.color.getHex() !== 0xffffff) {
         return origMat.color.getHex();
@@ -100,9 +92,6 @@ function resolvePreviewTintHex(cfg, maskedMeta, origMat, img, faceIdx = -1) {
     }
     if (cfg && cfg.defaultColor !== undefined && cfg.defaultColor !== 0xffffff) {
         return cfg.defaultColor;
-    }
-    if (cfg && cfg.name === "redstone_wire") {
-        return computeRedstoneWireHex(maskedMeta & 15);
     }
 
     const shaderBiomeMode = origMat?.userData?.shaderUniforms?.biomeTintMode;

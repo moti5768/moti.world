@@ -3,6 +3,7 @@ import * as THREE from '../build/three.module.js';
 import {
     getRawBlockId, getRawLocalState, setBlockStateProp, packRawBlock
 } from '../blockstate.js';
+import { encodeWorldBlockKey as encodeCoordKey } from '../world/tick_scheduler.js';
 
 /* ======================================================
    【ピストン 3D スライドアニメーションエンジン】(blocks/piston_animator.js)
@@ -14,14 +15,6 @@ import {
 const _m1 = new THREE.Matrix4();
 const _r1 = new THREE.Matrix4();
 const _mTemp = new THREE.Matrix4();
-const _vNorm = new THREE.Vector3();
-
-function encodeCoordKey(wx, wy, wz) {
-    const ox = (wx + 524288) & 0xFFFFF;
-    const oz = (wz + 524288) & 0xFFFFF;
-    const oy = wy & 0xFF;
-    return ox * 268435456 + (((oz << 8) | oy) >>> 0);
-}
 
 export function createPistonAnimator(deps) {
     const {

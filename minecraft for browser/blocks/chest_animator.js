@@ -2,6 +2,7 @@
 import * as THREE from '../build/three.module.js';
 import { getRawBlockId, getRawLocalState } from '../blockstate.js';
 import { buildChestPartGeometries } from './models/geometry_builders.js';
+import { encodeWorldBlockKey as encodeCoordKey } from '../world/tick_scheduler.js';
 
 /* ======================================================
    【チェスト蓋開閉 3D アニメーションエンジン】(blocks/chest_animator.js)
@@ -12,13 +13,6 @@ import { buildChestPartGeometries } from './models/geometry_builders.js';
 const ROT_Y_TABLE = [0, Math.PI / 2, Math.PI, Math.PI * 1.5];
 const OPEN_SPEED = 3.2; // 約 0.31 秒で全開/全閉（Java Edition ChestLidController 準拠）
 const MAX_OPEN_RAD = Math.PI * 0.5;
-
-function encodeCoordKey(wx, wy, wz) {
-    const ox = (wx + 524288) & 0xFFFFF;
-    const oz = (wz + 524288) & 0xFFFFF;
-    const oy = wy & 0xFF;
-    return ox * 268435456 + (((oz << 8) | oy) >>> 0);
-}
 
 export function createChestAnimator(deps) {
     const {

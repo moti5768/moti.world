@@ -11,7 +11,6 @@ import {
 } from '../blockstate.js';
 import {
     getBlockConfiguration,
-    getCollisionBoxes,
     getCollisionBoxesReadOnly,
     calculatePlacementMeta,
     canPlaceBlockAt,
@@ -180,7 +179,7 @@ export function createBlockInteraction(deps) {
             if (!cfg || cfg.collision === false) return false;
 
             const geomType = cfg.geometryType || "cube";
-            const boxes = getCollisionBoxes(geomType, meta);
+            const boxes = getCollisionBoxesReadOnly(geomType, meta);
             const tMeta = getTransformMeta(blockId, meta);
 
             for (let i = 0; i < boxes.length; i++) {

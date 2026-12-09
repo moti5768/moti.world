@@ -29,6 +29,7 @@ export function createChunkWorkerPools(deps) {
         BLOCK_TYPES,
         blockLightOpacity,
         blockMayEmitLight,
+        getOpticalTables = null,
         isOpaqueBlock = null,
         isLeavesBlock = null,
         blockConfigFastArray = null,
@@ -62,6 +63,29 @@ export function createChunkWorkerPools(deps) {
         fastLeafChunkRadius = 3,
         farPlantChunkRadius = 6
     } = deps;
+
+    // DecorationWorker / LightWorker から届いた疎パック配列を MeshWorker へそのままゼロコピー中継する短命キャッシュ
+    const MAX_SPARSE_RELAY = 96;
+    const sparseVoxelRelay = new Map();
+    const sparseLightRelay = new Map();
+
+    function putSparseRelay(map, key, typedArr) {
+        if (map.has(key)) map.delete(key);
+        else if (map.size >= MAX_SPARSE_RELAY) {
+            map.delete(map.keys().next().value);
+        }
+        map.set(key, typedArr);
+    }
+
+    function invalidateSparseRelay(key) {
+        sparseVoxelRelay.delete(key);
+        sparseLightRelay.delete(key);
+    }
+
+    function clearSparseRelay() {
+        sparseVoxelRelay.clear();
+        sparseLightRelay.clear();
+    }
 
     // ------------------------------------------------------
     // 1. 基本地形生成 Web Worker プール（ゼロコピー転送・自動フォールバック）
@@ -278,7 +302,7 @@ export function createChunkWorkerPools(deps) {
             request(cx, cz) {
                 if (!available) return false;
                 dispatchOne(cx, cz, true);
-                if (inFlight.size < 96) {
+                if (inFlight.size < 128) {
                     for (let dx = -1; dx <= 1; dx++) {
                         for (let dz = -1; dz <= 1; dz++) {
                             if (dx === 0 && dz === 0) continue;
@@ -334,6 +358,9 @@ export function createChunkWorkerPools(deps) {
         }
 
         function buildOpticalTables() {
+            if (typeof getOpticalTables === "function") {
+                return getOpticalTables();
+            }
             const opacityByRaw = new Uint8Array(65536);
             const emissionByRaw = new Uint8Array(65536);
             for (let raw = 1; raw < 65536; raw++) {
@@ -411,6 +438,11 @@ export function createChunkWorkerPools(deps) {
             // 隣接4チャンクと双方向境界同期し、影響セクションが少数なら該当セクションだけ差分更新する
             _workerLightDirtySet.clear();
             syncBorderLightFromNeighbors(key, voxelData, _workerLightDirtySet);
+            if (msg.isSparse && !_workerLightDirtySet.has(key)) {
+                putSparseRelay(sparseLightRelay, key, rawLight);
+            } else {
+                sparseLightRelay.delete(key);
+            }
             for (const [dKey, dMask] of _workerLightDirtySet.entries()) {
                 if (dKey === key || !loadedChunks.has(dKey)) continue;
                 if (MeshWorkerPool.isPending(dKey)) continue;
@@ -442,9 +474,39 @@ export function createChunkWorkerPools(deps) {
                 onLightReady(msg.cx, msg.cz);
             }
             if (loadedChunks.has(key)) {
-                pendingChunkUpdates.add(key);
+                if (
+                    !MeshWorkerPool.isAvailable() ||
+                    !MeshWorkerPool.hasCapacity() ||
+                    MeshWorkerPool.isPending(key) ||
+                    !MeshWorkerPool.request(msg.cx, msg.cz, voxelData, lightData, true)
+                ) {
+                    pendingChunkUpdates.add(key);
+                }
             } else if (isChunkWithinRenderDistance(msg.cx, msg.cz, pCx, pCz)) {
-                enqueueChunkForBuild(key);
+                let canMeshNow = MeshWorkerPool.isAvailable() && MeshWorkerPool.hasCapacity() && !MeshWorkerPool.isPending(key);
+                if (canMeshNow) {
+                    const dcx = msg.cx - pCx;
+                    const dcz = msg.cz - pCz;
+                    if ((dcx * dcx + dcz * dcz) <= (farMergeChunkRadius * farMergeChunkRadius)) {
+                        const nCoords = [
+                            [msg.cx + 1, msg.cz], [msg.cx - 1, msg.cz],
+                            [msg.cx, msg.cz + 1], [msg.cx, msg.cz - 1]
+                        ];
+                        for (let ni = 0; ni < 4; ni++) {
+                            const ncx = nCoords[ni][0];
+                            const ncz = nCoords[ni][1];
+                            if (!isChunkWithinRenderDistance(ncx, ncz, pCx, pCz)) continue;
+                            const nKey = encodeChunkKey(ncx, ncz);
+                            if (!chunkLightCache.has(nKey) || LightWorkerPool.isPending(nKey)) {
+                                canMeshNow = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!canMeshNow || !MeshWorkerPool.request(msg.cx, msg.cz, voxelData, lightData, false)) {
+                    enqueueChunkForBuild(key);
+                }
             }
         }
 
@@ -480,6 +542,7 @@ export function createChunkWorkerPools(deps) {
                 generation++;
                 inFlight.clear();
                 workerLoads.fill(0);
+                sparseLightRelay.clear();
                 ensureWorkers();
                 if (!available) return;
 
@@ -508,7 +571,7 @@ export function createChunkWorkerPools(deps) {
             },
 
             hasCapacity() {
-                return available && inFlight.size < 40;
+                return available && inFlight.size < 64;
             },
 
             isPending(key) {
@@ -525,7 +588,7 @@ export function createChunkWorkerPools(deps) {
                 const chunkLightCache = getChunkLightCache();
                 if (inFlight.has(key)) return false;
                 if (!forceRecompute && chunkLightCache.has(key)) return false;
-                if (inFlight.size >= 40) return false;
+                if (inFlight.size >= 64) return false;
 
                 const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
@@ -770,6 +833,7 @@ export function createChunkWorkerPools(deps) {
                 workerLoads.fill(0);
                 readyQueue.length = 0;
                 readyKeys.clear();
+                clearSparseRelay();
                 ensureWorkers();
                 postInitToWorkers();
             },
@@ -799,7 +863,7 @@ export function createChunkWorkerPools(deps) {
             },
 
             hasCapacity() {
-                return available && inFlight.size < 32;
+                return available && inFlight.size < 48;
             },
 
             isPending(key) {
@@ -852,17 +916,28 @@ export function createChunkWorkerPools(deps) {
                 const loadedChunks = getLoadedChunks();
                 if (inFlight.has(key) || readyKeys.has(key)) return false;
                 if (!isRebuild && loadedChunks.has(key)) return false;
-                if (inFlight.size >= 32) return false;
+                if (inFlight.size >= 48) return false;
 
                 const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
+
+                let prepackedVox = null;
+                let prepackedLight = null;
+                if (!isRebuild) {
+                    prepackedVox = sparseVoxelRelay.get(key) || null;
+                    if (prepackedVox) sparseVoxelRelay.delete(key);
+                    prepackedLight = sparseLightRelay.get(key) || null;
+                    if (prepackedLight) sparseLightRelay.delete(key);
+                } else {
+                    invalidateSparseRelay(key);
+                }
 
                 const ChunkMesher = getChunkMesher();
                 const biomeInput = (typeof getChunkBiome24 === "function")
                     ? getChunkBiome24(cx, cz)
                     : getChunkBiomeColors(cx, cz);
                 const { payload, transferables } = ChunkMesher.packWorkerChunkJob(
-                    cx, cz, voxelData, lightMap, biomeInput
+                    cx, cz, voxelData, lightMap, biomeInput, prepackedVox, prepackedLight
                 );
 
                 let mergeFar = false;
@@ -1154,6 +1229,7 @@ export function createChunkWorkerPools(deps) {
                 if (msg.isSparse) {
                     prepackedSparse = rawMain;
                     vData = unpackSparseVoxels(rawMain);
+                    putSparseRelay(sparseVoxelRelay, key, rawMain);
                 } else {
                     vData = rawMain;
                 }
@@ -1203,6 +1279,7 @@ export function createChunkWorkerPools(deps) {
                 generation++;
                 inFlight.clear();
                 workerBaseKeys.clear();
+                sparseVoxelRelay.clear();
                 ensureWorker();
                 if (!available || !worker) return;
                 const { msg, transferables } = buildInitPayload(seed);
@@ -1214,7 +1291,7 @@ export function createChunkWorkerPools(deps) {
             },
 
             hasCapacity() {
-                return available && inFlight.size < 24;
+                return available && inFlight.size < 32;
             },
 
             isPending(key) {
@@ -1296,7 +1373,7 @@ export function createChunkWorkerPools(deps) {
             request(cx, cz) {
                 if (!available || !worker) return false;
                 const key = encodeChunkKey(cx, cz);
-                if (inFlight.has(key) || inFlight.size >= 24) return false;
+                if (inFlight.has(key) || inFlight.size >= 32) return false;
                 inFlight.add(key);
                 worker.postMessage({ type: "decorate", gen: generation, key, cx: cx | 0, cz: cz | 0 });
                 return true;
@@ -1335,6 +1412,8 @@ export function createChunkWorkerPools(deps) {
         TerrainWorkerPool,
         DecorationWorkerPool,
         LightWorkerPool,
-        MeshWorkerPool
+        MeshWorkerPool,
+        invalidateSparseRelay,
+        clearSparseRelay
     };
 }

@@ -4,6 +4,7 @@ import {
     getRawLocalState,
     getBlockLightEmissionForState
 } from '../blockstate.js';
+import { computeChunkInternalLightMap } from './initial_light_core.js';
 
 /* ======================================================
    【15段階 マイクラ準拠 ライティングエンジン】(world/lighting_engine.js)
@@ -36,10 +37,6 @@ const LIGHT_DIR_DX = new Int8Array([1, -1, 0, 0, 0, 0]);
 const LIGHT_DIR_DY = new Int8Array([0, 0, 1, -1, 0, 0]);
 const LIGHT_DIR_DZ = new Int8Array([0, 0, 0, 0, 1, -1]);
 
-// オーバーフローを構造的に防ぐリングバッファ（初期ライト構築用: 131072）
-const LIGHT_RING_SIZE = 131072;
-const LIGHT_RING_MASK = LIGHT_RING_SIZE - 1;
-
 // 2フェーズ インクリメンタル光源エンジン用リングバッファ（ワールド座標ベース: 32768）
 const INC_RING_SIZE = 32768;
 const INC_RING_MASK = INC_RING_SIZE - 1;
@@ -59,17 +56,40 @@ export function createLightingEngine(deps) {
 
     const CS = CHUNK_SIZE;
     const CH = CHUNK_HEIGHT;
-    const CS_CH = CS * CH;            // 4096
     const TOTAL_CELLS = CS * CH * CS; // 65536
-    const MOVE_OFFSETS = new Int32Array([CS_CH, -CS_CH, 1, -1, CH, -CH]);
 
     const chunkLightCache = new Map();
     const _localLightCoord = { cx: 0, cz: 0 };
 
-    const _sharedQueue = new Int32Array(LIGHT_RING_SIZE);
-    const _blockSeedIndices = new Int32Array(4096);
-    const _blockSeedLevels = new Uint8Array(4096);
-    const _colTopY = new Int16Array(256);
+    // 16bit raw -> 遮光度・発光度の高速テーブル（メインスレッド・LightWorker 共通）
+    const _opacityByRaw = new Uint8Array(65536);
+    const _emissionByRaw = new Uint8Array(65536);
+    let _opticalTablesDirty = true;
+
+    function ensureOpticalTables() {
+        if (!_opticalTablesDirty) return;
+        _opacityByRaw.fill(0);
+        _emissionByRaw.fill(0);
+        const maxId = blockLightOpacity.length;
+        for (let raw = 1; raw < 65536; raw++) {
+            const id = getRawBlockId(raw) | 0;
+            if (id <= 0 || id >= maxId) continue;
+            _opacityByRaw[raw] = blockLightOpacity[id];
+            if (blockMayEmitLight[id] !== 0) {
+                _emissionByRaw[raw] = getBlockLightEmissionForState(id, getRawLocalState(raw)) & 15;
+            }
+        }
+        _opticalTablesDirty = false;
+    }
+
+    function invalidateOpticalTables() {
+        _opticalTablesDirty = true;
+    }
+
+    function getOpticalTables() {
+        ensureOpticalTables();
+        return { opacityByRaw: _opacityByRaw, emissionByRaw: _emissionByRaw };
+    }
 
     const _incRemX = new Int32Array(INC_RING_SIZE);
     const _incRemY = new Int32Array(INC_RING_SIZE);
@@ -671,339 +691,16 @@ export function createLightingEngine(deps) {
         if (!lightData) {
             lightData = new Uint8Array(TOTAL_CELLS);
             chunkLightCache.set(chunkKey, lightData);
-        } else {
-            lightData.fill(0);
         }
 
-        const queue = _sharedQueue;
-        let head = 0, tail = 0;
-        const pushLocal = (idx) => {
-            if ((tail - head) < LIGHT_RING_MASK) {
-                queue[tail & LIGHT_RING_MASK] = idx;
-                tail++;
-            }
-        };
+        ensureOpticalTables();
+        computeChunkInternalLightMap(voxelData, lightData, _opacityByRaw, _emissionByRaw);
 
-        decodeChunkKey(chunkKey, _localLightCoord);
-        const cx = _localLightCoord.cx | 0;
-        const cz = _localLightCoord.cz | 0;
-        const baseX = cx << 4;
-        const baseZ = cz << 4;
-
-        const nMaps = new Array(6);
-        const nVoxels = new Array(6);
-        const nKeys = new Array(6);
-        for (let i = 0; i < 6; i++) {
-            if (i === 2 || i === 3) continue;
-            const ncx = (cx + LIGHT_DIR_DX[i]) | 0;
-            const ncz = (cz + LIGHT_DIR_DZ[i]) | 0;
-            const nk = encodeChunkKey(ncx, ncz);
-            nKeys[i] = nk;
-            nMaps[i] = chunkLightCache.get(nk) || null;
-            nVoxels[i] = getLoadedVoxelData(ncx, ncz);
+        const hadSelfPending = pendingChunkUpdates.has(chunkKey);
+        syncBorderLightFromNeighbors(chunkKey, voxelData, pendingChunkUpdates);
+        if (!hadSelfPending) {
+            pendingChunkUpdates.delete(chunkKey);
         }
-
-        _resetChunkCache();
-
-        // PHASE 1: 天空光 (SkyLight) ＋ 発光ブロック同時収集 ＋ 256列ハイトマップ記録
-        let bSeedCount = 0;
-
-        for (let x = 0; x < 16; x = (x + 1) | 0) {
-            const xBase = (x << 12) | 0;
-            const xCol = x << 4;
-            for (let z = 0; z < 16; z = (z + 1) | 0) {
-                const xzBase = (xBase | (z << 8)) | 0;
-                let y = 255;
-                while (y >= 0 && voxelData[xzBase | y] === 0) y = (y - 1) | 0;
-                if (y < 255) {
-                    lightData.fill(0xF0, xzBase + y + 1, xzBase + 256);
-                }
-
-                let topY = -1;
-                for (; y >= 0; y = (y - 1) | 0) {
-                    const idx = (xzBase | y) | 0;
-                    const raw = voxelData[idx];
-                    if (raw === 0) {
-                        lightData[idx] = 0xF0;
-                        continue;
-                    }
-                    const type = getRawBlockId(raw);
-                    const emit = getBlockLightEmission(type, getRawLocalState(raw));
-                    if (emit > 0 && bSeedCount < 4096) {
-                        _blockSeedIndices[bSeedCount] = idx;
-                        _blockSeedLevels[bSeedCount] = emit;
-                        bSeedCount++;
-                    }
-                    const opacity = blockLightOpacity[type];
-                    if (opacity === 0) {
-                        lightData[idx] = 0xF0;
-                    } else {
-                        topY = y;
-                        if (opacity < 15) {
-                            const atten = 15 - opacity;
-                            if (atten > 0) {
-                                lightData[idx] = (atten << 4);
-                                pushLocal(idx);
-                            }
-                        }
-                        y = (y - 1) | 0;
-                        break;
-                    }
-                }
-                _colTopY[xCol | z] = topY;
-
-                for (; y >= 0; y = (y - 1) | 0) {
-                    const idx = (xzBase | y) | 0;
-                    const raw = voxelData[idx];
-                    if (raw !== 0) {
-                        const type = getRawBlockId(raw);
-                        const emit = getBlockLightEmission(type, getRawLocalState(raw));
-                        if (emit > 0 && bSeedCount < 4096) {
-                            _blockSeedIndices[bSeedCount] = idx;
-                            _blockSeedLevels[bSeedCount] = emit;
-                            bSeedCount++;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 1-A2: ハイトマップ差分による崖面シード抽出（平地・空・地下の90%超を丸ごとスキップ）
-        for (let x = 0; x < 16; x = (x + 1) | 0) {
-            const xBase = (x << 12) | 0;
-            const xCol = x << 4;
-            for (let z = 0; z < 16; z = (z + 1) | 0) {
-                const myTop = _colTopY[xCol | z];
-                let maxNTop = myTop;
-                if (x < 15 && _colTopY[(xCol + 16) | z] > maxNTop) maxNTop = _colTopY[(xCol + 16) | z];
-                if (x > 0 && _colTopY[(xCol - 16) | z] > maxNTop) maxNTop = _colTopY[(xCol - 16) | z];
-                if (z < 15 && _colTopY[xCol | (z + 1)] > maxNTop) maxNTop = _colTopY[xCol | (z + 1)];
-                if (z > 0 && _colTopY[xCol | (z - 1)] > maxNTop) maxNTop = _colTopY[xCol | (z - 1)];
-
-                if (maxNTop <= myTop) continue;
-
-                const xzBase = (xBase | (z << 8)) | 0;
-                for (let y = myTop + 1; y <= maxNTop; y = (y + 1) | 0) {
-                    const idx = (xzBase | y) | 0;
-                    if (
-                        (x < 15 && lightData[idx + CS_CH] < 0xE0 && blockLightOpacity[getRawBlockId(voxelData[idx + CS_CH])] < 15) ||
-                        (x > 0 && lightData[idx - CS_CH] < 0xE0 && blockLightOpacity[getRawBlockId(voxelData[idx - CS_CH])] < 15) ||
-                        (z < 15 && lightData[idx + CH] < 0xE0 && blockLightOpacity[getRawBlockId(voxelData[idx + CH])] < 15) ||
-                        (z > 0 && lightData[idx - CH] < 0xE0 && blockLightOpacity[getRawBlockId(voxelData[idx - CH])] < 15)
-                    ) {
-                        pushLocal(idx);
-                    }
-                }
-            }
-        }
-
-        let crossSkyTail = 0;
-        for (let i = 0; i < 6; i = (i + 1) | 0) {
-            const nm = nMaps[i];
-            const nv = nVoxels[i];
-            if (!nm) continue;
-
-            for (let s = 0; s < 16; s = (s + 1) | 0) {
-                let x = 0, z = 0, nLx = 0, nLz = 0;
-                if (i === 0) { x = 15; z = s; nLx = 0; nLz = s; }
-                else if (i === 1) { x = 0; z = s; nLx = 15; nLz = s; }
-                else if (i === 4) { x = s; z = 15; nLx = s; nLz = 0; }
-                else if (i === 5) { x = s; z = 0; nLx = s; nLz = 15; }
-
-                const myCol = (z << 8) | (x << 12);
-                const nCol = (nLz << 8) | (nLx << 12);
-                const nWx = baseX + x + LIGHT_DIR_DX[i];
-                const nWz = baseZ + z + LIGHT_DIR_DZ[i];
-
-                for (let y = 0; y < 256; y = (y + 1) | 0) {
-                    const idx = myCol | y;
-                    const nIdx = nCol | y;
-                    const nSky = (nm[nIdx] >> 4) & 15;
-                    const mySky = (lightData[idx] >> 4) & 15;
-
-                    if (nSky > mySky + 1) {
-                        const myOp = getBlockLightOpacity(getRawBlockId(voxelData[idx]));
-                        if (myOp < 15) {
-                            const nextSky = nSky - (myOp > 1 ? myOp : 1);
-                            if (nextSky > mySky) {
-                                lightData[idx] = (nextSky << 4) | (lightData[idx] & 15);
-                                pushLocal(idx);
-                            }
-                        }
-                    } else if (nv && mySky > nSky + 1) {
-                        const nOp = getBlockLightOpacity(getRawBlockId(nv[nIdx]));
-                        if (nOp < 15) {
-                            const nextSky = mySky - (nOp > 1 ? nOp : 1);
-                            if (nextSky > nSky) {
-                                nm[nIdx] = (nextSky << 4) | (nm[nIdx] & 15);
-                                if (crossSkyTail < INC_RING_MASK) {
-                                    _incAddX[crossSkyTail] = nWx;
-                                    _incAddY[crossSkyTail] = y;
-                                    _incAddZ[crossSkyTail] = nWz;
-                                    crossSkyTail++;
-                                }
-                                pendingChunkUpdates.add(nKeys[i]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        while (head < tail) {
-            const idx = queue[head & LIGHT_RING_MASK] | 0;
-            head++;
-            const skyLight = (lightData[idx] >> 4) & 15;
-            if (skyLight <= 1) continue;
-
-            const y = idx & 255;
-            const z = (idx >> 8) & 15;
-            const x = idx >> 12;
-
-            for (let i = 0; i < 6; i = (i + 1) | 0) {
-                if ((i === 2 && y === 255) || (i === 3 && y === 0)) continue;
-
-                const isBorder = (i === 0 && x === 15) || (i === 1 && x === 0) || (i === 4 && z === 15) || (i === 5 && z === 0);
-                if (isBorder) {
-                    const nm = nMaps[i];
-                    const nv = nVoxels[i];
-                    if (nm && nv) {
-                        const nx = (i === 0) ? 0 : (i === 1) ? 15 : x;
-                        const nz = (i === 4) ? 0 : (i === 5) ? 15 : z;
-                        const nIdx = (y | (nz << 8) | (nx << 12)) | 0;
-                        const nOp = getBlockLightOpacity(getRawBlockId(nv[nIdx]));
-                        if (nOp < 15) {
-                            const nextSky = skyLight - (nOp > 1 ? nOp : 1);
-                            if (nextSky > ((nm[nIdx] >> 4) & 15)) {
-                                nm[nIdx] = (nextSky << 4) | (nm[nIdx] & 15);
-                                if (crossSkyTail < INC_RING_MASK) {
-                                    _incAddX[crossSkyTail] = baseX + x + LIGHT_DIR_DX[i];
-                                    _incAddY[crossSkyTail] = y;
-                                    _incAddZ[crossSkyTail] = baseZ + z + LIGHT_DIR_DZ[i];
-                                    crossSkyTail++;
-                                }
-                                pendingChunkUpdates.add(nKeys[i]);
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                const nIdx = (idx + MOVE_OFFSETS[i]) | 0;
-                const nOp = getBlockLightOpacity(getRawBlockId(voxelData[nIdx]));
-                if (nOp < 15) {
-                    const nextSky = (i === 3 && skyLight === 15) ? (15 - nOp) : (skyLight - (nOp > 1 ? nOp : 1));
-                    if (nextSky > ((lightData[nIdx] >> 4) & 15)) {
-                        lightData[nIdx] = (nextSky << 4) | (lightData[nIdx] & 15);
-                        pushLocal(nIdx);
-                    }
-                }
-            }
-        }
-
-        if (crossSkyTail > 0) {
-            _runSkyLightAddBFS(0, crossSkyTail, pendingChunkUpdates);
-        }
-
-        // PHASE 2: ブロック光 (BlockLight)
-        head = 0;
-        tail = 0;
-
-        for (let i = 0; i < bSeedCount; i = (i + 1) | 0) {
-            const idx = _blockSeedIndices[i];
-            const lvl = _blockSeedLevels[i];
-            lightData[idx] = (lightData[idx] & 0xF0) | lvl;
-            pushLocal(idx);
-        }
-
-        let crossBlkTail = 0;
-        for (let i = 0; i < 6; i = (i + 1) | 0) {
-            const nm = nMaps[i];
-            if (!nm) continue;
-
-            for (let s = 0; s < 16; s = (s + 1) | 0) {
-                let x = 0, z = 0, nLx = 0, nLz = 0;
-                if (i === 0) { x = 15; z = s; nLx = 0; nLz = s; }
-                else if (i === 1) { x = 0; z = s; nLx = 15; nLz = s; }
-                else if (i === 4) { x = s; z = 15; nLx = s; nLz = 0; }
-                else if (i === 5) { x = s; z = 0; nLx = s; nLz = 15; }
-
-                const myCol = (z << 8) | (x << 12);
-                const nCol = (nLz << 8) | (nLx << 12);
-
-                for (let y = 0; y < 256; y = (y + 1) | 0) {
-                    const nBlk = nm[nCol | y] & 15;
-                    if (nBlk <= 1) continue;
-
-                    const idx = myCol | y;
-                    const myOp = getBlockLightOpacity(getRawBlockId(voxelData[idx]));
-                    if (myOp >= 15) continue;
-
-                    const nextBlk = nBlk - (myOp > 1 ? myOp : 1);
-                    if (nextBlk > (lightData[idx] & 15)) {
-                        lightData[idx] = (lightData[idx] & 0xF0) | nextBlk;
-                        pushLocal(idx);
-                    }
-                }
-            }
-        }
-
-        while (head < tail) {
-            const idx = queue[head & LIGHT_RING_MASK] | 0;
-            head++;
-            const blockLight = lightData[idx] & 15;
-            if (blockLight <= 1) continue;
-
-            const y = idx & 255;
-            const z = (idx >> 8) & 15;
-            const x = idx >> 12;
-
-            for (let i = 0; i < 6; i = (i + 1) | 0) {
-                if ((i === 2 && y === 255) || (i === 3 && y === 0)) continue;
-
-                const isBorder = (i === 0 && x === 15) || (i === 1 && x === 0) || (i === 4 && z === 15) || (i === 5 && z === 0);
-                if (isBorder) {
-                    const nm = nMaps[i];
-                    const nv = nVoxels[i];
-                    if (nm && nv) {
-                        const nx = (i === 0) ? 0 : (i === 1) ? 15 : x;
-                        const nz = (i === 4) ? 0 : (i === 5) ? 15 : z;
-                        const nIdx = (y | (nz << 8) | (nx << 12)) | 0;
-                        const nOp = getBlockLightOpacity(getRawBlockId(nv[nIdx]));
-                        if (nOp < 15) {
-                            const nextBlk = blockLight - (nOp > 1 ? nOp : 1);
-                            if (nextBlk > (nm[nIdx] & 15)) {
-                                nm[nIdx] = (nm[nIdx] & 0xF0) | nextBlk;
-                                if (crossBlkTail < INC_RING_MASK) {
-                                    _incAddX[crossBlkTail] = baseX + x + LIGHT_DIR_DX[i];
-                                    _incAddY[crossBlkTail] = y;
-                                    _incAddZ[crossBlkTail] = baseZ + z + LIGHT_DIR_DZ[i];
-                                    crossBlkTail++;
-                                }
-                                pendingChunkUpdates.add(nKeys[i]);
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                const nIdx = (idx + MOVE_OFFSETS[i]) | 0;
-                const nOp = getBlockLightOpacity(getRawBlockId(voxelData[nIdx]));
-                if (nOp < 15) {
-                    const nextBlk = blockLight - (nOp > 1 ? nOp : 1);
-                    if (nextBlk > (lightData[nIdx] & 15)) {
-                        lightData[nIdx] = (lightData[nIdx] & 0xF0) | nextBlk;
-                        pushLocal(nIdx);
-                    }
-                }
-            }
-        }
-
-        if (crossBlkTail > 0) {
-            _runBlockLightAddBFS(0, crossBlkTail, pendingChunkUpdates);
-        }
-
-        _resetChunkCache();
         return lightData;
     }
 
@@ -1015,6 +712,8 @@ export function createLightingEngine(deps) {
         updateLightAtBlockChange,
         syncBorderLightFromNeighbors,
         generateChunkLightMap,
+        invalidateOpticalTables,
+        getOpticalTables,
         clear() {
             _resetChunkCache();
             chunkLightCache.clear();

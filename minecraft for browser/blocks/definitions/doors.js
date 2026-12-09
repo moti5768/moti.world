@@ -329,11 +329,10 @@ defineBlocks({
             bedDir: BED_DIRS,
             part: ['foot', 'head']
         },
-        previewState: 0,
+        previewState: { bedDir: 'north', part: 'head' },
         previewOptions: { scale: 1.65 },
         handScale: 0.56,
         dropScale: 0.36,
-        previewState: 4,
         placementRule: "bed",
         collision: true,
         customCollision: () => getCustomCollision("bed"),

@@ -66,12 +66,8 @@ const COLL_SNAP_EPS = 1e-4;
 const MAX_COLL_BOXES = 512;
 const PHYSICS_STEP_DT = 1;
 
-const COLLISION_DIRECTIONS = [
-    new THREE.Vector3(0, 1, 0),
-    new THREE.Vector3(1, 0, 0), new THREE.Vector3(-1, 0, 0),
-    new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0, -1),
-    new THREE.Vector3(0, -1, 0)
-];
+const FLUID_FLOW_DX = new Int8Array([1, -1, 0, 0]);
+const FLUID_FLOW_DZ = new Int8Array([0, 0, 1, -1]);
 
 export function createPhysicsEngine(deps) {
     const {
@@ -111,21 +107,15 @@ export function createPhysicsEngine(deps) {
     const _tempAABB = new THREE.Box3();
     const _collBoxes = new Float64Array(MAX_COLL_BOXES * 6);
     const _collRotBox = new THREE.Box3();
-    const _moveTempVec = new THREE.Vector3();
     const _playerSizeTmp = { h: PLAYER_HEIGHT, r: PLAYER_RADIUS - COLLISION_MARGIN };
     const _backoffOut = { dx: 0, dz: 0 };
 
     const _vForward = new THREE.Vector3();
     const _vRight = new THREE.Vector3();
-    const _vDesired = new THREE.Vector3();
-    const _tmpDesiredVel = new THREE.Vector3();
     const _ladderSizeTmp = { h: PLAYER_HEIGHT, r: PLAYER_RADIUS };
     const _ladderRotBox = new THREE.Box3();
     const _groundProbeBox = new THREE.Box3();
 
-    const _swimForward = new THREE.Vector3();
-    const _swimRight = new THREE.Vector3();
-    const _swimVel = new THREE.Vector3();
     const _swimLookDir = new THREE.Vector3();
     const _fluidFreeBox = new THREE.Box3();
     const _flowVecOut = { x: 0, y: 0, z: 0 };
@@ -933,10 +923,9 @@ export function createPhysicsEngine(deps) {
         let fy = 0.0;
         let fz = 0.0;
 
-        const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
         for (let i = 0; i < 4; i++) {
-            const dx = dirs[i][0];
-            const dz = dirs[i][1];
+            const dx = FLUID_FLOW_DX[i];
+            const dz = FLUID_FLOW_DZ[i];
             const nx = x + dx;
             const nz = z + dz;
             const nRaw = getFluidBlockRaw(nx, y, nz);
@@ -964,8 +953,8 @@ export function createPhysicsEngine(deps) {
         if (((getRawLocalState(myRaw) >> 3) & 1) !== 0) {
             let nearSolid = false;
             for (let i = 0; i < 4; i++) {
-                const nx = x + dirs[i][0];
-                const nz = z + dirs[i][1];
+                const nx = x + FLUID_FLOW_DX[i];
+                const nz = z + FLUID_FLOW_DZ[i];
                 const id0 = getRawBlockId(getFluidBlockRaw(nx, y, nz));
                 const id1 = getRawBlockId(getFluidBlockRaw(nx, y + 1, nz));
                 const c0 = id0 > 0 ? blockConfigFastArray[id0] : null;

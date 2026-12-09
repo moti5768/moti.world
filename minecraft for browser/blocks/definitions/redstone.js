@@ -6,7 +6,6 @@ import { defineBlocks } from '../registry.js';
 // blockstates 配下のサブフォルダ設定（フォルダ構成を変えたらここ1行だけで全量産ブロックへ反映）
 const BUTTON_BLOCKSTATE_FOLDER = "buttons";
 const PRESSURE_PLATE_BLOCKSTATE_FOLDER = "pressure_plate";
-const PLATE_BLOCKSTATE_FOLDER = "";
 
 // ボタン1行量産ヘルパー（今後シラカバ・マツ等を追加しても1行で完了）
 function buttonBlock(name, pressTicks, options = {}) {

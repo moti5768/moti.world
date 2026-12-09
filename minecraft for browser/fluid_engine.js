@@ -535,22 +535,44 @@ export function createFluidEngine(deps) {
             }
         }
 
-        // 先にロードされていた隣接4チャンク境界の流体も起動
-        for (let s = 0; s < 16; s++) {
-            for (let y = 1; y < chunkHeight; y++) {
-                const rE = getRaw(baseX + 16, y, baseZ + s);
-                if (rE > 0 && fluidFastMask[getRawBlockId(rE)] === 1) scheduleIfFluidExposed(baseX + 16, y, baseZ + s, rE);
+        // 先にロードされていた隣接4チャンク境界の流体も起動（未ロード辺の即スキップ＋上空空気帯の8段ジャンプ）
+        const scanNeighborEdge = (startX, startZ, stepX, stepZ) => {
+            if (getRaw(startX, 0, startZ) < 0) return;
+            for (let s = 0; s < 16; s++) {
+                const wx = startX + stepX * s;
+                const wz = startZ + stepZ * s;
 
-                const rW = getRaw(baseX - 1, y, baseZ + s);
-                if (rW > 0 && fluidFastMask[getRawBlockId(rW)] === 1) scheduleIfFluidExposed(baseX - 1, y, baseZ + s, rW);
+                let maxY = chunkHeight - 1;
+                while (maxY >= 8) {
+                    if (
+                        (getRaw(wx, maxY, wz) |
+                            getRaw(wx, maxY - 1, wz) |
+                            getRaw(wx, maxY - 2, wz) |
+                            getRaw(wx, maxY - 3, wz) |
+                            getRaw(wx, maxY - 4, wz) |
+                            getRaw(wx, maxY - 5, wz) |
+                            getRaw(wx, maxY - 6, wz) |
+                            getRaw(wx, maxY - 7, wz)) !== 0
+                    ) {
+                        break;
+                    }
+                    maxY -= 8;
+                }
+                while (maxY >= 1 && getRaw(wx, maxY, wz) === 0) maxY--;
 
-                const rS = getRaw(baseX + s, y, baseZ + 16);
-                if (rS > 0 && fluidFastMask[getRawBlockId(rS)] === 1) scheduleIfFluidExposed(baseX + s, y, baseZ + 16, rS);
-
-                const rN = getRaw(baseX + s, y, baseZ - 1);
-                if (rN > 0 && fluidFastMask[getRawBlockId(rN)] === 1) scheduleIfFluidExposed(baseX + s, y, baseZ - 1, rN);
+                for (let y = 1; y <= maxY; y++) {
+                    const r = getRaw(wx, y, wz);
+                    if (r > 0 && fluidFastMask[getRawBlockId(r)] === 1) {
+                        scheduleIfFluidExposed(wx, y, wz, r);
+                    }
+                }
             }
-        }
+        };
+
+        scanNeighborEdge(baseX + 16, baseZ, 0, 1); // 東 (+X)
+        scanNeighborEdge(baseX - 1, baseZ, 0, 1);  // 西 (-X)
+        scanNeighborEdge(baseX, baseZ + 16, 1, 0); // 南 (+Z)
+        scanNeighborEdge(baseX, baseZ - 1, 1, 0);  // 北 (-Z)
     }
 
     if (tickScheduler && typeof tickScheduler.registerHandler === "function") {

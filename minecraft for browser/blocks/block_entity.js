@@ -1,5 +1,6 @@
 "use strict";
 import { getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
+import { encodeWorldBlockKey as encodeBlockKey } from '../world/tick_scheduler.js';
 
 /* ======================================================
    【BlockEntity (旧 TileEntity) 管理エンジン】(blocks/block_entity.js)
@@ -7,13 +8,6 @@ import { getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js'
    - かまど: 実燃料スロット・RecipeEngine 連携・200 ticks 精錬・進行度巻き戻し・lit 自動同期
    - ブロック破壊時の格納アイテムドロップ・コンパレーターアナログ信号・IndexedDB 永続化
    ====================================================== */
-
-function encodeBlockKey(wx, wy, wz) {
-    const ox = (wx + 524288) & 0xFFFFF;
-    const oz = (wz + 524288) & 0xFFFFF;
-    const oy = wy & 0xFF;
-    return ox * 268435456 + (((oz << 8) | oy) >>> 0);
-}
 
 const _blockEntityTypes = new Map();
 
@@ -333,7 +327,32 @@ export function createBlockEntityManager(deps) {
     } = deps;
 
     const entitiesByKey = new Map();
+    const entitiesByChunk = new Map(); // Map<chunkKey, Set<BlockEntity>>
     const tickingSet = new Set();
+
+    function encodeChunkKeyLocal(cx, cz) {
+        return ((cx & 0xFFFF) << 16) | (cz & 0xFFFF);
+    }
+
+    function addToChunkIndex(be) {
+        const cKey = encodeChunkKeyLocal(be.x >> 4, be.z >> 4);
+        let bucket = entitiesByChunk.get(cKey);
+        if (!bucket) {
+            bucket = new Set();
+            entitiesByChunk.set(cKey, bucket);
+        }
+        bucket.add(be);
+    }
+
+    function removeFromChunkIndex(be) {
+        const cKey = encodeChunkKeyLocal(be.x >> 4, be.z >> 4);
+        const bucket = entitiesByChunk.get(cKey);
+        if (!bucket) return;
+        bucket.delete(be);
+        if (bucket.size === 0) {
+            entitiesByChunk.delete(cKey);
+        }
+    }
 
     const getMaxStack = (key) => {
         if (typeof getMaxStackSize === "function") return getMaxStackSize(key);
@@ -439,6 +458,7 @@ export function createBlockEntityManager(deps) {
             data: initialData ? spec.deserialize(initialData) : spec.createData()
         };
         entitiesByKey.set(key, be);
+        addToChunkIndex(be);
         if (spec.tick) tickingSet.add(be);
         return be;
     }
@@ -448,15 +468,20 @@ export function createBlockEntityManager(deps) {
     }
 
     function evictNaturalInChunk(cx, cz) {
-        if (entitiesByKey.size === 0) return 0;
+        const cKey = encodeChunkKeyLocal(cx | 0, cz | 0);
+        const bucket = entitiesByChunk.get(cKey);
+        if (!bucket || bucket.size === 0) return 0;
+
         let removed = 0;
-        for (const [key, be] of entitiesByKey.entries()) {
+        for (const be of bucket) {
             if (!be.natural) continue;
-            if ((be.x >> 4) === cx && (be.z >> 4) === cz) {
-                entitiesByKey.delete(key);
-                tickingSet.delete(be);
-                removed++;
-            }
+            bucket.delete(be);
+            entitiesByKey.delete(be.key);
+            tickingSet.delete(be);
+            removed++;
+        }
+        if (bucket.size === 0) {
+            entitiesByChunk.delete(cKey);
         }
         return removed;
     }
@@ -471,6 +496,7 @@ export function createBlockEntityManager(deps) {
         if (!be) return false;
 
         entitiesByKey.delete(key);
+        removeFromChunkIndex(be);
         tickingSet.delete(be);
         if (be.spec.onRemoved) {
             be.spec.onRemoved(be, tickCtx);
@@ -493,6 +519,7 @@ export function createBlockEntityManager(deps) {
 
     function clear() {
         entitiesByKey.clear();
+        entitiesByChunk.clear();
         tickingSet.clear();
     }
 

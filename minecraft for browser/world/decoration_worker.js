@@ -77,12 +77,48 @@ function getRawLocalState(raw) {
 // ======================================================
 // チャンクキャッシュ管理 ＆ 装飾／積雪実行
 // ======================================================
-// 作業時のみ展開する再利用フラット配列プール（完了後に即疎パックへ戻してメモリを約70%削減）
+// 直近利用チャンクのみフラット配列で保持する LRU キャッシュ（最大 32 チャンク = 4MB、連続装飾の展開/圧縮往復を約90%削減）
+const MAX_RESIDENT_FLAT = 32;
 const flatPool = [];
-const activeFlatEntries = [];
+const flatLru = new Set();
+
+function touchFlatLru(entry) {
+    if (flatLru.has(entry)) flatLru.delete(entry);
+    flatLru.add(entry);
+}
+
+function syncSparseFromFlat(entry) {
+    if (!entry || !entry.flatData) return;
+    if (entry.flatDirty || !entry.sparseData) {
+        entry.sparseData = packSparseVoxels(entry.flatData);
+        entry.flatDirty = false;
+    }
+}
+
+function releaseFlatFromEntry(entry, saveSparse = true) {
+    if (!entry || !entry.flatData) return;
+    if (saveSparse) {
+        syncSparseFromFlat(entry);
+    }
+    flatLru.delete(entry);
+    if (flatPool.length < MAX_RESIDENT_FLAT) {
+        flatPool.push(entry.flatData);
+    }
+    entry.flatData = null;
+}
+
+function trimFlatLru() {
+    while (flatLru.size > MAX_RESIDENT_FLAT) {
+        const oldest = flatLru.values().next().value;
+        releaseFlatFromEntry(oldest, true);
+    }
+}
 
 function ensureFlatData(entry) {
-    if (entry.flatData) return entry.flatData;
+    if (entry.flatData) {
+        touchFlatLru(entry);
+        return entry.flatData;
+    }
     const buf = flatPool.length > 0 ? flatPool.pop() : new Uint16Array(65536);
     if (entry.sparseData) {
         unpackSparseVoxels(entry.sparseData, buf);
@@ -91,24 +127,8 @@ function ensureFlatData(entry) {
     }
     entry.flatData = buf;
     entry.flatDirty = false;
-    activeFlatEntries.push(entry);
+    touchFlatLru(entry);
     return buf;
-}
-
-function releaseAllActiveFlatData() {
-    for (let i = 0; i < activeFlatEntries.length; i++) {
-        const e = activeFlatEntries[i];
-        if (!e.flatData) continue;
-        if (e.flatDirty || !e.sparseData) {
-            e.sparseData = packSparseVoxels(e.flatData);
-            e.flatDirty = false;
-        }
-        if (flatPool.length < 32) {
-            flatPool.push(e.flatData);
-        }
-        e.flatData = null;
-    }
-    activeFlatEntries.length = 0;
 }
 
 function getOrCreateChunkEntry(cx, cz) {
@@ -132,7 +152,7 @@ function getOrCreateChunkEntry(cx, cz) {
             sentToMain: false
         };
         chunkMap.set(key, entry);
-        activeFlatEntries.push(entry);
+        touchFlatLru(entry);
     }
     return entry;
 }
@@ -721,6 +741,13 @@ self.onmessage = (e) => {
         Features = engine.Features;
         pickJavaFlower = engine.pickJavaFlower;
 
+        for (const entry of flatLru) {
+            if (entry.flatData && flatPool.length < MAX_RESIDENT_FLAT) {
+                flatPool.push(entry.flatData);
+            }
+            entry.flatData = null;
+        }
+        flatLru.clear();
         chunkMap.clear();
         hasCenter = false;
         terrainEngine.setSeed(currentSeed);
@@ -774,7 +801,11 @@ self.onmessage = (e) => {
         const keys = msg.keys;
         if (Array.isArray(keys)) {
             for (let i = 0; i < keys.length; i++) {
-                chunkMap.delete(keys[i]);
+                const entry = chunkMap.get(keys[i]);
+                if (entry) {
+                    releaseFlatFromEntry(entry, false);
+                    chunkMap.delete(keys[i]);
+                }
             }
         }
         return;
@@ -810,8 +841,8 @@ self.onmessage = (e) => {
         centerEntry.sentToMain = true;
         touchedSentMap.delete(key);
 
-        // 変更されたフラット配列を疎パックへ反映し、作業バッファをすべてプールへ返却
-        releaseAllActiveFlatData();
+        // 送信対象のみ疎パックを最新化し、周囲チャンクは次チャンク装飾のため LRU 内に展開保持
+        syncSparseFromFlat(centerEntry);
 
         const transferables = [];
         const outCopy = new Uint16Array(centerEntry.sparseData);
@@ -819,6 +850,7 @@ self.onmessage = (e) => {
 
         const touchedUpdates = [];
         for (const rec of touchedSentMap.values()) {
+            syncSparseFromFlat(rec.entry);
             const uCopy = new Uint16Array(rec.entry.sparseData);
             transferables.push(uCopy.buffer);
             touchedUpdates.push({
@@ -830,6 +862,9 @@ self.onmessage = (e) => {
                 buffer: uCopy.buffer
             });
         }
+
+        // 上限を超えた古いチャンクのみ疎パックへ退避
+        trimFlatLru();
 
         self.postMessage({
             type: "decorated",

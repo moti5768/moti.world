@@ -55,6 +55,7 @@ import {
     isSnowyAt,
     getPrecipitationAt
 } from './biomes/biomes.js';
+import { blendBiomeArea24 } from './biomes/biome_blender.js';
 import { createBeta18TerrainEngine } from './world/beta18_terrain.js';
 
 import { Features, createJavaChunkRandom, pickJavaFlower, sampleJavaPlantNoise } from './features.js';
@@ -237,8 +238,11 @@ const _getRawHeightAt = (wx, wz) => {
 const chunkEditVersions = new Map();     // プレイヤー編集・Tick更新ごとのバージョン（Worker再構築の巻き戻り防止）
 const _decoTouchedNeighbors = new Set(); // applyDecorations 中に越境書き込みされた隣接チャンクの一括集約用
 
+let invalidateSparseRelay = null;
+
 function bumpChunkEditVersion(key) {
     chunkEditVersions.set(key, ((chunkEditVersions.get(key) || 0) + 1) | 0);
+    if (invalidateSparseRelay) invalidateSparseRelay(key);
 }
 
 export const ChunkSaveManager = {
@@ -331,10 +335,13 @@ export const ChunkSaveManager = {
                 minModifiedY: ly,
                 needsRebuild: true
             });
+        } else if (!info.needsRebuild) {
+            info.maxModifiedY = ly;
+            info.minModifiedY = ly;
+            info.needsRebuild = true;
         } else {
             if (ly > info.maxModifiedY) info.maxModifiedY = ly;
             else if (ly < info.minModifiedY) info.minModifiedY = ly;
-            info.needsRebuild = true;
         }
     },
 
@@ -1514,9 +1521,7 @@ function getVoxelHash(x, y, z) {
     return encodeWorldBlockKey(x | 0, y | 0, z | 0);
 }
 
-// --- 関数の外側に配置 (読み取りキャッシュ用：1チャンク128KBのため上限64件=最大8MBに厳格制限) ---
-const MAX_READONLY_CHUNK_CACHE = 64;
-const chunkReadOnlyCache = new Map();
+// --- 2エントリ LRU ボクセル読み取りキャッシュ（物理・レイキャストの連続参照を高速化） ---
 let _vC0_key = null, _vC0_data = null;
 let _vC1_key = null, _vC1_data = null;
 
@@ -1529,7 +1534,6 @@ function invalidateVoxelReadCache(chunkKey) {
         _vC1_key = null;
         _vC1_data = null;
     }
-    chunkReadOnlyCache.delete(chunkKey);
 }
 
 /**
@@ -1554,20 +1558,11 @@ export function getVoxelAtWorld(x, y, z, isRaw = false) {
         _vC1_key = _vC0_key; _vC1_data = _vC0_data;
         _vC0_key = chunkKey; _vC0_data = data;
     } else {
-        data = ChunkSaveManager.modifiedChunks.get(chunkKey) || chunkReadOnlyCache.get(chunkKey);
+        data = ChunkSaveManager.modifiedChunks.get(chunkKey);
 
         if (!data) {
             data = ChunkSaveManager.captureBaseChunkData(fx >> 4, fz >> 4);
             if (!data) return 0;
-
-            // modifiedChunks に未登録の配列のみ読み取りキャッシュへ格納し二重保持を防止
-            if (!ChunkSaveManager.modifiedChunks.has(chunkKey)) {
-                chunkReadOnlyCache.set(chunkKey, data);
-                if (chunkReadOnlyCache.size > MAX_READONLY_CHUNK_CACHE) {
-                    const firstKey = chunkReadOnlyCache.keys().next().value;
-                    chunkReadOnlyCache.delete(firstKey);
-                }
-            }
         }
 
         _vC1_key = _vC0_key; _vC1_data = _vC0_data;
@@ -1863,6 +1858,26 @@ function refreshChunkSections(cx, cz, syMask) {
         chunkUpdatesInSecond++;
     }
 
+    const updateInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
+    if (updateInfo && updateInfo.needsRebuild) {
+        if (mask === 0xFFFF) {
+            ChunkSaveManager.clearUpdateFlag(cx, cz);
+        } else {
+            const syMin = Math.max(0, updateInfo.minModifiedY >> 4);
+            const syMax = Math.min(SECTIONS_PER_CHUNK - 1, updateInfo.maxModifiedY >> 4);
+            let allCovered = true;
+            for (let sy = syMin; sy <= syMax; sy++) {
+                if (((mask >> sy) & 1) === 0) {
+                    allCovered = false;
+                    break;
+                }
+            }
+            if (allCovered) {
+                ChunkSaveManager.clearUpdateFlag(cx, cz);
+            }
+        }
+    }
+
     recomputeChunkBoundingBox(container);
     syncSingleChunkSkyLight(container);
     OcclusionCuller.notifyChunkMutated(container);
@@ -1886,6 +1901,7 @@ function refreshChunkAt(cx, cz) {
         return;
     }
 
+    ChunkSaveManager.clearUpdateFlag(cx, cz);
     newChunk.userData.fadedIn = true;
     syncSingleChunkSkyLight(newChunk);
 
@@ -2030,13 +2046,15 @@ const {
     TerrainWorkerPool,
     DecorationWorkerPool,
     LightWorkerPool,
-    MeshWorkerPool
+    MeshWorkerPool,
+    invalidateSparseRelay: _invalidateSparseRelay
 } = createChunkWorkerPools({
     MAX_BLOCK_IDS,
     SEA_LEVEL,
     BLOCK_TYPES,
     blockLightOpacity: _blockLightOpacity,
     blockMayEmitLight: _blockMayEmitLight,
+    getOpticalTables: () => LightingEngine.getOpticalTables(),
     isOpaqueBlock: _isOpaqueBlock,
     isLeavesBlock: _isLeavesBlock,
     blockConfigFastArray: _blockConfigFastArray,
@@ -2083,6 +2101,7 @@ const {
     fastLeafChunkRadius: FAST_LEAF_CHUNK_RADIUS,
     farPlantChunkRadius: FAR_PLANT_CHUNK_RADIUS
 });
+invalidateSparseRelay = _invalidateSparseRelay;
 
 const _deferredMeshKeys = [];
 const waitingNeighborLightSet = new Set();
@@ -2099,53 +2118,79 @@ function enqueueChunkForBuild(key) {
     priorityBuildQueue.push(key);
 }
 
+let _chunkQueueSortedCx = 0x7FFFFFFF;
+let _chunkQueueSortedCz = 0x7FFFFFFF;
+let _chunkQueueSortedLookX = 0;
+let _chunkQueueSortedLookZ = 0;
+
+function computeChunkBuildScore(k, pCx, pCz, lookX, lookZ, hasLook, priorityBonus) {
+    const dx = (k >> 16) - pCx;
+    const dz = ((k << 16) >> 16) - pCz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 <= 4) return d2 * 0.1 * priorityBonus;
+    if (!hasLook) return d2 * priorityBonus;
+    const dot = (dx * lookX + dz * lookZ) / Math.sqrt(d2);
+    const dirWeight = dot >= 0 ? (1.0 - 0.55 * dot) : (1.0 - 1.2 * dot);
+    return d2 * dirWeight * priorityBonus;
+}
+
+function invalidateChunkQueueSort() {
+    _chunkQueueSortedCx = 0x7FFFFFFF;
+    _chunkQueueSortedCz = 0x7FFFFFFF;
+}
+
+function ensureChunkQueueSorted(pCx, pCz, lookX, lookZ) {
+    if (chunkQueue.length <= 1) return;
+    const hasLook = (lookX !== 0 || lookZ !== 0);
+    const lookDot = hasLook
+        ? (lookX * _chunkQueueSortedLookX + lookZ * _chunkQueueSortedLookZ)
+        : 1.0;
+
+    // チャンク跨ぎ直後、または視線を約26度以上回したときだけ1回ソート（末尾が最優先）
+    if (pCx === _chunkQueueSortedCx && pCz === _chunkQueueSortedCz && lookDot >= 0.90) {
+        return;
+    }
+
+    _chunkQueueSortedCx = pCx;
+    _chunkQueueSortedCz = pCz;
+    _chunkQueueSortedLookX = lookX;
+    _chunkQueueSortedLookZ = lookZ;
+
+    chunkQueue.sort((a, b) =>
+        computeChunkBuildScore(b, pCx, pCz, lookX, lookZ, hasLook, 1.0) -
+        computeChunkBuildScore(a, pCx, pCz, lookX, lookZ, hasLook, 1.0)
+    );
+}
+
 function popNearestQueuedChunk(pCx, pCz, lookX = 0, lookZ = 0) {
     const pLen = priorityBuildQueue.length;
     const cLen = chunkQueue.length;
     if (pLen === 0 && cLen === 0) return undefined;
 
     const hasLook = (lookX !== 0 || lookZ !== 0);
-    const scoreChunk = (k, priorityBonus) => {
-        const dx = (k >> 16) - pCx;
-        const dz = ((k << 16) >> 16) - pCz;
-        const d2 = dx * dx + dz * dz;
-        if (d2 <= 4) return d2 * 0.1 * priorityBonus;
-        if (!hasLook) return d2 * priorityBonus;
-        const dot = (dx * lookX + dz * lookZ) / Math.sqrt(d2);
-        const dirWeight = dot >= 0 ? (1.0 - 0.55 * dot) : (1.0 - 1.2 * dot);
-        return d2 * dirWeight * priorityBonus;
-    };
 
-    // 進行中チャンク(priorityBuildQueue)に少し優先ボーナスを与え、視線前方から途切れず完走させる
+    // 進行中チャンク(priorityBuildQueue)のみ走査し、大規模な chunkQueue は末尾1件を O(1) 比較
     let bestPriIdx = -1;
     let bestPriScore = Infinity;
     for (let i = 0; i < pLen; i++) {
-        const sc = scoreChunk(priorityBuildQueue[i], 0.85);
+        const sc = computeChunkBuildScore(priorityBuildQueue[i], pCx, pCz, lookX, lookZ, hasLook, 0.85);
         if (sc < bestPriScore) {
             bestPriScore = sc;
             bestPriIdx = i;
         }
     }
 
-    let bestChunkIdx = -1;
-    let bestChunkScore = Infinity;
-    for (let i = 0; i < cLen; i++) {
-        const sc = scoreChunk(chunkQueue[i], 1.0);
-        if (sc < bestChunkScore) {
-            bestChunkScore = sc;
-            bestChunkIdx = i;
-        }
-    }
+    const bestChunkScore = (cLen > 0)
+        ? computeChunkBuildScore(chunkQueue[cLen - 1], pCx, pCz, lookX, lookZ, hasLook, 1.0)
+        : Infinity;
 
     let key;
     if (bestPriIdx >= 0 && bestPriScore <= bestChunkScore) {
         key = priorityBuildQueue[bestPriIdx];
         priorityBuildQueue[bestPriIdx] = priorityBuildQueue[pLen - 1];
         priorityBuildQueue.pop();
-    } else if (bestChunkIdx >= 0) {
-        key = chunkQueue[bestChunkIdx];
-        chunkQueue[bestChunkIdx] = chunkQueue[cLen - 1];
-        chunkQueue.pop();
+    } else if (cLen > 0) {
+        key = chunkQueue.pop();
     }
 
     if (key !== undefined) chunkQueueSet.delete(key);
@@ -2218,15 +2263,14 @@ function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = fal
     }
 }
 
-function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
+function processChunkQueue(isInitialBoost = false, isUnderLoad = false) {
     if (chunkQueue.length === 0 && priorityBuildQueue.length === 0 && MeshWorkerPool.readyCount === 0) return 0;
 
-    // 15.5ms 超過時点で即ブレーキを掛け、VSync 30 FPS 落ちを未然に防ぐ
-    const underLoad = !isInitialBoost && lastFrameMs > 15.5;
-    const MAX_COMMITS_PER_FRAME = isInitialBoost ? 8 : (underLoad ? 1 : (CHUNK_VISIBLE_DISTANCE >= 12 ? 3 : 2));
-    const COMMIT_TIME_BUDGET = isInitialBoost ? 12.0 : (underLoad ? 1.2 : 2.5);
-    const TOTAL_TIME_BUDGET = isInitialBoost ? 14.0 : (underLoad ? 2.0 : 4.0);
-    const MAX_DISPATCH_LOOPS = isInitialBoost ? 12 : (underLoad ? 12 : 32);
+    const underLoad = !isInitialBoost && !!isUnderLoad;
+    const MAX_COMMITS_PER_FRAME = isInitialBoost ? 8 : (underLoad ? 1 : (CHUNK_VISIBLE_DISTANCE >= 12 ? 6 : 4));
+    const COMMIT_TIME_BUDGET = isInitialBoost ? 12.0 : (underLoad ? 1.5 : 4.5);
+    const TOTAL_TIME_BUDGET = isInitialBoost ? 14.0 : (underLoad ? 2.2 : 6.0);
+    const MAX_DISPATCH_LOOPS = isInitialBoost ? 12 : (underLoad ? 16 : 64);
     const startTime = performance.now();
     let commitsProcessed = 0;
     let dispatchLoops = 0;
@@ -2235,10 +2279,10 @@ function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
     let decoDispatches = 0;
     let lightDispatches = 0;
     let meshDispatches = 0;
-    const MAX_WORKER_DISPATCH_PER_FRAME = underLoad ? 4 : 16;
-    const MAX_DECO_DISPATCH_PER_FRAME = underLoad ? 2 : 6;
-    const MAX_LIGHT_DISPATCH_PER_FRAME = underLoad ? 2 : 8;
-    const MAX_MESH_DISPATCH_PER_FRAME = underLoad ? 2 : 8;
+    const MAX_WORKER_DISPATCH_PER_FRAME = underLoad ? 6 : 24;
+    const MAX_DECO_DISPATCH_PER_FRAME = underLoad ? 3 : 12;
+    const MAX_LIGHT_DISPATCH_PER_FRAME = underLoad ? 3 : 16;
+    const MAX_MESH_DISPATCH_PER_FRAME = underLoad ? 3 : 16;
 
     const pCx = getChunkCoord(player.position.x);
     const pCz = getChunkCoord(player.position.z);
@@ -2302,6 +2346,7 @@ function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
     }
 
     // 2. 新規チャンクの 3x3 Features → Snow → Light → Mesh 段階パイプライン（Step 1 と独立駆動）
+    ensureChunkQueueSorted(pCx, pCz, lookX, lookZ);
     while (
         (chunkQueue.length > 0 || priorityBuildQueue.length > 0) &&
         dispatchLoops < MAX_DISPATCH_LOOPS &&
@@ -2359,7 +2404,7 @@ function processChunkQueue(isInitialBoost = false, lastFrameMs = 16.0) {
             }
 
             if (waitingBase || hitTimeBudget || hitDispatchCap) {
-                if (hitTimeBudget || hitDispatchCap || TerrainWorkerPool.pendingCount >= 88) {
+                if (hitTimeBudget || hitDispatchCap || TerrainWorkerPool.pendingCount >= 120) {
                     _deferredMeshKeys.push(key);
                 }
                 if (hitTimeBudget) break;
@@ -2595,7 +2640,7 @@ function processPendingChunkUpdates(budgetMs = 3.0) {
         const cx = _pendingCoordTmp.cx;
         const cz = _pendingCoordTmp.cz;
 
-        const voxelData = ChunkSaveManager.modifiedChunks.get(bestKey) || chunkReadOnlyCache.get(bestKey);
+        const voxelData = ChunkSaveManager.modifiedChunks.get(bestKey);
         if (!voxelData) {
             pendingChunkUpdates.delete(bestKey);
             continue;
@@ -2605,6 +2650,7 @@ function processPendingChunkUpdates(budgetMs = 3.0) {
         const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(bestKey);
         if (useLightWorker && (!chunkLightCache.has(bestKey) || (dirtyInfo && dirtyInfo.needsRebuild))) {
             if (LightWorkerPool.request(cx, cz, voxelData, true)) {
+                if (dirtyInfo) dirtyInfo.needsRebuild = false;
                 pendingChunkUpdates.delete(bestKey);
                 processed++;
                 continue;
@@ -2738,7 +2784,6 @@ function evictDistantChunkCaches(pCx, pCz) {
         chunkLightCache.size +
         ChunkSaveManager.modifiedChunks.size +
         ChunkSaveManager.sparseVoxelArchive.size +
-        chunkReadOnlyCache.size +
         ChunkSaveManager.workerBaseCache.size +
         ChunkSaveManager.workerBiomeAreaCache.size +
         chunkBiomeColorCache.size +
@@ -2756,12 +2801,16 @@ function evictDistantChunkCaches(pCx, pCz) {
 
     const MAX_EVICT_PER_MAP = CHUNK_VISIBLE_DISTANCE >= 16 ? 64 : 24;
 
-    // 1. 遠方ライトマップ(64KB/チャンク)の回収（再訪問時にオンデマンド再構築可能）
+    // 1. アンロード済み遠方ライトマップ(64KB/チャンク)を境界保護(+2.5)外で早期回収（再訪問時にオンデマンド再構築）
+    const lightRetainR = Math.max(CHUNK_VISIBLE_DISTANCE + 2.5, 6.5);
+    const lightRetainR2 = lightRetainR * lightRetainR;
     let evictedLight = 0;
     for (const key of chunkLightCache.keys()) {
-        if (loadedChunks.has(key)) continue;
+        if (loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
         decodeChunkKey(key, _evictCoordTmp);
-        if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
+        const dx = _evictCoordTmp.cx - pCx;
+        const dz = _evictCoordTmp.cz - pCz;
+        if ((dx * dx + dz * dz) > lightRetainR2) {
             chunkLightCache.delete(key);
             if (++evictedLight >= MAX_EVICT_PER_MAP) break;
         }
@@ -2820,17 +2869,6 @@ function evictDistantChunkCaches(pCx, pCz) {
         }
     }
 
-    // 3. 遠方の読み取り専用キャッシュを回収
-    let evictedReadOnly = 0;
-    for (const key of chunkReadOnlyCache.keys()) {
-        if (loadedChunks.has(key)) continue;
-        decodeChunkKey(key, _evictCoordTmp);
-        if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
-            invalidateVoxelReadCache(key);
-            if (++evictedReadOnly >= MAX_EVICT_PER_MAP) break;
-        }
-    }
-
     // 4. 遠方の Worker 事前生成ベース地形キャッシュを回収
     let evictedWorkerBase = 0;
     for (const key of ChunkSaveManager.workerBaseCache.keys()) {
@@ -2865,7 +2903,7 @@ function evictDistantChunkCaches(pCx, pCz) {
     // 6. 遠方の DecorationWorker 内部ベース／装飾キャッシュを回収
     const evictedDeco = DecorationWorkerPool.evictDistant(pCx, pCz, isChunkWithinDataRetainDistance, MAX_EVICT_PER_MAP);
 
-    const evictedAny = (evictedLight | evictedVoxels | evictedReadOnly | evictedWorkerBase | evictedWorkerBiomes | evictedBiomeColors | evictedDeco) !== 0;
+    const evictedAny = (evictedLight | evictedVoxels | evictedWorkerBase | evictedWorkerBiomes | evictedBiomeColors | evictedDeco) !== 0;
     _lastEvictCx = pCx;
     _lastEvictCz = pCz;
     _lastEvictRD = CHUNK_VISIBLE_DISTANCE;
@@ -2873,7 +2911,6 @@ function evictDistantChunkCaches(pCx, pCz) {
         chunkLightCache.size +
         ChunkSaveManager.modifiedChunks.size +
         ChunkSaveManager.sparseVoxelArchive.size +
-        chunkReadOnlyCache.size +
         ChunkSaveManager.workerBaseCache.size +
         ChunkSaveManager.workerBiomeAreaCache.size +
         chunkBiomeColorCache.size +
@@ -2966,8 +3003,7 @@ const _lightDirtySet = new Map();
 
 // 読み込み済みチャンクからのみ参照（未ロードチャンクの同期生成を厳禁）
 function _getLoadedVoxelData(cx, cz) {
-    const key = encodeChunkKey(cx, cz);
-    return ChunkSaveManager.modifiedChunks.get(key) || chunkReadOnlyCache.get(key) || null;
+    return ChunkSaveManager.modifiedChunks.get(encodeChunkKey(cx, cz)) || null;
 }
 
 function _getWorldRawLoaded(wx, wy, wz) {
@@ -3007,6 +3043,7 @@ const generateChunkLightMap = LightingEngine.generateChunkLightMap;
 // 実行時に registerCustomBlock で追加された新ブロックを先頭定義の全高速配列＆名称表へ自動同期
 onBlockRegistered((key, cfg) => {
     _syncBlockFastEntry(cfg.id, cfg);
+    LightingEngine.invalidateOpticalTables();
     BLOCK_NAMES[cfg.id] = key.charAt(0) + key.slice(1).toLowerCase();
 });
 
@@ -3045,10 +3082,57 @@ for (let i = 0; i < BIOME_COUNT; i++) {
 
 const MAX_BIOME_COLOR_CACHE = 2048;
 const chunkBiomeColorCache = new Map();
-// 8x8 分離ボックスフィルタ用の再利用水平和バッファ (24行 x 17列 x 3ch・ゼロGC)
-const _bhGrass = new Uint16Array(24 * 17 * 3);
-const _bhFoliage = new Uint16Array(24 * 17 * 3);
-const _bhWater = new Uint16Array(24 * 17 * 3);
+const _uniformBiomeColorEntries = new Array(BIOME_COUNT).fill(null);
+
+function getUniformBiomeColorEntry(biomeId) {
+    const bId = (biomeId >= 0 && biomeId < BIOME_COUNT) ? biomeId : 0;
+    let entry = _uniformBiomeColorEntries[bId];
+    if (entry !== null) return entry;
+
+    const ids = new Uint8Array(256);
+    ids.fill(bId);
+    const pureFlags = new Uint8Array(256);
+    pureFlags.fill(1);
+    const grassVerts = new Uint8Array(289 * 3);
+    const foliageVerts = new Uint8Array(289 * 3);
+    const waterVerts = new Uint8Array(289 * 3);
+    const grassCell = new Uint8Array(256 * 3);
+    const foliageCell = new Uint8Array(256 * 3);
+    const waterCell = new Uint8Array(256 * 3);
+
+    const p3 = bId * 3;
+    const gr = _biomeGrassPalette[p3], gg = _biomeGrassPalette[p3 + 1], gb = _biomeGrassPalette[p3 + 2];
+    const fr = _biomeFoliagePalette[p3], fg = _biomeFoliagePalette[p3 + 1], fb = _biomeFoliagePalette[p3 + 2];
+    const wr = _biomeWaterPalette[p3], wg = _biomeWaterPalette[p3 + 1], wb = _biomeWaterPalette[p3 + 2];
+
+    for (let i = 0; i < 289 * 3; i += 3) {
+        grassVerts[i] = gr; grassVerts[i + 1] = gg; grassVerts[i + 2] = gb;
+        foliageVerts[i] = fr; foliageVerts[i + 1] = fg; foliageVerts[i + 2] = fb;
+        waterVerts[i] = wr; waterVerts[i + 1] = wg; waterVerts[i + 2] = wb;
+    }
+    for (let i = 0; i < 256 * 3; i += 3) {
+        grassCell[i] = gr; grassCell[i + 1] = gg; grassCell[i + 2] = gb;
+        foliageCell[i] = fr; foliageCell[i + 1] = fg; foliageCell[i + 2] = fb;
+        waterCell[i] = wr; waterCell[i + 1] = wg; waterCell[i + 2] = wb;
+    }
+
+    entry = {
+        isUniform: true,
+        ids,
+        pureFlags,
+        grassVerts,
+        foliageVerts,
+        waterVerts,
+        grassCell,
+        foliageCell,
+        waterCell,
+        grassPalette: _biomeGrassPalette,
+        foliagePalette: _biomeFoliagePalette,
+        waterPalette: _biomeWaterPalette
+    };
+    _uniformBiomeColorEntries[bId] = entry;
+    return entry;
+}
 
 function getChunkBiome24(cx, cz) {
     const key = encodeChunkKey(cx, cz);
@@ -3071,171 +3155,43 @@ function getChunkBiomeColors(cx, cz) {
         return cached;
     }
 
-    // 各頂点 (0..16) の周囲 8x8 (dx=-4..+3, dz=-4..+3) を対称サンプルする 24x24 エリア
     const area = getChunkBiome24(cx, cz);
-    const ids = new Uint8Array(256);
-    const pureFlags = new Uint8Array(256);
-    const grassVerts = new Uint8Array(289 * 3);
-    const foliageVerts = new Uint8Array(289 * 3);
-    const waterVerts = new Uint8Array(289 * 3);
-    const grassCell = new Uint8Array(256 * 3);
-    const foliageCell = new Uint8Array(256 * 3);
-    const waterCell = new Uint8Array(256 * 3);
-
-    const firstId = area[0] | 0;
+    const rawFirst = area[0] | 0;
     let allSame = true;
     for (let i = 1; i < 576; i++) {
-        if ((area[i] | 0) !== firstId) {
+        if ((area[i] | 0) !== rawFirst) {
             allSame = false;
             break;
         }
     }
-
     if (allSame) {
-        ids.fill(firstId);
-        pureFlags.fill(1);
-        const p3 = firstId * 3;
-        const gr = _biomeGrassPalette[p3], gg = _biomeGrassPalette[p3 + 1], gb = _biomeGrassPalette[p3 + 2];
-        const fr = _biomeFoliagePalette[p3], fg = _biomeFoliagePalette[p3 + 1], fb = _biomeFoliagePalette[p3 + 2];
-        const wr = _biomeWaterPalette[p3], wg = _biomeWaterPalette[p3 + 1], wb = _biomeWaterPalette[p3 + 2];
-
-        for (let i = 0; i < 289 * 3; i += 3) {
-            grassVerts[i] = gr; grassVerts[i + 1] = gg; grassVerts[i + 2] = gb;
-            foliageVerts[i] = fr; foliageVerts[i + 1] = fg; foliageVerts[i + 2] = fb;
-            waterVerts[i] = wr; waterVerts[i + 1] = wg; waterVerts[i + 2] = wb;
-        }
-        for (let i = 0; i < 256 * 3; i += 3) {
-            grassCell[i] = gr; grassCell[i + 1] = gg; grassCell[i + 2] = gb;
-            foliageCell[i] = fr; foliageCell[i + 1] = fg; foliageCell[i + 2] = fb;
-            waterCell[i] = wr; waterCell[i + 1] = wg; waterCell[i + 2] = wb;
-        }
-    } else {
-        // 1. 水平8マス累積 (24行 x 17列)
-        for (let rz = 0; rz < 24; rz++) {
-            const aRow = rz * 24;
-            let gr = 0, gg = 0, gb = 0, fr = 0, fg = 0, fb = 0, wr = 0, wg = 0, wb = 0;
-            for (let rx = 0; rx < 8; rx++) {
-                const nb = (area[aRow + rx] | 0) * 3;
-                gr += _biomeGrassPalette[nb]; gg += _biomeGrassPalette[nb + 1]; gb += _biomeGrassPalette[nb + 2];
-                fr += _biomeFoliagePalette[nb]; fg += _biomeFoliagePalette[nb + 1]; fb += _biomeFoliagePalette[nb + 2];
-                wr += _biomeWaterPalette[nb]; wg += _biomeWaterPalette[nb + 1]; wb += _biomeWaterPalette[nb + 2];
-            }
-            let hOff = (rz * 17) * 3;
-            _bhGrass[hOff] = gr; _bhGrass[hOff + 1] = gg; _bhGrass[hOff + 2] = gb;
-            _bhFoliage[hOff] = fr; _bhFoliage[hOff + 1] = fg; _bhFoliage[hOff + 2] = fb;
-            _bhWater[hOff] = wr; _bhWater[hOff + 1] = wg; _bhWater[hOff + 2] = wb;
-
-            for (let vx = 1; vx < 17; vx++) {
-                const remB = (area[aRow + vx - 1] | 0) * 3;
-                const addB = (area[aRow + vx + 7] | 0) * 3;
-                gr += _biomeGrassPalette[addB] - _biomeGrassPalette[remB];
-                gg += _biomeGrassPalette[addB + 1] - _biomeGrassPalette[remB + 1];
-                gb += _biomeGrassPalette[addB + 2] - _biomeGrassPalette[remB + 2];
-                fr += _biomeFoliagePalette[addB] - _biomeFoliagePalette[remB];
-                fg += _biomeFoliagePalette[addB + 1] - _biomeFoliagePalette[remB + 1];
-                fb += _biomeFoliagePalette[addB + 2] - _biomeFoliagePalette[remB + 2];
-                wr += _biomeWaterPalette[addB] - _biomeWaterPalette[remB];
-                wg += _biomeWaterPalette[addB + 1] - _biomeWaterPalette[remB + 1];
-                wb += _biomeWaterPalette[addB + 2] - _biomeWaterPalette[remB + 2];
-                hOff += 3;
-                _bhGrass[hOff] = gr; _bhGrass[hOff + 1] = gg; _bhGrass[hOff + 2] = gb;
-                _bhFoliage[hOff] = fr; _bhFoliage[hOff + 1] = fg; _bhFoliage[hOff + 2] = fb;
-                _bhWater[hOff] = wr; _bhWater[hOff + 1] = wg; _bhWater[hOff + 2] = wb;
-            }
-        }
-
-        // 2. 垂直8マス累積 -> 17x17 頂点カラー (>> 6 で除算ゼロ)
-        for (let vx = 0; vx < 17; vx++) {
-            let gr = 0, gg = 0, gb = 0, fr = 0, fg = 0, fb = 0, wr = 0, wg = 0, wb = 0;
-            for (let rz = 0; rz < 8; rz++) {
-                const hOff = (rz * 17 + vx) * 3;
-                gr += _bhGrass[hOff]; gg += _bhGrass[hOff + 1]; gb += _bhGrass[hOff + 2];
-                fr += _bhFoliage[hOff]; fg += _bhFoliage[hOff + 1]; fb += _bhFoliage[hOff + 2];
-                wr += _bhWater[hOff]; wg += _bhWater[hOff + 1]; wb += _bhWater[hOff + 2];
-            }
-            let vOff = vx * 3;
-            grassVerts[vOff] = (gr + 32) >> 6; grassVerts[vOff + 1] = (gg + 32) >> 6; grassVerts[vOff + 2] = (gb + 32) >> 6;
-            foliageVerts[vOff] = (fr + 32) >> 6; foliageVerts[vOff + 1] = (fg + 32) >> 6; foliageVerts[vOff + 2] = (fb + 32) >> 6;
-            waterVerts[vOff] = (wr + 32) >> 6; waterVerts[vOff + 1] = (wg + 32) >> 6; waterVerts[vOff + 2] = (wb + 32) >> 6;
-
-            for (let vz = 1; vz < 17; vz++) {
-                const remOff = ((vz - 1) * 17 + vx) * 3;
-                const addOff = ((vz + 7) * 17 + vx) * 3;
-                gr += _bhGrass[addOff] - _bhGrass[remOff];
-                gg += _bhGrass[addOff + 1] - _bhGrass[remOff + 1];
-                gb += _bhGrass[addOff + 2] - _bhGrass[remOff + 2];
-                fr += _bhFoliage[addOff] - _bhFoliage[remOff];
-                fg += _bhFoliage[addOff + 1] - _bhFoliage[remOff + 1];
-                fb += _bhFoliage[addOff + 2] - _bhFoliage[remOff + 2];
-                wr += _bhWater[addOff] - _bhWater[remOff];
-                wg += _bhWater[addOff + 1] - _bhWater[remOff + 1];
-                wb += _bhWater[addOff + 2] - _bhWater[remOff + 2];
-
-                vOff = (vz * 17 + vx) * 3;
-                grassVerts[vOff] = (gr + 32) >> 6; grassVerts[vOff + 1] = (gg + 32) >> 6; grassVerts[vOff + 2] = (gb + 32) >> 6;
-                foliageVerts[vOff] = (fr + 32) >> 6; foliageVerts[vOff + 1] = (fg + 32) >> 6; foliageVerts[vOff + 2] = (fb + 32) >> 6;
-                waterVerts[vOff] = (wr + 32) >> 6; waterVerts[vOff + 1] = (wg + 32) >> 6; waterVerts[vOff + 2] = (wb + 32) >> 6;
-            }
-        }
-
-        // 3. 16x16 セル中心色(草花等用)と純粋バイオーム判定(Greedy Meshing維持用)
-        for (let z = 0; z < 16; z++) {
-            for (let x = 0; x < 16; x++) {
-                const idx = (z << 4) | x;
-                const cId = area[(z + 4) * 24 + (x + 4)] | 0;
-                ids[idx] = cId;
-
-                const v00 = (z * 17 + x) * 3;
-                const v10 = v00 + 3;
-                const v01 = ((z + 1) * 17 + x) * 3;
-                const v11 = v01 + 3;
-                const c3 = idx * 3;
-
-                grassCell[c3] = (grassVerts[v00] + grassVerts[v10] + grassVerts[v01] + grassVerts[v11] + 2) >> 2;
-                grassCell[c3 + 1] = (grassVerts[v00 + 1] + grassVerts[v10 + 1] + grassVerts[v01 + 1] + grassVerts[v11 + 1] + 2) >> 2;
-                grassCell[c3 + 2] = (grassVerts[v00 + 2] + grassVerts[v10 + 2] + grassVerts[v01 + 2] + grassVerts[v11 + 2] + 2) >> 2;
-
-                foliageCell[c3] = (foliageVerts[v00] + foliageVerts[v10] + foliageVerts[v01] + foliageVerts[v11] + 2) >> 2;
-                foliageCell[c3 + 1] = (foliageVerts[v00 + 1] + foliageVerts[v10 + 1] + foliageVerts[v01 + 1] + foliageVerts[v11 + 1] + 2) >> 2;
-                foliageCell[c3 + 2] = (foliageVerts[v00 + 2] + foliageVerts[v10 + 2] + foliageVerts[v01 + 2] + foliageVerts[v11 + 2] + 2) >> 2;
-
-                waterCell[c3] = (waterVerts[v00] + waterVerts[v10] + waterVerts[v01] + waterVerts[v11] + 2) >> 2;
-                waterCell[c3 + 1] = (waterVerts[v00 + 1] + waterVerts[v10 + 1] + waterVerts[v01 + 1] + waterVerts[v11 + 1] + 2) >> 2;
-                waterCell[c3 + 2] = (waterVerts[v00 + 2] + waterVerts[v10 + 2] + waterVerts[v01 + 2] + waterVerts[v11 + 2] + 2) >> 2;
-
-                const p3 = cId * 3;
-                const isPure =
-                    grassVerts[v00] === _biomeGrassPalette[p3] && grassVerts[v00 + 1] === _biomeGrassPalette[p3 + 1] && grassVerts[v00 + 2] === _biomeGrassPalette[p3 + 2] &&
-                    grassVerts[v10] === _biomeGrassPalette[p3] && grassVerts[v10 + 1] === _biomeGrassPalette[p3 + 1] && grassVerts[v10 + 2] === _biomeGrassPalette[p3 + 2] &&
-                    grassVerts[v01] === _biomeGrassPalette[p3] && grassVerts[v01 + 1] === _biomeGrassPalette[p3 + 1] && grassVerts[v01 + 2] === _biomeGrassPalette[p3 + 2] &&
-                    grassVerts[v11] === _biomeGrassPalette[p3] && grassVerts[v11 + 1] === _biomeGrassPalette[p3 + 1] && grassVerts[v11 + 2] === _biomeGrassPalette[p3 + 2] &&
-                    foliageVerts[v00] === _biomeFoliagePalette[p3] && foliageVerts[v00 + 1] === _biomeFoliagePalette[p3 + 1] && foliageVerts[v00 + 2] === _biomeFoliagePalette[p3 + 2] &&
-                    foliageVerts[v10] === _biomeFoliagePalette[p3] && foliageVerts[v10 + 1] === _biomeFoliagePalette[p3 + 1] && foliageVerts[v10 + 2] === _biomeFoliagePalette[p3 + 2] &&
-                    foliageVerts[v01] === _biomeFoliagePalette[p3] && foliageVerts[v01 + 1] === _biomeFoliagePalette[p3 + 1] && foliageVerts[v01 + 2] === _biomeFoliagePalette[p3 + 2] &&
-                    foliageVerts[v11] === _biomeFoliagePalette[p3] && foliageVerts[v11 + 1] === _biomeFoliagePalette[p3 + 1] && foliageVerts[v11 + 2] === _biomeFoliagePalette[p3 + 2] &&
-                    waterVerts[v00] === _biomeWaterPalette[p3] && waterVerts[v00 + 1] === _biomeWaterPalette[p3 + 1] && waterVerts[v00 + 2] === _biomeWaterPalette[p3 + 2] &&
-                    waterVerts[v10] === _biomeWaterPalette[p3] && waterVerts[v10 + 1] === _biomeWaterPalette[p3 + 1] && waterVerts[v10 + 2] === _biomeWaterPalette[p3 + 2] &&
-                    waterVerts[v01] === _biomeWaterPalette[p3] && waterVerts[v01 + 1] === _biomeWaterPalette[p3 + 1] && waterVerts[v01 + 2] === _biomeWaterPalette[p3 + 2] &&
-                    waterVerts[v11] === _biomeWaterPalette[p3] && waterVerts[v11 + 1] === _biomeWaterPalette[p3 + 1] && waterVerts[v11 + 2] === _biomeWaterPalette[p3 + 2];
-                pureFlags[idx] = isPure ? 1 : 0;
-            }
-        }
+        return getUniformBiomeColorEntry(rawFirst);
     }
 
     const entry = {
-        isUniform: allSame,
-        ids,
-        pureFlags,
-        grassVerts,
-        foliageVerts,
-        waterVerts,
-        grassCell,
-        foliageCell,
-        waterCell,
+        isUniform: false,
+        ids: new Uint8Array(256),
+        pureFlags: new Uint8Array(256),
+        grassVerts: new Uint8Array(289 * 3),
+        foliageVerts: new Uint8Array(289 * 3),
+        waterVerts: new Uint8Array(289 * 3),
+        grassCell: new Uint8Array(256 * 3),
+        foliageCell: new Uint8Array(256 * 3),
+        waterCell: new Uint8Array(256 * 3),
         grassPalette: _biomeGrassPalette,
         foliagePalette: _biomeFoliagePalette,
         waterPalette: _biomeWaterPalette
     };
+
+    blendBiomeArea24(
+        area,
+        _biomeGrassPalette,
+        _biomeFoliagePalette,
+        _biomeWaterPalette,
+        entry,
+        false
+    );
+
     if (chunkBiomeColorCache.size >= MAX_BIOME_COLOR_CACHE) {
         const firstKey = chunkBiomeColorCache.keys().next().value;
         chunkBiomeColorCache.delete(firstKey);
@@ -3263,7 +3219,7 @@ const ChunkMesher = createChunkMesher({
     blockConfigFastArray: _blockConfigFastArray,
     getBlockMaterialsFast,
     getChunkVoxelData: (key) => ChunkSaveManager.modifiedChunks.get(key),
-    getLoadedVoxelData: (key) => ChunkSaveManager.modifiedChunks.get(key) || chunkReadOnlyCache.get(key) || null,
+    getLoadedVoxelData: (key) => ChunkSaveManager.modifiedChunks.get(key) || null,
     isChunkDecorated: (key) => ChunkSaveManager.decoratedChunks.has(key),
     captureBaseChunkData: (cx, cz) => ChunkSaveManager.captureBaseChunkData(cx, cz),
     getLightMap: (key) => chunkLightCache.get(key) || null,
@@ -3336,6 +3292,7 @@ function updateChunks() {
     priorityBuildQueue.length = 0;
     chunkQueueSet.clear();
     waitingNeighborLightSet.clear();
+    invalidateChunkQueueSort();
     const cands = offsets;
     for (let i = 0, len = cands.length; i < len; i++) {
         const offset = cands[i];
@@ -4332,6 +4289,7 @@ const PlayerAvatar = (() => {
         if (iconSpec) {
             const mat = new THREE.MeshBasicMaterial({
                 color: 0xffffff,
+                vertexColors: true,
                 alphaTest: 0.5,
                 side: THREE.DoubleSide
             });
@@ -5509,24 +5467,8 @@ const BlockEntityManager = createBlockEntityManager({
         const cfg = _blockConfigFastArray[bid];
         return !!(cfg && cfg.collision !== false);
     },
-    countNearbyMobs: (mobType, cx, cy, cz, range) => {
-        const ents = EntityManager.entities;
-        let count = 0;
-        for (let i = 0; i < ents.length; i++) {
-            const e = ents[i];
-            if (!e || e.deathTime > 0) continue;
-            const eType = e.type || (e.def && e.def.id);
-            if (eType !== mobType) continue;
-            if (
-                Math.abs(e.x - cx) <= range &&
-                Math.abs(e.y - cy) <= range &&
-                Math.abs(e.z - cz) <= range
-            ) {
-                count++;
-            }
-        }
-        return count;
-    },
+    countNearbyMobs: (mobType, cx, cy, cz, range) =>
+        EntityManager.countNearbyByType(mobType, cx, cy, cz, range),
     spawnMob: (mobType, sx, sy, sz) => !!EntityManager.spawn(mobType, sx, sy, sz),
     spawnEffectParticle
 });
@@ -5582,15 +5524,12 @@ function pushEntitiesOutOfPistonCell(bx, by, bz, dx, dy, dz) {
         }
     }
 
-    // 2. モブ全個体（重なり分のみ押し出し、余計な跳ね・吹き飛ばしなし）
-    const ents = EntityManager.entities;
-    for (let i = 0; i < ents.length; i++) {
-        const e = ents[i];
-        if (!e || e.deathTime > 0) continue;
+    // 2. 近傍モブのみ抽出して押し出し（チャンク空間分割 $O(1)$・余計な跳ね・吹き飛ばしなし）
+    EntityManager.forEachEntityInBox(minX, minY, minZ, maxX, maxY, maxZ, (e) => {
         const hw = (e.def && e.def.width ? e.def.width : 0.6) * 0.5;
         const eh = (e.def && e.def.height ? e.def.height : 1.0);
         const push = computePushAmount(e.x - hw, e.y, e.z - hw, e.x + hw, e.y + eh, e.z + hw);
-        if (push <= 0) continue;
+        if (push <= 0) return;
 
         const nx = e.x + dx * push;
         const ny = e.y + dy * push;
@@ -5610,7 +5549,7 @@ function pushEntitiesOutOfPistonCell(bx, by, bz, dx, dy, dz) {
                 e.onGround = true;
             }
         }
-    }
+    });
 
     // 3. ドロップアイテム（重なり分のみ押し出し）
     const items = ItemEntityManager.items;
@@ -6742,13 +6681,16 @@ function updateChunkFrustumCulling() {
     OcclusionCuller.update(loadedChunks, camera, CHUNK_VISIBLE_DISTANCE, disableOcclusion);
 }
 
+let lastCpuFrameMs = 4.0;
+
 function animate() {
     requestAnimationFrame(animate);
+    const frameCpuStart = performance.now();
 
     let delta = clock.getDelta();
     const rawFrameMs = delta * 1000.0;
     if (delta > 0.1) delta = 0.1; // タブ復帰・スパイク対策
-    const now = performance.now();
+    const now = frameCpuStart;
 
     const pCx = getChunkCoord(player.position.x);
     const pCz = getChunkCoord(player.position.z);
@@ -6902,20 +6844,21 @@ function animate() {
     // 4. -------- チャンク生成・アンロード & メッシュ再構築（1フレーム統合時間予算管理） --------
     updateChunks();
     const chunkPhaseStart = performance.now();
-    const isFrameUnderLoad = rawFrameMs > 15.5;
+    // VSync間隔(60Hz=16.7ms)を誤検知せず、実CPU処理時間(>10ms)または実フレーム落ち(>22ms)のみで負荷ブレーキ
+    const isFrameUnderLoad = (lastCpuFrameMs > 10.0) || (rawFrameMs > 22.0);
     // 回路・ピストン・流体など視界内の動的変化を最優先で反映
-    processChunkUpdateQueue(isFrameUnderLoad ? 1.5 : 3.0);
+    processChunkUpdateQueue(isFrameUnderLoad ? 1.5 : 3.5);
     processChunkUnloadQueue();
     let builtChunksThisFrame = 0;
-    if ((performance.now() - chunkPhaseStart) < (isFrameUnderLoad ? 2.0 : 4.5)) {
-        builtChunksThisFrame = processChunkQueue(false, rawFrameMs);
+    if ((performance.now() - chunkPhaseStart) < (isFrameUnderLoad ? 2.5 : 6.5)) {
+        builtChunksThisFrame = processChunkQueue(false, isFrameUnderLoad);
     }
     updateChunkFadeIns(now);
     chunkUpdateFrameTimer += delta;
     if (chunkUpdateFrameTimer > 0.016) {
-        const remPending = (isFrameUnderLoad ? 2.5 : 5.5) - (performance.now() - chunkPhaseStart);
+        const remPending = (isFrameUnderLoad ? 3.0 : 7.5) - (performance.now() - chunkPhaseStart);
         if (pendingChunkUpdates.size > 0 && remPending > 0.8) {
-            processPendingChunkUpdates(Math.min(isFrameUnderLoad ? 1.0 : 2.5, remPending));
+            processPendingChunkUpdates(Math.min(isFrameUnderLoad ? 1.0 : 3.0, remPending));
         }
         chunkUpdateFrameTimer = 0;
     }
@@ -7030,7 +6973,7 @@ function animate() {
 
     // 8. -------- チャンク単位 精密 AABB フラスタムカリング ＆ エンティティ距離/視錐台カリング --------
     updateChunkFrustumCulling();
-    EntityManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera);
+    EntityManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera, OcclusionCuller.getFrustum());
 
     // 9. -------- 最終処理 & レンダリング --------
     if (isSpectatorMode && selectionGroup.visible) {
@@ -7062,6 +7005,9 @@ function animate() {
         camera.position.copy(_savedEyeCamPos);
         camera.rotation.copy(_savedEyeCamRot);
     }
+
+    const frameCpuMs = performance.now() - frameCpuStart;
+    lastCpuFrameMs = lastCpuFrameMs * 0.7 + frameCpuMs * 0.3;
 }
 
 /* ======================================================
@@ -7212,6 +7158,7 @@ async function startGame(
             const uCfg = jsonUpdatedBlocks[i];
             _syncBlockFastEntry(uCfg.id, uCfg);
         }
+        LightingEngine.invalidateOpticalTables();
     }
     TextureAnimator.bindAllFromConfig(BLOCK_CONFIG, getBlockMaterials);
 
@@ -7231,7 +7178,6 @@ async function startGame(
     chunkBiomeColorCache.clear();
     chunkEditVersions.clear();
     _decoTouchedNeighbors.clear();
-    chunkReadOnlyCache.clear();
     pendingChunkUpdates.clear();
     chunkUpdateQueue.length = 0;
     chunkUpdateIdx = 0;
@@ -7256,10 +7202,14 @@ async function startGame(
     isWorldSavedToDB = isLoadedWorld;
 
     ChunkSaveManager.sparseVoxelArchive.clear();
+    ChunkSaveManager.workerBaseCache.clear();
+    ChunkSaveManager.workerBiomeAreaCache.clear();
+    ChunkSaveManager.chunkUpdateInfo.clear();
     ChunkSaveManager.playerModifiedKeys.clear();
     ChunkSaveManager.dirtySaveKeys.clear();
     ChunkSaveManager.featuresAppliedChunks.clear();
     ChunkSaveManager.decoratedChunks.clear();
+    lastCpuFrameMs = 4.0;
 
     if (isLoadedWorld && hasSavedChunks) {
         ChunkSaveManager.modifiedChunks = savedChunks;

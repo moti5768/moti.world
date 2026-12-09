@@ -149,7 +149,55 @@ export function createEntityManager(deps) {
 
     const entities = [];
     const projectiles = [];
+    const entitiesByChunk = new Map(); // Java Edition EntitySectionStorage 準拠: Map<chunkKey, Array<Entity>>
+    const MAX_MOB_HALF_WIDTH = 0.85;   // 最大モブ(Spider width=1.4 -> 半径0.7) + 余裕
+    let nextEntityRuntimeId = 1;
     const _entLightRgb = { r: 1.0, g: 1.0, b: 1.0 };
+
+    function encodeEntityChunkKey(cx, cz) {
+        return ((cx & 0xFFFF) << 16) | (cz & 0xFFFF);
+    }
+
+    function addToEntityChunkIndex(ent) {
+        const cKey = encodeEntityChunkKey(Math.floor(ent.x) >> 4, Math.floor(ent.z) >> 4);
+        ent._chunkKey = cKey;
+        let bucket = entitiesByChunk.get(cKey);
+        if (!bucket) {
+            bucket = [];
+            entitiesByChunk.set(cKey, bucket);
+        }
+        bucket.push(ent);
+    }
+
+    function removeFromEntityChunkIndex(ent) {
+        const cKey = ent._chunkKey;
+        if (cKey === undefined) return;
+        const bucket = entitiesByChunk.get(cKey);
+        if (bucket) {
+            const idx = bucket.indexOf(ent);
+            if (idx !== -1) {
+                bucket[idx] = bucket[bucket.length - 1];
+                bucket.pop();
+            }
+            if (bucket.length === 0) {
+                entitiesByChunk.delete(cKey);
+            }
+        }
+        ent._chunkKey = undefined;
+    }
+
+    function syncEntityChunkIndex(ent) {
+        const nextKey = encodeEntityChunkKey(Math.floor(ent.x) >> 4, Math.floor(ent.z) >> 4);
+        if (ent._chunkKey === nextKey) return;
+        removeFromEntityChunkIndex(ent);
+        ent._chunkKey = nextKey;
+        let bucket = entitiesByChunk.get(nextKey);
+        if (!bucket) {
+            bucket = [];
+            entitiesByChunk.set(nextKey, bucket);
+        }
+        bucket.push(ent);
+    }
 
     // A* 経路探索用 固定長再利用バッファ（文字列キー・Map・Set・ノード生成を完全ゼロ化）
     const PF_HALF_XZ = 23;
@@ -692,32 +740,45 @@ export function createEntityManager(deps) {
                     }
                 }
 
-                // 3. モブ命中判定（プレイヤー矢は即時、敵矢は2 ticks後から同士討ち対応）
+                // 3. モブ命中判定（プレイヤー矢は即時、敵矢は2 ticks後から同士討ち対応・チャンク限定 $O(1)$）
                 if (pr.isPlayerArrow || pr.age >= 2) {
                     let hitMob = false;
-                    for (let eIdx = 0; eIdx < entities.length; eIdx++) {
-                        const ent = entities[eIdx];
-                        if (!ent.chunkActive || ent.deathTime > 0 || ent.uuid === pr.ownerUuid) continue;
-                        const hw = ent.def.width * 0.5 + 0.14;
-                        if (
-                            nx >= ent.x - hw && nx <= ent.x + hw &&
-                            ny >= ent.y && ny <= ent.y + ent.def.height &&
-                            nz >= ent.z - hw && nz <= ent.z + hw
-                        ) {
-                            let dmg = Math.max(1, Math.ceil(curSpeed * pr.baseDamage));
-                            if (pr.isCrit) {
-                                dmg += ((Math.random() * (Math.floor(dmg * 0.5) + 2)) | 0);
+                    const arrowReach = MAX_MOB_HALF_WIDTH + 0.16;
+                    const minCx = Math.floor(nx - arrowReach) >> 4;
+                    const maxCx = Math.floor(nx + arrowReach) >> 4;
+                    const minCz = Math.floor(nz - arrowReach) >> 4;
+                    const maxCz = Math.floor(nz + arrowReach) >> 4;
+
+                    arrowHitSearch: for (let cx = minCx; cx <= maxCx; cx++) {
+                        for (let cz = minCz; cz <= maxCz; cz++) {
+                            const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                            if (!bucket) continue;
+
+                            for (let eIdx = 0; eIdx < bucket.length; eIdx++) {
+                                const ent = bucket[eIdx];
+                                if (!ent.chunkActive || ent.deathTime > 0 || ent.uuid === pr.ownerUuid) continue;
+                                const hw = ent.def.width * 0.5 + 0.14;
+                                if (
+                                    nx >= ent.x - hw && nx <= ent.x + hw &&
+                                    ny >= ent.y && ny <= ent.y + ent.def.height &&
+                                    nz >= ent.z - hw && nz <= ent.z + hw
+                                ) {
+                                    let dmg = Math.max(1, Math.ceil(curSpeed * pr.baseDamage));
+                                    if (pr.isCrit) {
+                                        dmg += ((Math.random() * (Math.floor(dmg * 0.5) + 2)) | 0);
+                                    }
+                                    damageEntity(ent, dmg, {
+                                        ignoreInvuln: false,
+                                        knockbackX: pr.vx,
+                                        knockbackZ: pr.vz,
+                                        knockback: 0.45 + Math.min(0.35, curSpeed * 0.12)
+                                    });
+                                    removeProjectileAt(i);
+                                    hitMob = true;
+                                    hitSomething = true;
+                                    break arrowHitSearch;
+                                }
                             }
-                            damageEntity(ent, dmg, {
-                                ignoreInvuln: false,
-                                knockbackX: pr.vx,
-                                knockbackZ: pr.vz,
-                                knockback: 0.45 + Math.min(0.35, curSpeed * 0.12)
-                            });
-                            removeProjectileAt(i);
-                            hitMob = true;
-                            hitSomething = true;
-                            break;
                         }
                     }
                     if (hitMob) break;
@@ -739,8 +800,8 @@ export function createEntityManager(deps) {
 
             const mat = pr.mesh.userData && pr.mesh.userData.material;
             if (mat) {
-                const lit = getLightBrightnessAt(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
-                mat.color.setRGB(lit, lit, lit);
+                const lrgb = sampleEntityLightRgb(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
+                mat.color.setRGB(lrgb.r, lrgb.g, lrgb.b);
             }
         }
     }
@@ -936,6 +997,8 @@ export function createEntityManager(deps) {
         const yaw = saved && Number.isFinite(saved.yaw) ? saved.yaw : (Math.random() * Math.PI * 2);
         const ent = {
             uuid: (saved && typeof saved.uuid === "string") ? saved.uuid : makeEntityUuid(),
+            runtimeId: nextEntityRuntimeId++,
+            _chunkKey: undefined,
             type: typeId,
             def,
             x, y, z,
@@ -1030,6 +1093,7 @@ export function createEntityManager(deps) {
         }
 
         entities.push(ent);
+        addToEntityChunkIndex(ent);
         return ent;
     }
 
@@ -1046,6 +1110,7 @@ export function createEntityManager(deps) {
     function removeAtIndex(idx) {
         if (idx < 0 || idx >= entities.length) return;
         const ent = entities[idx];
+        removeFromEntityChunkIndex(ent);
         disposeMobMesh(ent.mesh);
         entities.splice(idx, 1);
     }
@@ -1065,6 +1130,7 @@ export function createEntityManager(deps) {
             disposeMobMesh(entities[i].mesh);
         }
         entities.length = 0;
+        entitiesByChunk.clear();
         for (let i = projectiles.length - 1; i >= 0; i--) {
             removeProjectileAt(i);
         }
@@ -1082,57 +1148,72 @@ export function createEntityManager(deps) {
         let bestT = maxDistance;
         let bestEnt = null;
 
-        for (let i = 0; i < entities.length; i++) {
-            const ent = entities[i];
-            if (!ent.chunkActive || ent.deathTime > 0) continue;
+        const endX = ox + dx * maxDistance;
+        const endZ = oz + dz * maxDistance;
+        const pad = MAX_MOB_HALF_WIDTH + 0.15;
+        const minCx = Math.floor((ox < endX ? ox : endX) - pad) >> 4;
+        const maxCx = Math.floor((ox > endX ? ox : endX) + pad) >> 4;
+        const minCz = Math.floor((oz < endZ ? oz : endZ) - pad) >> 4;
+        const maxCz = Math.floor((oz > endZ ? oz : endZ) + pad) >> 4;
 
-            const hw = ent.def.width * 0.5 + 0.1;
-            const minX = ent.x - hw, maxX = ent.x + hw;
-            const minY = ent.y - 0.05, maxY = ent.y + ent.def.height + 0.05;
-            const minZ = ent.z - hw, maxZ = ent.z + hw;
+        for (let cx = minCx; cx <= maxCx; cx++) {
+            for (let cz = minCz; cz <= maxCz; cz++) {
+                const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                if (!bucket) continue;
 
-            let tMin = 0.0;
-            let tMax = bestT;
+                for (let i = 0; i < bucket.length; i++) {
+                    const ent = bucket[i];
+                    if (!ent.chunkActive || ent.deathTime > 0) continue;
 
-            if (Math.abs(dx) > EPS) {
-                const invX = 1.0 / dx;
-                let t1 = (minX - ox) * invX;
-                let t2 = (maxX - ox) * invX;
-                if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-                if (t1 > tMin) tMin = t1;
-                if (t2 < tMax) tMax = t2;
-                if (tMin > tMax) continue;
-            } else if (ox < minX || ox > maxX) {
-                continue;
-            }
+                    const hw = ent.def.width * 0.5 + 0.1;
+                    const minX = ent.x - hw, maxX = ent.x + hw;
+                    const minY = ent.y - 0.05, maxY = ent.y + ent.def.height + 0.05;
+                    const minZ = ent.z - hw, maxZ = ent.z + hw;
 
-            if (Math.abs(dy) > EPS) {
-                const invY = 1.0 / dy;
-                let t1 = (minY - oy) * invY;
-                let t2 = (maxY - oy) * invY;
-                if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-                if (t1 > tMin) tMin = t1;
-                if (t2 < tMax) tMax = t2;
-                if (tMin > tMax) continue;
-            } else if (oy < minY || oy > maxY) {
-                continue;
-            }
+                    let tMin = 0.0;
+                    let tMax = bestT;
 
-            if (Math.abs(dz) > EPS) {
-                const invZ = 1.0 / dz;
-                let t1 = (minZ - oz) * invZ;
-                let t2 = (maxZ - oz) * invZ;
-                if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-                if (t1 > tMin) tMin = t1;
-                if (t2 < tMax) tMax = t2;
-                if (tMin > tMax) continue;
-            } else if (oz < minZ || oz > maxZ) {
-                continue;
-            }
+                    if (Math.abs(dx) > EPS) {
+                        const invX = 1.0 / dx;
+                        let t1 = (minX - ox) * invX;
+                        let t2 = (maxX - ox) * invX;
+                        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+                        if (t1 > tMin) tMin = t1;
+                        if (t2 < tMax) tMax = t2;
+                        if (tMin > tMax) continue;
+                    } else if (ox < minX || ox > maxX) {
+                        continue;
+                    }
 
-            if (tMin >= 0 && tMin < bestT) {
-                bestT = tMin;
-                bestEnt = ent;
+                    if (Math.abs(dy) > EPS) {
+                        const invY = 1.0 / dy;
+                        let t1 = (minY - oy) * invY;
+                        let t2 = (maxY - oy) * invY;
+                        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+                        if (t1 > tMin) tMin = t1;
+                        if (t2 < tMax) tMax = t2;
+                        if (tMin > tMax) continue;
+                    } else if (oy < minY || oy > maxY) {
+                        continue;
+                    }
+
+                    if (Math.abs(dz) > EPS) {
+                        const invZ = 1.0 / dz;
+                        let t1 = (minZ - oz) * invZ;
+                        let t2 = (maxZ - oz) * invZ;
+                        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+                        if (t1 > tMin) tMin = t1;
+                        if (t2 < tMax) tMax = t2;
+                        if (tMin > tMax) continue;
+                    } else if (oz < minZ || oz > maxZ) {
+                        continue;
+                    }
+
+                    if (tMin >= 0 && tMin < bestT) {
+                        bestT = tMin;
+                        bestEnt = ent;
+                    }
+                }
             }
         }
 
@@ -1193,24 +1274,37 @@ export function createEntityManager(deps) {
 
     function damageEntitiesInRadius(ex, ey, ez, radius, maxDamage) {
         const rSq = radius * radius;
-        for (let i = entities.length - 1; i >= 0; i--) {
-            const ent = entities[i];
-            if (!ent.chunkActive || ent.deathTime > 0) continue;
-            const dx = ent.x - ex;
-            const dy = (ent.y + ent.def.height * 0.5) - ey;
-            const dz = ent.z - ez;
-            const distSq = dx * dx + dy * dy + dz * dz;
-            if (distSq >= rSq) continue;
+        const searchR = radius + MAX_MOB_HALF_WIDTH;
+        const minCx = Math.floor(ex - searchR) >> 4;
+        const maxCx = Math.floor(ex + searchR) >> 4;
+        const minCz = Math.floor(ez - searchR) >> 4;
+        const maxCz = Math.floor(ez + searchR) >> 4;
 
-            const dist = Math.sqrt(distSq);
-            const exposure = 1.0 - (dist / radius);
-            const dmg = Math.max(1, Math.round(exposure * maxDamage));
-            damageEntity(ent, dmg, {
-                ignoreInvuln: true,
-                knockbackX: dx,
-                knockbackZ: dz,
-                knockback: 0.55 + exposure * 0.6
-            });
+        for (let cx = minCx; cx <= maxCx; cx++) {
+            for (let cz = minCz; cz <= maxCz; cz++) {
+                const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                if (!bucket) continue;
+
+                for (let i = bucket.length - 1; i >= 0; i--) {
+                    const ent = bucket[i];
+                    if (!ent.chunkActive || ent.deathTime > 0) continue;
+                    const dx = ent.x - ex;
+                    const dy = (ent.y + ent.def.height * 0.5) - ey;
+                    const dz = ent.z - ez;
+                    const distSq = dx * dx + dy * dy + dz * dz;
+                    if (distSq >= rSq) continue;
+
+                    const dist = Math.sqrt(distSq);
+                    const exposure = 1.0 - (dist / radius);
+                    const dmg = Math.max(1, Math.round(exposure * maxDamage));
+                    damageEntity(ent, dmg, {
+                        ignoreInvuln: true,
+                        knockbackX: dx,
+                        knockbackZ: dz,
+                        knockback: 0.55 + exposure * 0.6
+                    });
+                }
+            }
         }
     }
 
@@ -1220,22 +1314,35 @@ export function createEntityManager(deps) {
     function strikeEntitiesWithLightning(lx, ly, lz) {
         const cx = lx + 0.5;
         const cz = lz + 0.5;
-        for (let i = entities.length - 1; i >= 0; i--) {
-            const ent = entities[i];
-            if (!ent.chunkActive || ent.deathTime > 0) continue;
-            if (
-                Math.abs(ent.x - cx) <= 3.0 + ent.def.width * 0.5 &&
-                Math.abs(ent.z - cz) <= 3.0 + ent.def.width * 0.5 &&
-                ent.y + ent.def.height >= ly - 3.0 &&
-                ent.y <= ly + 6.0
-            ) {
-                if (ent.fireTicks < 160) ent.fireTicks = 160;
-                damageEntity(ent, 5, {
-                    ignoreInvuln: false,
-                    knockbackX: ent.x - cx,
-                    knockbackZ: ent.z - cz,
-                    knockback: 0.45
-                });
+        const searchR = 3.0 + MAX_MOB_HALF_WIDTH;
+        const minCx = Math.floor(cx - searchR) >> 4;
+        const maxCx = Math.floor(cx + searchR) >> 4;
+        const minCz = Math.floor(cz - searchR) >> 4;
+        const maxCz = Math.floor(cz + searchR) >> 4;
+
+        for (let chX = minCx; chX <= maxCx; chX++) {
+            for (let chZ = minCz; chZ <= maxCz; chZ++) {
+                const bucket = entitiesByChunk.get(encodeEntityChunkKey(chX, chZ));
+                if (!bucket) continue;
+
+                for (let i = bucket.length - 1; i >= 0; i--) {
+                    const ent = bucket[i];
+                    if (!ent.chunkActive || ent.deathTime > 0) continue;
+                    if (
+                        Math.abs(ent.x - cx) <= 3.0 + ent.def.width * 0.5 &&
+                        Math.abs(ent.z - cz) <= 3.0 + ent.def.width * 0.5 &&
+                        ent.y + ent.def.height >= ly - 3.0 &&
+                        ent.y <= ly + 6.0
+                    ) {
+                        if (ent.fireTicks < 160) ent.fireTicks = 160;
+                        damageEntity(ent, 5, {
+                            ignoreInvuln: false,
+                            knockbackX: ent.x - cx,
+                            knockbackZ: ent.z - cz,
+                            knockback: 0.45
+                        });
+                    }
+                }
             }
         }
     }
@@ -2472,23 +2579,35 @@ export function createEntityManager(deps) {
         ) {
             let mate = null;
             let bestMateDistSq = 64.0; // 8m 以内
-            for (let mIdx = 0; mIdx < entities.length; mIdx++) {
-                const other = entities[mIdx];
-                if (
-                    other === ent ||
-                    !other.chunkActive ||
-                    other.deathTime > 0 ||
-                    other.type !== ent.type ||
-                    other.isBaby ||
-                    other.inLoveTicks <= 0
-                ) continue;
-                const mdx = other.x - ent.x;
-                const mdy = other.y - ent.y;
-                const mdz = other.z - ent.z;
-                const mdSq = mdx * mdx + mdy * mdy + mdz * mdz;
-                if (mdSq < bestMateDistSq) {
-                    bestMateDistSq = mdSq;
-                    mate = other;
+            const mMinCx = Math.floor(ent.x - 8.0) >> 4;
+            const mMaxCx = Math.floor(ent.x + 8.0) >> 4;
+            const mMinCz = Math.floor(ent.z - 8.0) >> 4;
+            const mMaxCz = Math.floor(ent.z + 8.0) >> 4;
+
+            for (let cx = mMinCx; cx <= mMaxCx; cx++) {
+                for (let cz = mMinCz; cz <= mMaxCz; cz++) {
+                    const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                    if (!bucket) continue;
+
+                    for (let mIdx = 0; mIdx < bucket.length; mIdx++) {
+                        const other = bucket[mIdx];
+                        if (
+                            other === ent ||
+                            !other.chunkActive ||
+                            other.deathTime > 0 ||
+                            other.type !== ent.type ||
+                            other.isBaby ||
+                            other.inLoveTicks <= 0
+                        ) continue;
+                        const mdx = other.x - ent.x;
+                        const mdy = other.y - ent.y;
+                        const mdz = other.z - ent.z;
+                        const mdSq = mdx * mdx + mdy * mdy + mdz * mdz;
+                        if (mdSq < bestMateDistSq) {
+                            bestMateDistSq = mdSq;
+                            mate = other;
+                        }
+                    }
                 }
             }
 
@@ -3340,91 +3459,116 @@ export function createEntityManager(deps) {
         const count = entities.length;
         if (count === 0) return;
 
-        // 1. モブ同士の相互押し出し
+        // 1. モブ同士の相互押し出し（近傍チャンクバケット限定）
         for (let i = 0; i < count; i++) {
             const a = entities[i];
             if (!a.chunkActive || a.deathTime > 0) continue;
             const aHalfW = a.def.width * 0.5;
             const aMinY = a.y;
             const aMaxY = a.y + a.def.height;
+            const reach = aHalfW + MAX_MOB_HALF_WIDTH;
 
-            for (let j = i + 1; j < count; j++) {
-                const b = entities[j];
-                if (!b.chunkActive || b.deathTime > 0) continue;
+            const minCx = Math.floor(a.x - reach) >> 4;
+            const maxCx = Math.floor(a.x + reach) >> 4;
+            const minCz = Math.floor(a.z - reach) >> 4;
+            const maxCz = Math.floor(a.z + reach) >> 4;
 
-                const sumHalfW = aHalfW + b.def.width * 0.5;
-                let dx = b.x - a.x;
-                if (dx >= sumHalfW || dx <= -sumHalfW) continue;
-                let dz = b.z - a.z;
-                if (dz >= sumHalfW || dz <= -sumHalfW) continue;
-                if (aMaxY <= b.y || aMinY >= b.y + b.def.height) continue;
+            for (let cx = minCx; cx <= maxCx; cx++) {
+                for (let cz = minCz; cz <= maxCz; cz++) {
+                    const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                    if (!bucket) continue;
 
-                let maxAbs = Math.abs(dx);
-                const absZ = Math.abs(dz);
-                if (absZ > maxAbs) maxAbs = absZ;
+                    for (let j = 0; j < bucket.length; j++) {
+                        const b = bucket[j];
+                        if (b.runtimeId <= a.runtimeId || !b.chunkActive || b.deathTime > 0) continue;
 
-                let pushX, pushZ;
-                if (maxAbs >= 0.01) {
-                    const invSqrt = 1.0 / Math.sqrt(maxAbs);
-                    dx *= invSqrt;
-                    dz *= invSqrt;
-                    const invScale = invSqrt > 1.0 ? 1.0 : invSqrt;
-                    pushX = dx * invScale * ENTITY_PUSH_STRENGTH;
-                    pushZ = dz * invScale * ENTITY_PUSH_STRENGTH;
-                } else {
-                    // 完全同座標に重なった場合は微小角度で分離
-                    const ang = ((i * 17 + j * 31) & 255) * (Math.PI * 2 / 256);
-                    pushX = Math.cos(ang) * ENTITY_PUSH_STRENGTH;
-                    pushZ = Math.sin(ang) * ENTITY_PUSH_STRENGTH;
+                        const sumHalfW = aHalfW + b.def.width * 0.5;
+                        let dx = b.x - a.x;
+                        if (dx >= sumHalfW || dx <= -sumHalfW) continue;
+                        let dz = b.z - a.z;
+                        if (dz >= sumHalfW || dz <= -sumHalfW) continue;
+                        if (aMaxY <= b.y || aMinY >= b.y + b.def.height) continue;
+
+                        let maxAbs = Math.abs(dx);
+                        const absZ = Math.abs(dz);
+                        if (absZ > maxAbs) maxAbs = absZ;
+
+                        let pushX, pushZ;
+                        if (maxAbs >= 0.01) {
+                            const invSqrt = 1.0 / Math.sqrt(maxAbs);
+                            dx *= invSqrt;
+                            dz *= invSqrt;
+                            const invScale = invSqrt > 1.0 ? 1.0 : invSqrt;
+                            pushX = dx * invScale * ENTITY_PUSH_STRENGTH;
+                            pushZ = dz * invScale * ENTITY_PUSH_STRENGTH;
+                        } else {
+                            // 完全同座標に重なった場合は微小角度で分離
+                            const ang = ((a.runtimeId * 17 + b.runtimeId * 31) & 255) * (Math.PI * 2 / 256);
+                            pushX = Math.cos(ang) * ENTITY_PUSH_STRENGTH;
+                            pushZ = Math.sin(ang) * ENTITY_PUSH_STRENGTH;
+                        }
+
+                        a.vx -= pushX;
+                        a.vz -= pushZ;
+                        b.vx += pushX;
+                        b.vz += pushZ;
+                    }
                 }
-
-                a.vx -= pushX;
-                a.vz -= pushZ;
-                b.vx += pushX;
-                b.vz += pushZ;
             }
         }
 
-        // 2. プレイヤーとモブの相互押し出し（スペクテイター時は無効）
+        // 2. プレイヤーとモブの相互押し出し（プレイヤー周囲チャンクバケット限定・スペクテイター時は無効）
         if (!playerPos || !isPlayerPushable()) return;
         const playerVel = getPlayerVelocity();
         const pMinY = playerPos.y;
         const pMaxY = playerPos.y + getPlayerHeight();
+        const pReach = PLAYER_COLLISION_RADIUS + MAX_MOB_HALF_WIDTH;
+        const pMinCx = Math.floor(playerPos.x - pReach) >> 4;
+        const pMaxCx = Math.floor(playerPos.x + pReach) >> 4;
+        const pMinCz = Math.floor(playerPos.z - pReach) >> 4;
+        const pMaxCz = Math.floor(playerPos.z + pReach) >> 4;
 
-        for (let i = 0; i < count; i++) {
-            const ent = entities[i];
-            if (!ent.chunkActive || ent.deathTime > 0) continue;
+        for (let cx = pMinCx; cx <= pMaxCx; cx++) {
+            for (let cz = pMinCz; cz <= pMaxCz; cz++) {
+                const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                if (!bucket) continue;
 
-            const sumHalfW = ent.def.width * 0.5 + PLAYER_COLLISION_RADIUS;
-            let dx = ent.x - playerPos.x;
-            if (dx >= sumHalfW || dx <= -sumHalfW) continue;
-            let dz = ent.z - playerPos.z;
-            if (dz >= sumHalfW || dz <= -sumHalfW) continue;
-            if (pMaxY <= ent.y || pMinY >= ent.y + ent.def.height) continue;
+                for (let i = 0; i < bucket.length; i++) {
+                    const ent = bucket[i];
+                    if (!ent.chunkActive || ent.deathTime > 0) continue;
 
-            let maxAbs = Math.abs(dx);
-            const absZ = Math.abs(dz);
-            if (absZ > maxAbs) maxAbs = absZ;
+                    const sumHalfW = ent.def.width * 0.5 + PLAYER_COLLISION_RADIUS;
+                    let dx = ent.x - playerPos.x;
+                    if (dx >= sumHalfW || dx <= -sumHalfW) continue;
+                    let dz = ent.z - playerPos.z;
+                    if (dz >= sumHalfW || dz <= -sumHalfW) continue;
+                    if (pMaxY <= ent.y || pMinY >= ent.y + ent.def.height) continue;
 
-            let pushX, pushZ;
-            if (maxAbs >= 0.01) {
-                const invSqrt = 1.0 / Math.sqrt(maxAbs);
-                dx *= invSqrt;
-                dz *= invSqrt;
-                const invScale = invSqrt > 1.0 ? 1.0 : invSqrt;
-                pushX = dx * invScale * ENTITY_PUSH_STRENGTH;
-                pushZ = dz * invScale * ENTITY_PUSH_STRENGTH;
-            } else {
-                const ang = (i * 2.39996) % (Math.PI * 2);
-                pushX = Math.cos(ang) * ENTITY_PUSH_STRENGTH;
-                pushZ = Math.sin(ang) * ENTITY_PUSH_STRENGTH;
-            }
+                    let maxAbs = Math.abs(dx);
+                    const absZ = Math.abs(dz);
+                    if (absZ > maxAbs) maxAbs = absZ;
 
-            ent.vx += pushX;
-            ent.vz += pushZ;
-            if (playerVel) {
-                playerVel.x -= pushX;
-                playerVel.z -= pushZ;
+                    let pushX, pushZ;
+                    if (maxAbs >= 0.01) {
+                        const invSqrt = 1.0 / Math.sqrt(maxAbs);
+                        dx *= invSqrt;
+                        dz *= invSqrt;
+                        const invScale = invSqrt > 1.0 ? 1.0 : invSqrt;
+                        pushX = dx * invScale * ENTITY_PUSH_STRENGTH;
+                        pushZ = dz * invScale * ENTITY_PUSH_STRENGTH;
+                    } else {
+                        const ang = (ent.runtimeId * 2.39996) % (Math.PI * 2);
+                        pushX = Math.cos(ang) * ENTITY_PUSH_STRENGTH;
+                        pushZ = Math.sin(ang) * ENTITY_PUSH_STRENGTH;
+                    }
+
+                    ent.vx += pushX;
+                    ent.vz += pushZ;
+                    if (playerVel) {
+                        playerVel.x -= pushX;
+                        playerVel.z -= pushZ;
+                    }
+                }
             }
         }
     }
@@ -3482,6 +3626,7 @@ export function createEntityManager(deps) {
                 }
             }
 
+            syncEntityChunkIndex(ent);
             const cx = Math.floor(ent.x) >> 4;
             const cz = Math.floor(ent.z) >> 4;
             if (!isChunkLoaded(cx, cz)) {
@@ -3522,9 +3667,11 @@ export function createEntityManager(deps) {
                     removeAtIndex(i);
                     continue;
                 }
+                syncEntityChunkIndex(ent);
             } else {
                 updateMobAI(ent, playerPos, targetable);
                 stepEntityPhysics(ent);
+                syncEntityChunkIndex(ent);
             }
 
             if (ent.y < -32) {
@@ -3622,7 +3769,7 @@ export function createEntityManager(deps) {
     /**
      * 毎フレームの高 FPS 補間描画（Java Edition QuadrupedModel / ZombieModel 完全準拠）
      */
-    function updateRenderInterpolation(alpha, camera = null) {
+    function updateRenderInterpolation(alpha, camera = null, sharedFrustum = null) {
         if (entities.length === 0 && projectiles.length === 0) return;
         const t = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
         const playerPos = getPlayerPosition();
@@ -3630,12 +3777,14 @@ export function createEntityManager(deps) {
         const maxRenderDist = Math.min(ENTITY_RENDER_MAX_DIST, Math.max(32.0, getRenderDistance() * 16.0 - 8.0));
         const maxRenderDistSq = maxRenderDist * maxRenderDist;
 
-        let useFrustum = false;
-        if (camera && camera.projectionMatrix && camera.matrixWorldInverse) {
+        let activeFrustum = null;
+        if (sharedFrustum) {
+            activeFrustum = sharedFrustum;
+        } else if (camera && camera.projectionMatrix && camera.matrixWorldInverse) {
             camera.updateMatrixWorld();
             _entProjScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
             _entFrustum.setFromProjectionMatrix(_entProjScreenMat);
-            useFrustum = true;
+            activeFrustum = _entFrustum;
         }
 
         for (let i = 0; i < entities.length; i++) {
@@ -3659,10 +3808,10 @@ export function createEntityManager(deps) {
             const ry = ent.prevY + (ent.y - ent.prevY) * t;
             const rz = ent.prevZ + (ent.z - ent.prevZ) * t;
 
-            if (useFrustum) {
+            if (activeFrustum) {
                 _entCullSphere.center.set(rx, ry + ent.def.height * 0.5, rz);
                 _entCullSphere.radius = Math.max(ent.def.width, ent.def.height) + 0.65;
-                if (!_entFrustum.intersectsSphere(_entCullSphere)) {
+                if (!activeFrustum.intersectsSphere(_entCullSphere)) {
                     ent.mesh.visible = false;
                     continue;
                 }
@@ -3848,10 +3997,10 @@ export function createEntityManager(deps) {
             const rx = pr.prevX + (pr.x - pr.prevX) * t;
             const ry = pr.prevY + (pr.y - pr.prevY) * t;
             const rz = pr.prevZ + (pr.z - pr.prevZ) * t;
-            if (useFrustum) {
+            if (activeFrustum) {
                 _entCullSphere.center.set(rx, ry, rz);
                 _entCullSphere.radius = 0.75;
-                if (!_entFrustum.intersectsSphere(_entCullSphere)) {
+                if (!activeFrustum.intersectsSphere(_entCullSphere)) {
                     pr.mesh.visible = false;
                     continue;
                 }
@@ -3882,19 +4031,62 @@ export function createEntityManager(deps) {
     }
 
     function isAnyEntityInBox(minX, minY, minZ, maxX, maxY, maxZ) {
-        for (let i = 0; i < entities.length; i++) {
-            const ent = entities[i];
-            if (!ent.chunkActive || ent.deathTime > 0) continue;
-            const hw = ent.def.width * 0.5;
-            if (
-                ent.x + hw > minX && ent.x - hw < maxX &&
-                ent.y + ent.def.height > minY && ent.y < maxY &&
-                ent.z + hw > minZ && ent.z - hw < maxZ
-            ) {
-                return true;
+        const minCx = Math.floor(minX - MAX_MOB_HALF_WIDTH) >> 4;
+        const maxCx = Math.floor(maxX + MAX_MOB_HALF_WIDTH) >> 4;
+        const minCz = Math.floor(minZ - MAX_MOB_HALF_WIDTH) >> 4;
+        const maxCz = Math.floor(maxZ + MAX_MOB_HALF_WIDTH) >> 4;
+
+        for (let cx = minCx; cx <= maxCx; cx++) {
+            for (let cz = minCz; cz <= maxCz; cz++) {
+                const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                if (!bucket) continue;
+
+                for (let i = 0; i < bucket.length; i++) {
+                    const ent = bucket[i];
+                    if (!ent.chunkActive || ent.deathTime > 0) continue;
+                    const hw = ent.def.width * 0.5;
+                    if (
+                        ent.x + hw > minX && ent.x - hw < maxX &&
+                        ent.y + ent.def.height > minY && ent.y < maxY &&
+                        ent.z + hw > minZ && ent.z - hw < maxZ
+                    ) {
+                        return true;
+                    }
+                }
             }
         }
         return false;
+    }
+
+    function countNearbyByType(mobType, cx, cy, cz, range) {
+        const searchR = range + MAX_MOB_HALF_WIDTH;
+        const minCx = Math.floor(cx - searchR) >> 4;
+        const maxCx = Math.floor(cx + searchR) >> 4;
+        const minCz = Math.floor(cz - searchR) >> 4;
+        const maxCz = Math.floor(cz + searchR) >> 4;
+        let count = 0;
+
+        for (let chX = minCx; chX <= maxCx; chX++) {
+            for (let chZ = minCz; chZ <= maxCz; chZ++) {
+                const bucket = entitiesByChunk.get(encodeEntityChunkKey(chX, chZ));
+                if (!bucket) continue;
+
+                for (let i = 0; i < bucket.length; i++) {
+                    const e = bucket[i];
+                    if (!e || e.deathTime > 0) continue;
+                    const eType = e.type || (e.def && e.def.id);
+                    if (eType !== mobType) continue;
+                    if (
+                        Math.abs(e.x - cx) <= range &&
+                        Math.abs(e.y - cy) <= range &&
+                        Math.abs(e.z - cz) <= range
+                    ) {
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     function isAnyProjectileInBox(minX, minY, minZ, maxX, maxY, maxZ) {
@@ -3966,6 +4158,34 @@ export function createEntityManager(deps) {
         }
     }
 
+    function forEachEntityInBox(minX, minY, minZ, maxX, maxY, maxZ, callback) {
+        if (typeof callback !== "function") return;
+        const minCx = Math.floor(minX - MAX_MOB_HALF_WIDTH) >> 4;
+        const maxCx = Math.floor(maxX + MAX_MOB_HALF_WIDTH) >> 4;
+        const minCz = Math.floor(minZ - MAX_MOB_HALF_WIDTH) >> 4;
+        const maxCz = Math.floor(maxZ + MAX_MOB_HALF_WIDTH) >> 4;
+
+        for (let cx = minCx; cx <= maxCx; cx++) {
+            for (let cz = minCz; cz <= maxCz; cz++) {
+                const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                if (!bucket) continue;
+
+                for (let i = 0; i < bucket.length; i++) {
+                    const ent = bucket[i];
+                    if (!ent || !ent.chunkActive || ent.deathTime > 0) continue;
+                    const hw = ent.def.width * 0.5;
+                    if (
+                        ent.x + hw > minX && ent.x - hw < maxX &&
+                        ent.y + ent.def.height > minY && ent.y < maxY &&
+                        ent.z + hw > minZ && ent.z - hw < maxZ
+                    ) {
+                        callback(ent);
+                    }
+                }
+            }
+        }
+    }
+
     return {
         MOB_TYPES,
         get entities() { return entities; },
@@ -3983,7 +4203,9 @@ export function createEntityManager(deps) {
         tick,
         updateRenderInterpolation,
         isAnyEntityInBox,
+        forEachEntityInBox,
         isAnyProjectileInBox,
+        countNearbyByType,
         exportState,
         importState
     };

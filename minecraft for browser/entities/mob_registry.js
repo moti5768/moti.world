@@ -1,5 +1,6 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
+import { FALLBACK_2D_ITEM_GEO, loadExtruded2DItem } from '../blocks/item_2d_mesh.js';
 
 /* ======================================================
    【モブ定義レジストリ＆Java Edition準拠3Dモデル生成】(entities/mob_registry.js)
@@ -555,115 +556,6 @@ function buildEmissiveEyesTexture(cacheKey, img, mode) {
         _emissiveEyeTexCache.set(cacheKey, null);
         return null;
     }
-}
-
-const _heldItem2DCache = new Map();
-const _heldItemFallbackGeo = new THREE.PlaneGeometry(1, 1);
-
-function buildExtrudedHeldItemGeometry(img) {
-    const w = Math.min(32, Math.max(1, img.width | 0));
-    const h = Math.min(32, Math.max(1, img.height | 0));
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return _heldItemFallbackGeo;
-
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
-    const data = ctx.getImageData(0, 0, w, h).data;
-
-    const isOpaque = (px, py) => {
-        if (px < 0 || px >= w || py < 0 || py >= h) return false;
-        return data[((py * w + px) << 2) + 3] >= 128;
-    };
-
-    const halfD = 1.0 / 32.0;
-    const pos = [];
-    const uv = [];
-    const idx = [];
-    let vBase = 0;
-
-    const pushQuad = (ax, ay, az, au, av, bx, by, bz, bu, bv, cx, cy, cz, cu, cv, dx, dy, dz, du, dv) => {
-        pos.push(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz);
-        uv.push(au, av, bu, bv, cu, cv, du, dv);
-        idx.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
-        vBase += 4;
-    };
-
-    pushQuad(-0.5, -0.5, halfD, 0, 0, 0.5, -0.5, halfD, 1, 0, 0.5, 0.5, halfD, 1, 1, -0.5, 0.5, halfD, 0, 1);
-    pushQuad(0.5, -0.5, -halfD, 1, 0, -0.5, -0.5, -halfD, 0, 0, -0.5, 0.5, -halfD, 0, 1, 0.5, 0.5, -halfD, 1, 1);
-
-    for (let py = 0; py < h; py++) {
-        const y1 = 0.5 - py / h;
-        const y0 = 0.5 - (py + 1) / h;
-        const vC = 1.0 - (py + 0.5) / h;
-        for (let px = 0; px < w; px++) {
-            if (!isOpaque(px, py)) continue;
-            const x0 = -0.5 + px / w;
-            const x1 = -0.5 + (px + 1) / w;
-            const uC = (px + 0.5) / w;
-
-            if (!isOpaque(px - 1, py)) pushQuad(x0, y0, -halfD, uC, vC, x0, y0, halfD, uC, vC, x0, y1, halfD, uC, vC, x0, y1, -halfD, uC, vC);
-            if (!isOpaque(px + 1, py)) pushQuad(x1, y0, halfD, uC, vC, x1, y0, -halfD, uC, vC, x1, y1, -halfD, uC, vC, x1, y1, halfD, uC, vC);
-            if (!isOpaque(px, py - 1)) pushQuad(x0, y1, halfD, uC, vC, x1, y1, halfD, uC, vC, x1, y1, -halfD, uC, vC, x0, y1, -halfD, uC, vC);
-            if (!isOpaque(px, py + 1)) pushQuad(x0, y0, -halfD, uC, vC, x1, y0, -halfD, uC, vC, x1, y0, halfD, uC, vC, x0, y0, halfD, uC, vC);
-        }
-    }
-
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-    geom.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
-    geom.setIndex(idx);
-    geom.computeBoundingSphere();
-    return geom;
-}
-
-function loadExtrudedHeldItemEntry(path, onReady) {
-    if (!path) return null;
-    const cached = _heldItem2DCache.get(path);
-    if (cached) {
-        if (cached.ready && onReady) onReady(cached);
-        else if (!cached.ready && onReady) cached.callbacks.push(onReady);
-        return cached;
-    }
-
-    const entry = {
-        ready: false,
-        failed: false,
-        texture: null,
-        geometry: _heldItemFallbackGeo,
-        callbacks: onReady ? [onReady] : []
-    };
-    _heldItem2DCache.set(path, entry);
-
-    const img = new Image();
-    img.onload = () => {
-        const tex = new THREE.Texture(img);
-        tex.magFilter = THREE.NearestFilter;
-        tex.minFilter = THREE.NearestFilter;
-        tex.generateMipmaps = false;
-        tex.wrapS = THREE.ClampToEdgeWrapping;
-        tex.wrapT = THREE.ClampToEdgeWrapping;
-        tex.needsUpdate = true;
-
-        entry.texture = tex;
-        entry.geometry = buildExtrudedHeldItemGeometry(img);
-        entry.ready = true;
-        const cbs = entry.callbacks;
-        entry.callbacks = [];
-        for (let i = 0; i < cbs.length; i++) cbs[i](entry);
-    };
-    img.onerror = () => {
-        entry.failed = true;
-        entry.ready = true;
-        const cbs = entry.callbacks;
-        entry.callbacks = [];
-        for (let i = 0; i < cbs.length; i++) cbs[i](entry);
-    };
-    img.src = path;
-    return entry;
 }
 
 export function registerMobType(id, def) {
@@ -1322,7 +1214,7 @@ export function createMobMesh(mobDef) {
         heldMat.userData.baseColor = heldBaseColor;
         partMaterials.push(heldMat);
 
-        const heldMesh = new THREE.Mesh(_heldItemFallbackGeo, heldMat);
+        const heldMesh = new THREE.Mesh(FALLBACK_2D_ITEM_GEO, heldMat);
         heldMesh.visible = false;
         heldMesh.userData.sharedGeometry = true;
         heldItemGroup.add(heldMesh);
@@ -1332,7 +1224,7 @@ export function createMobMesh(mobDef) {
         const applyHeldTexture = (path) => {
             if (!path || path === currentHeldPath || root.userData.disposed) return;
             currentHeldPath = path;
-            loadExtrudedHeldItemEntry(path, (entry) => {
+            loadExtruded2DItem(path, (entry) => {
                 if (root.userData.disposed || currentHeldPath !== path) return;
                 if (!entry.failed && entry.texture) {
                     heldMesh.geometry = entry.geometry;
@@ -1346,7 +1238,7 @@ export function createMobMesh(mobDef) {
         applyHeldTexture(hi.texture);
         if (Array.isArray(hi.pullTextures)) {
             for (let i = 0; i < hi.pullTextures.length; i++) {
-                loadExtrudedHeldItemEntry(hi.pullTextures[i], null);
+                loadExtruded2DItem(hi.pullTextures[i], null);
             }
         }
 
@@ -1559,147 +1451,12 @@ function resolveArmorTierFromKey(itemKey) {
     return null;
 }
 
-const _playerHeld2DCache = new Map();
-
-function decodeTgaBufferToCanvas2D(arrayBuffer) {
-    const { tex, width, height } = decodeTgaToDataTexture(arrayBuffer);
-    const src = tex.image && tex.image.data ? tex.image.data : null;
-    tex.dispose();
-    if (!src) throw new Error("Empty TGA data");
-
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    const out = new Uint8ClampedArray(width * height * 4);
-    for (let y = 0; y < height; y++) {
-        const srcRow = (height - 1 - y) * width * 4;
-        const dstRow = y * width * 4;
-        out.set(src.subarray(srcRow, srcRow + width * 4), dstRow);
-    }
-    if (ctx) ctx.putImageData(new ImageData(out, width, height), 0, 0);
-    return canvas;
-}
-
-function tintDrawableForHeld2D(drawable, tintHex) {
-    const w = drawable.naturalWidth || drawable.width || 16;
-    const rawH = drawable.naturalHeight || drawable.height || 16;
-    const h = (rawH > w && (rawH % w) === 0) ? w : rawH;
-    const c = document.createElement("canvas");
-    c.width = w;
-    c.height = h;
-    const ctx = c.getContext("2d");
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(drawable, 0, 0, w, h, 0, 0, w, h);
-
-    if (typeof tintHex === "number" && tintHex !== 0xffffff) {
-        const tr = (tintHex >> 16) & 255;
-        const tg = (tintHex >> 8) & 255;
-        const tb = tintHex & 255;
-        const imgData = ctx.getImageData(0, 0, w, h);
-        const d = imgData.data;
-        for (let p = 0; p < d.length; p += 4) {
-            if (d[p + 3] === 0) continue;
-            d[p] = (d[p] * tr) / 255;
-            d[p + 1] = (d[p + 1] * tg) / 255;
-            d[p + 2] = (d[p + 2] * tb) / 255;
-            d[p + 3] = 255;
-        }
-        ctx.putImageData(imgData, 0, 0);
-    }
-    return c;
-}
-
-function loadDrawable2D(path) {
-    if (typeof path === "string" && path.toLowerCase().endsWith(".tga")) {
-        return fetch(path)
-            .then((res) => {
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                return res.arrayBuffer();
-            })
-            .then((buf) => decodeTgaBufferToCanvas2D(buf));
-    }
-    return new Promise((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => resolve(img);
-        img.onerror = reject;
-        img.src = path;
-    });
-}
-
 /**
- * 三人称プレイヤーの手持ち 2D アイテム用 3D 押し出しジオメトリ＆テクスチャをキャッシュ付きで取得
+ * 三人称プレイヤーの手持ち 2D アイテム用 3D 押し出しジオメトリ＆テクスチャを共有キャッシュから取得
  * （PNG / TGA / ティント / オーバーレイ対応）
  */
 export function loadPlayerHeldItemVisual(iconSpec, onReady) {
-    if (!iconSpec) return null;
-    const spec = (typeof iconSpec === "string")
-        ? { cacheKey: iconSpec, texture: iconSpec, color: null, overlay: null, overlayColor: null }
-        : iconSpec;
-    if (!spec.texture) return null;
-
-    const cacheKey = spec.cacheKey || `${spec.texture}|${spec.color ?? ""}|${spec.overlay ?? ""}|${spec.overlayColor ?? ""}`;
-    const cached = _playerHeld2DCache.get(cacheKey);
-    if (cached) {
-        if (cached.ready && onReady) onReady(cached);
-        else if (!cached.ready && onReady) cached.callbacks.push(onReady);
-        return cached;
-    }
-
-    const entry = {
-        ready: false,
-        failed: false,
-        texture: null,
-        geometry: _heldItemFallbackGeo,
-        callbacks: onReady ? [onReady] : []
-    };
-    _playerHeld2DCache.set(cacheKey, entry);
-
-    const notify = () => {
-        entry.ready = true;
-        const cbs = entry.callbacks;
-        entry.callbacks = [];
-        for (let i = 0; i < cbs.length; i++) cbs[i](entry);
-    };
-
-    loadDrawable2D(spec.texture)
-        .then(async (baseDrawable) => {
-            const composed = tintDrawableForHeld2D(
-                baseDrawable,
-                typeof spec.color === "number" ? spec.color : 0xffffff
-            );
-            if (spec.overlay) {
-                try {
-                    const ovDrawable = await loadDrawable2D(spec.overlay);
-                    const ovCanvas = tintDrawableForHeld2D(
-                        ovDrawable,
-                        typeof spec.overlayColor === "number" ? spec.overlayColor : 0xffffff
-                    );
-                    const bCtx = composed.getContext("2d");
-                    bCtx.imageSmoothingEnabled = false;
-                    bCtx.drawImage(ovCanvas, 0, 0, composed.width, composed.height);
-                } catch (_) { }
-            }
-
-            const tex = new THREE.Texture(composed);
-            tex.magFilter = THREE.NearestFilter;
-            tex.minFilter = THREE.NearestFilter;
-            tex.generateMipmaps = false;
-            tex.wrapS = THREE.ClampToEdgeWrapping;
-            tex.wrapT = THREE.ClampToEdgeWrapping;
-            tex.needsUpdate = true;
-
-            entry.texture = tex;
-            entry.geometry = buildExtrudedHeldItemGeometry(composed);
-            notify();
-        })
-        .catch(() => {
-            entry.failed = true;
-            notify();
-        });
-
-    return entry;
+    return loadExtruded2DItem(iconSpec, onReady);
 }
 
 /**

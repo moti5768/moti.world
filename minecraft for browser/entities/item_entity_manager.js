@@ -1,6 +1,7 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { getRawBlockId } from '../blockstate.js';
+import { FALLBACK_2D_ITEM_GEO, loadExtruded2DItem } from '../blocks/item_2d_mesh.js';
 
 /* ======================================================
    【ドロップアイテム管理エンジン】(entities/item_entity_manager.js)
@@ -26,228 +27,8 @@ const PICKUP_XZ_RANGE = 1.15;            // プレイヤー AABB 拡張 +1.0 相
 const PICKUP_Y_RANGE = 0.75;
 const MAGNET_RANGE_SQ = 1.65 * 1.65;
 
-const EXTRUDE_DEPTH = 1.0 / 16.0;
-const HALF_DEPTH = EXTRUDE_DEPTH * 0.5;
 const DEFAULT_GRASS_HEX = 0x91BD59;
 const DEFAULT_FOLIAGE_HEX = 0x77AB2F;
-
-// 2D 押し出しジオメトリ＆テクスチャ共有キャッシュ
-const _drop2DCache = new Map();
-const _drop2DFallbackGeo = (() => {
-    const g = new THREE.PlaneGeometry(1, 1);
-    const col = new Float32Array(g.attributes.position.count * 3);
-    col.fill(1.0);
-    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    return g;
-})();
-
-function buildExtruded2DGeometry(img) {
-    const w = Math.min(32, Math.max(1, img.width | 0));
-    const h = Math.min(32, Math.max(1, img.height | 0));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return { geometry: _drop2DFallbackGeo, isGrayscale: false };
-
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
-    const data = ctx.getImageData(0, 0, w, h).data;
-
-    let opaquePixels = 0;
-    let maxChroma = 0;
-    const isOpaque = (px, py) => {
-        if (px < 0 || px >= w || py < 0 || py >= h) return false;
-        return data[((py * w + px) << 2) + 3] >= 128;
-    };
-
-    for (let i = 0; i < data.length; i += 4) {
-        if (data[i + 3] < 128) continue;
-        opaquePixels++;
-        const diff = Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
-        if (diff > maxChroma) maxChroma = diff;
-    }
-    const isGrayscale = (opaquePixels > 0 && maxChroma <= 12);
-
-    const pos = [];
-    const uv = [];
-    const col = [];
-    const idx = [];
-    let vCount = 0;
-
-    function pushQuad(
-        x0, y0, z0, u0, v0,
-        x1, y1, z1, u1, v1,
-        x2, y2, z2, u2, v2,
-        x3, y3, z3, u3, v3,
-        shade
-    ) {
-        const base = vCount;
-        pos.push(x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
-        uv.push(u0, v0, u1, v1, u2, v2, u3, v3);
-        for (let k = 0; k < 4; k++) col.push(shade, shade, shade);
-        idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
-        vCount += 4;
-    }
-
-    pushQuad(
-        -0.5, -0.5, HALF_DEPTH, 0, 0,
-        0.5, -0.5, HALF_DEPTH, 1, 0,
-        0.5, 0.5, HALF_DEPTH, 1, 1,
-        -0.5, 0.5, HALF_DEPTH, 0, 1,
-        1.0
-    );
-    pushQuad(
-        0.5, -0.5, -HALF_DEPTH, 1, 0,
-        -0.5, -0.5, -HALF_DEPTH, 0, 0,
-        -0.5, 0.5, -HALF_DEPTH, 0, 1,
-        0.5, 0.5, -HALF_DEPTH, 1, 1,
-        0.9
-    );
-
-    for (let py = 0; py < h; py++) {
-        const y1 = 0.5 - py / h;
-        const y0 = 0.5 - (py + 1) / h;
-        const vC = 1.0 - (py + 0.5) / h;
-        for (let px = 0; px < w; px++) {
-            if (!isOpaque(px, py)) continue;
-            const x0 = -0.5 + px / w;
-            const x1 = -0.5 + (px + 1) / w;
-            const uC = (px + 0.5) / w;
-
-            if (!isOpaque(px - 1, py)) {
-                pushQuad(x0, y0, -HALF_DEPTH, uC, vC, x0, y0, HALF_DEPTH, uC, vC, x0, y1, HALF_DEPTH, uC, vC, x0, y1, -HALF_DEPTH, uC, vC, 0.78);
-            }
-            if (!isOpaque(px + 1, py)) {
-                pushQuad(x1, y0, HALF_DEPTH, uC, vC, x1, y0, -HALF_DEPTH, uC, vC, x1, y1, -HALF_DEPTH, uC, vC, x1, y1, HALF_DEPTH, uC, vC, 0.78);
-            }
-            if (!isOpaque(px, py - 1)) {
-                pushQuad(x0, y1, HALF_DEPTH, uC, vC, x1, y1, HALF_DEPTH, uC, vC, x1, y1, -HALF_DEPTH, uC, vC, x0, y1, -HALF_DEPTH, uC, vC, 1.0);
-            }
-            if (!isOpaque(px, py + 1)) {
-                pushQuad(x0, y0, -HALF_DEPTH, uC, vC, x1, y0, -HALF_DEPTH, uC, vC, x1, y0, HALF_DEPTH, uC, vC, x0, y0, HALF_DEPTH, uC, vC, 0.58);
-            }
-        }
-    }
-
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    geom.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-    geom.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-    geom.setIndex(idx);
-    geom.computeBoundingSphere();
-    return { geometry: geom, isGrayscale };
-}
-
-function tintDropLayerCanvas(img, tintHex) {
-    const w = img.naturalWidth || img.width || 16;
-    const h = img.naturalHeight || img.height || 16;
-    const c = document.createElement('canvas');
-    c.width = w;
-    c.height = h;
-    const ctx = c.getContext('2d');
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
-
-    if (typeof tintHex === 'number' && tintHex !== 0xffffff) {
-        const tr = (tintHex >> 16) & 255;
-        const tg = (tintHex >> 8) & 255;
-        const tb = tintHex & 255;
-        const imgData = ctx.getImageData(0, 0, w, h);
-        const d = imgData.data;
-        for (let p = 0; p < d.length; p += 4) {
-            if (d[p + 3] === 0) continue;
-            d[p] = (d[p] * tr) / 255;
-            d[p + 1] = (d[p + 1] * tg) / 255;
-            d[p + 2] = (d[p + 2] * tb) / 255;
-        }
-        ctx.putImageData(imgData, 0, 0);
-    }
-    return c;
-}
-
-function loadDrop2DEntry(iconSpec, onReady) {
-    if (!iconSpec) return null;
-    const spec = (typeof iconSpec === 'string')
-        ? { cacheKey: iconSpec, texture: iconSpec, color: null, overlay: null, overlayColor: null }
-        : iconSpec;
-    if (!spec.texture) return null;
-
-    const cached = _drop2DCache.get(spec.cacheKey);
-    if (cached) {
-        if (cached.ready && onReady) onReady(cached);
-        else if (!cached.ready && onReady) cached.callbacks.push(onReady);
-        return cached;
-    }
-
-    const entry = {
-        ready: false,
-        failed: false,
-        texture: null,
-        geometry: _drop2DFallbackGeo,
-        isGrayscale: false,
-        callbacks: onReady ? [onReady] : []
-    };
-    _drop2DCache.set(spec.cacheKey, entry);
-
-    const finalize = (srcDrawable, isComposite) => {
-        const tex = new THREE.Texture(srcDrawable);
-        tex.magFilter = THREE.NearestFilter;
-        tex.minFilter = THREE.NearestFilter;
-        tex.generateMipmaps = false;
-        tex.needsUpdate = true;
-
-        const built = buildExtruded2DGeometry(srcDrawable);
-        entry.texture = tex;
-        entry.geometry = built.geometry;
-        entry.isGrayscale = isComposite ? false : built.isGrayscale;
-        entry.ready = true;
-
-        const cbs = entry.callbacks;
-        entry.callbacks = [];
-        for (let i = 0; i < cbs.length; i++) cbs[i](entry);
-    };
-
-    const fail = () => {
-        entry.failed = true;
-        entry.ready = true;
-        const cbs = entry.callbacks;
-        entry.callbacks = [];
-        for (let i = 0; i < cbs.length; i++) cbs[i](entry);
-    };
-
-    const img = new Image();
-    img.onload = () => {
-        const needsTintOrOverlay = (typeof spec.color === 'number') || !!spec.overlay;
-        if (!needsTintOrOverlay) {
-            finalize(img, false);
-            return;
-        }
-
-        const baseCanvas = tintDropLayerCanvas(img, typeof spec.color === 'number' ? spec.color : 0xffffff);
-        if (!spec.overlay) {
-            finalize(baseCanvas, true);
-            return;
-        }
-
-        const ovImg = new Image();
-        ovImg.onload = () => {
-            const ovCanvas = tintDropLayerCanvas(ovImg, typeof spec.overlayColor === 'number' ? spec.overlayColor : 0xffffff);
-            const bCtx = baseCanvas.getContext('2d');
-            bCtx.imageSmoothingEnabled = false;
-            bCtx.drawImage(ovCanvas, 0, 0, baseCanvas.width, baseCanvas.height);
-            finalize(baseCanvas, true);
-        };
-        ovImg.onerror = () => finalize(baseCanvas, true);
-        ovImg.src = spec.overlay;
-    };
-    img.onerror = fail;
-    img.src = spec.texture;
-    return entry;
-}
 
 function cloneBlockGeometryForDrop(srcGeom) {
     const geom = srcGeom.clone();
@@ -409,7 +190,7 @@ export function createItemEntityManager(deps) {
                 alphaTest: 0.5,
                 side: THREE.DoubleSide
             });
-            const mesh = new THREE.Mesh(_drop2DFallbackGeo, mat);
+            const mesh = new THREE.Mesh(FALLBACK_2D_ITEM_GEO, mat);
             mesh.scale.setScalar(0.5);
             spinGroup.add(mesh);
 
@@ -427,7 +208,7 @@ export function createItemEntityManager(deps) {
                     ent.lastLightCell = -1;
                 }
             } else {
-                loadDrop2DEntry(iconSpec, (entry) => {
+                loadExtruded2DItem(iconSpec, (entry) => {
                     if (ent.disposed) return;
                     if (entry.failed || !entry.texture) {
                         spinGroup.remove(mesh);

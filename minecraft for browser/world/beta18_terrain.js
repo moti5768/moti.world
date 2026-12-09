@@ -72,7 +72,7 @@ function getOreSinTable(size) {
 /**
  * Java Edition WorldGenMinable#generate 準拠の楕円体スイープ鉱脈を outData（自チャンク範囲）へ書き込む
  */
-function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size, oreId, stoneId) {
+function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size, oreId, stoneId, maxStoneY = 126) {
     const angle = (nextVeinRng() * INV_2_32) * Math.PI;
     const dxSpan = Math.sin(angle) * size * 0.125;
     const dzSpan = Math.cos(angle) * size * 0.125;
@@ -92,6 +92,7 @@ function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size
     const y2 = startY + ((nextVeinRng() % 3) | 0) - 2;
     const sinTbl = getOreSinTable(size);
     const invSize = 1.0 / size;
+    const capY = maxStoneY < 126 ? maxStoneY : 126;
 
     for (let l = 0; l <= size; l++) {
         const t = l * invSize;
@@ -102,6 +103,10 @@ function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size
         const rad = ((sinTbl[l] + 1.0) * scale + 1.0) * 0.5;
         if (rad <= 0) continue;
 
+        const minBy = Math.max(1, Math.floor(vy - rad));
+        const maxBy = Math.min(capY, Math.floor(vy + rad));
+        if (minBy > maxBy) continue;
+
         const minBx = Math.max(baseX, Math.floor(vx - rad));
         const maxBx = Math.min(baseX + 15, Math.floor(vx + rad));
         if (minBx > maxBx) continue;
@@ -109,10 +114,6 @@ function carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, size
         const minBz = Math.max(baseZ, Math.floor(vz - rad));
         const maxBz = Math.min(baseZ + 15, Math.floor(vz + rad));
         if (minBz > maxBz) continue;
-
-        const minBy = Math.max(1, Math.floor(vy - rad));
-        const maxBy = Math.min(126, Math.floor(vy + rad));
-        if (minBy > maxBy) continue;
 
         const invRad = 1.0 / rad;
 
@@ -190,11 +191,13 @@ function carveCaveTunnel(
         isRoom = true;
     }
 
-    // 開始座標から最大到達可能距離でも自チャンクへ届かない場合は即終了（部屋・遠方トンネルを丸ごと省略）
+    // 開始座標から最大到達可能距離でも自チャンクへ届かない場合は円形距離で即終了（部屋・四隅の遠方トンネルを丸ごと省略）
+    const initDx = startX - chunkCenterX;
+    const initDz = startZ - chunkCenterZ;
     const remInit = isRoom ? 1 : (maxSteps - startStep);
     const maxHorizR = 1.5 + (width > 1.0 ? width : 1.0);
-    const maxInitAxisDist = remInit + 17.0 + maxHorizR * 2.0;
-    if (Math.abs(startX - chunkCenterX) > maxInitAxisDist || Math.abs(startZ - chunkCenterZ) > maxInitAxisDist) {
+    const maxInitDist = remInit + 17.0 + maxHorizR * 2.0;
+    if (initDx * initDx + initDz * initDz > maxInitDist * maxInitDist) {
         return;
     }
 
@@ -203,9 +206,12 @@ function carveCaveTunnel(
     s = (s + 0x6D2B79F5) | 0;
     const steepFlag = forceSteep || (nextCarveHash(s) % 6) === 0;
 
+    const maxReach = width + 2.0 + 16.0;
+    const maxReachSq = maxReach * maxReach;
+    const broadMargin = 16.0 + (1.5 + (width > 0 ? width : 0)) * 2.0;
+    const piOverMaxSteps = Math.PI / maxSteps;
+
     for (let step = startStep; step < maxSteps; step++) {
-        const horizR = 1.5 + Math.sin((step * Math.PI) / maxSteps) * width;
-        const vertR = horizR * heightScale;
         const cosP = Math.cos(pitch);
         curX += Math.cos(yaw) * cosP;
         curY += Math.sin(pitch);
@@ -227,9 +233,13 @@ function carveCaveTunnel(
         s = (s + 0x6D2B79F5) | 0; const rY3 = nextCarveHash(s) * INV_2_32;
         yawVel += (rY1 - rY2) * rY3 * 4.0;
 
+        const dcx = curX - chunkCenterX;
+        const dcz = curZ - chunkCenterZ;
+        const distSq = dcx * dcx + dcz * dcz;
+
         if (!isRoom && step === splitStep && width > 1.0 && maxSteps > 0) {
             const maxSplitDist = (maxSteps - step) + 22.0;
-            if (Math.abs(curX - chunkCenterX) > maxSplitDist || Math.abs(curZ - chunkCenterZ) > maxSplitDist) {
+            if (distSq > maxSplitDist * maxSplitDist) {
                 return;
             }
             s = (s + 0x6D2B79F5) | 0; const seedL = nextCarveHash(s) | 0;
@@ -254,6 +264,11 @@ function carveCaveTunnel(
             return;
         }
 
+        const rem = maxSteps - step;
+        if (distSq - rem * rem > maxReachSq) {
+            return;
+        }
+
         let doCarve = isRoom;
         if (!doCarve) {
             s = (s + 0x6D2B79F5) | 0;
@@ -261,19 +276,19 @@ function carveCaveTunnel(
         }
         if (!doCarve) continue;
 
-        const dcx = curX - chunkCenterX;
-        const dcz = curZ - chunkCenterZ;
-        const rem = maxSteps - step;
-        const maxReach = width + 2.0 + 16.0;
-        if (dcx * dcx + dcz * dcz - rem * rem > maxReach * maxReach) {
-            return;
+        if (
+            dcx < -broadMargin || dcx > broadMargin ||
+            dcz < -broadMargin || dcz > broadMargin
+        ) {
+            continue;
         }
 
+        const horizR = 1.5 + Math.sin(step * piOverMaxSteps) * width;
+        const vertR = horizR * heightScale;
+        const exactMargin = 16.0 + horizR * 2.0;
         if (
-            curX < chunkCenterX - 16.0 - horizR * 2.0 ||
-            curZ < chunkCenterZ - 16.0 - horizR * 2.0 ||
-            curX > chunkCenterX + 16.0 + horizR * 2.0 ||
-            curZ > chunkCenterZ + 16.0 + horizR * 2.0
+            dcx < -exactMargin || dcx > exactMargin ||
+            dcz < -exactMargin || dcz > exactMargin
         ) {
             continue;
         }
@@ -386,9 +401,11 @@ function carveRavineTunnel(
         maxSteps = j - ((nextCarveHash(s) % (j >> 2)) | 0);
     }
 
-    // 開始座標から最大到達可能距離でも自チャンクへ届かない場合は壁面生成ごと省略
-    const maxRavineAxisDist = maxSteps + 17.0 + (1.5 + width) * 2.0;
-    if (Math.abs(startX - chunkCenterX) > maxRavineAxisDist || Math.abs(startZ - chunkCenterZ) > maxRavineAxisDist) {
+    // 開始座標から最大到達可能距離でも自チャンクへ届かない場合は円形距離で壁面生成ごと省略
+    const initDx = startX - chunkCenterX;
+    const initDz = startZ - chunkCenterZ;
+    const maxRavineDist = maxSteps + 17.0 + (1.5 + width) * 2.0;
+    if (initDx * initDx + initDz * initDz > maxRavineDist * maxRavineDist) {
         return;
     }
 
@@ -403,11 +420,15 @@ function carveRavineTunnel(
         _ravineWallScale[y] = ledgeScale * ledgeScale;
     }
 
+    const maxReach = width + 2.0 + 16.0;
+    const maxReachSq = maxReach * maxReach;
+    const broadMargin = 16.0 + (1.5 + (width > 0 ? width : 0)) * 2.0;
+    const piOverMaxSteps = Math.PI / maxSteps;
+
     for (let step = 0; step < maxSteps; step++) {
-        let horizR = 1.5 + Math.sin((step * Math.PI) / maxSteps) * width;
-        let vertR = horizR * heightScale;
-        s = (s + 0x6D2B79F5) | 0; horizR *= nextCarveHash(s) * INV_2_32 * 0.25 + 0.75;
-        s = (s + 0x6D2B79F5) | 0; vertR *= nextCarveHash(s) * INV_2_32 * 0.25 + 0.75;
+        // 乱数系列を完全一致させるため先に2回消費し、Math.sin はチャンク到達時のみ計算
+        s = (s + 0x6D2B79F5) | 0; const rHoriz = nextCarveHash(s);
+        s = (s + 0x6D2B79F5) | 0; const rVert = nextCarveHash(s);
 
         const cosP = Math.cos(pitch);
         curX += Math.cos(yaw) * cosP;
@@ -433,16 +454,24 @@ function carveRavineTunnel(
         const dcx = curX - chunkCenterX;
         const dcz = curZ - chunkCenterZ;
         const rem = maxSteps - step;
-        const maxReach = width + 2.0 + 16.0;
-        if (dcx * dcx + dcz * dcz - rem * rem > maxReach * maxReach) {
+        if (dcx * dcx + dcz * dcz - rem * rem > maxReachSq) {
             return;
         }
 
         if (
-            curX < chunkCenterX - 16.0 - horizR * 2.0 ||
-            curZ < chunkCenterZ - 16.0 - horizR * 2.0 ||
-            curX > chunkCenterX + 16.0 + horizR * 2.0 ||
-            curZ > chunkCenterZ + 16.0 + horizR * 2.0
+            dcx < -broadMargin || dcx > broadMargin ||
+            dcz < -broadMargin || dcz > broadMargin
+        ) {
+            continue;
+        }
+
+        const baseHorizR = 1.5 + Math.sin(step * piOverMaxSteps) * width;
+        const horizR = baseHorizR * (rHoriz * INV_2_32 * 0.25 + 0.75);
+        const vertR = (baseHorizR * heightScale) * (rVert * INV_2_32 * 0.25 + 0.75);
+        const exactMargin = 16.0 + horizR * 2.0;
+        if (
+            dcx < -exactMargin || dcx > exactMargin ||
+            dcz < -exactMargin || dcz > exactMargin
         ) {
             continue;
         }
@@ -917,11 +946,18 @@ export function createBeta18TerrainEngine() {
                         continue;
                     }
 
-                    // 本家 Beta 1.8 の 3D セレクター（大地形 low + 細部崖 high を selector で補間）
-                    const nLow = fractal3D(wx * 0.011, wy * 0.020, wz * 0.011, 3);
-                    const nHigh = fractal3D(wx * 0.023 + 113.5, wy * 0.032, wz * 0.023 + 227.3, 3);
+                    // 本家 Beta 1.8 の 3D セレクター（Java版 BlendedNoise 準拠の短絡評価で不要な3Dノイズをスキップ）
                     const nSel = clamp01(0.5 + perlin3D(wx * 0.0075 + 53.1, wy * 0.015, wz * 0.0075 + 79.7) * 1.45);
-                    const terrainNoise = lerp(nLow, nHigh, nSel);
+                    let terrainNoise;
+                    if (nSel <= 0.0) {
+                        terrainNoise = fractal3D(wx * 0.011, wy * 0.020, wz * 0.011, 3);
+                    } else if (nSel >= 1.0) {
+                        terrainNoise = fractal3D(wx * 0.023 + 113.5, wy * 0.032, wz * 0.023 + 227.3, 3);
+                    } else {
+                        const nLow = fractal3D(wx * 0.011, wy * 0.020, wz * 0.011, 3);
+                        const nHigh = fractal3D(wx * 0.023 + 113.5, wy * 0.032, wz * 0.023 + 227.3, 3);
+                        terrainNoise = lerp(nLow, nHigh, nSel);
+                    }
 
                     const dy = wy - baseY;
                     let falloff = dy / ampScale;
@@ -1037,6 +1073,7 @@ export function createBeta18TerrainEngine() {
         // 4. Beta 1.8 準拠 replaceBlocksForBiome（確定空気帯・確定固体帯スキップ ＋ 表土・海底置換 ＋ 岩盤層 Y=0..4）
         const seedMix = currentSeed | 0;
         let hasExtremeHills = false;
+        let chunkMaxStoneY = 0;
         const startScanY = Math.min(127, Math.max(seaLevel + 2, ((chunkMaxAirY | 0) + 17)));
         const solidCutoffY = Math.max(1, (chunkMinSolidY | 0) - 16);
 
@@ -1100,8 +1137,9 @@ export function createBeta18TerrainEngine() {
                         } else if (sandstoneRemain > 0) {
                             sandstoneRemain--;
                             outData[idx] = SANDSTONE;
-                        } else if (y < solidCutoffY) {
-                            break;
+                        } else {
+                            if (y > chunkMaxStoneY) chunkMaxStoneY = y;
+                            if (y < solidCutoffY) break;
                         }
                     }
                 }
@@ -1120,41 +1158,47 @@ export function createBeta18TerrainEngine() {
             SNOW | 0, GRAVEL | 0
         );
 
-        // 6. Java Edition WorldGenMinable 準拠の鉱脈＆地下ポケット生成（クロージャゼロ・事前境界スキップ）
-        const baseXMax = baseX + 15;
-        const baseZMax = baseZ + 15;
-        for (let ox = -1; ox <= 1; ox++) {
-            const ncx = cx + ox;
-            const nBaseX = ncx << 4;
-            for (let oz = -1; oz <= 1; oz++) {
-                const ncz = cz + oz;
-                const nBaseZ = ncz << 4;
+        // 6. Java Edition WorldGenMinable 準拠の鉱脈＆地下ポケット生成（クロージャゼロ・XYZ事前境界スキップ）
+        if (chunkMaxStoneY >= 1) {
+            const baseXMax = baseX + 15;
+            const baseZMax = baseZ + 15;
+            for (let ox = -1; ox <= 1; ox++) {
+                const ncx = cx + ox;
+                const nBaseX = ncx << 4;
+                for (let oz = -1; oz <= 1; oz++) {
+                    const ncz = cz + oz;
+                    const nBaseZ = ncz << 4;
 
-                for (let sIdx = 0; sIdx < ORE_VEIN_SPECS.length; sIdx++) {
-                    const spec = ORE_VEIN_SPECS[sIdx];
-                    const oreId = blockIds[spec.key];
-                    if (!oreId) continue;
+                    for (let sIdx = 0; sIdx < ORE_VEIN_SPECS.length; sIdx++) {
+                        const spec = ORE_VEIN_SPECS[sIdx];
+                        const oreId = blockIds[spec.key];
+                        if (!oreId) continue;
 
-                    const margin = (spec.size >> 2) + 3;
-                    const minReachX = baseX - margin;
-                    const maxReachX = baseXMax + margin;
-                    const minReachZ = baseZ - margin;
-                    const maxReachZ = baseZMax + margin;
-                    const spanY = spec.maxY - spec.minY;
+                        const margin = (spec.size >> 2) + 3;
+                        const minReachX = baseX - margin;
+                        const maxReachX = baseXMax + margin;
+                        const minReachZ = baseZ - margin;
+                        const maxReachZ = baseZMax + margin;
+                        const maxReachY = chunkMaxStoneY + (spec.size * 0.0625 + 3.0);
+                        const spanY = spec.maxY - spec.minY;
 
-                    for (let v = 0; v < spec.count; v++) {
-                        // 鉱脈ごとに独立シードを使うため、範囲外スキップしても境界で100%一致
-                        seedVeinRng(ncx, ncz, seedMix, spec.salt + Math.imul(v, 977));
-                        const startX = nBaseX + (nextVeinRng() & 15);
-                        const startZ = nBaseZ + (nextVeinRng() & 15);
-                        if (startX < minReachX || startX > maxReachX || startZ < minReachZ || startZ > maxReachZ) {
-                            continue;
+                        for (let v = 0; v < spec.count; v++) {
+                            // 鉱脈ごとに独立シードを使うため、範囲外スキップしても境界で100%一致
+                            seedVeinRng(ncx, ncz, seedMix, spec.salt + Math.imul(v, 977));
+                            const startX = nBaseX + (nextVeinRng() & 15);
+                            const startZ = nBaseZ + (nextVeinRng() & 15);
+                            if (startX < minReachX || startX > maxReachX || startZ < minReachZ || startZ > maxReachZ) {
+                                continue;
+                            }
+                            const startY = spec.triangular
+                                ? (spec.minY + ((nextVeinRng() % 16) | 0) + ((nextVeinRng() % 16) | 0))
+                                : (spec.minY + ((nextVeinRng() % spanY) | 0));
+                            if (startY > maxReachY) {
+                                continue;
+                            }
+
+                            carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, spec.size, oreId, STONE, chunkMaxStoneY);
                         }
-                        const startY = spec.triangular
-                            ? (spec.minY + ((nextVeinRng() % 16) | 0) + ((nextVeinRng() % 16) | 0))
-                            : (spec.minY + ((nextVeinRng() % spanY) | 0));
-
-                        carveOreVeinInChunk(outData, baseX, baseZ, startX, startY, startZ, spec.size, oreId, STONE);
                     }
                 }
             }

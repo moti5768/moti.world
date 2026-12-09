@@ -112,18 +112,12 @@ export function createInputController(deps) {
     const btnOpenSettings = document.getElementById("btn-open-settings");
     const btnOpenSettingsPause = document.getElementById("btn-open-settings-pause");
     const btnSettingsBack = document.getElementById("btn-settings-back");
-    const btnSettingsReset = document.getElementById("btn-settings-reset");
-    const rangeRenderDist = document.getElementById("range-render-dist");
-    const renderDistValLabel = document.getElementById("renderDistVal");
-    const brightnessSlider = document.getElementById("brightnessSlider");
-    const brightnessValLabel = document.getElementById("brightnessVal");
 
     let f3Pressed = false;
     let pointerLocked = false;
     let lastSpaceTime = 0;
     let lastWPressTime = 0;
     let isOpenedFromPause = false;
-    let renderDistanceTimeout = null;
     let touchInitialized = false;
     let onReleaseTouchState = null;
 
