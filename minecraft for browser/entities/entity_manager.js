@@ -545,6 +545,8 @@ export function createEntityManager(deps) {
             age: 0,
             groundTicks: 0,
             baseDamage: 2.0,
+            _lastLightCell: -2,
+            _lastSkyQ: -1,
             mesh
         });
     }
@@ -595,6 +597,8 @@ export function createEntityManager(deps) {
             age: 0,
             groundTicks: 0,
             baseDamage: 2.0,
+            _lastLightCell: -2,
+            _lastSkyQ: -1,
             mesh
         });
         return true;
@@ -659,8 +663,15 @@ export function createEntityManager(deps) {
 
                 const mat = pr.mesh.userData && pr.mesh.userData.material;
                 if (mat) {
-                    const lrgb = sampleEntityLightRgb(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
-                    mat.color.setRGB(lrgb.r, lrgb.g, lrgb.b);
+                    const px = Math.floor(pr.x), py = Math.floor(pr.y), pz = Math.floor(pr.z);
+                    const curCell = (typeof getWorldLightCell === "function") ? getWorldLightCell(px, py, pz) : -2;
+                    const skyQ = (getSkyLightFactor() * 255.0 + 0.5) | 0;
+                    if (curCell !== pr._lastLightCell || skyQ !== pr._lastSkyQ || (pr.groundTicks % 20) === 0) {
+                        pr._lastLightCell = curCell;
+                        pr._lastSkyQ = skyQ;
+                        const lrgb = sampleEntityLightRgb(px, py, pz);
+                        mat.color.setRGB(lrgb.r, lrgb.g, lrgb.b);
+                    }
                 }
                 continue;
             }
@@ -1085,6 +1096,12 @@ export function createEntityManager(deps) {
             chunkActive: true,
             persistent: !!(saved && saved.persistent),
             customName: (saved && typeof saved.customName === "string") ? saved.customName : "",
+            _lastLightCell: -2,
+            _lastSkyQ: -1,
+            _lastTintState: -1,
+            _lastLR: -1,
+            _lastLG: -1,
+            _lastLB: -1,
             mesh
         };
 
@@ -1383,6 +1400,7 @@ export function createEntityManager(deps) {
                 if (typeof ent.mesh.userData.setSheepAppearance === "function") {
                     ent.mesh.userData.setSheepAppearance(ent.woolColor, true);
                 }
+                ent._lastTintState = -1;
                 const woolKey = (SHEEP_COLORS[ent.woolColor] || SHEEP_COLORS[0]).woolKey;
                 const dropCount = 1 + ((Math.random() * 3) | 0);
                 if (typeof onMobDrop === "function") {
@@ -1400,6 +1418,7 @@ export function createEntityManager(deps) {
                     if (typeof ent.mesh.userData.setSheepAppearance === "function") {
                         ent.mesh.userData.setSheepAppearance(ent.woolColor, ent.sheared);
                     }
+                    ent._lastTintState = -1;
                     return { handled: true, action: "dye", toolWear: 0, consumeItem: true };
                 }
             }
@@ -2557,6 +2576,7 @@ export function createEntityManager(deps) {
                         if (typeof ent.mesh.userData.setSheepAppearance === "function") {
                             ent.mesh.userData.setSheepAppearance(ent.woolColor, false);
                         }
+                        ent._lastTintState = -1;
                     }
                 }
             } else if (standingOnGrass && (!ent.path || ent.pathIndex >= ent.path.length)) {
@@ -3727,31 +3747,58 @@ export function createEntityManager(deps) {
                 ent.limbSwingAmount *= 0.6;
             }
 
-            // 周囲の天空光＋ブロック光（夜空青み・松明暖色）＋被弾赤フラッシュ＋クリーパー白点滅を反映（遠方はスキップ）
+            // 周囲の天空光＋ブロック光（夜空青み・松明暖色）＋被弾赤フラッシュ＋クリーパー白点滅を Dirty Check で反映
             if (!playerPos || distSqFromPlayer <= (ENTITY_RENDER_MAX_DIST + 12.0) * (ENTITY_RENDER_MAX_DIST + 12.0)) {
-                const lrgb = sampleEntityLightRgb(Math.floor(ent.x), Math.floor(ent.y + ent.def.height * 0.5), Math.floor(ent.z));
                 const isHurtTint = (ent.hurtTime > 0 || ent.deathTime > 0);
                 const isCreeperFlash = (ent.swell > 0 && ((ent.swell >> 1) & 1) === 1);
-                const mats = ent.mesh.userData.partMaterials;
-                if (mats) {
-                    for (let m = 0; m < mats.length; m++) {
-                        const bc = mats[m].userData.baseColor;
-                        if (mats[m].userData && mats[m].userData.emissive) {
-                            if (isHurtTint) {
-                                mats[m].color.setRGB(1.0, 0.45, 0.45);
-                            } else {
-                                mats[m].color.setRGB(bc.r, bc.g, bc.b);
+                const tintState = (isHurtTint ? 1 : 0) | (isCreeperFlash ? 2 : 0);
+                const lx = Math.floor(ent.x);
+                const ly = Math.floor(ent.y + ent.def.height * 0.5);
+                const lz = Math.floor(ent.z);
+                const curCell = (typeof getWorldLightCell === "function") ? getWorldLightCell(lx, ly, lz) : -2;
+                const skyQ = (getSkyLightFactor() * 255.0 + 0.5) | 0;
+
+                if (
+                    curCell !== ent._lastLightCell ||
+                    skyQ !== ent._lastSkyQ ||
+                    tintState !== ent._lastTintState ||
+                    (ent.age % 20) === 0
+                ) {
+                    ent._lastLightCell = curCell;
+                    ent._lastSkyQ = skyQ;
+                    const lrgb = sampleEntityLightRgb(lx, ly, lz);
+                    if (
+                        tintState !== ent._lastTintState ||
+                        Math.abs(lrgb.r - ent._lastLR) >= 0.002 ||
+                        Math.abs(lrgb.g - ent._lastLG) >= 0.002 ||
+                        Math.abs(lrgb.b - ent._lastLB) >= 0.002
+                    ) {
+                        ent._lastTintState = tintState;
+                        ent._lastLR = lrgb.r;
+                        ent._lastLG = lrgb.g;
+                        ent._lastLB = lrgb.b;
+                        const mats = ent.mesh.userData.partMaterials;
+                        if (mats) {
+                            for (let m = 0; m < mats.length; m++) {
+                                const bc = mats[m].userData.baseColor;
+                                if (mats[m].userData && mats[m].userData.emissive) {
+                                    if (isHurtTint) {
+                                        mats[m].color.setRGB(1.0, 0.45, 0.45);
+                                    } else {
+                                        mats[m].color.setRGB(bc.r, bc.g, bc.b);
+                                    }
+                                } else if (isCreeperFlash) {
+                                    mats[m].color.setRGB(1.0, 1.0, 1.0);
+                                } else if (isHurtTint) {
+                                    mats[m].color.setRGB(
+                                        Math.min(1.0, bc.r * lrgb.r * 0.65 + 0.45),
+                                        bc.g * lrgb.g * 0.45,
+                                        bc.b * lrgb.b * 0.45
+                                    );
+                                } else {
+                                    mats[m].color.setRGB(bc.r * lrgb.r, bc.g * lrgb.g, bc.b * lrgb.b);
+                                }
                             }
-                        } else if (isCreeperFlash) {
-                            mats[m].color.setRGB(1.0, 1.0, 1.0);
-                        } else if (isHurtTint) {
-                            mats[m].color.setRGB(
-                                Math.min(1.0, bc.r * lrgb.r * 0.65 + 0.45),
-                                bc.g * lrgb.g * 0.45,
-                                bc.b * lrgb.b * 0.45
-                            );
-                        } else {
-                            mats[m].color.setRGB(bc.r * lrgb.r, bc.g * lrgb.g, bc.b * lrgb.b);
                         }
                     }
                 }

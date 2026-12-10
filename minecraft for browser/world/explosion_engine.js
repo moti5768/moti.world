@@ -4,10 +4,35 @@ import { getRawBlockId, getRawLocalState } from '../blockstate.js';
 /* ======================================================
    【爆発・TNT着火エンジン】(world/explosion_engine.js)
    - Minecraft Java Edition Explosion#explode 完全準拠
-   - 16x16x16 格子表面 1,352 本の爆破耐性レイキャスト
+   - 16x16x16 格子表面 1,352 本の爆破耐性レイキャスト（方向ベクトル事前計算・ゼロGC）
    - TNT 誘爆連鎖 (10〜30 ticks 短縮導火線) ＆ 着火済み TNT 吹き飛ばし
    - 壁遮蔽3点サンプリングによるプレイヤー爆風ダメージ減衰
    ====================================================== */
+
+const EXPLOSION_STEP = 0.3;
+const EXPLOSION_AIR_ATTEN = 0.225;
+const EXPLOSION_RAY_COUNT = 1352; // 16^3 - 14^3
+const EXPLOSION_RAY_STEPS = (() => {
+    const arr = new Float32Array(EXPLOSION_RAY_COUNT * 3);
+    let p = 0;
+    for (let gx = 0; gx < 16; gx++) {
+        for (let gy = 0; gy < 16; gy++) {
+            for (let gz = 0; gz < 16; gz++) {
+                if (gx !== 0 && gx !== 15 && gy !== 0 && gy !== 15 && gz !== 0 && gz !== 15) continue;
+                const dx = (gx / 15.0) * 2.0 - 1.0;
+                const dy = (gy / 15.0) * 2.0 - 1.0;
+                const dz = (gz / 15.0) * 2.0 - 1.0;
+                const invLen = EXPLOSION_STEP / Math.hypot(dx, dy, dz);
+                arr[p++] = dx * invLen;
+                arr[p++] = dy * invLen;
+                arr[p++] = dz * invLen;
+            }
+        }
+    }
+    return arr;
+})();
+
+const MAX_EXPLOSION_BLOCKS = 4096;
 
 export function createExplosionEngine(deps) {
     const {
@@ -62,64 +87,69 @@ export function createExplosionEngine(deps) {
         return true;
     }
 
+    // 爆発ごとの破壊ブロック一時保持バッファ（完全ゼロGC）
+    const _destroyVisited = new Set();
+    const _destroyX = new Int32Array(MAX_EXPLOSION_BLOCKS);
+    const _destroyY = new Int32Array(MAX_EXPLOSION_BLOCKS);
+    const _destroyZ = new Int32Array(MAX_EXPLOSION_BLOCKS);
+    const _destroyId = new Uint16Array(MAX_EXPLOSION_BLOCKS);
+    const _destroyMeta = new Uint16Array(MAX_EXPLOSION_BLOCKS);
+
     function triggerExplosion(ex, ey, ez, power, sourceName) {
         const radius = Math.max(1.5, power || 3.0);
 
-        // 1. 16x16x16 格子表面 1,352 本レイキャスト
-        const toDestroy = new Map();
-        const STEP = 0.3;
-        const AIR_ATTEN = 0.225;
+        // 1. 事前計算済み 1,352 本レイキャスト（3重ループ・Math.hypot・一時オブジェクト生成ゼロ）
+        _destroyVisited.clear();
+        let destroyCount = 0;
+        const rayLen3 = EXPLOSION_RAY_STEPS.length;
 
-        for (let gx = 0; gx < 16; gx++) {
-            for (let gy = 0; gy < 16; gy++) {
-                for (let gz = 0; gz < 16; gz++) {
-                    if (gx !== 0 && gx !== 15 && gy !== 0 && gy !== 15 && gz !== 0 && gz !== 15) continue;
+        for (let rIdx = 0; rIdx < rayLen3; rIdx += 3) {
+            const dx = EXPLOSION_RAY_STEPS[rIdx];
+            const dy = EXPLOSION_RAY_STEPS[rIdx + 1];
+            const dz = EXPLOSION_RAY_STEPS[rIdx + 2];
 
-                    let dx = (gx / 15.0) * 2.0 - 1.0;
-                    let dy = (gy / 15.0) * 2.0 - 1.0;
-                    let dz = (gz / 15.0) * 2.0 - 1.0;
-                    const invLen = STEP / Math.hypot(dx, dy, dz);
-                    dx *= invLen;
-                    dy *= invLen;
-                    dz *= invLen;
+            let energy = radius * (0.7 + Math.random() * 0.6);
+            let rx = ex, ry = ey, rz = ez;
 
-                    let energy = radius * (0.7 + Math.random() * 0.6);
-                    let rx = ex, ry = ey, rz = ez;
+            while (energy > 0.0) {
+                const bx = Math.floor(rx);
+                const by = Math.floor(ry);
+                const bz = Math.floor(rz);
+                if (by < 0 || by >= chunkHeight) break;
 
-                    while (energy > 0.0) {
-                        const bx = Math.floor(rx);
-                        const by = Math.floor(ry);
-                        const bz = Math.floor(rz);
-                        if (by < 0 || by >= chunkHeight) break;
+                const raw = getWorldRawLoaded(bx, by, bz);
+                if (raw < 0) break;
 
-                        const raw = getWorldRawLoaded(bx, by, bz);
-                        if (raw < 0) break;
+                if (raw > 0) {
+                    const bid = getRawBlockId(raw);
+                    const res = getBlastResistance(bid);
+                    energy -= (res + 0.3) * EXPLOSION_STEP;
 
-                        if (raw > 0) {
-                            const bid = getRawBlockId(raw);
-                            const res = getBlastResistance(bid);
-                            energy -= (res + 0.3) * STEP;
-
-                            if (
-                                energy > 0.0 &&
-                                by > bedrockLevel &&
-                                bid !== blockTypes.BEDROCK &&
-                                bid !== blockTypes.WATER &&
-                                bid !== blockTypes.LAVA
-                            ) {
-                                const wKey = encodeWorldBlockKey(bx, by, bz);
-                                if (!toDestroy.has(wKey)) {
-                                    toDestroy.set(wKey, { bx, by, bz, bid, meta: getRawLocalState(raw) });
-                                }
-                            }
+                    if (
+                        energy > 0.0 &&
+                        by > bedrockLevel &&
+                        bid !== blockTypes.BEDROCK &&
+                        bid !== blockTypes.WATER &&
+                        bid !== blockTypes.LAVA &&
+                        destroyCount < MAX_EXPLOSION_BLOCKS
+                    ) {
+                        const wKey = encodeWorldBlockKey(bx, by, bz);
+                        if (!_destroyVisited.has(wKey)) {
+                            _destroyVisited.add(wKey);
+                            _destroyX[destroyCount] = bx;
+                            _destroyY[destroyCount] = by;
+                            _destroyZ[destroyCount] = bz;
+                            _destroyId[destroyCount] = bid;
+                            _destroyMeta[destroyCount] = getRawLocalState(raw);
+                            destroyCount++;
                         }
-
-                        rx += dx;
-                        ry += dy;
-                        rz += dz;
-                        energy -= AIR_ATTEN;
                     }
                 }
+
+                rx += dx;
+                ry += dy;
+                rz += dz;
+                energy -= EXPLOSION_AIR_ATTEN;
             }
         }
 
@@ -129,20 +159,26 @@ export function createExplosionEngine(deps) {
         const lootEngine = getLootTableEngine();
         const itemMgr = getItemEntityManager();
 
-        for (const item of toDestroy.values()) {
-            if (blockTypes.TNT && item.bid === blockTypes.TNT) {
+        for (let i = 0; i < destroyCount; i++) {
+            const bx = _destroyX[i];
+            const by = _destroyY[i];
+            const bz = _destroyZ[i];
+            const bid = _destroyId[i];
+
+            if (blockTypes.TNT && bid === blockTypes.TNT) {
                 const chainFuse = 10 + ((Math.random() * 20) | 0);
-                igniteTntBlock(item.bx, item.by, item.bz, chainFuse);
+                igniteTntBlock(bx, by, bz, chainFuse);
                 continue;
             }
             if (isSurvival && Math.random() < dropChance && lootEngine && itemMgr) {
-                const drops = lootEngine.resolveBlockDrops(item.bid, item.meta);
+                const drops = lootEngine.resolveBlockDrops(bid, _destroyMeta[i]);
                 for (let d = 0; d < drops.length; d++) {
-                    itemMgr.spawnBlockDrop(drops[d].blockId, item.bx, item.by, item.bz, drops[d].count);
+                    itemMgr.spawnBlockDrop(drops[d].blockId, bx, by, bz, drops[d].count);
                 }
             }
-            setWorldBlock(item.bx, item.by, item.bz, blockTypes.SKY);
+            setWorldBlock(bx, by, bz, blockTypes.SKY);
         }
+        _destroyVisited.clear();
 
         // 3. 爆煙パーティクル
         if (typeof spawnEffectParticle === "function") {

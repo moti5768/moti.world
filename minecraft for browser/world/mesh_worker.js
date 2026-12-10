@@ -238,6 +238,8 @@ function buildChunkInWorker(msg) {
         waterVerts = msg.waterVertsBuf ? new Uint8Array(msg.waterVertsBuf) : null;
     }
 
+    const borderH = (msg.borderH !== undefined) ? (msg.borderH | 0) : CH_H;
+
     const voxPX = msg.voxPX ? new Uint16Array(msg.voxPX) : null;
     const voxNX = msg.voxNX ? new Uint16Array(msg.voxNX) : null;
     const voxPZ = msg.voxPZ ? new Uint16Array(msg.voxPZ) : null;
@@ -255,20 +257,21 @@ function buildChunkInWorker(msg) {
         if (((x | z) & ~15) === 0) {
             return voxelData[y | (z << 8) | (x << 12)];
         }
+        if (y >= borderH) return 0;
         if ((z & ~15) === 0) {
-            if (x === 16 || x === 17) return voxPX ? voxPX[y | (z << 8) | ((x - 16) << 12)] : 0;
-            if (x === -1 || x === -2) return voxNX ? voxNX[y | (z << 8) | ((x + 2) << 12)] : 0;
+            if (x === 16 || x === 17) return voxPX ? voxPX[(((x - 16) << 4) | z) * borderH + y] : 0;
+            if (x === -1 || x === -2) return voxNX ? voxNX[(((x + 2) << 4) | z) * borderH + y] : 0;
             return 0;
         }
         if ((x & ~15) === 0) {
-            if (z === 16 || z === 17) return voxPZ ? voxPZ[y | ((z - 16) << 8) | (x << 9)] : 0;
-            if (z === -1 || z === -2) return voxNZ ? voxNZ[y | ((z + 2) << 8) | (x << 9)] : 0;
+            if (z === 16 || z === 17) return voxPZ ? voxPZ[((x << 1) | (z - 16)) * borderH + y] : 0;
+            if (z === -1 || z === -2) return voxNZ ? voxNZ[((x << 1) | (z + 2)) * borderH + y] : 0;
             return 0;
         }
         if ((x === -1 || x === 16) && (z === -1 || z === 16) && voxCorners) {
             const cIdx = (x === 16 ? 2 : 0) | (z === 16 ? 1 : 0);
             if (((cornerMask >> cIdx) & 1) !== 0) {
-                return voxCorners[(cIdx << 8) | y];
+                return voxCorners[cIdx * borderH + y];
             }
         }
         return 0;
@@ -281,10 +284,11 @@ function buildChunkInWorker(msg) {
         if (((lx | lz) & ~15) === 0) {
             return lightMap[ly | (lz << 8) | (lx << 12)];
         }
-        if (lx === 16 && (lz & ~15) === 0 && lightPX) return lightPX[ly | (lz << 8)];
-        if (lx === -1 && (lz & ~15) === 0 && lightNX) return lightNX[ly | (lz << 8)];
-        if (lz === 16 && (lx & ~15) === 0 && lightPZ) return lightPZ[ly | (lx << 8)];
-        if (lz === -1 && (lx & ~15) === 0 && lightNZ) return lightNZ[ly | (lx << 8)];
+        if (ly >= borderH) return 0xF0;
+        if (lx === 16 && (lz & ~15) === 0 && lightPX) return lightPX[lz * borderH + ly];
+        if (lx === -1 && (lz & ~15) === 0 && lightNX) return lightNX[lz * borderH + ly];
+        if (lz === 16 && (lx & ~15) === 0 && lightPZ) return lightPZ[lx * borderH + ly];
+        if (lz === -1 && (lx & ~15) === 0 && lightNZ) return lightNZ[lx * borderH + ly];
 
         const clampedX = lx < 0 ? 0 : (lx > 15 ? 15 : lx);
         const clampedZ = lz < 0 ? 0 : (lz > 15 ? 15 : lz);
@@ -311,6 +315,95 @@ function buildChunkInWorker(msg) {
 
     function computeFaceAOPack(faceIdx, x, y, z) {
         let s0a, s0b, c0, s1a, s1b, c1, s2a, s2b, c2, s3a, s3b, c3;
+
+        if (rawAOBits && x > 0 && x < 15 && z > 0 && z < 15 && y > 0 && y < 255) {
+            const aoTbl = rawAOBits;
+            const baseIdx = y | (z << 8) | (x << 12);
+
+            if (faceIdx === 2) {
+                const c = baseIdx + 1;
+                const xm = (aoTbl[voxelData[c - STRIDE_X]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const xp = (aoTbl[voxelData[c + STRIDE_X]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const zm = (aoTbl[voxelData[c - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const zp = (aoTbl[voxelData[c + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : ((aoTbl[voxelData[c - STRIDE_X + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : ((aoTbl[voxelData[c + STRIDE_X + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : ((aoTbl[voxelData[c + STRIDE_X - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : ((aoTbl[voxelData[c - STRIDE_X - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+            } else if (faceIdx === 3) {
+                const c = baseIdx - 1;
+                const xm = (aoTbl[voxelData[c - STRIDE_X]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const xp = (aoTbl[voxelData[c + STRIDE_X]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const zm = (aoTbl[voxelData[c - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const zp = (aoTbl[voxelData[c + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : ((aoTbl[voxelData[c - STRIDE_X - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : ((aoTbl[voxelData[c + STRIDE_X - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : ((aoTbl[voxelData[c + STRIDE_X + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : ((aoTbl[voxelData[c - STRIDE_X + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+            } else if (faceIdx === 0) {
+                const c = baseIdx + STRIDE_X;
+                const ym = (aoTbl[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const yp = (aoTbl[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const zmBits = aoTbl[voxelData[c - STRIDE_Z]];
+                const zpBits = aoTbl[voxelData[c + STRIDE_Z]];
+                const zmB = (zmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const zpB = (zpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const zmT = (zmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const zpT = (zpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                s0a = ym; s0b = zpB; c0 = (ym & zpB) ? 1 : ((aoTbl[voxelData[c - 1 + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s1a = ym; s1b = zmB; c1 = (ym & zmB) ? 1 : ((aoTbl[voxelData[c - 1 - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s2a = yp; s2b = zmT; c2 = (yp & zmT) ? 1 : ((aoTbl[voxelData[c + 1 - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                s3a = yp; s3b = zpT; c3 = (yp & zpT) ? 1 : ((aoTbl[voxelData[c + 1 + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+            } else if (faceIdx === 1) {
+                const c = baseIdx - STRIDE_X;
+                const ym = (aoTbl[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const yp = (aoTbl[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const zmBits = aoTbl[voxelData[c - STRIDE_Z]];
+                const zpBits = aoTbl[voxelData[c + STRIDE_Z]];
+                const zmB = (zmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const zpB = (zpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const zmT = (zmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const zpT = (zpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                s0a = ym; s0b = zmB; c0 = (ym & zmB) ? 1 : ((aoTbl[voxelData[c - 1 - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s1a = ym; s1b = zpB; c1 = (ym & zpB) ? 1 : ((aoTbl[voxelData[c - 1 + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s2a = yp; s2b = zpT; c2 = (yp & zpT) ? 1 : ((aoTbl[voxelData[c + 1 + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                s3a = yp; s3b = zmT; c3 = (yp & zmT) ? 1 : ((aoTbl[voxelData[c + 1 - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+            } else if (faceIdx === 4) {
+                const c = baseIdx + STRIDE_Z;
+                const xmBits = aoTbl[voxelData[c - STRIDE_X]];
+                const xpBits = aoTbl[voxelData[c + STRIDE_X]];
+                const xmB = (xmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const xpB = (xpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const xmT = (xmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const xpT = (xpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const ym = (aoTbl[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const yp = (aoTbl[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                s0a = xmB; s0b = ym; c0 = (xmB & ym) ? 1 : ((aoTbl[voxelData[c - STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s1a = xpB; s1b = ym; c1 = (xpB & ym) ? 1 : ((aoTbl[voxelData[c + STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s2a = xpT; s2b = yp; c2 = (xpT & yp) ? 1 : ((aoTbl[voxelData[c + STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                s3a = xmT; s3b = yp; c3 = (xmT & yp) ? 1 : ((aoTbl[voxelData[c - STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+            } else {
+                const c = baseIdx - STRIDE_Z;
+                const xmBits = aoTbl[voxelData[c - STRIDE_X]];
+                const xpBits = aoTbl[voxelData[c + STRIDE_X]];
+                const xmB = (xmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const xpB = (xpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                const xmT = (xmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const xpT = (xpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const ym = (aoTbl[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                const yp = (aoTbl[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                s0a = xpB; s0b = ym; c0 = (xpB & ym) ? 1 : ((aoTbl[voxelData[c + STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s1a = xmB; s1b = ym; c1 = (xmB & ym) ? 1 : ((aoTbl[voxelData[c - STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                s2a = xmT; s2b = yp; c2 = (xmT & yp) ? 1 : ((aoTbl[voxelData[c - STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                s3a = xpT; s3b = yp; c3 = (xpT & yp) ? 1 : ((aoTbl[voxelData[c + STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+            }
+
+            const ao0 = (s0a & s0b) ? 0 : (3 - (s0a + s0b + c0));
+            const ao1 = (s1a & s1b) ? 0 : (3 - (s1a + s1b + c1));
+            const ao2 = (s2a & s2b) ? 0 : (3 - (s2a + s2b + c2));
+            const ao3 = (s3a & s3b) ? 0 : (3 - (s3a + s3b + c3));
+            return ao0 | (ao1 << 2) | (ao2 << 4) | (ao3 << 6);
+        }
 
         if (faceIdx === 2) {
             const ny = y + 1;
@@ -503,6 +596,97 @@ function buildChunkInWorker(msg) {
     const transferables = [];
     const H_MAX = CH_H - 1;
 
+    const MERGE_SURFACE_START_SY = 3; // Y=0..47(sy=0..2)は個別維持してVisGraph地下カリングを100%保持
+    let mergedMinY = CH_H;
+    let mergedMaxY = -1;
+    let mergedHasGeometry = false;
+
+    const countUsedBatchVerts = () => {
+        let total = 0;
+        for (let i = 0; i < _usedMatIds.length; i++) {
+            const b = _matBatches[_usedMatIds[i]];
+            if (b) total += b.vCount;
+        }
+        return total;
+    };
+
+    // マテリアル別バッチを 不透明/カットアウト(0) / 半透明キューブ(1) / 水(2) の 3 バケットへ分離パック
+    const packUsedBatches = (wantBucket) => {
+        let totalVerts = 0;
+        let totalIndices = 0;
+        for (let i = 0; i < _usedMatIds.length; i++) {
+            const mid = _usedMatIds[i];
+            const bucket = matIsTranslucent ? matIsTranslucent[mid] : 0;
+            if (bucket !== wantBucket) continue;
+            const b = _matBatches[mid];
+            if (b && b.vCount > 0 && b.iCount > 0) {
+                totalVerts += b.vCount;
+                totalIndices += b.iCount;
+            }
+        }
+        if (totalVerts === 0 || totalIndices === 0) return null;
+
+        const useAtlas = (wantBucket === 0);
+        const finalPos = new Float32Array(totalVerts * 3);
+        const finalCol = new Uint8Array(totalVerts * 3);
+        const finalBCol = new Uint8Array(totalVerts * 3);
+        const finalAtlas = useAtlas ? new Uint8Array(totalVerts * 4) : null;
+        const finalUv = new Float32Array(totalVerts * 2);
+        const useUint16Idx = (totalVerts <= 65535);
+        const finalIdx = useUint16Idx ? new Uint16Array(totalIndices) : new Uint32Array(totalIndices);
+        const groups = [];
+
+        let vOffset = 0;
+        let iOffset = 0;
+
+        for (let pass = 0; pass < 2; pass++) {
+            for (let i = 0; i < _usedMatIds.length; i++) {
+                const mid = _usedMatIds[i];
+                const bucket = matIsTranslucent ? matIsTranslucent[mid] : 0;
+                if (bucket !== wantBucket) continue;
+                const isCut = (matIsCutout && matIsCutout[mid] !== 0) ? 1 : 0;
+                if (isCut !== pass) continue;
+                const b = _matBatches[mid];
+                if (!b || b.vCount === 0 || b.iCount === 0) continue;
+
+                const vc = b.vCount;
+                const ic = b.iCount;
+                finalPos.set(b.pos.subarray(0, vc * 3), vOffset * 3);
+                finalCol.set(b.col.subarray(0, vc * 3), vOffset * 3);
+                finalBCol.set(b.bCol.subarray(0, vc * 3), vOffset * 3);
+                if (useAtlas) {
+                    finalAtlas.set(b.atlas.subarray(0, vc * 4), vOffset * 4);
+                }
+                finalUv.set(b.uv.subarray(0, vc * 2), vOffset * 2);
+
+                const srcIdx = b.idx;
+                for (let k = 0; k < ic; k++) {
+                    finalIdx[iOffset + k] = srcIdx[k] + vOffset;
+                }
+
+                groups.push(iOffset, ic, mid);
+                vOffset += vc;
+                iOffset += ic;
+            }
+        }
+
+        if (useAtlas) {
+            transferables.push(finalPos.buffer, finalCol.buffer, finalBCol.buffer, finalAtlas.buffer, finalUv.buffer, finalIdx.buffer);
+        } else {
+            transferables.push(finalPos.buffer, finalCol.buffer, finalBCol.buffer, finalUv.buffer, finalIdx.buffer);
+        }
+        return {
+            pos: finalPos.buffer,
+            col: finalCol.buffer,
+            bCol: finalBCol.buffer,
+            atlas: useAtlas ? finalAtlas.buffer : null,
+            uv: finalUv.buffer,
+            idx: finalIdx.buffer,
+            isUint16Idx: useUint16Idx,
+            groups
+        };
+    };
+
     for (let sy = 0; sy <= maxActiveSy; sy++) {
         const yStart = sy << 4;
         const yEnd = yStart + SECTION_HEIGHT - 1;
@@ -582,8 +766,10 @@ function buildChunkInWorker(msg) {
         let cubePayload = null;
         let translucentPayload = null;
         let waterPayload = null;
+        const accumulateMerged = mergeFar && sy >= MERGE_SURFACE_START_SY;
 
         if (hasAnyGreedy || hasAnySnow || hasAnyLiquid || rotLogCount > 0 || bakedCount > 0 || (!skipPlants && crossCount > 0)) {
+            const vertsBeforeSec = accumulateMerged ? countUsedBatchVerts() : 0;
             if (hasAnyGreedy) {
                 _innerLeafStamp += 2;
                 if (_innerLeafStamp >= 0x7FFFFFF0) {
@@ -602,14 +788,27 @@ function buildChunkInWorker(msg) {
                         if (st === leafInnerStamp) return true;
                         if (st === leafOuterStamp) return false;
                     }
-                    const isInner = (
-                        isLeafOrOpaqueRaw(getRawPadded(x + 1, y, z)) &&
-                        isLeafOrOpaqueRaw(getRawPadded(x - 1, y, z)) &&
-                        isLeafOrOpaqueRaw(getRawPadded(x, y + 1, z)) &&
-                        isLeafOrOpaqueRaw(getRawPadded(x, y - 1, z)) &&
-                        isLeafOrOpaqueRaw(getRawPadded(x, y, z + 1)) &&
-                        isLeafOrOpaqueRaw(getRawPadded(x, y, z - 1))
-                    );
+                    let isInner;
+                    if (x > 0 && x < 15 && z > 0 && z < 15 && y > 0 && y < H_MAX) {
+                        const v = y | (z << 8) | (x << 12);
+                        isInner = (
+                            isLeafOrOpaqueRaw(voxelData[v + STRIDE_X]) &&
+                            isLeafOrOpaqueRaw(voxelData[v - STRIDE_X]) &&
+                            isLeafOrOpaqueRaw(voxelData[v + 1]) &&
+                            isLeafOrOpaqueRaw(voxelData[v - 1]) &&
+                            isLeafOrOpaqueRaw(voxelData[v + STRIDE_Z]) &&
+                            isLeafOrOpaqueRaw(voxelData[v - STRIDE_Z])
+                        );
+                    } else {
+                        isInner = (
+                            isLeafOrOpaqueRaw(getRawPadded(x + 1, y, z)) &&
+                            isLeafOrOpaqueRaw(getRawPadded(x - 1, y, z)) &&
+                            isLeafOrOpaqueRaw(getRawPadded(x, y + 1, z)) &&
+                            isLeafOrOpaqueRaw(getRawPadded(x, y - 1, z)) &&
+                            isLeafOrOpaqueRaw(getRawPadded(x, y, z + 1)) &&
+                            isLeafOrOpaqueRaw(getRawPadded(x, y, z - 1))
+                        );
+                    }
                     if (inSec) {
                         _secInnerLeafState[sIdx] = isInner ? leafInnerStamp : leafOuterStamp;
                     }
@@ -899,12 +1098,13 @@ function buildChunkInWorker(msg) {
                                 : 0;
 
                             const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
-                            if (shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z, isLeaf, 0, 1, 0)) {
+                            if (shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z)) {
                                 const mId = matTable[matBase + 2];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
                                     const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(2, x, y, z);
-                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y + 1, z)) >>> 0;
+                                    const upLight = (y < H_MAX) ? lightMap[vIdx + 1] : 0xF0;
+                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | upLight) >>> 0;
                                     hasPos = true;
                                 } else {
                                     _greedyMaskPos[cellIdx] = 0;
@@ -914,12 +1114,13 @@ function buildChunkInWorker(msg) {
                             }
 
                             const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
-                            if (shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z, isLeaf, 0, -1, 0)) {
+                            if (shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z)) {
                                 const mId = matTable[matBase + 3];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
                                     const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(3, x, y, z);
-                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y - 1, z)) >>> 0;
+                                    const dnLight = (y > 0) ? lightMap[vIdx - 1] : 0;
+                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | dnLight) >>> 0;
                                     hasNeg = true;
                                 } else {
                                     _greedyMaskNeg[cellIdx] = 0;
@@ -977,12 +1178,13 @@ function buildChunkInWorker(msg) {
                                 : 0;
 
                             const pxRaw = (x < 15) ? voxelData[vIdx + STRIDE_X] : getRawPadded(16, y, z);
-                            if (shouldShowFace(myType, myOp, myCs, pxRaw, x + 1, y, z, isLeaf, 1, 0, 0)) {
+                            if (shouldShowFace(myType, myOp, myCs, pxRaw, x + 1, y, z)) {
                                 const mId = matTable[matBase + 0];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
                                     const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(0, x, y, z);
-                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x + 1, y, z)) >>> 0;
+                                    const pxLight = (x < 15) ? lightMap[vIdx + STRIDE_X] : getLightPadded(16, y, z);
+                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | pxLight) >>> 0;
                                     hasPos = true;
                                 } else {
                                     _greedyMaskPos[cellIdx] = 0;
@@ -992,12 +1194,13 @@ function buildChunkInWorker(msg) {
                             }
 
                             const nxRaw = (x > 0) ? voxelData[vIdx - STRIDE_X] : getRawPadded(-1, y, z);
-                            if (shouldShowFace(myType, myOp, myCs, nxRaw, x - 1, y, z, isLeaf, -1, 0, 0)) {
+                            if (shouldShowFace(myType, myOp, myCs, nxRaw, x - 1, y, z)) {
                                 const mId = matTable[matBase + 1];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
                                     const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(1, x, y, z);
-                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x - 1, y, z)) >>> 0;
+                                    const nxLight = (x > 0) ? lightMap[vIdx - STRIDE_X] : getLightPadded(-1, y, z);
+                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | nxLight) >>> 0;
                                     hasNeg = true;
                                 } else {
                                     _greedyMaskNeg[cellIdx] = 0;
@@ -1054,12 +1257,13 @@ function buildChunkInWorker(msg) {
                                 : 0;
 
                             const pzRaw = (z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawPadded(x, y, 16);
-                            if (shouldShowFace(myType, myOp, myCs, pzRaw, x, y, z + 1, isLeaf, 0, 0, 1)) {
+                            if (shouldShowFace(myType, myOp, myCs, pzRaw, x, y, z + 1)) {
                                 const mId = matTable[matBase + 4];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
                                     const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(4, x, y, z);
-                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y, z + 1)) >>> 0;
+                                    const pzLight = (z < 15) ? lightMap[vIdx + STRIDE_Z] : getLightPadded(x, y, 16);
+                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | pzLight) >>> 0;
                                     hasPos = true;
                                 } else {
                                     _greedyMaskPos[cellIdx] = 0;
@@ -1069,12 +1273,13 @@ function buildChunkInWorker(msg) {
                             }
 
                             const nzRaw = (z > 0) ? voxelData[vIdx - STRIDE_Z] : getRawPadded(x, y, -1);
-                            if (shouldShowFace(myType, myOp, myCs, nzRaw, x, y, z - 1, isLeaf, 0, 0, -1)) {
+                            if (shouldShowFace(myType, myOp, myCs, nzRaw, x, y, z - 1)) {
                                 const mId = matTable[matBase + 5];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
                                     const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(5, x, y, z);
-                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | getLightPadded(x, y, z - 1)) >>> 0;
+                                    const nzLight = (z > 0) ? lightMap[vIdx - STRIDE_Z] : getLightPadded(x, y, -1);
+                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | nzLight) >>> 0;
                                     hasNeg = true;
                                 } else {
                                     _greedyMaskNeg[cellIdx] = 0;
@@ -2164,88 +2369,18 @@ function buildChunkInWorker(msg) {
                 }
             }
 
-            // マテリアル別バッチを 不透明/カットアウト(0) / 半透明キューブ(1) / 水(2) の 3 バケットへ分離パック
-            const packUsedBatches = (wantBucket) => {
-                let totalVerts = 0;
-                let totalIndices = 0;
-                for (let i = 0; i < _usedMatIds.length; i++) {
-                    const mid = _usedMatIds[i];
-                    const bucket = matIsTranslucent ? matIsTranslucent[mid] : 0;
-                    if (bucket !== wantBucket) continue;
-                    const b = _matBatches[mid];
-                    if (b && b.vCount > 0 && b.iCount > 0) {
-                        totalVerts += b.vCount;
-                        totalIndices += b.iCount;
-                    }
+            if (accumulateMerged) {
+                if (countUsedBatchVerts() > vertsBeforeSec) {
+                    mergedHasGeometry = true;
+                    if (secMinY < mergedMinY) mergedMinY = secMinY;
+                    if (secMaxY > mergedMaxY) mergedMaxY = secMaxY;
                 }
-                if (totalVerts === 0 || totalIndices === 0) return null;
-
-                const useAtlas = (wantBucket === 0);
-                const finalPos = new Float32Array(totalVerts * 3);
-                const finalCol = new Uint8Array(totalVerts * 3);
-                const finalBCol = new Uint8Array(totalVerts * 3);
-                const finalAtlas = useAtlas ? new Uint8Array(totalVerts * 4) : null;
-                const finalUv = new Float32Array(totalVerts * 2);
-                const useUint16Idx = (totalVerts <= 65535);
-                const finalIdx = useUint16Idx ? new Uint16Array(totalIndices) : new Uint32Array(totalIndices);
-                const groups = [];
-
-                let vOffset = 0;
-                let iOffset = 0;
-
-                for (let pass = 0; pass < 2; pass++) {
-                    for (let i = 0; i < _usedMatIds.length; i++) {
-                        const mid = _usedMatIds[i];
-                        const bucket = matIsTranslucent ? matIsTranslucent[mid] : 0;
-                        if (bucket !== wantBucket) continue;
-                        const isCut = (matIsCutout && matIsCutout[mid] !== 0) ? 1 : 0;
-                        if (isCut !== pass) continue;
-                        const b = _matBatches[mid];
-                        if (!b || b.vCount === 0 || b.iCount === 0) continue;
-
-                        const vc = b.vCount;
-                        const ic = b.iCount;
-                        finalPos.set(b.pos.subarray(0, vc * 3), vOffset * 3);
-                        finalCol.set(b.col.subarray(0, vc * 3), vOffset * 3);
-                        finalBCol.set(b.bCol.subarray(0, vc * 3), vOffset * 3);
-                        if (useAtlas) {
-                            finalAtlas.set(b.atlas.subarray(0, vc * 4), vOffset * 4);
-                        }
-                        finalUv.set(b.uv.subarray(0, vc * 2), vOffset * 2);
-
-                        const srcIdx = b.idx;
-                        for (let k = 0; k < ic; k++) {
-                            finalIdx[iOffset + k] = srcIdx[k] + vOffset;
-                        }
-
-                        groups.push(iOffset, ic, mid);
-                        vOffset += vc;
-                        iOffset += ic;
-                    }
-                }
-
-                if (useAtlas) {
-                    transferables.push(finalPos.buffer, finalCol.buffer, finalBCol.buffer, finalAtlas.buffer, finalUv.buffer, finalIdx.buffer);
-                } else {
-                    transferables.push(finalPos.buffer, finalCol.buffer, finalBCol.buffer, finalUv.buffer, finalIdx.buffer);
-                }
-                return {
-                    pos: finalPos.buffer,
-                    col: finalCol.buffer,
-                    bCol: finalBCol.buffer,
-                    atlas: useAtlas ? finalAtlas.buffer : null,
-                    uv: finalUv.buffer,
-                    idx: finalIdx.buffer,
-                    isUint16Idx: useUint16Idx,
-                    groups
-                };
-            };
-
-            cubePayload = packUsedBatches(0);
-            translucentPayload = packUsedBatches(1);
-            waterPayload = packUsedBatches(2);
-
-            releaseUsedBatches();
+            } else {
+                cubePayload = packUsedBatches(0);
+                translucentPayload = packUsedBatches(1);
+                waterPayload = packUsedBatches(2);
+                releaseUsedBatches();
+            }
         }
 
         const detailPayload = null;
@@ -2271,6 +2406,25 @@ function buildChunkInWorker(msg) {
         }
     }
 
+    let mergedSurface = null;
+    if (mergeFar && mergedHasGeometry) {
+        const mCube = packUsedBatches(0);
+        const mTranslucent = packUsedBatches(1);
+        const mWater = packUsedBatches(2);
+        releaseUsedBatches();
+        if (mCube || mWater || mTranslucent) {
+            mergedSurface = {
+                minY: mergedMinY,
+                maxY: mergedMaxY,
+                cube: mCube,
+                water: mWater,
+                translucent: mTranslucent
+            };
+        }
+    } else if (_usedMatIds.length > 0) {
+        releaseUsedBatches();
+    }
+
     transferables.push(sectionVis.buffer);
 
     return {
@@ -2285,6 +2439,7 @@ function buildChunkInWorker(msg) {
             skipPlants,
             missingNeighborMask: msg.missingNeighborMask | 0,
             sections: sectionsOut,
+            mergedSurface,
             sectionVisBuf: sectionVis.buffer
         },
         transferables

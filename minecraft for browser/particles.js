@@ -227,6 +227,7 @@ function acquireParticleInstancedMesh(sharedMat) {
         elapsed: new Float32Array(PARTICLE_COUNT),
         lifetime: new Float32Array(PARTICLE_COUNT),
         alive: new Uint8Array(PARTICLE_COUNT),
+        sleeping: new Uint8Array(PARTICLE_COUNT),
         aliveCount: 0
     };
     return mesh;
@@ -288,6 +289,7 @@ export const createMinecraftBreakParticles = (pos, blockType, lifetime = 3.0, me
                 st.elapsed[slot] = 0;
                 st.lifetime[slot] = 0.2 + Math.random() * (lifetime - 0.2);
                 st.alive[slot] = 1;
+                st.sleeping[slot] = 0;
 
                 _pPosTmp.set(px, py, pz);
                 _pMat4.compose(_pPosTmp, camQuat, _pUnitScale);
@@ -325,18 +327,26 @@ export const updateBlockParticles = delta => {
         const st = instMesh.userData.state;
         const posX = st.posX, posY = st.posY, posZ = st.posZ;
         const velX = st.velX, velY = st.velY, velZ = st.velZ;
-        const elapsed = st.elapsed, lifetime = st.lifetime, alive = st.alive;
+        const elapsed = st.elapsed, lifetime = st.lifetime, alive = st.alive, sleeping = st.sleeping;
 
         for (let slot = 0; slot < PARTICLE_COUNT; slot++) {
             if (alive[slot] === 0) continue;
 
             if (elapsed[slot] >= lifetime[slot]) {
                 alive[slot] = 0;
+                sleeping[slot] = 0;
                 st.aliveCount--;
                 instMesh.setMatrixAt(slot, _pZeroMatrix);
                 continue;
             }
             elapsed[slot] += delta;
+
+            if (sleeping[slot] === 1) {
+                _pPosTmp.set(posX[slot], posY[slot], posZ[slot]);
+                _pMat4.compose(_pPosTmp, camQuat, _pUnitScale);
+                instMesh.setMatrixAt(slot, _pMat4);
+                continue;
+            }
 
             let px = posX[slot] + velX[slot] * delta;
             let py = posY[slot] + velY[slot] * delta;
@@ -386,6 +396,11 @@ export const updateBlockParticles = delta => {
                         vy = 0;
                         vx *= 0.7;
                         vz *= 0.7;
+                        if ((vx * vx + vz * vz) < 0.0004) {
+                            vx = 0;
+                            vz = 0;
+                            sleeping[slot] = 1;
+                        }
                     } else if (py < topY - 0.1) {
                         let validCount = 0;
                         for (let di = 0; di < 4; di++) {
@@ -528,6 +543,7 @@ function createCrackBucket(texture) {
         age: new Int16Array(CRACK_SLOTS),
         lifetime: new Int16Array(CRACK_SLOTS),
         onGround: new Uint8Array(CRACK_SLOTS),
+        sleeping: new Uint8Array(CRACK_SLOTS),
         alive: new Uint8Array(CRACK_SLOTS),
         aliveCount: 0,
         cursor: 0,
@@ -603,6 +619,7 @@ function pushJavaShard(blockType, x, y, z, rawVx, rawVy, rawVz, power, sizeScale
     b.age[slot] = 0;
     b.lifetime[slot] = lifeTicks;
     b.onGround[slot] = 0;
+    b.sleeping[slot] = 0;
     b.alive[slot] = 1;
     b.aliveCount++;
 
@@ -679,10 +696,13 @@ function tickCrackBuckets20() {
             b.age[slot]++;
             if (b.age[slot] >= b.lifetime[slot]) {
                 b.alive[slot] = 0;
+                b.sleeping[slot] = 0;
                 b.aliveCount--;
                 b.mesh.setMatrixAt(slot, _pZeroMatrix);
                 continue;
             }
+
+            if (b.sleeping[slot] === 1) continue;
 
             let vx = b.velX[slot];
             let vy = b.velY[slot] - 0.04;
@@ -720,6 +740,11 @@ function tickCrackBuckets20() {
             if (b.onGround[slot] === 1) {
                 vx *= 0.7;
                 vz *= 0.7;
+                if (vy === 0 && (vx * vx + vz * vz) < 0.00001) {
+                    vx = 0;
+                    vz = 0;
+                    b.sleeping[slot] = 1;
+                }
             }
 
             b.posX[slot] = px; b.posY[slot] = py; b.posZ[slot] = pz;

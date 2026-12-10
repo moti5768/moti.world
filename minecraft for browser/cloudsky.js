@@ -35,8 +35,9 @@ let cloudGeo3D = null;
 let cloudMaterial3DDepth = null;
 let cloudMaterial3DColor = null;
 let cloud3DPosBuf = new Float32Array(0);
-let cloud3DColBuf = new Float32Array(0);
-let cloud3DIdxBuf = new Uint32Array(0);
+let cloud3DColBuf = new Uint8Array(0);
+let cloud3DIdxBuf = new Uint16Array(0);
+let cloud3DIdxIs32 = false;
 let lastCenterCellX = 0x7FFFFFFF;
 let lastCenterCellZ = 0x7FFFFFFF;
 const _uCloudFadeOffset = { value: new THREE.Vector2(0, 0) };
@@ -232,9 +233,9 @@ function ensureCloudMesh3D(scene) {
     const geo = new THREE.BufferGeometry();
     cloudGeo3D = geo;
 
-    // Pass 1: 深度プリパス（半透明キュー内でカラーパス直前に実行し、二重透けを防止）
+    // Pass 1: 深度プリパス（半透明キュー内でカラーパス直前に実行し、二重透けを防止・頂点カラー不要）
     const depthMat = new THREE.MeshBasicMaterial({
-        vertexColors: true,
+        vertexColors: false,
         transparent: true,
         colorWrite: false,
         depthWrite: true,
@@ -242,7 +243,7 @@ function ensureCloudMesh3D(scene) {
         side: THREE.FrontSide,
         fog: false
     });
-    depthMat.customProgramCacheKey = () => 'mc_cloud_3d_depth_v1';
+    depthMat.customProgramCacheKey = () => 'mc_cloud_3d_depth_v2';
     depthMat.onBeforeCompile = (shader) => {
         shader.uniforms.uCloudFadeOffset = _uCloudFadeOffset;
         shader.vertexShader = `
@@ -377,7 +378,7 @@ function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
         if (cloud3DPosBuf.length < vPtr + 12) {
             const nextFloatLen = Math.max(vPtr + 12, Math.ceil(cloud3DPosBuf.length * 1.5), 12288);
             const nPos = new Float32Array(nextFloatLen);
-            const nCol = new Float32Array(nextFloatLen);
+            const nCol = new Uint8Array(nextFloatLen);
             if (vPtr > 0) {
                 nPos.set(cloud3DPosBuf.subarray(0, vPtr));
                 nCol.set(cloud3DColBuf.subarray(0, vPtr));
@@ -386,9 +387,11 @@ function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
             cloud3DColBuf = nCol;
             reallocated = true;
         }
-        if (cloud3DIdxBuf.length < iPtr + 6) {
+        const needIdx32 = !cloud3DIdxIs32 && (vBase + 4) > 65535;
+        if (needIdx32 || cloud3DIdxBuf.length < iPtr + 6) {
             const nextIdxLen = Math.max(iPtr + 6, Math.ceil(cloud3DIdxBuf.length * 1.5), 6144);
-            const nIdx = new Uint32Array(nextIdxLen);
+            if (needIdx32) cloud3DIdxIs32 = true;
+            const nIdx = cloud3DIdxIs32 ? new Uint32Array(nextIdxLen) : new Uint16Array(nextIdxLen);
             if (iPtr > 0) nIdx.set(cloud3DIdxBuf.subarray(0, iPtr));
             cloud3DIdxBuf = nIdx;
             reallocated = true;
@@ -399,7 +402,8 @@ function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
         cloud3DPosBuf[vPtr + 6] = cx; cloud3DPosBuf[vPtr + 7] = cy; cloud3DPosBuf[vPtr + 8] = cz;
         cloud3DPosBuf[vPtr + 9] = dx; cloud3DPosBuf[vPtr + 10] = dy; cloud3DPosBuf[vPtr + 11] = dz;
 
-        for (let k = 0; k < 12; k++) cloud3DColBuf[vPtr + k] = shade;
+        const shadeByte = (shade * 255.0 + 0.5) | 0;
+        for (let k = 0; k < 12; k++) cloud3DColBuf[vPtr + k] = shadeByte;
         vPtr += 12;
 
         cloud3DIdxBuf[iPtr] = vBase;
@@ -543,7 +547,7 @@ function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
 
     if (reallocated || !cloudGeo3D.attributes.position) {
         cloudGeo3D.setAttribute('position', new THREE.BufferAttribute(cloud3DPosBuf, 3));
-        cloudGeo3D.setAttribute('color', new THREE.BufferAttribute(cloud3DColBuf, 3));
+        cloudGeo3D.setAttribute('color', new THREE.BufferAttribute(cloud3DColBuf, 3, true));
         cloudGeo3D.setIndex(new THREE.BufferAttribute(cloud3DIdxBuf, 1));
     } else {
         const posAttr = cloudGeo3D.attributes.position;

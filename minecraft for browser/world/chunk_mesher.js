@@ -3112,98 +3112,185 @@ export function createChunkMesher(deps) {
             }
         }
 
-        // +X / -X 隣接（2マス幅 x 16 x 256 = 8192要素の連続コピー）
+        // 自チャンクの非空最高高度を 32bit×4 で高速算出し、隣接境界コピーを上空空気帯手前で打ち切る
+        let selfMaxY = -1;
+        const v32 = (voxelData.byteOffset === 0 && (voxelData.byteLength & 3) === 0)
+            ? new Uint32Array(voxelData.buffer, 0, 32768)
+            : null;
+        for (let x = 0; x < 16; x++) {
+            const xBase = x << 12;
+            for (let z = 0; z < 16; z++) {
+                const xzBase = xBase | (z << 8);
+                if (v32) {
+                    const minY32 = xzBase >>> 1;
+                    const stopY32 = minY32 + ((selfMaxY >= 0 ? (selfMaxY >>> 1) : 0));
+                    let y32 = minY32 + 127;
+                    while (y32 >= stopY32 + 3 && (v32[y32] | v32[y32 - 1] | v32[y32 - 2] | v32[y32 - 3]) === 0) {
+                        y32 -= 4;
+                    }
+                    while (y32 >= stopY32 && v32[y32] === 0) y32--;
+                    if (y32 >= stopY32) {
+                        let y = ((y32 - minY32) << 1) + 1;
+                        if (voxelData[xzBase | y] === 0) y--;
+                        if (y > selfMaxY) selfMaxY = y;
+                    }
+                } else {
+                    for (let y = CH_H - 1; y > selfMaxY; y--) {
+                        if (voxelData[xzBase | y] !== 0) {
+                            selfMaxY = y;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 隣接チャンク参照の最大高度は selfMaxY + 1（AO・葉コア・水面計算込み）のため borderH = selfMaxY + 2 で十分
+        const borderH = selfMaxY >= 0 ? Math.min(CH_H, selfMaxY + 2) : 0;
+
         let voxPX = null, voxNX = null, voxPZ = null, voxNZ = null;
         let lightPX = null, lightNX = null, lightPZ = null, lightNZ = null;
-
-        const nVoxPX = _boundaryVoxelGrid[7]; // dx=+1, dz=0
-        if (nVoxPX) {
-            const arr = nVoxPX.slice(0, 8192);
-            voxPX = arr.buffer;
-            transferables.push(voxPX);
-        }
-        const nVoxNX = _boundaryVoxelGrid[1]; // dx=-1, dz=0
-        if (nVoxNX) {
-            const arr = nVoxNX.slice(57344, 65536);
-            voxNX = arr.buffer;
-            transferables.push(voxNX);
-        }
-        const nVoxPZ = _boundaryVoxelGrid[5]; // dx=0, dz=+1
-        if (nVoxPZ) {
-            const arr = new Uint16Array(8192);
-            for (let x = 0; x < 16; x++) {
-                const s = x << 12;
-                arr.set(nVoxPZ.subarray(s, s + 512), x << 9);
-            }
-            voxPZ = arr.buffer;
-            transferables.push(voxPZ);
-        }
-        const nVoxNZ = _boundaryVoxelGrid[3]; // dx=0, dz=-1
-        if (nVoxNZ) {
-            const arr = new Uint16Array(8192);
-            for (let x = 0; x < 16; x++) {
-                const s = (x << 12) | (14 << 8);
-                arr.set(nVoxNZ.subarray(s, s + 512), x << 9);
-            }
-            voxNZ = arr.buffer;
-            transferables.push(voxNZ);
-        }
-
-        // 4斜め角の1列（チャンク角のAO計算用: 4 x 256 = 1024）
         let voxCorners = null;
         let cornerMask = 0;
-        const cGridIdx = [0, 2, 6, 8]; // (-1,-1), (-1,+1), (+1,-1), (+1,+1)
-        const cSrcOff = [
-            (15 << 12) | (15 << 8),
-            (15 << 12),
-            (15 << 8),
-            0
-        ];
-        let cornerArr = null;
-        for (let c = 0; c < 4; c++) {
-            const nV = _boundaryVoxelGrid[cGridIdx[c]];
-            if (!nV) continue;
-            if (!cornerArr) cornerArr = new Uint16Array(1024);
-            cornerArr.set(nV.subarray(cSrcOff[c], cSrcOff[c] + 256), c << 8);
-            cornerMask |= (1 << c);
-        }
-        if (cornerArr) {
-            voxCorners = cornerArr.buffer;
-            transferables.push(voxCorners);
-        }
 
-        // 4近傍の1マス幅ライト
-        const nLightPX = _boundaryLightGrid[7];
-        if (nLightPX) {
-            const arr = nLightPX.slice(0, 4096);
-            lightPX = arr.buffer;
-            transferables.push(lightPX);
-        }
-        const nLightNX = _boundaryLightGrid[1];
-        if (nLightNX) {
-            const arr = nLightNX.slice(61440, 65536);
-            lightNX = arr.buffer;
-            transferables.push(lightNX);
-        }
-        const nLightPZ = _boundaryLightGrid[5];
-        if (nLightPZ) {
-            const arr = new Uint8Array(4096);
-            for (let x = 0; x < 16; x++) {
-                const s = x << 12;
-                arr.set(nLightPZ.subarray(s, s + 256), x << 8);
+        if (borderH > 0) {
+            const border2ColLen = borderH * 32;
+            const border1ColLen = borderH * 16;
+
+            // +X / -X 隣接（2マス幅 x 16 x borderH）
+            const nVoxPX = _boundaryVoxelGrid[7]; // dx=+1, dz=0 (x=0,1)
+            if (nVoxPX) {
+                const arr = new Uint16Array(border2ColLen);
+                let dst = 0;
+                for (let nx = 0; nx < 2; nx++) {
+                    const xOff = nx << 12;
+                    for (let z = 0; z < 16; z++) {
+                        const s = xOff | (z << 8);
+                        arr.set(nVoxPX.subarray(s, s + borderH), dst);
+                        dst += borderH;
+                    }
+                }
+                voxPX = arr.buffer;
+                transferables.push(voxPX);
             }
-            lightPZ = arr.buffer;
-            transferables.push(lightPZ);
-        }
-        const nLightNZ = _boundaryLightGrid[3];
-        if (nLightNZ) {
-            const arr = new Uint8Array(4096);
-            for (let x = 0; x < 16; x++) {
-                const s = (x << 12) | (15 << 8);
-                arr.set(nLightNZ.subarray(s, s + 256), x << 8);
+            const nVoxNX = _boundaryVoxelGrid[1]; // dx=-1, dz=0 (x=14,15)
+            if (nVoxNX) {
+                const arr = new Uint16Array(border2ColLen);
+                let dst = 0;
+                for (let nx = 14; nx < 16; nx++) {
+                    const xOff = nx << 12;
+                    for (let z = 0; z < 16; z++) {
+                        const s = xOff | (z << 8);
+                        arr.set(nVoxNX.subarray(s, s + borderH), dst);
+                        dst += borderH;
+                    }
+                }
+                voxNX = arr.buffer;
+                transferables.push(voxNX);
             }
-            lightNZ = arr.buffer;
-            transferables.push(lightNZ);
+            const nVoxPZ = _boundaryVoxelGrid[5]; // dx=0, dz=+1 (z=0,1)
+            if (nVoxPZ) {
+                const arr = new Uint16Array(border2ColLen);
+                let dst = 0;
+                for (let x = 0; x < 16; x++) {
+                    const xOff = x << 12;
+                    arr.set(nVoxPZ.subarray(xOff, xOff + borderH), dst);
+                    dst += borderH;
+                    const s1 = xOff | (1 << 8);
+                    arr.set(nVoxPZ.subarray(s1, s1 + borderH), dst);
+                    dst += borderH;
+                }
+                voxPZ = arr.buffer;
+                transferables.push(voxPZ);
+            }
+            const nVoxNZ = _boundaryVoxelGrid[3]; // dx=0, dz=-1 (z=14,15)
+            if (nVoxNZ) {
+                const arr = new Uint16Array(border2ColLen);
+                let dst = 0;
+                for (let x = 0; x < 16; x++) {
+                    const s0 = (x << 12) | (14 << 8);
+                    arr.set(nVoxNZ.subarray(s0, s0 + borderH), dst);
+                    dst += borderH;
+                    const s1 = (x << 12) | (15 << 8);
+                    arr.set(nVoxNZ.subarray(s1, s1 + borderH), dst);
+                    dst += borderH;
+                }
+                voxNZ = arr.buffer;
+                transferables.push(voxNZ);
+            }
+
+            // 4斜め角の1列（チャンク角のAO計算用: 4 x borderH）
+            const cGridIdx = [0, 2, 6, 8]; // (-1,-1), (-1,+1), (+1,-1), (+1,+1)
+            const cSrcOff = [
+                (15 << 12) | (15 << 8),
+                (15 << 12),
+                (15 << 8),
+                0
+            ];
+            let cornerArr = null;
+            for (let c = 0; c < 4; c++) {
+                const nV = _boundaryVoxelGrid[cGridIdx[c]];
+                if (!nV) continue;
+                if (!cornerArr) cornerArr = new Uint16Array(borderH * 4);
+                cornerArr.set(nV.subarray(cSrcOff[c], cSrcOff[c] + borderH), c * borderH);
+                cornerMask |= (1 << c);
+            }
+            if (cornerArr) {
+                voxCorners = cornerArr.buffer;
+                transferables.push(voxCorners);
+            }
+
+            // 4近傍の1マス幅ライト（16 x borderH）
+            const nLightPX = _boundaryLightGrid[7];
+            if (nLightPX) {
+                const arr = new Uint8Array(border1ColLen);
+                let dst = 0;
+                for (let z = 0; z < 16; z++) {
+                    const s = z << 8;
+                    arr.set(nLightPX.subarray(s, s + borderH), dst);
+                    dst += borderH;
+                }
+                lightPX = arr.buffer;
+                transferables.push(lightPX);
+            }
+            const nLightNX = _boundaryLightGrid[1];
+            if (nLightNX) {
+                const arr = new Uint8Array(border1ColLen);
+                let dst = 0;
+                const x15 = 15 << 12;
+                for (let z = 0; z < 16; z++) {
+                    const s = x15 | (z << 8);
+                    arr.set(nLightNX.subarray(s, s + borderH), dst);
+                    dst += borderH;
+                }
+                lightNX = arr.buffer;
+                transferables.push(lightNX);
+            }
+            const nLightPZ = _boundaryLightGrid[5];
+            if (nLightPZ) {
+                const arr = new Uint8Array(border1ColLen);
+                let dst = 0;
+                for (let x = 0; x < 16; x++) {
+                    const s = x << 12;
+                    arr.set(nLightPZ.subarray(s, s + borderH), dst);
+                    dst += borderH;
+                }
+                lightPZ = arr.buffer;
+                transferables.push(lightPZ);
+            }
+            const nLightNZ = _boundaryLightGrid[3];
+            if (nLightNZ) {
+                const arr = new Uint8Array(border1ColLen);
+                let dst = 0;
+                const z15 = 15 << 8;
+                for (let x = 0; x < 16; x++) {
+                    const s = (x << 12) | z15;
+                    arr.set(nLightNZ.subarray(s, s + borderH), dst);
+                    dst += borderH;
+                }
+                lightNZ = arr.buffer;
+                transferables.push(lightNZ);
+            }
         }
 
         return {
@@ -3214,6 +3301,7 @@ export function createChunkMesher(deps) {
                 lightBuf: lightPacked.buffer,
                 isSparseVoxels: true,
                 isSparseLight: true,
+                borderH,
                 biome24Buf,
                 biomeIdsBuf,
                 biomePureBuf,
@@ -3281,169 +3369,6 @@ export function createChunkMesher(deps) {
         mesh.updateMatrix();
         if (useFadeIn) mesh.userData.finalizeFade = finalizeChunkMeshFade;
         return mesh;
-    }
-
-    /**
-     * 複数セクション (syFrom..syTo) の Worker キューブ出力をマテリアル別に 1 つの BufferGeometry へ本物の結合を行う
-     * （同一マテリアルの Draw call をチャンク内で 1 本化し、アトラス化なしで Draw calls を大幅削減）
-     */
-    function buildMergedCubeMeshFromWorkerSections(workerSecs, syFrom, syTo, useFadeIn, baseX, baseZ, fieldName = "cube", renderOrder = 0) {
-        const matPieces = new Map(); // matId -> Array<{ pos, col, bCol, uv, idx, iStart, iCount, vStart, vc }>
-        let totalVerts = 0;
-        let totalIndices = 0;
-        let minY = CH_H;
-        let maxY = -1;
-
-        for (let sy = syFrom; sy <= syTo; sy++) {
-            const ws = workerSecs[sy];
-            const cube = ws ? ws[fieldName] : null;
-            if (!cube || !cube.groups || cube.groups.length === 0) continue;
-            const pos = new Float32Array(cube.pos);
-            const col = new Uint8Array(cube.col);
-            const bCol = new Uint8Array(cube.bCol);
-            const atlas = cube.atlas ? new Uint8Array(cube.atlas) : null;
-            const uv = new Float32Array(cube.uv);
-            const idx = cube.isUint16Idx ? new Uint16Array(cube.idx) : new Uint32Array(cube.idx);
-            const g = cube.groups;
-
-            if (ws.minY < minY) minY = ws.minY;
-            if (ws.maxY > maxY) maxY = ws.maxY;
-
-            for (let i = 0; i < g.length; i += 3) {
-                const iStart = g[i];
-                const iCount = g[i + 1];
-                const matId = g[i + 2];
-                if (iCount <= 0 || !_workerMatRegistry[matId]) continue;
-
-                let minV = 0x7FFFFFFF;
-                let maxV = -1;
-                const iEnd = iStart + iCount;
-                for (let k = iStart; k < iEnd; k++) {
-                    const v = idx[k];
-                    if (v < minV) minV = v;
-                    if (v > maxV) maxV = v;
-                }
-                if (maxV < minV) continue;
-
-                const vc = maxV - minV + 1;
-                let list = matPieces.get(matId);
-                if (!list) {
-                    list = [];
-                    matPieces.set(matId, list);
-                }
-                list.push({ pos, col, bCol, atlas, uv, idx, iStart, iCount, vStart: minV, vc });
-                totalVerts += vc;
-                totalIndices += iCount;
-            }
-        }
-
-        if (totalVerts === 0 || totalIndices === 0 || maxY < minY) return null;
-
-        let hasAtlas = false;
-        if (renderOrder === 0) {
-            for (const list of matPieces.values()) {
-                for (let p = 0; p < list.length; p++) {
-                    if (list[p].atlas) {
-                        hasAtlas = true;
-                        break;
-                    }
-                }
-                if (hasAtlas) break;
-            }
-        }
-
-        const finalPos = new Float32Array(totalVerts * 3);
-        const finalCol = new Uint8Array(totalVerts * 3);
-        const finalBCol = new Uint8Array(totalVerts * 3);
-        const finalAtlas = hasAtlas ? new Uint8Array(totalVerts * 4) : null;
-        const finalUv = new Float32Array(totalVerts * 2);
-        const finalIdx = (totalVerts <= 65535)
-            ? new Uint16Array(totalIndices)
-            : new Uint32Array(totalIndices);
-
-        const geom = new THREE.BufferGeometry();
-        const materials = [];
-        let vOffset = 0;
-        let iOffset = 0;
-
-        for (let pass = 0; pass < 2; pass++) {
-            const wantCutout = (pass === 1);
-            for (const [matId, list] of matPieces.entries()) {
-                const originMat = _workerMatRegistry[matId];
-                if (!originMat || (originMat.alphaTest > 0) !== wantCutout) continue;
-                const groupStart = iOffset;
-
-                for (let p = 0; p < list.length; p++) {
-                    const piece = list[p];
-                    const v3Start = piece.vStart * 3;
-                    const v3End = (piece.vStart + piece.vc) * 3;
-                    const v4Start = piece.vStart * 4;
-                    const v4End = (piece.vStart + piece.vc) * 4;
-                    const v2Start = piece.vStart * 2;
-                    const v2End = (piece.vStart + piece.vc) * 2;
-
-                    finalPos.set(piece.pos.subarray(v3Start, v3End), vOffset * 3);
-                    finalCol.set(piece.col.subarray(v3Start, v3End), vOffset * 3);
-                    finalBCol.set(piece.bCol.subarray(v3Start, v3End), vOffset * 3);
-                    if (hasAtlas && piece.atlas) {
-                        finalAtlas.set(piece.atlas.subarray(v4Start, v4End), vOffset * 4);
-                    }
-                    finalUv.set(piece.uv.subarray(v2Start, v2End), vOffset * 2);
-
-                    const srcIdx = piece.idx;
-                    const iStart = piece.iStart;
-                    const iCount = piece.iCount;
-                    const vDelta = vOffset - piece.vStart;
-                    for (let k = 0; k < iCount; k++) {
-                        finalIdx[iOffset + k] = srcIdx[iStart + k] + vDelta;
-                    }
-
-                    vOffset += piece.vc;
-                    iOffset += iCount;
-                }
-
-                const groupCount = iOffset - groupStart;
-                if (groupCount > 0) {
-                    const matIndex = materials.length;
-                    materials.push(useFadeIn ? createFadeCloneMaterial(originMat) : originMat);
-                    geom.addGroup(groupStart, groupCount, matIndex);
-                }
-            }
-        }
-
-        if (materials.length === 0) {
-            geom.dispose();
-            return null;
-        }
-
-        geom.setAttribute('position', new THREE.BufferAttribute(finalPos, 3).onUpload(releaseUploadedTypedArray));
-        geom.setAttribute('color', new THREE.BufferAttribute(finalCol, 3, true).onUpload(releaseUploadedTypedArray));
-        geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(finalBCol, 3, true).onUpload(releaseUploadedTypedArray));
-        if (hasAtlas) {
-            geom.setAttribute('aAtlas', new THREE.BufferAttribute(finalAtlas, 4, false).onUpload(releaseUploadedTypedArray));
-        }
-        geom.setAttribute('uv', new THREE.BufferAttribute(finalUv, 2).onUpload(releaseUploadedTypedArray));
-        geom.setIndex(new THREE.BufferAttribute(finalIdx, 1).onUpload(releaseUploadedTypedArray));
-
-        const boxMinY = BEDROCK_LEVEL + minY;
-        const boxMaxY = BEDROCK_LEVEL + ((maxY + 1) < CH_H ? (maxY + 1) : CH_H);
-        const halfH = (boxMaxY - boxMinY) * 0.5;
-        geom.boundingBox = new THREE.Box3(
-            new THREE.Vector3(baseX, boxMinY, baseZ),
-            new THREE.Vector3(baseX + CH_S, boxMaxY, baseZ + CH_S)
-        );
-        geom.boundingSphere = new THREE.Sphere(
-            new THREE.Vector3(baseX + 8.0, (boxMinY + boxMaxY) * 0.5, baseZ + 8.0),
-            Math.sqrt(64.0 + halfH * halfH + 64.0)
-        );
-
-        const mesh = new THREE.Mesh(geom, materials.length === 1 ? materials[0] : materials);
-        mesh.renderOrder = renderOrder;
-        mesh.frustumCulled = false;
-        mesh.matrixAutoUpdate = false;
-        mesh.updateMatrix();
-        if (useFadeIn) mesh.userData.finalizeFade = finalizeChunkMeshFade;
-        return { mesh, minY, maxY };
     }
 
     /**
@@ -4006,7 +3931,7 @@ export function createChunkMesher(deps) {
                 buildNormalSection(sy);
             }
 
-            // 2. 地表〜樹木帯 (sy=3..15) のキューブ・草花・水・半透明をマテリアル別に 1 つの BufferGeometry へ結合
+            // 2. Worker 側で事前結合済みの地表〜樹木帯 (sy=3..15) をゼロコピーで即メッシュ化
             let mergedGroup = null;
             let mergedMinY = CH_H;
             let mergedMaxY = -1;
@@ -4021,40 +3946,32 @@ export function createChunkMesher(deps) {
                 return mergedGroup;
             };
 
-            const mergedCube = buildMergedCubeMeshFromWorkerSections(
-                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "cube", 0
-            );
-            if (mergedCube && mergedCube.mesh) {
-                ensureMergedGroup().add(mergedCube.mesh);
-                if (mergedCube.minY < mergedMinY) mergedMinY = mergedCube.minY;
-                if (mergedCube.maxY > mergedMaxY) mergedMaxY = mergedCube.maxY;
-            }
-
-            const mergedDetail = buildMergedCubeMeshFromWorkerSections(
-                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "detail", 0
-            );
-            if (mergedDetail && mergedDetail.mesh) {
-                ensureMergedGroup().add(mergedDetail.mesh);
-                if (mergedDetail.minY < mergedMinY) mergedMinY = mergedDetail.minY;
-                if (mergedDetail.maxY > mergedMaxY) mergedMaxY = mergedDetail.maxY;
-            }
-
-            const mergedWater = buildMergedCubeMeshFromWorkerSections(
-                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "water", 10
-            );
-            if (mergedWater && mergedWater.mesh) {
-                ensureMergedGroup().add(mergedWater.mesh);
-                if (mergedWater.minY < mergedMinY) mergedMinY = mergedWater.minY;
-                if (mergedWater.maxY > mergedMaxY) mergedMaxY = mergedWater.maxY;
-            }
-
-            const mergedTranslucent = buildMergedCubeMeshFromWorkerSections(
-                workerSecs, MERGE_SURFACE_START_SY, SECTIONS_PER_CHUNK - 1, useFadeIn, baseX, baseZ, "translucent", 11
-            );
-            if (mergedTranslucent && mergedTranslucent.mesh) {
-                ensureMergedGroup().add(mergedTranslucent.mesh);
-                if (mergedTranslucent.minY < mergedMinY) mergedMinY = mergedTranslucent.minY;
-                if (mergedTranslucent.maxY > mergedMaxY) mergedMaxY = mergedMaxY;
+            const ms = workerResult.mergedSurface;
+            if (ms) {
+                if (ms.cube) {
+                    const m = buildCubeMeshFromWorkerPayload(ms.cube, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 0);
+                    if (m) {
+                        ensureMergedGroup().add(m);
+                        if (ms.minY < mergedMinY) mergedMinY = ms.minY;
+                        if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                    }
+                }
+                if (ms.water) {
+                    const m = buildCubeMeshFromWorkerPayload(ms.water, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 10);
+                    if (m) {
+                        ensureMergedGroup().add(m);
+                        if (ms.minY < mergedMinY) mergedMinY = ms.minY;
+                        if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                    }
+                }
+                if (ms.translucent) {
+                    const m = buildCubeMeshFromWorkerPayload(ms.translucent, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 11);
+                    if (m) {
+                        ensureMergedGroup().add(m);
+                        if (ms.minY < mergedMinY) mergedMinY = ms.minY;
+                        if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                    }
+                }
             }
 
             for (let sy = MERGE_SURFACE_START_SY; sy < SECTIONS_PER_CHUNK; sy++) {

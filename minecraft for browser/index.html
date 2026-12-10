@@ -41,41 +41,118 @@
     </div>
 
     <div id="settings-menu" class="overlay-screen" style="display: none;">
-      <h2 class="mc-title" style="font-size: 26px; margin-bottom: 14px;">設定</h2>
+      <div class="settings-shell">
+        <h2 class="mc-title settings-title">設定</h2>
 
-      <div class="menu-buttons settings-grid">
-        <div class="setting-item">
-          <span>描画距離: <span id="renderDistVal">6 チャンク</span></span>
-          <input type="range" id="range-render-dist" min="2" max="32" value="6">
+        <div id="settings-tabs" class="settings-tabs" role="tablist">
+          <button type="button" class="mc-button settings-tab-btn active" data-settings-tab="video">ビデオ</button>
+          <button type="button" class="mc-button settings-tab-btn" data-settings-tab="touch">タッチ操作</button>
+          <button type="button" class="mc-button settings-tab-btn" data-settings-tab="keyboard">キーボード</button>
         </div>
 
-        <div class="setting-item">
-          <span>シミュレーション距離: <span id="simDistVal">4 チャンク</span></span>
-          <input type="range" id="range-sim-dist" min="2" max="12" value="4">
+        <div class="settings-scroll-body">
+          <!-- タブ1: ビデオ＆表示 -->
+          <div id="settings-panel-video" class="settings-tab-panel active">
+            <div class="menu-buttons settings-grid">
+              <div class="setting-item">
+                <span>描画距離: <span id="renderDistVal">6 チャンク</span></span>
+                <input type="range" id="range-render-dist" min="2" max="32" value="6">
+              </div>
+
+              <div class="setting-item">
+                <span>シミュレーション距離: <span id="simDistVal">4 チャンク</span></span>
+                <input type="range" id="range-sim-dist" min="2" max="12" value="4">
+              </div>
+
+              <div class="setting-item">
+                <span>視野角 (FOV): <span id="fovVal">70 (標準)</span></span>
+                <input type="range" id="range-fov" min="30" max="110" value="70">
+              </div>
+
+              <div class="setting-item">
+                <span>明るさ: <span id="brightnessVal">50%</span></span>
+                <input type="range" id="brightnessSlider" min="0" max="100" value="50">
+              </div>
+
+              <div class="setting-item">
+                <span>UIサイズ: <span id="hudScaleVal">100%</span></span>
+                <input type="range" id="range-hud-scale" min="70" max="130" step="5" value="100">
+              </div>
+
+              <button id="btn-toggle-fps-cap" class="mc-button setting-toggle-btn" type="button">最大FPS: 無制限</button>
+              <button id="btn-toggle-bobbing" class="mc-button setting-toggle-btn" type="button">画面の揺れ: ON</button>
+              <button id="btn-toggle-clouds" class="mc-button setting-toggle-btn" type="button">雲の表示: 3D (描画優先)</button>
+              <button id="btn-toggle-fov-fx" class="mc-button setting-toggle-btn" type="button">動的視野(ダッシュ): ON</button>
+              <button id="btn-toggle-highdpi" class="mc-button setting-toggle-btn" type="button">高精細描画: ON</button>
+              <button id="btn-toggle-debug-hud" class="mc-button setting-toggle-btn" type="button">デバッグ情報: ON</button>
+              <button id="btn-toggle-crosshair" class="mc-button setting-toggle-btn" type="button">クロスヘア: ON</button>
+            </div>
+          </div>
+
+          <!-- タブ2: タッチ操作（最新統合版準拠） -->
+          <div id="settings-panel-touch" class="settings-tab-panel">
+            <div class="menu-buttons settings-grid">
+              <button id="btn-toggle-touch-mode" class="mc-button setting-toggle-btn setting-item-wide"
+                type="button">操作モード: ジョイスティック &amp; 照準</button>
+
+              <button id="btn-toggle-touch-vis" class="mc-button setting-toggle-btn" type="button">タッチUI表示: 自動</button>
+              <button id="btn-toggle-touch-autosprint" class="mc-button setting-toggle-btn" type="button">自動ダッシュ:
+                ON</button>
+
+              <div class="setting-item">
+                <span>タッチ感度: <span id="touchSensVal">100%</span></span>
+                <input type="range" id="range-touch-sens" min="20" max="200" value="100">
+              </div>
+
+              <div class="setting-item">
+                <span>ボタンサイズ: <span id="touchSizeVal">100%</span></span>
+                <input type="range" id="range-touch-size" min="60" max="140" step="5" value="100">
+              </div>
+
+              <div class="setting-item setting-item-wide">
+                <span>ボタン不透明度: <span id="touchOpacityVal">75%</span></span>
+                <input type="range" id="range-touch-opacity" min="30" max="100" step="5" value="75">
+              </div>
+
+              <button id="btn-toggle-swap-jump-sneak" class="mc-button setting-toggle-btn" type="button">ジャンプ/スニーク入替:
+                OFF</button>
+              <button id="btn-toggle-touch-lefty" class="mc-button setting-toggle-btn" type="button">左右反転レイアウト:
+                OFF</button>
+
+              <button id="btn-open-touch-editor"
+                class="mc-button setting-toggle-btn setting-item-wide setting-accent-btn"
+                type="button">コントロールの配置をカスタマイズ...</button>
+              <button id="btn-reset-touch-layout" class="mc-button setting-toggle-btn setting-item-wide"
+                type="button">タッチ配置を初期位置に戻す</button>
+            </div>
+          </div>
+
+          <!-- タブ3: キーボード＆マウス -->
+          <div id="settings-panel-keyboard" class="settings-tab-panel">
+            <div class="menu-buttons settings-grid">
+              <div class="setting-item setting-item-wide">
+                <span>マウス視点感度: <span id="mouseSensVal">100%</span></span>
+                <input type="range" id="range-mouse-sens" min="20" max="200" value="100">
+              </div>
+
+              <button id="btn-toggle-invert-y" class="mc-button setting-toggle-btn" type="button">Y軸反転: OFF</button>
+              <button id="btn-toggle-sneak-mode" class="mc-button setting-toggle-btn" type="button">スニーク: 長押し</button>
+              <button id="btn-toggle-sprint-mode" class="mc-button setting-toggle-btn setting-item-wide"
+                type="button">ダッシュ: 長押し</button>
+
+              <div class="setting-item setting-item-wide keybind-section">
+                <div class="keybind-section-header">
+                  <span>キー割り当て（クリック後にキーを押して変更）</span>
+                  <button id="btn-reset-keybinds" class="keybind-reset-mini" type="button">キー初期化</button>
+                </div>
+                <div id="keybind-list" class="keybind-list"></div>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div class="setting-item">
-          <span>視野角 (FOV): <span id="fovVal">70 (標準)</span></span>
-          <input type="range" id="range-fov" min="30" max="110" value="70">
-        </div>
-
-        <div class="setting-item">
-          <span>明るさ: <span id="brightnessVal">50%</span></span>
-          <input type="range" id="brightnessSlider" min="0" max="100" value="50">
-        </div>
-
-        <div class="setting-item setting-item-wide">
-          <span>視点感度: <span id="mouseSensVal">100%</span></span>
-          <input type="range" id="range-mouse-sens" min="20" max="200" value="100">
-        </div>
-
-        <button id="btn-toggle-bobbing" class="mc-button setting-toggle-btn" type="button">画面の揺れ: ON</button>
-        <button id="btn-toggle-clouds" class="mc-button setting-toggle-btn" type="button">雲の表示: ON</button>
-        <button id="btn-toggle-fov-fx" class="mc-button setting-toggle-btn" type="button">動的視野(ダッシュ): ON</button>
-        <button id="btn-toggle-highdpi" class="mc-button setting-toggle-btn" type="button">高精細描画: ON</button>
-
-        <div class="mc-button-row">
-          <button id="btn-settings-reset" class="mc-button half" type="button">リセット</button>
+        <div class="mc-button-row settings-footer-row">
+          <button id="btn-settings-reset" class="mc-button half" type="button">すべてリセット</button>
           <button id="btn-settings-back" class="mc-button half" type="button">完了</button>
         </div>
       </div>
@@ -243,29 +320,96 @@
     </button>
   </div>
 
-  <div id="left-controls">
-    <div id="touch-dpad">
-      <button class="dpad-btn" id="dpad-up">↑</button>
-      <button class="dpad-btn" id="dpad-left">←</button>
-      <button class="dpad-btn" id="dpad-down">↓</button>
-      <button class="dpad-btn" id="dpad-right">→</button>
-      <button class="touch-action-btn" id="btn-sneak">
+  <div id="touch-hud-root" data-touch-mode="joystick_crosshair" data-left-handed="false" data-swap-js="false">
+    <div id="left-controls" class="touch-draggable-el" data-layout-id="move-pad">
+      <div id="touch-joystick" aria-label="移動ジョイスティック">
+        <div class="joystick-base">
+          <div class="joystick-sprint-ring" aria-hidden="true">▲</div>
+          <div id="joystick-knob" class="joystick-knob"></div>
+        </div>
+      </div>
+
+      <div id="touch-dpad">
+        <button class="dpad-btn" id="dpad-up" type="button">↑</button>
+        <button class="dpad-btn" id="dpad-left" type="button">←</button>
+        <button class="dpad-btn" id="dpad-down" type="button">↓</button>
+        <button class="dpad-btn" id="dpad-right" type="button">→</button>
+        <button class="touch-action-btn" id="btn-sneak" type="button" aria-label="スニーク">
+          <svg width="24" height="24" viewBox="0 0 24 24">
+            <circle cx="12" cy="6" r="2" fill="white" />
+            <path d="M12 8 L12 14" stroke="white" stroke-width="2" stroke-linecap="round" />
+            <path d="M10 14 Q12 16 14 14" stroke="white" stroke-width="2" fill="none" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="right-controls">
+      <button class="touch-action-btn touch-circle-btn touch-draggable-el" id="btn-jump" data-layout-id="btn-jump"
+        type="button" aria-label="ジャンプ">
+        <svg width="28" height="28" viewBox="0 0 24 24">
+          <path d="M12 19 L12 5" stroke="white" stroke-width="2.4" stroke-linecap="round" />
+          <path d="M6 11 L12 5 L18 11" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"
+            fill="none" />
+        </svg>
+      </button>
+
+      <button class="touch-action-btn touch-circle-btn touch-draggable-el" id="btn-action-sneak"
+        data-layout-id="btn-sneak" type="button" aria-label="スニーク">
+        <svg width="26" height="26" viewBox="0 0 24 24">
+          <circle cx="12" cy="6" r="2.2" fill="white" />
+          <path d="M12 9 L12 14.5 M9 12 L15 12 M9 19 L11.2 14.5 L15 18.5" stroke="white" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" fill="none" />
+        </svg>
+      </button>
+
+      <button class="touch-action-btn touch-circle-btn touch-draggable-el" id="btn-touch-sprint"
+        data-layout-id="btn-sprint" type="button" aria-label="ダッシュ">
         <svg width="24" height="24" viewBox="0 0 24 24">
-          <circle cx="12" cy="6" r="2" fill="white" />
-          <path d="M12 8 L12 14" stroke="white" stroke-width="2" stroke-linecap="round" />
-          <path d="M10 14 Q12 16 14 14" stroke="white" stroke-width="2" fill="none" stroke-linecap="round" />
+          <path d="M5 17 L11 12 L5 7 M12 17 L18 12 L12 7" stroke="white" stroke-width="2.3" stroke-linecap="round"
+            stroke-linejoin="round" fill="none" />
+        </svg>
+      </button>
+
+      <button class="touch-action-btn touch-circle-btn touch-crosshair-only touch-draggable-el" id="btn-touch-attack"
+        data-layout-id="btn-attack" type="button" aria-label="攻撃・破壊">
+        <svg width="28" height="28" viewBox="0 0 24 24">
+          <path d="M18.5 4.5 L9.5 13.5 M7 11 L13 17 M5 19 L9.5 14.5" stroke="white" stroke-width="2.3"
+            stroke-linecap="round" stroke-linejoin="round" fill="none" />
+          <path d="M15 4.5 L18.5 4.5 L18.5 8" stroke="white" stroke-width="2.2" stroke-linecap="round"
+            stroke-linejoin="round" fill="none" />
+        </svg>
+      </button>
+
+      <button class="touch-action-btn touch-circle-btn touch-crosshair-only touch-draggable-el" id="btn-touch-use"
+        data-layout-id="btn-use" type="button" aria-label="設置・使用">
+        <svg width="26" height="26" viewBox="0 0 24 24">
+          <path d="M12 4 L19 8 L12 12 L5 8 Z" stroke="white" stroke-width="2" stroke-linejoin="round"
+            fill="rgba(255,255,255,0.22)" />
+          <path d="M5 8 L5 16 L12 20 L19 16 L19 8 M12 12 L12 20" stroke="white" stroke-width="2" stroke-linejoin="round"
+            fill="none" />
         </svg>
       </button>
     </div>
   </div>
 
-  <div id="right-controls">
-    <button class="touch-action-btn" id="btn-jump">
-      <svg width="24" height="24" viewBox="0 0 24 24">
-        <path d="M12 2 L12 22" stroke="white" stroke-width="2" stroke-linecap="round" />
-        <path d="M5 9 L12 2 L19 9" stroke="white" stroke-width="2" stroke-linecap="round" fill="none" />
-      </svg>
-    </button>
+  <div id="touch-layout-editor" style="display: none;">
+    <div class="touch-editor-grid-bg" aria-hidden="true"></div>
+    <div class="touch-editor-toolbar">
+      <div class="touch-editor-info">
+        <span id="touch-editor-selected-name">ボタンをドラッグして移動（タップでサイズ調整）</span>
+      </div>
+      <div class="touch-editor-scale-row">
+        <label for="range-editor-item-scale">個別サイズ: <span id="editorItemScaleVal">100%</span></label>
+        <input type="range" id="range-editor-item-scale" min="60" max="160" step="5" value="100" disabled>
+      </div>
+      <div class="touch-editor-actions">
+        <button id="btn-editor-reset-one" class="mc-button editor-mini-btn" type="button" disabled>選択を初期化</button>
+        <button id="btn-editor-reset-all" class="mc-button editor-mini-btn" type="button">全て初期化</button>
+        <button id="btn-editor-cancel" class="mc-button editor-mini-btn" type="button">解除(戻す)</button>
+        <button id="btn-editor-save" class="mc-button editor-mini-btn editor-save-btn" type="button">保存して終了</button>
+      </div>
+    </div>
   </div>
 
   <div id="screenOverlayHtml" style="pointer-events: none;"></div>

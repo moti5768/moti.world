@@ -37,6 +37,14 @@ const ITEM_NAME_ALIASES = Object.freeze({
     oak_sapling: "SAPLING_OAK",
     sapling: "SAPLING_OAK",
     sapling_oak: "SAPLING_OAK",
+    birch_log: "LOG_BIRCH",
+    log_birch: "LOG_BIRCH",
+    birch_leaves: "LEAVES_BIRCH",
+    leaves_birch: "LEAVES_BIRCH",
+    birch_planks: "PLANKS_BIRCH",
+    planks_birch: "PLANKS_BIRCH",
+    birch_sapling: "SAPLING_BIRCH",
+    sapling_birch: "SAPLING_BIRCH",
     brick: "BRICK",
     bricks: "BRICK",
     brick_block: "BRICK",
@@ -534,9 +542,13 @@ export function createLootTableEngine(deps) {
             if (withShears) {
                 return [{ blockId: bid, key: idToKey(bid), count: 1 }];
             }
-            if (bid === BLOCK_TYPES.LEAVES_OAK && Math.random() < 0.05) {
-                const sapling = BLOCK_TYPES.SAPLING_OAK;
-                return [{ blockId: sapling, key: idToKey(sapling), count: 1 }];
+            if (Math.random() < 0.05) {
+                const sapling = (bid === BLOCK_TYPES.LEAVES_OAK)
+                    ? BLOCK_TYPES.SAPLING_OAK
+                    : BLOCK_TYPES.SAPLING_BIRCH;
+                if (sapling) {
+                    return [{ blockId: sapling, key: idToKey(sapling), count: 1 }];
+                }
             }
             return [];
         }

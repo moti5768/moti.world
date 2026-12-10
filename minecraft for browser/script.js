@@ -1126,7 +1126,7 @@ export const ChunkSaveManager = {
                 if (loadedChunks.has(nKey)) {
                     pendingChunkUpdates.add(nKey);
                 } else {
-                    chunkLightCache.delete(nKey);
+                    LightingEngine.deleteLight(nKey);
                     enqueueChunkForBuild(nKey);
                 }
             }
@@ -1815,14 +1815,14 @@ function refreshChunkSections(cx, cz, syMask) {
     bumpChunkEditVersion(key);
     finalizeChunkFadeImmediately(container);
 
-    let voxelData = ChunkSaveManager.modifiedChunks.get(key);
+    let voxelData = getOrHydrateLoadedVoxelData(key);
     let isNewChunk = false;
     if (!voxelData || !ChunkSaveManager.decoratedChunks.has(key)) {
         voxelData = ChunkSaveManager.captureBaseChunkData(cx, cz);
         isNewChunk = true;
     }
 
-    let lightMap = chunkLightCache.get(key);
+    let lightMap = LightingEngine.getOrHydrateLightMap(key);
     if (!lightMap || isNewChunk) {
         lightMap = generateChunkLightMap(key, voxelData);
     }
@@ -2317,8 +2317,8 @@ function processChunkQueue(isInitialBoost = false, isUnderLoad = false) {
             if (oldChunk || !isChunkWithinRenderDistance(cx, cz, pCx, pCz)) continue;
         }
 
-        const vData = ChunkSaveManager.modifiedChunks.get(key);
-        const lMap = chunkLightCache.get(key);
+        const vData = getOrHydrateLoadedVoxelData(key);
+        const lMap = LightingEngine.getOrHydrateLightMap(key);
         if (!vData || !lMap) continue;
 
         const dcx = cx - pCx;
@@ -2452,8 +2452,8 @@ function processChunkQueue(isInitialBoost = false, isUnderLoad = false) {
             ChunkSaveManager.applySnowLayer(cx, cz);
         }
 
-        // 2-B. 確定済みチャンクの初期ライト計算を Web Worker へ委譲
-        if (!isInitialBoost && !chunkLightCache.has(key)) {
+        // 2-B. 確定済みチャンクの初期ライト計算を Web Worker へ委譲（疎ライト残存時は即復元して再利用）
+        if (!isInitialBoost && !LightingEngine.getOrHydrateLightMap(key)) {
             if (useLightWorker && (lightDispatches >= MAX_LIGHT_DISPATCH_PER_FRAME || !LightWorkerPool.hasCapacity())) {
                 _deferredMeshKeys.push(key);
                 continue;
@@ -2640,15 +2640,16 @@ function processPendingChunkUpdates(budgetMs = 3.0) {
         const cx = _pendingCoordTmp.cx;
         const cz = _pendingCoordTmp.cz;
 
-        const voxelData = ChunkSaveManager.modifiedChunks.get(bestKey);
+        const voxelData = getOrHydrateLoadedVoxelData(bestKey);
         if (!voxelData) {
             pendingChunkUpdates.delete(bestKey);
             continue;
         }
 
+        let existingLight = LightingEngine.getOrHydrateLightMap(bestKey);
         // 越境デコレーション等でライト再計算待ちのチャンクは LightWorkerPool へ非同期投入
         const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(bestKey);
-        if (useLightWorker && (!chunkLightCache.has(bestKey) || (dirtyInfo && dirtyInfo.needsRebuild))) {
+        if (useLightWorker && (!existingLight || (dirtyInfo && dirtyInfo.needsRebuild))) {
             if (LightWorkerPool.request(cx, cz, voxelData, true)) {
                 if (dirtyInfo) dirtyInfo.needsRebuild = false;
                 pendingChunkUpdates.delete(bestKey);
@@ -2659,14 +2660,14 @@ function processPendingChunkUpdates(budgetMs = 3.0) {
             break;
         }
 
-        if (!chunkLightCache.has(bestKey)) {
-            generateChunkLightMap(bestKey, voxelData);
+        if (!existingLight) {
+            existingLight = generateChunkLightMap(bestKey, voxelData);
         } else {
             syncBorderLightFromNeighbors(bestKey, voxelData);
         }
 
         if (useMeshWorker) {
-            const lightMap = chunkLightCache.get(bestKey);
+            const lightMap = existingLight || LightingEngine.getOrHydrateLightMap(bestKey);
             if (lightMap && MeshWorkerPool.request(cx, cz, voxelData, lightMap, true)) {
                 pendingChunkUpdates.delete(bestKey);
                 processed++;
@@ -2779,9 +2780,38 @@ let _lastEvictRD = -1;
 let _lastEvictTotalCacheSize = -1;
 let _evictAllClean = false;
 
+function canDehydrateLoadedChunk(key, cx, cz) {
+    const mesh = loadedChunks.get(key);
+    if (!mesh || (mesh.userData.missingNeighborMask | 0) !== 0) return false;
+    if (pendingChunkUpdates.has(key) || chunkUpdateLookup.has(key)) return false;
+    const dInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
+    if (dInfo && dInfo.needsRebuild) return false;
+
+    const k1 = encodeChunkKey(cx + 1, cz);
+    const k2 = encodeChunkKey(cx - 1, cz);
+    const k3 = encodeChunkKey(cx, cz + 1);
+    const k4 = encodeChunkKey(cx, cz - 1);
+    if (!loadedChunks.has(k1) || !loadedChunks.has(k2) || !loadedChunks.has(k3) || !loadedChunks.has(k4)) {
+        return false;
+    }
+    if (
+        LightWorkerPool.isPending(k1) || LightWorkerPool.isPending(k2) ||
+        LightWorkerPool.isPending(k3) || LightWorkerPool.isPending(k4) ||
+        MeshWorkerPool.isPending(k1) || MeshWorkerPool.isPending(k2) ||
+        MeshWorkerPool.isPending(k3) || MeshWorkerPool.isPending(k4)
+    ) {
+        return false;
+    }
+    return true;
+}
+
 function evictDistantChunkCaches(pCx, pCz) {
     const totalCacheSize =
+        loadedChunks.size +
+        LightWorkerPool.pendingCount +
+        MeshWorkerPool.pendingCount +
         chunkLightCache.size +
+        LightingEngine.sparseLightArchive.size +
         ChunkSaveManager.modifiedChunks.size +
         ChunkSaveManager.sparseVoxelArchive.size +
         ChunkSaveManager.workerBaseCache.size +
@@ -2800,34 +2830,65 @@ function evictDistantChunkCaches(pCx, pCz) {
     }
 
     const MAX_EVICT_PER_MAP = CHUNK_VISIBLE_DISTANCE >= 16 ? 64 : 24;
+    // Hot層（シミュ範囲＋モブ活動圏128m）はフラット高速維持、その外側のロード済み遠景は疎セクション圧縮
+    const hotR = Math.max((simulationDistance | 0) + 2, 8);
+    const hotR2 = hotR * hotR;
 
-    // 1. アンロード済み遠方ライトマップ(64KB/チャンク)を境界保護(+2.5)外で早期回収（再訪問時にオンデマンド再構築）
+    // 1-A. ライトマップ(64KB/チャンク): ロード済み遠景は疎圧縮(約12KB)、アンロード済み遠方は早期解放
     const lightRetainR = Math.max(CHUNK_VISIBLE_DISTANCE + 2.5, 6.5);
     const lightRetainR2 = lightRetainR * lightRetainR;
     let evictedLight = 0;
     for (const key of chunkLightCache.keys()) {
-        if (loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
+        if (LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
         decodeChunkKey(key, _evictCoordTmp);
         const dx = _evictCoordTmp.cx - pCx;
         const dz = _evictCoordTmp.cz - pCz;
-        if ((dx * dx + dz * dz) > lightRetainR2) {
-            chunkLightCache.delete(key);
+        const d2 = dx * dx + dz * dz;
+        if (loadedChunks.has(key)) {
+            if (d2 > hotR2 && canDehydrateLoadedChunk(key, _evictCoordTmp.cx, _evictCoordTmp.cz)) {
+                LightingEngine.compressLightToSparse(key);
+                if (++evictedLight >= MAX_EVICT_PER_MAP) break;
+            }
+        } else if (d2 > lightRetainR2) {
+            LightingEngine.deleteLight(key);
             if (++evictedLight >= MAX_EVICT_PER_MAP) break;
         }
     }
 
-    // 2-A. アンロード済み(斜め隣接の保護マージン外側)の未編集チャンクを疎セクション圧縮(約40KB)へ自動退避
+    // 1-B. アンロード済みかつ保持範囲外の疎ライトアーカイブを解放
+    if (LightingEngine.sparseLightArchive.size > 0 && evictedLight < MAX_EVICT_PER_MAP) {
+        for (const key of LightingEngine.sparseLightArchive.keys()) {
+            if (loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
+            decodeChunkKey(key, _evictCoordTmp);
+            const dx = _evictCoordTmp.cx - pCx;
+            const dz = _evictCoordTmp.cz - pCz;
+            if ((dx * dx + dz * dz) > lightRetainR2) {
+                LightingEngine.sparseLightArchive.delete(key);
+                if (++evictedLight >= MAX_EVICT_PER_MAP) break;
+            }
+        }
+    }
+
+    // 2-A. 未編集ボクセル(128KB/チャンク): ロード済み遠景＆アンロード済み保持範囲を疎セクション圧縮(約40KB)へ自動退避
     const archiveR = CHUNK_VISIBLE_DISTANCE + 3.0;
     const archiveR2 = archiveR * archiveR;
     let archivedVoxels = 0;
     for (const [key, dataArray] of ChunkSaveManager.modifiedChunks.entries()) {
         if (ChunkSaveManager.playerModifiedKeys.has(key)) continue;
-        if (loadedChunks.has(key)) continue;
         if (DecorationWorkerPool.isPending(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
         decodeChunkKey(key, _evictCoordTmp);
         const dx = _evictCoordTmp.cx - pCx;
         const dz = _evictCoordTmp.cz - pCz;
-        if ((dx * dx + dz * dz) > archiveR2) {
+        const d2 = dx * dx + dz * dz;
+
+        if (loadedChunks.has(key)) {
+            if (d2 > hotR2 && canDehydrateLoadedChunk(key, _evictCoordTmp.cx, _evictCoordTmp.cz)) {
+                ChunkSaveManager.sparseVoxelArchive.set(key, packSparseVoxels(dataArray));
+                ChunkSaveManager.modifiedChunks.delete(key);
+                invalidateVoxelReadCache(key);
+                if (++archivedVoxels >= MAX_EVICT_PER_MAP) break;
+            }
+        } else if (d2 > archiveR2) {
             if (isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
                 ChunkSaveManager.sparseVoxelArchive.set(key, packSparseVoxels(dataArray));
             } else {
@@ -2845,11 +2906,12 @@ function evictDistantChunkCaches(pCx, pCz) {
         }
     }
 
-    // 2-B. 保持範囲外に出た疎アーカイブチャンクを完全回収
+    // 2-B. 保持範囲外に出たアンロード済み疎アーカイブチャンクを完全回収
     let evictedVoxels = archivedVoxels;
     if (ChunkSaveManager.sparseVoxelArchive.size > 0) {
         const evictedForDeco = [];
         for (const key of ChunkSaveManager.sparseVoxelArchive.keys()) {
+            if (loadedChunks.has(key)) continue;
             decodeChunkKey(key, _evictCoordTmp);
             if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
                 ChunkSaveManager.sparseVoxelArchive.delete(key);
@@ -2908,7 +2970,11 @@ function evictDistantChunkCaches(pCx, pCz) {
     _lastEvictCz = pCz;
     _lastEvictRD = CHUNK_VISIBLE_DISTANCE;
     _lastEvictTotalCacheSize =
+        loadedChunks.size +
+        LightWorkerPool.pendingCount +
+        MeshWorkerPool.pendingCount +
         chunkLightCache.size +
+        LightingEngine.sparseLightArchive.size +
         ChunkSaveManager.modifiedChunks.size +
         ChunkSaveManager.sparseVoxelArchive.size +
         ChunkSaveManager.workerBaseCache.size +
@@ -3001,9 +3067,22 @@ function updateChunkFadeIns(now) {
 // ブロック編集1回あたりに影響を受けたチャンクキーごとの 16bit セクションマスクを集約する再利用Map
 const _lightDirtySet = new Map();
 
-// 読み込み済みチャンクからのみ参照（未ロードチャンクの同期生成を厳禁）
+function getOrHydrateLoadedVoxelData(key) {
+    let vData = ChunkSaveManager.modifiedChunks.get(key);
+    if (vData !== undefined) return vData;
+    if (!loadedChunks.has(key)) return null;
+    const archived = ChunkSaveManager.sparseVoxelArchive.get(key);
+    if (archived === undefined) return null;
+    ChunkSaveManager.sparseVoxelArchive.delete(key);
+    vData = unpackSparseVoxels(archived);
+    ChunkSaveManager.modifiedChunks.set(key, vData);
+    invalidateVoxelReadCache(key);
+    return vData;
+}
+
+// 読み込み済みチャンクからのみ参照（未ロードチャンクの同期生成を厳禁・疎退避中なら透過復元）
 function _getLoadedVoxelData(cx, cz) {
-    return ChunkSaveManager.modifiedChunks.get(encodeChunkKey(cx, cz)) || null;
+    return getOrHydrateLoadedVoxelData(encodeChunkKey(cx, cz));
 }
 
 function _getWorldRawLoaded(wx, wy, wz) {
@@ -3218,11 +3297,11 @@ const ChunkMesher = createChunkMesher({
     getChunkBiomeColors,
     blockConfigFastArray: _blockConfigFastArray,
     getBlockMaterialsFast,
-    getChunkVoxelData: (key) => ChunkSaveManager.modifiedChunks.get(key),
-    getLoadedVoxelData: (key) => ChunkSaveManager.modifiedChunks.get(key) || null,
+    getChunkVoxelData: (key) => getOrHydrateLoadedVoxelData(key),
+    getLoadedVoxelData: (key) => getOrHydrateLoadedVoxelData(key),
     isChunkDecorated: (key) => ChunkSaveManager.decoratedChunks.has(key),
     captureBaseChunkData: (cx, cz) => ChunkSaveManager.captureBaseChunkData(cx, cz),
-    getLightMap: (key) => chunkLightCache.get(key) || null,
+    getLightMap: (key) => LightingEngine.getOrHydrateLightMap(key),
     generateChunkLightMap,
     getWireConnectionMask: (x, y, z, getRawFn) => RedstoneEngine.getWireConnectionMask(x, y, z, getRawFn),
     getFireConnectionMask: (x, y, z, getRawFn) => FlameEngine.getFireConnectionMask(x, y, z, getRawFn),
@@ -5742,6 +5821,12 @@ const FlameEngine = createFlameEngine({
         return true;
     },
     onIgniteTnt: igniteTntBlock,
+    isRaining: () => WeatherSystem.isRaining(),
+    isRainingAt: (wx, wy, wz) => WeatherSystem.isRainingAt(wx, wy, wz),
+    isHumidAt: (wx, wz) => {
+        const b = _getBiomeAt(wx, wz);
+        return !!(b && (b.isHumid === true || (typeof b.name === "string" && /swamp|jungle/i.test(b.name))));
+    },
     tickScheduler: TickScheduler,
     difficulty: 2
 });
@@ -6682,10 +6767,19 @@ function updateChunkFrustumCulling() {
 }
 
 let lastCpuFrameMs = 4.0;
+let maxFpsCap = 0;
+let lastRenderedFrameMs = 0;
 
 function animate() {
     requestAnimationFrame(animate);
     const frameCpuStart = performance.now();
+    if (maxFpsCap > 0) {
+        const minInterval = (1000.0 / maxFpsCap) - 1.5;
+        if ((frameCpuStart - lastRenderedFrameMs) < minInterval) {
+            return;
+        }
+        lastRenderedFrameMs = frameCpuStart;
+    }
 
     let delta = clock.getDelta();
     const rawFrameMs = delta * 1000.0;
@@ -6794,6 +6888,7 @@ function animate() {
         const editedCount = ChunkSaveManager.playerModifiedKeys.size;
         const unsavedCount = ChunkSaveManager.dirtySaveKeys.size;
         const cachedChunkCount = ChunkSaveManager.modifiedChunks.size;
+        const sparseChunkCount = ChunkSaveManager.sparseVoxelArchive.size;
 
         const drawCalls = renderer.info.render.calls;
         const triangles = renderer.info.render.triangles;
@@ -6820,9 +6915,9 @@ function animate() {
         <b>Minecraft test 0.0.1</b> - ${safeWorldName}<br>
         Seed: ${currentSeed}<br>
         Time: ${getGameClock(gameTime)} (${Math.floor(gameTime)} ticks) / Weather: ${WeatherSystem.getWeatherLabel()}<br>
-       ${fps} fps, ${measuredTps.toFixed(1)} tps, ${measuredChunkUpdates} chunk updates (${queuedUpdates} queued)<br>
+        ${fps} fps, ${measuredTps.toFixed(1)} tps, ${measuredChunkUpdates} chunk updates (${queuedUpdates} queued)<br>
         <b>Draw calls: ${drawCalls}</b> (Tri: ${triangles.toLocaleString()})<br>
-        ${editedCount} edited chunks (${unsavedCount} unsaved / ${cachedChunkCount} cached)<br>
+        ${editedCount} edited chunks (${unsavedCount} unsaved / ${cachedChunkCount} flat, ${sparseChunkCount} sparse)<br>
         C: ${OcclusionCuller.stats.renderedSections}/${OcclusionCuller.stats.totalSections} sections (${loadedChunks.size} chunks, Quality: ${CHUNK_VISIBLE_DISTANCE})<br>
         Dimension: Overworld<br>
         <b>Biome: ${biomeName}</b> (Temp: ${currentTemp.toFixed(2)} / ${tempStateLabel})<br>
@@ -7174,7 +7269,7 @@ async function startGame(
     LightWorkerPool.reset();
     MeshWorkerPool.reset();
     OcclusionCuller.reset();
-    chunkLightCache.clear();
+    LightingEngine.clear();
     chunkBiomeColorCache.clear();
     chunkEditVersions.clear();
     _decoTouchedNeighbors.clear();
@@ -7583,16 +7678,60 @@ function applyHighDpiSetting(enabled) {
     }
 }
 
+function applyHudScaleSetting(val) {
+    const scale = Math.max(0.7, Math.min(1.3, (Number.isFinite(val) ? val : 100) / 100.0));
+    document.documentElement.style.setProperty("--hud-scale", scale.toFixed(2));
+}
+
+function applyFpsCapSetting(cap) {
+    maxFpsCap = (cap === 30 || cap === 60) ? cap : 0;
+    lastRenderedFrameMs = 0;
+}
+
+function applyShowDebugHudSetting(show) {
+    if (fpsCounter) {
+        fpsCounter.style.display = show ? "block" : "none";
+    }
+}
+
+function applyShowCrosshairSetting(show) {
+    const ch = document.getElementById("crosshair");
+    if (ch) {
+        ch.style.display = show ? "block" : "none";
+    }
+}
+
+let _inputControllerReady = false;
+
 const SettingsManager = createSettingsManager({
     onRenderDistance: applyRenderDistance,
     onSimulationDistance: applySimulationDistance,
     onFov: applyFovSetting,
     onBrightness: applyBrightnessSetting,
+    onHudScale: applyHudScaleSetting,
+    onFpsCap: applyFpsCapSetting,
     onMouseSensitivity: applyMouseSensitivitySetting,
     onViewBobbing: (v) => { viewBobbingEnabled = !!v; },
     onCloudMode: (mode) => setCloudMode(mode),
     onFovEffects: (v) => { fovEffectsEnabled = !!v; },
-    onHighDpi: applyHighDpiSetting
+    onHighDpi: applyHighDpiSetting,
+    onShowDebugHud: applyShowDebugHudSetting,
+    onShowCrosshair: applyShowCrosshairSetting,
+    onTouchSettingsChanged: (s) => {
+        if (_inputControllerReady) {
+            InputController.applyTouchSettings(s);
+        }
+    },
+    onOpenTouchLayoutEditor: () => {
+        if (_inputControllerReady) {
+            InputController.openTouchLayoutEditor();
+        }
+    },
+    onControlSettingsChanged: (s) => {
+        if (_inputControllerReady) {
+            InputController.applyControlSettings(s);
+        }
+    }
 });
 SettingsManager.bindUI();
 SettingsManager.applyAll();
@@ -7727,8 +7866,13 @@ const InputController = createInputController({
         addChatMessage(`ゲームモードを ${label} に変更しました`, "#55ff55");
     },
     onCycleWeather: () => WeatherSystem.cycleWeather(),
-    getLookSensitivity: () => lookSensitivityScale
+    getLookSensitivity: () => lookSensitivityScale,
+    isCapturingKeybind: () => SettingsManager.isCapturingKeybind,
+    onSaveTouchLayout: (layout) => SettingsManager.saveTouchLayout(layout)
 });
+_inputControllerReady = true;
+InputController.applyControlSettings(SettingsManager.values);
+InputController.applyTouchSettings(SettingsManager.values);
 
 /* ======================================================
    【外部プラグイン・デバッグ診断用 統一ファサード】

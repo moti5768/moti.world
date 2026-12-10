@@ -131,54 +131,131 @@ body>canvas {
     transform: translateY(-50%);
 }
 
-/* ----- Touch Controls Panel ----- */
+/* ----- Touch Controls Panel (最新統合版準拠: ジョイスティック / Dパッド / 専用アクションボタン) ----- */
+#touch-hud-root {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 300;
+    --touch-scale: 1;
+    --touch-opacity: 0.75;
+}
+
 #left-controls {
     position: fixed;
-    bottom: 115px;
-    left: 40px;
+    bottom: calc(96px + env(safe-area-inset-bottom));
+    left: calc(34px + env(safe-area-inset-left));
     width: 150px;
     height: 150px;
     z-index: 300;
+    pointer-events: auto;
+    opacity: var(--touch-opacity, 0.75);
+    transform: scale(var(--touch-scale, 1));
+    transform-origin: bottom left;
 }
 
+/* バーチャルジョイスティック */
+#touch-joystick {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.joystick-base {
+    position: relative;
+    width: 136px;
+    height: 136px;
+    border-radius: 50%;
+    background: rgba(20, 24, 30, 0.48);
+    border: 2.5px solid rgba(255, 255, 255, 0.52);
+    box-shadow: inset 0 0 14px rgba(0, 0, 0, 0.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+}
+
+.joystick-sprint-ring {
+    position: absolute;
+    top: -18px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 13px;
+    line-height: 1;
+    color: rgba(255, 255, 255, 0.45);
+    text-shadow: 0 1px 2px #000;
+    pointer-events: none;
+    transition: color 0.1s ease, transform 0.1s ease;
+}
+
+.joystick-base.sprint-active .joystick-sprint-ring {
+    color: #7cff7c;
+    transform: translateX(-50%) scale(1.25);
+}
+
+.joystick-base.sprint-active {
+    border-color: rgba(124, 255, 124, 0.85);
+}
+
+.joystick-knob {
+    width: 58px;
+    height: 58px;
+    border-radius: 50%;
+    background: rgba(245, 248, 255, 0.72);
+    border: 2px solid rgba(255, 255, 255, 0.92);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.5);
+    transform: translate(0px, 0px);
+    pointer-events: none;
+    will-change: transform;
+}
+
+.joystick-base.sprint-active .joystick-knob {
+    background: rgba(160, 255, 160, 0.88);
+}
+
+/* クラシック Dパッド */
 #touch-dpad {
     position: relative;
     width: 100%;
     height: 100%;
+    display: none;
 }
 
 .dpad-btn {
     position: absolute;
-    background: rgba(0, 0, 0, 0.6);
-    border: none;
-    width: 70px;
-    height: 70px;
+    background: rgba(0, 0, 0, 0.65);
+    border: 1.5px solid rgba(255, 255, 255, 0.35);
+    width: 66px;
+    height: 66px;
     font-size: 24px;
     color: #fff;
-    border-radius: 5px;
+    border-radius: 8px;
     user-select: none;
 }
 
 #dpad-up {
-    top: -30px;
-    left: 60%;
+    top: -26px;
+    left: 50%;
     transform: translateX(-50%);
 }
 
 #dpad-down {
-    bottom: -30px;
-    left: 60%;
+    bottom: -26px;
+    left: 50%;
     transform: translateX(-50%);
 }
 
 #dpad-left {
-    left: -15px;
+    left: -26px;
     top: 50%;
     transform: translateY(-50%);
 }
 
 #dpad-right {
-    right: -45px;
+    right: -26px;
     top: 50%;
     transform: translateY(-50%);
 }
@@ -186,48 +263,171 @@ body>canvas {
 #btn-sneak {
     position: absolute;
     top: 50%;
-    left: 60%;
+    left: 50%;
     transform: translate(-50%, -50%);
-    background: rgba(0, 0, 0, 0.7);
-    border: none;
-    width: 70px;
-    height: 70px;
+    background: rgba(0, 0, 0, 0.75);
+    border: 1.5px solid rgba(255, 255, 255, 0.4);
+    width: 66px;
+    height: 66px;
     padding: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 5px;
+    border-radius: 8px;
     user-select: none;
 }
 
 #right-controls {
     position: fixed;
-    bottom: 115px;
-    right: 40px;
+    inset: 0;
+    pointer-events: none;
     z-index: 300;
 }
 
 .touch-action-btn {
-    background: rgba(0, 0, 0, 0.7);
-    border: none;
+    background: rgba(18, 22, 28, 0.72);
+    border: 2px solid rgba(255, 255, 255, 0.48);
     padding: 5px;
-    border-radius: 5px;
+    border-radius: 10px;
     user-select: none;
     display: flex;
     align-items: center;
     justify-content: center;
+    box-sizing: border-box;
 }
 
+.touch-circle-btn {
+    position: fixed;
+    pointer-events: auto;
+    border-radius: 50%;
+    opacity: var(--touch-opacity, 0.75);
+    transform: scale(var(--touch-scale, 1));
+    transform-origin: center center;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+    transition: background-color 0.08s ease, border-color 0.08s ease;
+}
+
+.touch-action-btn.is-pressed {
+    background: rgba(255, 255, 255, 0.38);
+    border-color: #ffffff;
+}
+
+.touch-action-btn.is-toggled {
+    background: rgba(60, 145, 58, 0.85);
+    border-color: #a8ff9e;
+    box-shadow: 0 0 10px rgba(110, 255, 110, 0.45);
+}
+
+/* デフォルト配置（最新統合版・右下弧状レイアウト） */
 #btn-jump {
-    width: 70px;
-    height: 70px;
+    width: 68px;
+    height: 68px;
+    right: calc(28px + env(safe-area-inset-right));
+    bottom: calc(92px + env(safe-area-inset-bottom));
+}
+
+#btn-action-sneak {
+    width: 56px;
+    height: 56px;
+    right: calc(108px + env(safe-area-inset-right));
+    bottom: calc(82px + env(safe-area-inset-bottom));
+}
+
+#btn-touch-sprint {
+    width: 50px;
+    height: 50px;
+    right: calc(174px + env(safe-area-inset-right));
+    bottom: calc(84px + env(safe-area-inset-bottom));
+}
+
+#btn-touch-attack {
+    width: 66px;
+    height: 66px;
+    right: calc(32px + env(safe-area-inset-right));
+    bottom: calc(174px + env(safe-area-inset-bottom));
+}
+
+#btn-touch-use {
+    width: 66px;
+    height: 66px;
+    right: calc(112px + env(safe-area-inset-right));
+    bottom: calc(156px + env(safe-area-inset-bottom));
+}
+
+/* 操作モード別の表示切替 */
+#touch-hud-root[data-touch-mode="dpad_touch"] #touch-joystick,
+#touch-hud-root[data-touch-mode="dpad_touch"] #btn-action-sneak,
+#touch-hud-root[data-touch-mode="dpad_touch"] .touch-crosshair-only {
+    display: none;
+}
+
+#touch-hud-root[data-touch-mode="dpad_touch"] #touch-dpad {
+    display: block;
+}
+
+#touch-hud-root[data-touch-mode="joystick_touch"] .touch-crosshair-only {
+    display: none;
+}
+
+/* ジャンプ / スニーク位置入替（ジョイスティック系モード） */
+#touch-hud-root[data-swap-js="true"]:not([data-touch-mode="dpad_touch"]) #btn-jump {
+    right: calc(108px + env(safe-area-inset-right));
+    bottom: calc(82px + env(safe-area-inset-bottom));
+}
+
+#touch-hud-root[data-swap-js="true"]:not([data-touch-mode="dpad_touch"]) #btn-action-sneak {
+    right: calc(28px + env(safe-area-inset-right));
+    bottom: calc(92px + env(safe-area-inset-bottom));
+}
+
+/* 左右反転レイアウト（左利き用） */
+#touch-hud-root[data-left-handed="true"] #left-controls {
+    left: auto;
+    right: calc(34px + env(safe-area-inset-right));
+    transform-origin: bottom right;
+}
+
+#touch-hud-root[data-left-handed="true"] #btn-jump {
+    right: auto;
+    left: calc(28px + env(safe-area-inset-left));
+}
+
+#touch-hud-root[data-left-handed="true"] #btn-action-sneak {
+    right: auto;
+    left: calc(108px + env(safe-area-inset-left));
+}
+
+#touch-hud-root[data-left-handed="true"] #btn-touch-sprint {
+    right: auto;
+    left: calc(174px + env(safe-area-inset-left));
+}
+
+#touch-hud-root[data-left-handed="true"] #btn-touch-attack {
+    right: auto;
+    left: calc(32px + env(safe-area-inset-left));
+}
+
+#touch-hud-root[data-left-handed="true"] #btn-touch-use {
+    right: auto;
+    left: calc(112px + env(safe-area-inset-left));
+}
+
+#touch-hud-root[data-left-handed="true"][data-swap-js="true"]:not([data-touch-mode="dpad_touch"]) #btn-jump {
+    left: calc(108px + env(safe-area-inset-left));
+    bottom: calc(82px + env(safe-area-inset-bottom));
+}
+
+#touch-hud-root[data-left-handed="true"][data-swap-js="true"]:not([data-touch-mode="dpad_touch"]) #btn-action-sneak {
+    left: calc(28px + env(safe-area-inset-left));
+    bottom: calc(92px + env(safe-area-inset-bottom));
 }
 
 #hotbar {
     position: fixed;
     bottom: 8px;
     left: 50%;
-    transform: translateX(-50%);
+    transform: translateX(-50%) scale(var(--hud-scale, 1));
+    transform-origin: bottom center;
     display: flex;
     gap: 3px;
     padding: 4px;
@@ -764,17 +964,74 @@ body>canvas {
     display: none !important;
 }
 
-.settings-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    width: min(92vw, 520px);
-    max-height: 78vh;
+.settings-shell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: min(94vw, 580px);
+    max-height: calc(100dvh - 20px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    box-sizing: border-box;
+}
+
+.settings-title {
+    font-size: 26px;
+    margin-bottom: 10px;
+    flex-shrink: 0;
+}
+
+.settings-tabs {
+    display: flex;
+    gap: 6px;
+    width: 100%;
+    margin-bottom: 8px;
+    flex-shrink: 0;
+}
+
+.settings-tab-btn {
+    width: auto !important;
+    flex: 1;
+    height: 36px;
+    margin: 0;
+    font-size: 14px;
+    background-color: #4f4f4f;
+    color: #cccccc;
+    box-sizing: border-box;
+}
+
+.settings-tab-btn.active {
+    background-color: #3c8527;
+    border-color: #ffffff;
+    color: #ffffff;
+    box-shadow: inset 2px 2px 0px #6cc349, inset -2px -2px 0px #205214;
+}
+
+.settings-scroll-body {
+    width: 100%;
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 4px;
     box-sizing: border-box;
     touch-action: pan-y;
     -webkit-overflow-scrolling: touch;
+}
+
+.settings-tab-panel {
+    display: none;
+    width: 100%;
+}
+
+.settings-tab-panel.active {
+    display: block;
+}
+
+.settings-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    width: 100%;
+    box-sizing: border-box;
 }
 
 .setting-item {
@@ -803,31 +1060,145 @@ body>canvas {
     width: 100% !important;
     height: 38px;
     margin: 0;
-    font-size: 14px;
+    font-size: 13px;
     box-sizing: border-box;
+    padding: 0 8px;
 }
 
-.settings-grid .mc-button-row {
-    grid-column: span 2;
+.setting-accent-btn {
+    background-color: #2f6c9a;
+    box-shadow: inset 2px 2px 0px #5ba4d6, inset -2px -2px 0px #194262;
+}
+
+.setting-accent-btn:hover {
+    background-color: #3e86bd;
+}
+
+.settings-footer-row {
     display: flex;
     gap: 8px;
     width: 100%;
-    margin-top: 6px;
+    margin-top: 10px;
+    flex-shrink: 0;
 }
 
-.settings-grid .mc-button.half {
+.settings-footer-row .mc-button.half {
     width: 100%;
     flex: 1;
 }
 
+.keybind-section {
+    align-items: stretch;
+    gap: 8px;
+}
+
+.keybind-section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: #e6e6e6;
+}
+
+.keybind-reset-mini {
+    background: #555;
+    border: 1.5px solid #000;
+    color: #fff;
+    font-family: inherit;
+    font-size: 11px;
+    padding: 3px 8px;
+    cursor: pointer;
+    box-shadow: inset 1px 1px 0 #999, inset -1px -1px 0 #222;
+}
+
+.keybind-reset-mini:hover {
+    background: #7c89ff;
+}
+
+.keybind-list {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    width: 100%;
+}
+
+.keybind-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid #555;
+    padding: 4px 6px;
+    box-sizing: border-box;
+}
+
+.keybind-label {
+    font-size: 12px;
+    color: #f0f0f0;
+    white-space: nowrap;
+}
+
+.keybind-btn {
+    min-width: 78px;
+    height: 28px;
+    padding: 0 8px;
+    background: #5b5b5b;
+    border: 2px solid #000;
+    color: #ffffff;
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    box-shadow: inset 1.5px 1.5px 0 #9a9a9a, inset -1.5px -1.5px 0 #2c2c2c;
+}
+
+.keybind-btn:hover {
+    background: #7480e8;
+    border-color: #ffffff;
+}
+
+.keybind-btn.listening {
+    background: #c88a18;
+    border-color: #ffff55;
+    color: #ffffff;
+}
+
 @media (max-width: 520px) {
-    .settings-grid {
+
+    .settings-grid,
+    .keybind-list {
         grid-template-columns: 1fr;
     }
 
-    .setting-item-wide,
-    .settings-grid .mc-button-row {
+    .setting-item-wide {
         grid-column: span 1;
+    }
+}
+
+@media (max-height: 500px) {
+    .settings-title {
+        font-size: 20px;
+        margin-bottom: 6px;
+    }
+
+    .settings-tab-btn {
+        height: 30px;
+        font-size: 12px;
+    }
+
+    .setting-toggle-btn {
+        height: 32px;
+        font-size: 12px;
+    }
+
+    .settings-footer-row {
+        margin-top: 6px;
+    }
+
+    .settings-footer-row .mc-button {
+        height: 34px;
+        font-size: 15px;
     }
 }
 
@@ -1612,16 +1983,6 @@ canvas,
     right: calc(10px + env(safe-area-inset-right));
 }
 
-#left-controls {
-    bottom: calc(115px + env(safe-area-inset-bottom));
-    left: calc(40px + env(safe-area-inset-left));
-}
-
-#right-controls {
-    bottom: calc(115px + env(safe-area-inset-bottom));
-    right: calc(40px + env(safe-area-inset-right));
-}
-
 #hotbar {
     bottom: calc(8px + env(safe-area-inset-bottom));
 }
@@ -1641,53 +2002,137 @@ canvas,
         bottom: calc(4px + env(safe-area-inset-bottom));
     }
 
-    /* スマホ横画面: 十字キーを左下へ下げて操作しやすくする */
+    /* スマホ横画面: ジョイスティック／十字キーを左下へ下げて操作しやすくする */
     #left-controls {
-        bottom: calc(42px + env(safe-area-inset-bottom));
-        left: calc(28px + env(safe-area-inset-left));
-        width: 132px;
-        height: 132px;
+        bottom: calc(36px + env(safe-area-inset-bottom));
+        left: calc(24px + env(safe-area-inset-left));
+        width: 128px;
+        height: 128px;
         touch-action: none;
+    }
+
+    .joystick-base {
+        width: 118px;
+        height: 118px;
+    }
+
+    .joystick-knob {
+        width: 50px;
+        height: 50px;
     }
 
     .dpad-btn,
     #btn-sneak {
-        width: 58px;
-        height: 58px;
+        width: 56px;
+        height: 56px;
         font-size: 20px;
     }
 
     #dpad-up {
-        top: -22px;
+        top: -20px;
         left: 50%;
     }
 
     #dpad-down {
-        bottom: -22px;
+        bottom: -20px;
         left: 50%;
     }
 
     #dpad-left {
-        left: -22px;
+        left: -20px;
     }
 
     #dpad-right {
-        right: -22px;
+        right: -20px;
     }
 
     #btn-sneak {
         left: 50%;
     }
 
-    /* ジャンプボタンも十字キーの高さと揃えて少し下げる */
-    #right-controls {
-        bottom: calc(76px + env(safe-area-inset-bottom));
-        right: calc(28px + env(safe-area-inset-right));
+    #btn-jump {
+        width: 60px;
+        height: 60px;
+        right: calc(20px + env(safe-area-inset-right));
+        bottom: calc(56px + env(safe-area-inset-bottom));
     }
 
-    #btn-jump {
-        width: 62px;
-        height: 62px;
+    #btn-action-sneak {
+        width: 50px;
+        height: 50px;
+        right: calc(92px + env(safe-area-inset-right));
+        bottom: calc(50px + env(safe-area-inset-bottom));
+    }
+
+    #btn-touch-sprint {
+        width: 44px;
+        height: 44px;
+        right: calc(152px + env(safe-area-inset-right));
+        bottom: calc(52px + env(safe-area-inset-bottom));
+    }
+
+    #btn-touch-attack {
+        width: 58px;
+        height: 58px;
+        right: calc(22px + env(safe-area-inset-right));
+        bottom: calc(128px + env(safe-area-inset-bottom));
+    }
+
+    #btn-touch-use {
+        width: 58px;
+        height: 58px;
+        right: calc(92px + env(safe-area-inset-right));
+        bottom: calc(114px + env(safe-area-inset-bottom));
+    }
+
+    #touch-hud-root[data-swap-js="true"]:not([data-touch-mode="dpad_touch"]) #btn-jump {
+        right: calc(92px + env(safe-area-inset-right));
+        bottom: calc(50px + env(safe-area-inset-bottom));
+    }
+
+    #touch-hud-root[data-swap-js="true"]:not([data-touch-mode="dpad_touch"]) #btn-action-sneak {
+        right: calc(20px + env(safe-area-inset-right));
+        bottom: calc(56px + env(safe-area-inset-bottom));
+    }
+
+    #touch-hud-root[data-left-handed="true"] #left-controls {
+        left: auto;
+        right: calc(24px + env(safe-area-inset-right));
+    }
+
+    #touch-hud-root[data-left-handed="true"] #btn-jump {
+        right: auto;
+        left: calc(20px + env(safe-area-inset-left));
+    }
+
+    #touch-hud-root[data-left-handed="true"] #btn-action-sneak {
+        right: auto;
+        left: calc(92px + env(safe-area-inset-left));
+    }
+
+    #touch-hud-root[data-left-handed="true"] #btn-touch-sprint {
+        right: auto;
+        left: calc(152px + env(safe-area-inset-left));
+    }
+
+    #touch-hud-root[data-left-handed="true"] #btn-touch-attack {
+        right: auto;
+        left: calc(22px + env(safe-area-inset-left));
+    }
+
+    #touch-hud-root[data-left-handed="true"] #btn-touch-use {
+        right: auto;
+        left: calc(92px + env(safe-area-inset-left));
+    }
+
+    #touch-hud-root[data-left-handed="true"][data-swap-js="true"]:not([data-touch-mode="dpad_touch"]) #btn-jump {
+        left: calc(92px + env(safe-area-inset-left));
+        bottom: calc(50px + env(safe-area-inset-bottom));
+    }
+
+    #touch-hud-root[data-left-handed="true"][data-swap-js="true"]:not([data-touch-mode="dpad_touch"]) #btn-action-sneak {
+        left: calc(20px + env(safe-area-inset-left));
+        bottom: calc(56px + env(safe-area-inset-bottom));
     }
 }
 
@@ -1898,5 +2343,142 @@ canvas,
 
     .inv-tab.active {
         padding-right: 9px;
+    }
+}
+
+/* ======================================================
+   【タッチボタン自由配置・個別リサイズ エディタ】
+   ====================================================== */
+#touch-layout-editor {
+    position: static;
+    font-family: 'Minecraft', 'Courier New', monospace;
+}
+
+.touch-editor-grid-bg {
+    position: fixed;
+    inset: 0;
+    z-index: 10020;
+    background-color: rgba(10, 14, 22, 0.62);
+    background-image:
+        linear-gradient(to right, rgba(255, 255, 255, 0.08) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+    background-size: 32px 32px;
+    pointer-events: auto;
+}
+
+.touch-editor-toolbar {
+    position: fixed;
+    top: calc(10px + env(safe-area-inset-top));
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(94vw, 540px);
+    background: rgba(24, 28, 36, 0.92);
+    border: 2px solid #9a9a9a;
+    box-shadow: inset 2px 2px 0 rgba(255, 255, 255, 0.25), 0 6px 20px rgba(0, 0, 0, 0.65);
+    padding: 8px 10px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    z-index: 10040;
+    pointer-events: auto;
+    touch-action: manipulation;
+    color: #ffffff;
+}
+
+.touch-editor-info {
+    font-size: 13px;
+    text-align: center;
+    color: #ffff88;
+    text-shadow: 1px 1px 0 #000;
+}
+
+.touch-editor-scale-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: #e6e6e6;
+}
+
+.touch-editor-scale-row label {
+    white-space: nowrap;
+}
+
+.touch-editor-scale-row input {
+    flex: 1;
+    touch-action: pan-x;
+}
+
+.touch-editor-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.editor-mini-btn {
+    width: auto !important;
+    flex: 1;
+    min-width: 78px;
+    min-height: 32px;
+    height: auto;
+    line-height: 1.2;
+    margin: 0;
+    font-size: 12px;
+    padding: 4px 6px;
+    touch-action: manipulation;
+    box-sizing: border-box;
+}
+
+.editor-save-btn {
+    background-color: #3c8527;
+    border-color: #ffffff;
+    color: #ffffff;
+    box-shadow: inset 2px 2px 0 #6cc349, inset -2px -2px 0 #205214;
+}
+
+.editor-save-btn:hover {
+    background-color: #4aa331;
+}
+
+/* 編集モード中のみタッチHUDを背景より手前・ツールバーより奥へ引き上げる */
+#touch-hud-root.is-layout-editing {
+    z-index: 10030;
+    display: block !important;
+}
+
+#touch-hud-root.is-layout-editing .touch-draggable-el {
+    cursor: grab;
+    outline: 2px dashed rgba(255, 255, 255, 0.85);
+    outline-offset: 4px;
+    pointer-events: auto !important;
+    touch-action: none;
+}
+
+#touch-hud-root.is-layout-editing .touch-draggable-el.is-editor-selected {
+    outline: 3px solid #ffff55;
+    outline-offset: 5px;
+    box-shadow: 0 0 14px rgba(255, 255, 85, 0.65);
+}
+
+#touch-hud-root.is-layout-editing .touch-draggable-el.is-editor-dragging {
+    cursor: grabbing;
+    opacity: 0.96 !important;
+}
+
+@media (max-height: 500px) {
+    .touch-editor-toolbar {
+        top: calc(6px + env(safe-area-inset-top));
+        padding: 6px 8px;
+        gap: 4px;
+    }
+
+    .touch-editor-info {
+        font-size: 11px;
+    }
+
+    .editor-mini-btn {
+        height: 28px;
+        font-size: 11px;
     }
 }

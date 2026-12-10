@@ -5,6 +5,7 @@ import {
     getBlockLightEmissionForState
 } from '../blockstate.js';
 import { computeChunkInternalLightMap } from './initial_light_core.js';
+import { packSparseLight, unpackSparseLight } from './sparse_chunk.js';
 
 /* ======================================================
    【15段階 マイクラ準拠 ライティングエンジン】(world/lighting_engine.js)
@@ -59,7 +60,38 @@ export function createLightingEngine(deps) {
     const TOTAL_CELLS = CS * CH * CS; // 65536
 
     const chunkLightCache = new Map();
+    const sparseLightArchive = new Map(); // ロード済み遠景チャンクのライトマップを疎セクション圧縮(約10〜14KB)で退避
     const _localLightCoord = { cx: 0, cz: 0 };
+
+    function getOrHydrateLightMap(chunkKey) {
+        let lightData = chunkLightCache.get(chunkKey);
+        if (lightData !== undefined) return lightData;
+        const packed = sparseLightArchive.get(chunkKey);
+        if (packed === undefined) return null;
+        sparseLightArchive.delete(chunkKey);
+        lightData = unpackSparseLight(packed);
+        chunkLightCache.set(chunkKey, lightData);
+        if (_c0Key === chunkKey || _c1Key === chunkKey) _resetChunkCache();
+        return lightData;
+    }
+
+    function compressLightToSparse(chunkKey) {
+        const lightData = chunkLightCache.get(chunkKey);
+        if (lightData === undefined) return false;
+        sparseLightArchive.set(chunkKey, packSparseLight(lightData));
+        chunkLightCache.delete(chunkKey);
+        if (_c0Key === chunkKey || _c1Key === chunkKey) _resetChunkCache();
+        return true;
+    }
+
+    function deleteLight(chunkKey) {
+        const d1 = chunkLightCache.delete(chunkKey);
+        const d2 = sparseLightArchive.delete(chunkKey);
+        if ((d1 || d2) && (_c0Key === chunkKey || _c1Key === chunkKey)) {
+            _resetChunkCache();
+        }
+        return d1 || d2;
+    }
 
     // 16bit raw -> 遮光度・発光度の高速テーブル（メインスレッド・LightWorker 共通）
     const _opacityByRaw = new Uint8Array(65536);
@@ -128,7 +160,7 @@ export function createLightingEngine(deps) {
             return;
         }
         const vData = getLoadedVoxelData(cx, cz);
-        const lMap = chunkLightCache.get(key) || null;
+        const lMap = getOrHydrateLightMap(key);
         _c1Key = _c0Key; _c1Vox = _c0Vox; _c1Light = _c0Light;
         _c0Key = key; _c0Vox = vData; _c0Light = lMap;
         _curVox = vData;
@@ -526,7 +558,7 @@ export function createLightingEngine(deps) {
     }
 
     function syncBorderLightFromNeighbors(chunkKey, voxelData, outDirtyChunks = null) {
-        const lightData = chunkLightCache.get(chunkKey);
+        const lightData = getOrHydrateLightMap(chunkKey);
         if (!lightData || !voxelData) return;
 
         _resetChunkCache();
@@ -537,11 +569,11 @@ export function createLightingEngine(deps) {
         const baseZ = cz << 4;
 
         const nMaps = [
-            chunkLightCache.get(encodeChunkKey(cx + 1, cz)) || null,
-            chunkLightCache.get(encodeChunkKey(cx - 1, cz)) || null,
+            getOrHydrateLightMap(encodeChunkKey(cx + 1, cz)),
+            getOrHydrateLightMap(encodeChunkKey(cx - 1, cz)),
             null, null,
-            chunkLightCache.get(encodeChunkKey(cx, cz + 1)) || null,
-            chunkLightCache.get(encodeChunkKey(cx, cz - 1)) || null
+            getOrHydrateLightMap(encodeChunkKey(cx, cz + 1)),
+            getOrHydrateLightMap(encodeChunkKey(cx, cz - 1))
         ];
         const nVoxels = [
             getLoadedVoxelData(cx + 1, cz),
@@ -689,6 +721,7 @@ export function createLightingEngine(deps) {
 
         let lightData = chunkLightCache.get(chunkKey);
         if (!lightData) {
+            sparseLightArchive.delete(chunkKey);
             lightData = new Uint8Array(TOTAL_CELLS);
             chunkLightCache.set(chunkKey, lightData);
         }
@@ -706,6 +739,10 @@ export function createLightingEngine(deps) {
 
     return {
         chunkLightCache,
+        sparseLightArchive,
+        getOrHydrateLightMap,
+        compressLightToSparse,
+        deleteLight,
         getBlockLightOpacity,
         getBlockLightEmission,
         getWorldLightCell,
@@ -717,6 +754,7 @@ export function createLightingEngine(deps) {
         clear() {
             _resetChunkCache();
             chunkLightCache.clear();
+            sparseLightArchive.clear();
         }
     };
 }
