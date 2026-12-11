@@ -53,11 +53,16 @@ self.onmessage = function (e) {
         }
 
         const rawIn = new Uint16Array(msg.voxelBuffer);
+        let skyUniformFromSy = 16;
+        if (msg.isSparse && rawIn.length >= 2) {
+            const activeMask = (rawIn[0] | rawIn[1]) & 0xFFFF;
+            skyUniformFromSy = activeMask !== 0 ? Math.min(16, (31 - Math.clz32(activeMask)) + 2) : 0;
+        }
         const voxelData = msg.isSparse
             ? unpackSparseVoxels(rawIn, _voxelScratch)
             : rawIn;
         const lightData = computeChunkInternalLightMap(voxelData, _lightScratch, opacityByRaw, emissionByRaw);
-        const packedLight = packSparseLight(lightData);
+        const packedLight = packSparseLight(lightData, skyUniformFromSy);
         self.postMessage(
             {
                 type: "light",

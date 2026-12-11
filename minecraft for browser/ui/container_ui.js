@@ -119,6 +119,20 @@ function injectContainerStyles() {
             gap: 3px;
             margin-bottom: 6px;
         }
+        .mc-slot-grid-3 {
+            display: grid;
+            grid-template-columns: repeat(3, 44px);
+            gap: 3px;
+            justify-content: center;
+            margin: 6px auto 10px;
+        }
+        .mc-slot-grid-5 {
+            display: grid;
+            grid-template-columns: repeat(5, 44px);
+            gap: 3px;
+            justify-content: center;
+            margin: 10px auto 12px;
+        }
         .mc-slot {
             width: 100%;
             aspect-ratio: 1 / 1;
@@ -468,6 +482,7 @@ export function createContainerUI(deps) {
     let lastPlayerInvHash = "";
     let chestRefs = null;
     let furnaceRefs = null;
+    let gridRefs = null;
     let playerSlotEls = [];
 
     document.addEventListener("mousemove", (e) => {
@@ -1114,6 +1129,7 @@ export function createContainerUI(deps) {
     function buildChestUI(be, partnerBE = null) {
         clearTouchSelection();
         furnaceRefs = null;
+        gridRefs = null;
         lastPlayerInvHash = "";
         const isLarge = !!partnerBE;
         panel.innerHTML = `
@@ -1207,9 +1223,90 @@ export function createContainerUI(deps) {
         syncPlayerSlotsDOM();
     }
 
+    function syncGridContainerDOM(be) {
+        if (!gridRefs || !be || !be.data || !Array.isArray(be.data.slots)) return;
+        const slots = be.data.slots;
+        for (let i = 0; i < gridRefs.slotEls.length; i++) {
+            const item = slots[i];
+            if (item && item.key && item.count > 0) renderSlotIcon(gridRefs.slotEls[i], item.key, item.count, true, item.durability ?? null);
+            else renderSlotIcon(gridRefs.slotEls[i], "", 0, true, null);
+        }
+        syncPlayerSlotsDOM();
+    }
+
+    function buildGridContainerUI(be, title, cols) {
+        clearTouchSelection();
+        chestRefs = null;
+        furnaceRefs = null;
+        lastPlayerInvHash = "";
+
+        const slots = be.data.slots;
+        const total = slots.length;
+        const gridClass = (cols === 3) ? "mc-slot-grid-3" : "mc-slot-grid-5";
+
+        panel.innerHTML = `
+            <div class="mc-ui-header">
+                <span>${title}</span>
+                <div class="mc-ui-header-right">
+                    ${buildTouchModeBarHTML()}
+                    <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
+                </div>
+            </div>
+            <div class="mc-container-body mc-body-furnace">
+                <div class="mc-pane">
+                    <div class="mc-slot-label">${title}（${total}）</div>
+                    <div class="${gridClass}" id="mc-grid-container"></div>
+                </div>
+                <div class="mc-pane">
+                    <div class="mc-slot-label">持ち物</div>
+                    <div class="mc-slot-grid" id="mc-player-main-grid"></div>
+                    <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
+                </div>
+            </div>
+            <div class="mc-ui-hint">左クリック: 全移動 / 右クリック: 半分・1個 / Shift+左: 一括移動</div>
+        `;
+        panel.querySelector("#mc-ui-close-btn").onclick = close;
+        bindTouchModeButtons();
+
+        const containerGrid = panel.querySelector("#mc-grid-container");
+        const slotEls = new Array(total);
+
+        for (let i = 0; i < total; i++) {
+            const slotIdx = i;
+            const slotEl = document.createElement("div");
+            slotEl.className = "mc-slot fixed-slot";
+            const transferToPlayer = (cur, moveCount) => {
+                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null);
+                const left = (cur.count - moveCount) + rem;
+                slots[slotIdx] = left > 0 ? cloneItemWithDurability(cur, left) : null;
+            };
+            bindSlotEvents(
+                slotEl,
+                () => slots[slotIdx],
+                (next) => { slots[slotIdx] = next; },
+                {
+                    onShiftClick: (cur) => transferToPlayer(cur, cur.count),
+                    onQuickTransfer: transferToPlayer
+                }
+            );
+            containerGrid.appendChild(slotEl);
+            slotEls[i] = slotEl;
+        }
+
+        buildPlayerInventorySection((idx, cur, moveCount) => {
+            const rem = insertIntoSlotArray(slots, cur.key, moveCount, cur.durability ?? null);
+            const left = (cur.count - moveCount) + rem;
+            setPlayerSlot(idx, left > 0 ? cloneItemWithDurability(cur, left) : null);
+        });
+
+        gridRefs = { slotEls };
+        syncGridContainerDOM(be);
+    }
+
     function buildFurnaceUI(be) {
         clearTouchSelection();
         chestRefs = null;
+        gridRefs = null;
         lastPlayerInvHash = "";
         const d = be.data;
 
@@ -1378,6 +1475,8 @@ export function createContainerUI(deps) {
         else if (activeBE.type === "minecraft:furnace") {
             syncFurnaceSlotsDOM(activeBE);
             syncFurnaceProgressDOM(activeBE);
+        } else if (gridRefs) {
+            syncGridContainerDOM(activeBE);
         }
         renderCursor();
 
@@ -1398,6 +1497,9 @@ export function createContainerUI(deps) {
         lastProgressHash = computeProgressHash(activeBE);
         if (activeBE.type === "minecraft:chest") buildChestUI(activeBE, activePartnerBE);
         else if (activeBE.type === "minecraft:furnace") buildFurnaceUI(activeBE);
+        else if (activeBE.type === "minecraft:dispenser") buildGridContainerUI(activeBE, "ディスペンサー", 3);
+        else if (activeBE.type === "minecraft:dropper") buildGridContainerUI(activeBE, "ドロッパー", 3);
+        else if (activeBE.type === "minecraft:hopper") buildGridContainerUI(activeBE, "ホッパー", 5);
         renderCursor();
         if (typeof onOpenChanged === "function") onOpenChanged(true, activeBE, activePartnerBE);
     }
@@ -1423,6 +1525,7 @@ export function createContainerUI(deps) {
         activePartnerBE = null;
         chestRefs = null;
         furnaceRefs = null;
+        gridRefs = null;
         playerSlotEls = [];
         lastPlayerInvHash = "";
         lastItemsHash = "";
@@ -1454,7 +1557,8 @@ export function createContainerUI(deps) {
         const iHash = computeItemsHash(activeBE, activePartnerBE);
         if (iHash !== lastItemsHash) {
             lastItemsHash = iHash;
-            syncChestDOM(activeBE, activePartnerBE);
+            if (activeBE.type === "minecraft:chest") syncChestDOM(activeBE, activePartnerBE);
+            else if (gridRefs) syncGridContainerDOM(activeBE);
         }
         syncPlayerSlotsDOM();
     }

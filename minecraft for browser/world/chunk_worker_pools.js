@@ -65,7 +65,7 @@ export function createChunkWorkerPools(deps) {
     } = deps;
 
     // DecorationWorker / LightWorker から届いた疎パック配列を MeshWorker へそのままゼロコピー中継する短命キャッシュ
-    const MAX_SPARSE_RELAY = 96;
+    const MAX_SPARSE_RELAY = 512;
     const sparseVoxelRelay = new Map();
     const sparseLightRelay = new Map();
 
@@ -94,9 +94,21 @@ export function createChunkWorkerPools(deps) {
         const workers = [];
         const workerLoads = [];
         const inFlight = new Set();
+        const pendingMap = new Map(); // key -> { key, cx, cz, isPrimary }
+        const MAX_INFLIGHT_PER_WORKER = 3;
+        const MAX_PENDING_QUEUE = 512;
         let generation = 0;
         let initialized = false;
         let available = false;
+        let hasCenter = false;
+        let centerCx = 0;
+        let centerCz = 0;
+        let maxRetainR2 = 0;
+        let prewarmWaitSet = null;
+        let prewarmTotal = 0;
+        let prewarmDone = 0;
+        let prewarmOnProgress = null;
+        let prewarmResolve = null;
 
         function pickLeastBusyIdx() {
             let best = 0;
@@ -157,12 +169,88 @@ export function createChunkWorkerPools(deps) {
             };
         }
 
+        function finishPrewarm() {
+            const resolveFn = prewarmResolve;
+            prewarmWaitSet = null;
+            prewarmTotal = 0;
+            prewarmDone = 0;
+            prewarmOnProgress = null;
+            prewarmResolve = null;
+            if (typeof resolveFn === "function") resolveFn();
+        }
+
+        function isAlreadyReady(key) {
+            return (
+                ChunkSaveManager.modifiedChunks.has(key) ||
+                (ChunkSaveManager.sparseVoxelArchive && ChunkSaveManager.sparseVoxelArchive.has(key)) ||
+                ChunkSaveManager.workerBaseCache.has(key) ||
+                DecorationWorkerPool.hasBase(key)
+            );
+        }
+
+        function pumpQueue() {
+            if (!available || pendingMap.size === 0) return;
+            const maxInFlight = Math.max(2, workers.length * MAX_INFLIGHT_PER_WORKER);
+
+            while (inFlight.size < maxInFlight && pendingMap.size > 0) {
+                let bestKey = undefined;
+                let bestItem = null;
+                let bestScore = Infinity;
+
+                for (const [k, item] of pendingMap.entries()) {
+                    if (inFlight.has(k) || isAlreadyReady(k)) {
+                        pendingMap.delete(k);
+                        continue;
+                    }
+                    if (hasCenter) {
+                        const dx = item.cx - centerCx;
+                        const dz = item.cz - centerCz;
+                        const d2 = dx * dx + dz * dz;
+                        if (d2 > maxRetainR2) {
+                            pendingMap.delete(k);
+                            continue;
+                        }
+                        const score = item.isPrimary ? (d2 * 0.85) : d2;
+                        if (score < bestScore) {
+                            bestScore = score;
+                            bestKey = k;
+                            bestItem = item;
+                        }
+                    } else {
+                        bestKey = k;
+                        bestItem = item;
+                        break;
+                    }
+                }
+
+                if (bestItem === null) break;
+                pendingMap.delete(bestKey);
+                inFlight.add(bestKey);
+                const wIdx = pickLeastBusyIdx();
+                workerLoads[wIdx]++;
+                workers[wIdx].postMessage({
+                    type: "generate",
+                    gen: generation,
+                    key: bestItem.key,
+                    cx: bestItem.cx,
+                    cz: bestItem.cz,
+                    isPrimary: bestItem.isPrimary
+                });
+            }
+        }
+
         function onWorkerMessage(e, wIdx) {
             const msg = e.data;
             if (!msg || msg.gen !== generation) return;
             if (workerLoads[wIdx] > 0) workerLoads[wIdx]--;
             if (msg.type === "cancelled") {
                 inFlight.delete(msg.key);
+                if (prewarmWaitSet && prewarmWaitSet.delete(msg.key)) {
+                    prewarmDone++;
+                    if (typeof prewarmOnProgress === "function") prewarmOnProgress(prewarmDone, prewarmTotal);
+                    if (prewarmWaitSet.size === 0) finishPrewarm();
+                }
+                pumpQueue();
                 return;
             }
             if (msg.type !== "chunk") return;
@@ -170,11 +258,27 @@ export function createChunkWorkerPools(deps) {
             const key = msg.key;
             inFlight.delete(key);
 
+            // 初期ローディング(prewarmSpawnChunks)用の並列ベース地形生成
+            if (prewarmWaitSet && prewarmWaitSet.has(key)) {
+                if (msg.biome24Buffer && ChunkSaveManager.workerBiomeAreaCache) {
+                    ChunkSaveManager.workerBiomeAreaCache.set(key, new Uint8Array(msg.biome24Buffer));
+                }
+                if (!ChunkSaveManager.modifiedChunks.has(key) && !ChunkSaveManager.playerModifiedKeys.has(key)) {
+                    ChunkSaveManager.workerBaseCache.set(key, new Uint16Array(msg.buffer));
+                }
+                prewarmWaitSet.delete(key);
+                prewarmDone++;
+                if (typeof prewarmOnProgress === "function") prewarmOnProgress(prewarmDone, prewarmTotal);
+                if (prewarmWaitSet.size === 0) finishPrewarm();
+                return;
+            }
+
             const pPos = getPlayerPosition();
             const pCx = getChunkCoord(pPos.x);
             const pCz = getChunkCoord(pPos.z);
 
             if (!isChunkWithinDataRetainDistance(msg.cx, msg.cz, pCx, pCz)) {
+                pumpQueue();
                 return;
             }
             let biome24ForDeco = null;
@@ -218,6 +322,8 @@ export function createChunkWorkerPools(deps) {
                     }
                 }
             }
+
+            pumpQueue();
         }
 
         function ensureWorkers() {
@@ -236,6 +342,8 @@ export function createChunkWorkerPools(deps) {
                         console.warn("[TerrainWorker] エラー発生のため同期フォールバックへ切替:", err.message || err);
                         available = false;
                         inFlight.clear();
+                        pendingMap.clear();
+                        finishPrewarm();
                     };
                     workers.push(w);
                     workerLoads.push(0);
@@ -247,21 +355,20 @@ export function createChunkWorkerPools(deps) {
             }
         }
 
-        function dispatchOne(cx, cz, isPrimary) {
+        function enqueueOne(cx, cz, isPrimary) {
             const key = encodeChunkKey(cx, cz);
-            if (
-                inFlight.has(key) ||
-                ChunkSaveManager.modifiedChunks.has(key) ||
-                (ChunkSaveManager.sparseVoxelArchive && ChunkSaveManager.sparseVoxelArchive.has(key)) ||
-                ChunkSaveManager.workerBaseCache.has(key) ||
-                DecorationWorkerPool.hasBase(key)
-            ) {
+            if (inFlight.has(key) || isAlreadyReady(key)) {
                 return false;
             }
-            inFlight.add(key);
-            const wIdx = pickLeastBusyIdx();
-            workerLoads[wIdx]++;
-            workers[wIdx].postMessage({ type: "generate", gen: generation, key, cx, cz, isPrimary });
+            const existing = pendingMap.get(key);
+            if (existing) {
+                if (isPrimary) existing.isPrimary = true;
+                return false;
+            }
+            if (pendingMap.size >= MAX_PENDING_QUEUE) {
+                return false;
+            }
+            pendingMap.set(key, { key, cx: cx | 0, cz: cz | 0, isPrimary: !!isPrimary });
             return true;
         }
 
@@ -269,7 +376,10 @@ export function createChunkWorkerPools(deps) {
             reset(seed) {
                 generation++;
                 inFlight.clear();
+                pendingMap.clear();
                 workerLoads.fill(0);
+                hasCenter = false;
+                finishPrewarm();
                 ChunkSaveManager.workerBaseCache.clear();
                 if (ChunkSaveManager.workerBiomeAreaCache) {
                     ChunkSaveManager.workerBiomeAreaCache.clear();
@@ -286,30 +396,74 @@ export function createChunkWorkerPools(deps) {
                 return available;
             },
 
+            prewarmBaseChunks(coords, onProgress = null) {
+                if (!available || !Array.isArray(coords) || coords.length === 0) {
+                    return Promise.resolve();
+                }
+                const targets = [];
+                for (let i = 0; i < coords.length; i++) {
+                    const cx = coords[i].cx | 0;
+                    const cz = coords[i].cz | 0;
+                    const key = encodeChunkKey(cx, cz);
+                    if (inFlight.has(key) || isAlreadyReady(key)) continue;
+                    targets.push({ key, cx, cz });
+                }
+                if (targets.length === 0) return Promise.resolve();
+
+                return new Promise((resolve) => {
+                    const myGen = generation;
+                    prewarmWaitSet = new Set();
+                    prewarmTotal = targets.length;
+                    prewarmDone = 0;
+                    prewarmOnProgress = onProgress;
+                    prewarmResolve = resolve;
+
+                    for (let i = 0; i < targets.length; i++) {
+                        const t = targets[i];
+                        prewarmWaitSet.add(t.key);
+                        inFlight.add(t.key);
+                        const wIdx = pickLeastBusyIdx();
+                        workerLoads[wIdx]++;
+                        workers[wIdx].postMessage({
+                            type: "generate",
+                            gen: myGen,
+                            key: t.key,
+                            cx: t.cx,
+                            cz: t.cz,
+                            isPrimary: true
+                        });
+                    }
+                });
+            },
+
             updateCenter(pCx, pCz, renderDist) {
                 if (!available) return;
-                const maxR = Math.max(renderDist + 5.0, 10.5);
-                const msg = { type: "center", gen: generation, pCx: pCx | 0, pCz: pCz | 0, maxRetainR2: maxR * maxR };
+                centerCx = pCx | 0;
+                centerCz = pCz | 0;
+                const maxR = Math.max(renderDist + 3.5, 8.5);
+                maxRetainR2 = maxR * maxR;
+                hasCenter = true;
+                const msg = { type: "center", gen: generation, pCx: centerCx, pCz: centerCz, maxRetainR2 };
                 for (let i = 0; i < workers.length; i++) {
                     workers[i].postMessage(msg);
                 }
+                pumpQueue();
             },
 
             get pendingCount() {
-                return inFlight.size;
+                return inFlight.size + pendingMap.size;
             },
 
             request(cx, cz) {
                 if (!available) return false;
-                dispatchOne(cx, cz, true);
-                if (inFlight.size < 128) {
-                    for (let dx = -1; dx <= 1; dx++) {
-                        for (let dz = -1; dz <= 1; dz++) {
-                            if (dx === 0 && dz === 0) continue;
-                            dispatchOne(cx + dx, cz + dz, false);
-                        }
+                enqueueOne(cx, cz, true);
+                for (let dx = -1; dx <= 1; dx++) {
+                    for (let dz = -1; dz <= 1; dz++) {
+                        if (dx === 0 && dz === 0) continue;
+                        enqueueOne(cx + dx, cz + dz, false);
                     }
                 }
+                pumpQueue();
                 return true;
             },
 

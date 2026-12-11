@@ -738,6 +738,36 @@ export function createItemEntityManager(deps) {
         return false;
     }
 
+    /**
+     * 指定範囲内のドロップアイテムをホッパー等へ吸い込む
+     * @param {function(string, number): number} acceptFn - (itemKey, availableCount) => 実際に吸い込んだ個数
+     * @returns {boolean} 1個以上吸い込んだ場合 true
+     */
+    function pullItemInBox(minX, minY, minZ, maxX, maxY, maxZ, acceptFn) {
+        if (typeof acceptFn !== "function") return false;
+        for (let i = items.length - 1; i >= 0; i--) {
+            const ent = items[i];
+            if (!ent || ent.disposed || ent.count <= 0) continue;
+            if (
+                ent.x + ITEM_HALF_WIDTH > minX && ent.x - ITEM_HALF_WIDTH < maxX &&
+                ent.y + ITEM_HEIGHT > minY && ent.y < maxY &&
+                ent.z + ITEM_HALF_WIDTH > minZ && ent.z - ITEM_HALF_WIDTH < maxZ
+            ) {
+                const key = idToKey(ent.blockId);
+                if (!key || key === "SKY") continue;
+                const taken = acceptFn(key, ent.count) | 0;
+                if (taken > 0) {
+                    ent.count -= taken;
+                    if (ent.count <= 0) {
+                        removeAtIndex(i);
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     function clear() {
         for (let i = items.length - 1; i >= 0; i--) {
             disposeItemEntity(items[i]);
@@ -755,6 +785,7 @@ export function createItemEntityManager(deps) {
         tick,
         updateRenderInterpolation,
         isAnyItemInBox,
+        pullItemInBox,
         exportState,
         importState,
         clear

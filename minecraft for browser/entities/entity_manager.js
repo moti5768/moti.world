@@ -604,6 +604,51 @@ export function createEntityManager(deps) {
         return true;
     }
 
+    /**
+     * Java Edition Dispenser 準拠の矢エンティティ発射
+     */
+    function spawnDispenserArrow(ox, oy, oz, dirX, dirY, dirZ) {
+        if (projectiles.length >= 64) {
+            removeProjectileAt(0);
+        }
+        const len = Math.hypot(dirX, dirY, dirZ);
+        if (len < 1e-5) return false;
+
+        const speed = 1.1;
+        const spread = 0.06;
+        const vx = (dirX / len) * speed + (Math.random() - 0.5) * spread;
+        const vy = (dirY / len) * speed + (Math.random() - 0.5) * spread;
+        const vz = (dirZ / len) * speed + (Math.random() - 0.5) * spread;
+
+        const mesh = createArrowMesh();
+        mesh.position.set(ox, oy, oz);
+        mesh.rotation.y = Math.atan2(vx, vz);
+        mesh.rotation.x = -Math.atan2(vy, Math.hypot(vx, vz));
+        scene.add(mesh);
+
+        projectiles.push({
+            ownerUuid: "__dispenser__",
+            ownerName: "ディスペンサー",
+            isPlayerArrow: false,
+            canPickup: true,
+            isCrit: false,
+            x: ox, y: oy, z: oz,
+            prevX: ox, prevY: oy, prevZ: oz,
+            vx, vy, vz,
+            inGround: false,
+            stuckBx: 0, stuckBy: 0, stuckBz: 0,
+            shakeTime: 0,
+            prevShakeTime: 0,
+            age: 0,
+            groundTicks: 0,
+            baseDamage: 2.0,
+            _lastLightCell: -2,
+            _lastSkyQ: -1,
+            mesh
+        });
+        return true;
+    }
+
     function hasLineOfSight(x0, y0, z0, x1, y1, z1) {
         const dx = x1 - x0;
         const dy = y1 - y0;
@@ -1093,6 +1138,8 @@ export function createEntityManager(deps) {
             inLoveTicks: 0,
             breedCooldown: (saved && Number.isFinite(saved.breedCooldown)) ? Math.max(0, saved.breedCooldown | 0) : 0,
             noActionTime: 0,
+            ridingMinecart: false,
+            mountCooldown: 0,
             chunkActive: true,
             persistent: !!(saved && saved.persistent),
             customName: (saved && typeof saved.customName === "string") ? saved.customName : "",
@@ -1256,7 +1303,7 @@ export function createEntityManager(deps) {
         ent.noActionTime = 0;
 
         const kbStrength = (options && Number.isFinite(options.knockback)) ? options.knockback : 0.4;
-        if (options && Number.isFinite(options.knockbackX) && Number.isFinite(options.knockbackZ)) {
+        if (!ent.ridingMinecart && options && Number.isFinite(options.knockbackX) && Number.isFinite(options.knockbackZ)) {
             const len = Math.hypot(options.knockbackX, options.knockbackZ);
             if (len > 1e-5) {
                 ent.vx = ent.vx * 0.5 + (options.knockbackX / len) * kbStrength;
@@ -3482,7 +3529,7 @@ export function createEntityManager(deps) {
         // 1. モブ同士の相互押し出し（近傍チャンクバケット限定）
         for (let i = 0; i < count; i++) {
             const a = entities[i];
-            if (!a.chunkActive || a.deathTime > 0) continue;
+            if (!a.chunkActive || a.deathTime > 0 || a.ridingMinecart) continue;
             const aHalfW = a.def.width * 0.5;
             const aMinY = a.y;
             const aMaxY = a.y + a.def.height;
@@ -3500,7 +3547,7 @@ export function createEntityManager(deps) {
 
                     for (let j = 0; j < bucket.length; j++) {
                         const b = bucket[j];
-                        if (b.runtimeId <= a.runtimeId || !b.chunkActive || b.deathTime > 0) continue;
+                        if (b.runtimeId <= a.runtimeId || !b.chunkActive || b.deathTime > 0 || b.ridingMinecart) continue;
 
                         const sumHalfW = aHalfW + b.def.width * 0.5;
                         let dx = b.x - a.x;
@@ -3555,7 +3602,7 @@ export function createEntityManager(deps) {
 
                 for (let i = 0; i < bucket.length; i++) {
                     const ent = bucket[i];
-                    if (!ent.chunkActive || ent.deathTime > 0) continue;
+                    if (!ent.chunkActive || ent.deathTime > 0 || ent.ridingMinecart) continue;
 
                     const sumHalfW = ent.def.width * 0.5 + PLAYER_COLLISION_RADIUS;
                     let dx = ent.x - playerPos.x;
@@ -3624,7 +3671,7 @@ export function createEntityManager(deps) {
                 const dpy = ent.y - playerPos.y;
                 const dpz = ent.z - playerPos.z;
                 distSqFromPlayer = dpx * dpx + dpy * dpy + dpz * dpz;
-                if (ent.deathTime === 0 && !ent.persistent && !ent.customName) {
+                if (ent.deathTime === 0 && !ent.persistent && !ent.customName && !ent.ridingMinecart) {
                     if (ent.def.canDespawn) {
                         if (distSqFromPlayer > DESPAWN_INSTANT_DIST_SQ) {
                             removeAtIndex(i);
@@ -3658,6 +3705,7 @@ export function createEntityManager(deps) {
             ent.age++;
 
             if (ent.hurtTime > 0) ent.hurtTime--;
+            if (ent.mountCooldown > 0) ent.mountCooldown--;
             if (ent.breedCooldown > 0) ent.breedCooldown--;
             if (ent.inLoveTicks > 0) {
                 ent.inLoveTicks--;
@@ -3680,6 +3728,7 @@ export function createEntityManager(deps) {
             }
 
             if (ent.deathTime > 0) {
+                ent.ridingMinecart = false;
                 ent.deathTime++;
                 stepEntityPhysics(ent);
                 if (ent.deathTime >= ENTITY_DEATH_TICKS) {
@@ -3687,6 +3736,14 @@ export function createEntityManager(deps) {
                     removeAtIndex(i);
                     continue;
                 }
+                syncEntityChunkIndex(ent);
+            } else if (ent.ridingMinecart) {
+                ent.path = null;
+                ent.vx = 0;
+                ent.vy = 0;
+                ent.vz = 0;
+                ent.fallDistance = 0;
+                ent.onGround = true;
                 syncEntityChunkIndex(ent);
             } else {
                 updateMobAI(ent, playerPos, targetable);
@@ -3736,7 +3793,7 @@ export function createEntityManager(deps) {
             }
 
             // Minecraft Java Edition LivingEntity#calculateEntityAnimation 完全準拠
-            if (ent.deathTime === 0) {
+            if (ent.deathTime === 0 && !ent.ridingMinecart) {
                 const distXZ = Math.hypot(ent.x - ent.prevX, ent.z - ent.prevZ);
                 let targetAmount = distXZ * 4.0;
                 if (targetAmount > 1.0) targetAmount = 1.0;
@@ -4233,12 +4290,40 @@ export function createEntityManager(deps) {
         }
     }
 
+    function getByUuid(uuid) {
+        if (!uuid) return null;
+        for (let i = 0; i < entities.length; i++) {
+            if (entities[i].uuid === uuid) return entities[i];
+        }
+        return null;
+    }
+
+    function syncMountedEntity(ent, x, y, z, bodyYaw = null) {
+        if (!ent) return;
+        ent.x = x;
+        ent.y = y;
+        ent.z = z;
+        ent.vx = 0;
+        ent.vy = 0;
+        ent.vz = 0;
+        ent.onGround = true;
+        ent.fallDistance = 0;
+        if (Number.isFinite(bodyYaw)) {
+            ent.yaw = bodyYaw;
+            ent.bodyYaw = bodyYaw;
+            ent.headYaw = bodyYaw;
+        }
+        syncEntityChunkIndex(ent);
+    }
+
     return {
         MOB_TYPES,
         get entities() { return entities; },
         get projectiles() { return projectiles; },
         get count() { return entities.length; },
         spawn,
+        getByUuid,
+        syncMountedEntity,
         removeByUuid,
         clear,
         raycastEntity,
@@ -4247,6 +4332,7 @@ export function createEntityManager(deps) {
         damageEntitiesInRadius,
         strikeEntitiesWithLightning,
         spawnPlayerArrow,
+        spawnDispenserArrow,
         tick,
         updateRenderInterpolation,
         isAnyEntityInBox,

@@ -87,12 +87,12 @@ export const FeatureRules = {
         reedsPerChunk: 10
     }),
 
-    // 湿地 (Swampland): Java BiomeSwamp 準拠（沼地の木2本、ヒスイラン1、枯れ木1、キノコ8、サトウキビ20）
+    // 湿地 (Swampland): 沼地の木2本、巨大赤・茶キノコ1、ヒスイラン1、枯れ木1、キノコ8、サトウキビ20
     [BIOME_TYPES.SWAMPLAND]: decoratorRule({
         treesPerChunk: 2,
         extraTreeChance: 0.1,
         treePicker: 'swamp',
-        bigMushroomsPerChunk: 0,
+        bigMushroomsPerChunk: 1,
         flowersPerChunk: 1,
         flowerMode: 'swamp',
         grassPerChunk: 1,

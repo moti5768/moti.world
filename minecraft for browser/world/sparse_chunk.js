@@ -26,9 +26,11 @@ const VOXEL_HEADER_LEN = 18;
 const LIGHT_HEADER_LEN = 20;
 
 const _packVoxelTemp = new Uint16Array(TOTAL_CELLS);
+const _packVoxelTemp32 = new Uint32Array(_packVoxelTemp.buffer);
 const _uniformVoxelVals = new Uint16Array(16);
 
 const _packLightTemp = new Uint8Array(TOTAL_CELLS);
+const _packLightTemp32 = new Uint32Array(_packLightTemp.buffer);
 const _uniformLightVals = new Uint8Array(16);
 
 /**
@@ -40,44 +42,78 @@ export function isSparseVoxelArray(arr) {
 
 /**
  * フラット Uint16Array(65536) を疎セクション Uint16Array へ 1 パス圧縮する
+ * @param {Uint16Array} flat
+ * @param {number} maxSy - 走査する最大セクション番号 (0..15、ベース地形など上空が空確定なら 7 を指定)
  * ※返却される配列は独立した ArrayBuffer を持つため、そのまま Transferable 転送可能
  */
-export function packSparseVoxels(flat) {
+export function packSparseVoxels(flat, maxSy = 15) {
     let dataMask = 0;
     let uniformMask = 0;
     let writePtr = 0;
+    _uniformVoxelVals.fill(0);
 
+    const maxSec = maxSy < 15 ? (maxSy < 0 ? -1 : (maxSy | 0)) : 15;
     const v32 = (flat.byteOffset === 0 && (flat.byteLength & 3) === 0)
         ? new Uint32Array(flat.buffer, 0, TOTAL_CELLS >>> 1)
         : null;
 
-    for (let sy = 0; sy < 16; sy++) {
+    for (let sy = 0; sy <= maxSec; sy++) {
         const yStart = sy << 4;
+        const first = flat[yStart];
 
-        // 空セクション (全0) を 32bit×8 単位で O(1) 高速スキップ（上空約60%を即通過）
+        // 全空気(0)・全石・全水など均一セクションを 32bit×8 単位で早期スキップし、非均一時は分岐なし 32bit コピー
         if (v32) {
+            const first32 = (first | (first << 16)) >>> 0;
             const y32Start = yStart >>> 1;
-            let anyNonZero = 0;
-            for (let x = 0; x < 16 && anyNonZero === 0; x++) {
+            let allSame32 = true;
+            outerV: for (let x = 0; x < 16; x++) {
                 const x32 = (x << 11) | y32Start;
                 for (let z = 0; z < 16; z++) {
                     const b32 = x32 | (z << 7);
                     if (
-                        (v32[b32] | v32[b32 + 1] | v32[b32 + 2] | v32[b32 + 3] |
-                            v32[b32 + 4] | v32[b32 + 5] | v32[b32 + 6] | v32[b32 + 7]) !== 0
+                        v32[b32] !== first32 ||
+                        v32[b32 + 1] !== first32 ||
+                        v32[b32 + 2] !== first32 ||
+                        v32[b32 + 3] !== first32 ||
+                        v32[b32 + 4] !== first32 ||
+                        v32[b32 + 5] !== first32 ||
+                        v32[b32 + 6] !== first32 ||
+                        v32[b32 + 7] !== first32
                     ) {
-                        anyNonZero = 1;
-                        break;
+                        allSame32 = false;
+                        break outerV;
                     }
                 }
             }
-            if (anyNonZero === 0) {
-                _uniformVoxelVals[sy] = 0;
+            if (allSame32) {
+                if (first !== 0) {
+                    uniformMask |= (1 << sy);
+                    _uniformVoxelVals[sy] = first;
+                }
                 continue;
             }
+
+            let dst32 = writePtr >>> 1;
+            for (let x = 0; x < 16; x++) {
+                const x32 = (x << 11) | y32Start;
+                for (let z = 0; z < 16; z++) {
+                    const b32 = x32 | (z << 7);
+                    _packVoxelTemp32[dst32] = v32[b32];
+                    _packVoxelTemp32[dst32 + 1] = v32[b32 + 1];
+                    _packVoxelTemp32[dst32 + 2] = v32[b32 + 2];
+                    _packVoxelTemp32[dst32 + 3] = v32[b32 + 3];
+                    _packVoxelTemp32[dst32 + 4] = v32[b32 + 4];
+                    _packVoxelTemp32[dst32 + 5] = v32[b32 + 5];
+                    _packVoxelTemp32[dst32 + 6] = v32[b32 + 6];
+                    _packVoxelTemp32[dst32 + 7] = v32[b32 + 7];
+                    dst32 += 8;
+                }
+            }
+            writePtr += SECTION_CELLS;
+            dataMask |= (1 << sy);
+            continue;
         }
 
-        const first = flat[yStart];
         let allSame = true;
         const secStart = writePtr;
 
@@ -98,12 +134,9 @@ export function packSparseVoxels(flat) {
             if (first !== 0) {
                 uniformMask |= (1 << sy);
                 _uniformVoxelVals[sy] = first;
-            } else {
-                _uniformVoxelVals[sy] = 0;
             }
         } else {
             dataMask |= (1 << sy);
-            _uniformVoxelVals[sy] = 0;
         }
     }
 
@@ -179,21 +212,25 @@ export function unpackSparseVoxels(packed, outFlat = null) {
 /**
  * フラットライトマップ Uint8Array(65536) を疎セクション Uint8Array へ 1 パス圧縮する
  * （全空 0xF0 / 全暗闇 0x00 セクションを 0 バイト化し、約75〜80%削減）
+ * @param {Uint8Array} flat
+ * @param {number} skyUniformFromSy - このセクション番号以上を全空(0xF0)均一として走査省略（既定16=省略なし）
  */
-export function packSparseLight(flat) {
+export function packSparseLight(flat, skyUniformFromSy = 16) {
     let dataMask = 0;
     let uniformMask = 0;
     let writePtr = 0;
+    _uniformLightVals.fill(0);
 
+    const limitSy = skyUniformFromSy < 16 ? (skyUniformFromSy < 0 ? 0 : (skyUniformFromSy | 0)) : 16;
     const v32 = (flat.byteOffset === 0 && (flat.byteLength & 3) === 0)
         ? new Uint32Array(flat.buffer, 0, TOTAL_CELLS >>> 2)
         : null;
 
-    for (let sy = 0; sy < 16; sy++) {
+    for (let sy = 0; sy < limitSy; sy++) {
         const yStart = sy << 4;
         const first = flat[yStart];
 
-        // 均一セクション (0xF0 / 0x00 等) を 32bit×4 単位で高速判定
+        // 均一セクション (0xF0 / 0x00 等) を 32bit×4 単位で高速判定し、非均一時は分岐なし 32bit コピー
         if (v32) {
             const first32 = (first | (first << 8) | (first << 16) | (first << 24)) >>> 0;
             const y32Start = sy << 2;
@@ -217,11 +254,25 @@ export function packSparseLight(flat) {
                 if (first !== 0) {
                     uniformMask |= (1 << sy);
                     _uniformLightVals[sy] = first;
-                } else {
-                    _uniformLightVals[sy] = 0;
                 }
                 continue;
             }
+
+            let dst32 = writePtr >>> 2;
+            for (let x = 0; x < 16; x++) {
+                const x32 = (x << 10) | y32Start;
+                for (let z = 0; z < 16; z++) {
+                    const b32 = x32 | (z << 6);
+                    _packLightTemp32[dst32] = v32[b32];
+                    _packLightTemp32[dst32 + 1] = v32[b32 + 1];
+                    _packLightTemp32[dst32 + 2] = v32[b32 + 2];
+                    _packLightTemp32[dst32 + 3] = v32[b32 + 3];
+                    dst32 += 4;
+                }
+            }
+            writePtr += SECTION_CELLS;
+            dataMask |= (1 << sy);
+            continue;
         }
 
         let allSame = true;
@@ -244,13 +295,16 @@ export function packSparseLight(flat) {
             if (first !== 0) {
                 uniformMask |= (1 << sy);
                 _uniformLightVals[sy] = first;
-            } else {
-                _uniformLightVals[sy] = 0;
             }
         } else {
             dataMask |= (1 << sy);
-            _uniformLightVals[sy] = 0;
         }
+    }
+
+    // ブロック光が届かない上空セクションは走査なしで全空(0xF0)均一として直登録
+    for (let sy = limitSy; sy < 16; sy++) {
+        uniformMask |= (1 << sy);
+        _uniformLightVals[sy] = 0xF0;
     }
 
     const out = new Uint8Array(LIGHT_HEADER_LEN + writePtr);

@@ -25,6 +25,7 @@ import { createPlayerData, GAME_MODES } from './entities/player_data.js';
 import { createEntityManager } from './entities/entity_manager.js';
 import { createFallingBlockManager } from './entities/falling_block_manager.js';
 import { createItemEntityManager } from './entities/item_entity_manager.js';
+import { createMinecartManager } from './entities/minecart_manager.js';
 import { MOB_TYPES, createPlayerMesh, loadPlayerHeldItemVisual } from './entities/mob_registry.js';
 
 import { createBlockEntityManager } from './blocks/block_entity.js';
@@ -1584,14 +1585,30 @@ const _headCounts = new Int8Array(4096);
 const _usedIds = []; // リセット用にアクセスしたIDだけを記録
 
 function getPreciseHeadBlockType(headPos) {
+    const hx = headPos.x;
+    const hy = headPos.y;
+    const hz = headPos.z;
+    const bx0 = Math.floor(hx - 0.2);
+    const by0 = Math.floor(hy - 0.1);
+    const bz0 = Math.floor(hz - 0.2);
+
+    // 7点すべてが同一ブロック内に収まる場合は 1 回の参照で確定（結果 100% 一致）
+    if (
+        bx0 === Math.floor(hx + 0.2) &&
+        by0 === Math.floor(hy + 0.1) &&
+        bz0 === Math.floor(hz + 0.2)
+    ) {
+        return getVoxelAtWorld(bx0, by0, bz0, false);
+    }
+
     let maxCount = 0;
     let chosenID = BLOCK_TYPES.SKY;
 
     for (let i = 0; i < _headOffsets.length; i++) {
         const o = _headOffsets[i];
-        const bx = Math.floor(headPos.x + o[0]);
-        const by = Math.floor(headPos.y + o[1]);
-        const bz = Math.floor(headPos.z + o[2]);
+        const bx = Math.floor(hx + o[0]);
+        const by = Math.floor(hy + o[1]);
+        const bz = Math.floor(hz + o[2]);
         // 💡 isRaw を false にして ID のみ (12bit) を取得する
         const id = getVoxelAtWorld(bx, by, bz, false);
 
@@ -1618,21 +1635,51 @@ function getPreciseHeadBlockType(headPos) {
 // 関数の外で一度だけ取得（キャッシュ）
 const _sharedHeadPos = new THREE.Vector3();
 const _screenOverlayEl = document.getElementById("screenOverlayHtml");
+let _lastOvCamX = NaN, _lastOvCamY = NaN, _lastOvCamZ = NaN;
+let _lastOvPlX = NaN, _lastOvPlY = NaN, _lastOvPlZ = NaN;
+let _lastOvHeadY = NaN, _lastOvMode = -1, _lastOvEditSig = -1;
 
 function updateScreenOverlay() {
     const el = _screenOverlayEl; // キャッシュを使用
-    if (PlayerData.data.gameMode === GAME_MODES.SPECTATOR) {
+    const curMode = PlayerData.data.gameMode;
+    if (curMode === GAME_MODES.SPECTATOR) {
+        _lastOvMode = curMode;
         if (el && el.style.display !== "none") {
             el.style.display = "none";
         }
         return;
     }
 
-    const camFluidId = PhysicsEngine.getFluidIdAtPoint(camera.position.x, camera.position.y, camera.position.z);
+    const camX = camera.position.x;
+    const camY = camera.position.y;
+    const camZ = camera.position.z;
+    const plX = player.position.x;
+    const plY = player.position.y;
+    const plZ = player.position.z;
+    const headY = plY + getCurrentPlayerHeight() * 0.85;
+    const camKey = encodeChunkKey(Math.floor(camX) >> 4, Math.floor(camZ) >> 4);
+    const plKey = encodeChunkKey(Math.floor(plX) >> 4, Math.floor(plZ) >> 4);
+    const editSig = ((chunkEditVersions.get(camKey) || 0) * 31 + (chunkEditVersions.get(plKey) || 0)) | 0;
+
+    if (
+        curMode === _lastOvMode &&
+        editSig === _lastOvEditSig &&
+        camX === _lastOvCamX && camY === _lastOvCamY && camZ === _lastOvCamZ &&
+        plX === _lastOvPlX && plY === _lastOvPlY && plZ === _lastOvPlZ &&
+        headY === _lastOvHeadY
+    ) {
+        return;
+    }
+    _lastOvMode = curMode;
+    _lastOvEditSig = editSig;
+    _lastOvCamX = camX; _lastOvCamY = camY; _lastOvCamZ = camZ;
+    _lastOvPlX = plX; _lastOvPlY = plY; _lastOvPlZ = plZ;
+    _lastOvHeadY = headY;
+
+    const camFluidId = PhysicsEngine.getFluidIdAtPoint(camX, camY, camZ);
     let voxelID = camFluidId;
     if (voxelID === BLOCK_TYPES.SKY) {
-        const headY = player.position.y + getCurrentPlayerHeight() * 0.85;
-        _sharedHeadPos.set(player.position.x, headY, player.position.z);
+        _sharedHeadPos.set(plX, headY, plZ);
         const headId = getPreciseHeadBlockType(_sharedHeadPos);
         if (headId !== BLOCK_TYPES.WATER && headId !== BLOCK_TYPES.LAVA) {
             voxelID = headId;
@@ -1770,7 +1817,7 @@ function isChunkWithinDataRetainDistance(cx, cz, pCx, pCz) {
     const dx = cx - pCx;
     const dz = cz - pCz;
     // 描画アンロード範囲より外側に境界保護マージンを確保しつつ過剰常駐を抑制
-    const maxR = Math.max(dist + 5.5, 10.5);
+    const maxR = Math.max(dist + 3.5, 8.5);
     return (dx * dx + dz * dz) <= (maxR * maxR);
 }
 
@@ -2830,8 +2877,8 @@ function evictDistantChunkCaches(pCx, pCz) {
     }
 
     const MAX_EVICT_PER_MAP = CHUNK_VISIBLE_DISTANCE >= 16 ? 64 : 24;
-    // Hot層（シミュ範囲＋モブ活動圏128m）はフラット高速維持、その外側のロード済み遠景は疎セクション圧縮
-    const hotR = Math.max((simulationDistance | 0) + 2, 8);
+    // Hot層（シミュ範囲＋1チャンク余裕）はフラット高速維持、その外側のロード済み遠景は疎セクション圧縮
+    const hotR = Math.max((simulationDistance | 0) + 1, 5);
     const hotR2 = hotR * hotR;
 
     // 1-A. ライトマップ(64KB/チャンク): ロード済み遠景は疎圧縮(約12KB)、アンロード済み遠方は早期解放
@@ -3244,7 +3291,13 @@ function getChunkBiomeColors(cx, cz) {
         }
     }
     if (allSame) {
-        return getUniformBiomeColorEntry(rawFirst);
+        const uniformEntry = getUniformBiomeColorEntry(rawFirst);
+        if (chunkBiomeColorCache.size >= MAX_BIOME_COLOR_CACHE) {
+            const firstKey = chunkBiomeColorCache.keys().next().value;
+            chunkBiomeColorCache.delete(firstKey);
+        }
+        chunkBiomeColorCache.set(key, uniformEntry);
+        return uniformEntry;
     }
 
     const entry = {
@@ -3392,7 +3445,7 @@ function updateChunks() {
 
     // 2. ヒステリシス外のアンロード予約 ＋ 距離に応じた近景一括復帰＆遠方再結合
     const unmergeR2 = FAR_UNMERGE_CHUNK_RADIUS * FAR_UNMERGE_CHUNK_RADIUS;
-    const demoteFarR = FAR_MERGE_CHUNK_RADIUS + 4; // 半径7チャンク(112m)超へ離れたチャンクのみ再結合
+    const demoteFarR = FAR_MERGE_CHUNK_RADIUS + 2; // 半径5チャンク(80m)超へ離れたチャンクのみ再結合
     const demoteFarR2 = demoteFarR * demoteFarR;
     for (const [hashKey, chunkObj] of loadedChunks.entries()) {
         decodeChunkKey(hashKey, _sharedChunkCoord);
@@ -3541,10 +3594,12 @@ const _EMPTY_EXTRA_COORDS = Object.freeze([]);
 const _particleCenterTmp = new THREE.Vector3();
 
 function _getBlockIdForPlacement(wx, wy, wz) {
+    if (PistonEngine.isCoordMovingBlock(wx, wy, wz)) return BLOCK_TYPES.SKY;
     return getVoxelAtWorld(wx, wy, wz, false);
 }
 
 function _getRawForPlacement(wx, wy, wz) {
+    if (PistonEngine.isCoordMovingBlock(wx, wy, wz)) return BLOCK_TYPES.SKY;
     return getVoxelAtWorld(wx, wy, wz, true);
 }
 
@@ -4129,6 +4184,7 @@ const BlockInteraction = createBlockInteraction({
     getRedstoneEngine: () => RedstoneEngine,
     getFluidEngine: () => FluidEngine,
     getFlameEngine: () => FlameEngine,
+    getMinecartManager: () => MinecartManager,
     growFeature: growFeatureFromSapling
 });
 
@@ -5549,7 +5605,9 @@ const BlockEntityManager = createBlockEntityManager({
     countNearbyMobs: (mobType, cx, cy, cz, range) =>
         EntityManager.countNearbyByType(mobType, cx, cy, cz, range),
     spawnMob: (mobType, sx, sy, sz) => !!EntityManager.spawn(mobType, sx, sy, sz),
-    spawnEffectParticle
+    spawnEffectParticle,
+    pullWorldItem: (minX, minY, minZ, maxX, maxY, maxZ, acceptFn) =>
+        ItemEntityManager.pullItemInBox(minX, minY, minZ, maxX, maxY, maxZ, acceptFn)
 });
 
 const PistonAnimator = createPistonAnimator({
@@ -5774,7 +5832,385 @@ PistonEngine.init({
     notifyBlock: notifyWorldBlockChanged,
     getEngine: () => RedstoneEngine,
     getCurrentTick: () => worldTickCount,
-    isHandlingScheduledTicks: () => isHandlingScheduledTicks
+    isHandlingScheduledTicks: () => isHandlingScheduledTicks,
+    onBreakBlock: (wx, wy, wz, raw) => {
+        const id = getRawBlockId(raw);
+        if (id === BLOCK_TYPES.SKY || id === BLOCK_TYPES.WATER || id === BLOCK_TYPES.LAVA) return;
+        const meta = getRawLocalState(raw);
+        _particleCenterTmp.set(wx + 0.5, wy + 0.5, wz + 0.5);
+        createMinecraftBreakParticles(_particleCenterTmp, id, 0.8, meta);
+        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+            const drops = LootTableEngine.resolveBlockDrops(id, meta);
+            for (let d = 0; d < drops.length; d++) {
+                ItemEntityManager.spawnBlockDrop(drops[d].blockId, wx, wy, wz, drops[d].count);
+            }
+        }
+        BlockEntityManager.remove(wx, wy, wz);
+    }
+});
+// ======================================================
+// 【ドロッパー＆ディスペンサー RedstoneEngine ロール登録】
+// ======================================================
+const _DISP_FACINGS = ['north', 'east', 'south', 'west', 'up', 'down'];
+const _DISP_DX = [0, 1, 0, -1, 0, 0];
+const _DISP_DY = [0, 0, 0, 0, 1, -1];
+const _DISP_DZ = [-1, 0, 1, 0, 0, 0];
+const _DISP_OPP_SIDE = ['south', 'west', 'north', 'east', 'down', 'up'];
+
+function pickRandomDispenserSlot(slots) {
+    let picked = -1;
+    let seen = 0;
+    for (let i = 0; i < slots.length; i++) {
+        const s = slots[i];
+        if (!s || !s.key || s.count <= 0) continue;
+        seen++;
+        if (Math.floor(Math.random() * seen) === 0) {
+            picked = i;
+        }
+    }
+    return picked;
+}
+
+function ejectItemFromMachine(wx, wy, wz, dx, dy, dz, blockId, speed = 0.22) {
+    const ox = wx + 0.5 + dx * 0.7;
+    const oy = wy + (dy < 0 ? 0.2 : 0.45) + dy * 0.7;
+    const oz = wz + 0.5 + dz * 0.7;
+    ItemEntityManager.spawn(blockId, ox, oy, oz, {
+        vx: dx * speed + (Math.random() - 0.5) * 0.04,
+        vy: dy * speed + (dy === 0 ? 0.12 : 0.0) + (Math.random() - 0.5) * 0.03,
+        vz: dz * speed + (Math.random() - 0.5) * 0.04,
+        count: 1,
+        pickupDelay: 10
+    });
+    for (let p = 0; p < 5; p++) {
+        spawnEffectParticle(
+            "smoke",
+            ox + (Math.random() - 0.5) * 0.15,
+            oy + (Math.random() - 0.5) * 0.15,
+            oz + (Math.random() - 0.5) * 0.15,
+            dx * 0.04, dy * 0.04, dz * 0.04, 0.85
+        );
+    }
+}
+
+function executeDispenserOrDropper(wx, wy, wz, id, meta, isDispenser) {
+    const beType = isDispenser ? "minecraft:dispenser" : "minecraft:dropper";
+    const be = BlockEntityManager.get(wx, wy, wz) || BlockEntityManager.create(wx, wy, wz, beType);
+    if (!be || !be.data || !Array.isArray(be.data.slots)) return;
+
+    const slots = be.data.slots;
+    const slotIdx = pickRandomDispenserSlot(slots);
+    if (slotIdx < 0) return;
+
+    const item = slots[slotIdx];
+    const facing = getBlockStateProp(id, meta, "facing");
+    const fIdx = _DISP_FACINGS.indexOf(facing);
+    if (fIdx < 0) return;
+
+    const dx = _DISP_DX[fIdx];
+    const dy = _DISP_DY[fIdx];
+    const dz = _DISP_DZ[fIdx];
+    const tx = wx + dx;
+    const ty = wy + dy;
+    const tz = wz + dz;
+    if (ty < 0 || ty >= CHUNK_HEIGHT) return;
+
+    const consumeOne = () => {
+        item.count -= 1;
+        if (item.count <= 0) slots[slotIdx] = null;
+        BlockEntityManager.markTouched(be);
+        const ck = encodeChunkKey(wx >> 4, wz >> 4);
+        ChunkSaveManager.playerModifiedKeys.add(ck);
+        ChunkSaveManager.dirtySaveKeys.add(ck);
+        RedstoneEngine.onBlockChanged(wx, wy, wz);
+    };
+
+    const replaceOneWith = (newKey) => {
+        if (item.count === 1) {
+            slots[slotIdx] = { key: newKey, count: 1 };
+        } else {
+            item.count -= 1;
+            const inserted = BlockEntityManager.insertItem(wx, wy, wz, newKey, 1, null, "up");
+            if (inserted <= 0) {
+                const newBid = keyToId(newKey);
+                if (newBid > 0) ejectItemFromMachine(wx, wy, wz, dx, dy, dz, newBid, 0.22);
+            }
+        }
+        BlockEntityManager.markTouched(be);
+        const ck = encodeChunkKey(wx >> 4, wz >> 4);
+        ChunkSaveManager.playerModifiedKeys.add(ck);
+        ChunkSaveManager.dirtySaveKeys.add(ck);
+        RedstoneEngine.onBlockChanged(wx, wy, wz);
+    };
+
+    // 1. ドロッパー: 正面にコンテナがあれば 1 個転送（満杯時はドロップせず中止）
+    if (!isDispenser) {
+        const moved = BlockEntityManager.insertItem(tx, ty, tz, item.key, 1, item.durability ?? null, _DISP_OPP_SIDE[fIdx]);
+        if (moved > 0) {
+            consumeOne();
+            return;
+        }
+        if (moved === 0) {
+            return;
+        }
+        const bid = keyToId(item.key);
+        if (bid > 0) {
+            ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.22);
+            consumeOne();
+        }
+        return;
+    }
+
+    // 2. ディスペンサー特殊アクション
+    const bid = keyToId(item.key);
+    const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+    const targetRaw = _getWorldRawLoaded(tx, ty, tz);
+    const targetId = targetRaw >= 0 ? getRawBlockId(targetRaw) : -1;
+
+    // 2-A. TNT: 前方が空気なら設置して即着火
+    if (BLOCK_TYPES.TNT && bid === BLOCK_TYPES.TNT && targetId === BLOCK_TYPES.SKY) {
+        setWorldBlock(tx, ty, tz, BLOCK_TYPES.TNT);
+        igniteTntBlock(tx, ty, tz, 80);
+        consumeOne();
+        return;
+    }
+
+    // 2-B. 水バケツ / 溶岩バケツ: 前方が空気または上書き可能なら液体を設置し空バケツへ置換
+    if (item.key === "WATER_BUCKET" && BLOCK_TYPES.WATER && targetId === BLOCK_TYPES.SKY) {
+        setWorldBlock(tx, ty, tz, packRawBlock(BLOCK_TYPES.WATER, 0));
+        replaceOneWith("BUCKET");
+        return;
+    }
+    if (item.key === "LAVA_BUCKET" && BLOCK_TYPES.LAVA && targetId === BLOCK_TYPES.SKY) {
+        setWorldBlock(tx, ty, tz, packRawBlock(BLOCK_TYPES.LAVA, 0));
+        replaceOneWith("BUCKET");
+        return;
+    }
+
+    // 2-C. 空バケツ: 前方が水源または溶岩源 (meta=0) なら汲み上げ
+    if (item.key === "BUCKET" && targetRaw > 0 && (getRawLocalState(targetRaw) & 15) === 0) {
+        if (targetId === BLOCK_TYPES.WATER && keyToId("WATER_BUCKET") > 0) {
+            setWorldBlock(tx, ty, tz, BLOCK_TYPES.SKY);
+            replaceOneWith("WATER_BUCKET");
+            return;
+        }
+        if (targetId === BLOCK_TYPES.LAVA && keyToId("LAVA_BUCKET") > 0) {
+            setWorldBlock(tx, ty, tz, BLOCK_TYPES.SKY);
+            replaceOneWith("LAVA_BUCKET");
+            return;
+        }
+    }
+
+    // 2-D. 火打石と打ち金: 前方の TNT を着火、または空気へ着火
+    if (cfg && cfg.isFlintAndSteel === true) {
+        let used = false;
+        if (BLOCK_TYPES.TNT && targetId === BLOCK_TYPES.TNT) {
+            igniteTntBlock(tx, ty, tz, 80);
+            used = true;
+        } else if (BLOCK_TYPES.FIRE && targetId === BLOCK_TYPES.SKY && FlameEngine.canSurviveAt(tx, ty, tz)) {
+            setWorldBlock(tx, ty, tz, BLOCK_TYPES.FIRE);
+            used = true;
+        }
+        if (used) {
+            const maxDur = cfg.maxDurability || 64;
+            const curDur = Number.isInteger(item.durability) ? item.durability : maxDur;
+            if (curDur <= 1) {
+                consumeOne();
+            } else {
+                item.durability = curDur - 1;
+                BlockEntityManager.markTouched(be);
+            }
+            return;
+        }
+    }
+
+    // 2-E. スポーンエッグ: 前方へモブ召喚
+    if (cfg && cfg.spawnMobType && targetId === BLOCK_TYPES.SKY) {
+        if (EntityManager.spawn(cfg.spawnMobType, tx + 0.5, ty, tz + 0.5)) {
+            consumeOne();
+            return;
+        }
+    }
+
+    // 2-E2. 矢: エンティティとして前方へ直接発射
+    if (BLOCK_TYPES.ARROW && bid === BLOCK_TYPES.ARROW) {
+        const ox = wx + 0.5 + dx * 0.7;
+        const oy = wy + 0.5 + dy * 0.7;
+        const oz = wz + 0.5 + dz * 0.7;
+        if (EntityManager.spawnDispenserArrow(ox, oy, oz, dx, dy, dz)) {
+            consumeOne();
+            return;
+        }
+    }
+
+    // 2-F. 通常アイテム射出
+    if (bid > 0) {
+        ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.34);
+        consumeOne();
+    }
+}
+
+function createDispenserRoleHandler(isDispenser) {
+    return {
+        evaluate: ({ x, y, z, id, meta, setBlock, scheduleTick, engine }) => {
+            const isPowered = engine.getTotalPowerAt(x, y, z) > 0 || engine.getTotalPowerAt(x, y + 1, z) > 0;
+            const wasTriggered = !!getBlockStateProp(id, meta, "triggered");
+            if (isPowered && !wasTriggered) {
+                const nextMeta = setBlockStateProp(id, meta, "triggered", true);
+                setBlock(x, y, z, packRawBlock(id, nextMeta));
+                scheduleTick(4, 0, 0);
+            } else if (!isPowered && wasTriggered) {
+                const nextMeta = setBlockStateProp(id, meta, "triggered", false);
+                setBlock(x, y, z, packRawBlock(id, nextMeta));
+            }
+        },
+        onScheduledTick: ({ x, y, z, id, meta }) => {
+            executeDispenserOrDropper(x, y, z, id, meta, isDispenser);
+            return false;
+        }
+    };
+}
+
+RedstoneEngine.registerRole("dropper", createDispenserRoleHandler(false));
+RedstoneEngine.registerRole("dispenser", createDispenserRoleHandler(true));
+
+// ======================================================
+// 【パワードレール・アクティベーターレール・ディテクターレール RedstoneEngine 登録】
+// ======================================================
+function getRailStepDirs(shape) {
+    if (shape === "east_west" || shape === "ascending_east" || shape === "ascending_west") {
+        return { dxA: 1, dzA: 0, dxB: -1, dzB: 0, axis: "ew" };
+    }
+    return { dxA: 0, dzA: 1, dxB: 0, dzB: -1, axis: "ns" };
+}
+
+function findNextSameAxisRail(x, y, z, dx, dz, targetId, axis) {
+    const ys = [y, y + 1, y - 1];
+    for (let i = 0; i < 3; i++) {
+        const ny = ys[i];
+        if (ny < 0 || ny >= CHUNK_HEIGHT) continue;
+        const r = _getWorldRawLoaded(x + dx, ny, z + dz);
+        if (r <= 0 || getRawBlockId(r) !== targetId) continue;
+        const nMeta = getRawLocalState(r);
+        const nShape = getBlockStateProp(targetId, nMeta, "shape") || "north_south";
+        if (getRailStepDirs(nShape).axis === axis) {
+            return { x: x + dx, y: ny, z: z + dz, meta: nMeta };
+        }
+    }
+    return null;
+}
+
+function syncPoweredRailChain(originX, originY, originZ, targetId, engine, setBlock) {
+    const originRaw = _getWorldRawLoaded(originX, originY, originZ);
+    if (originRaw <= 0 || getRawBlockId(originRaw) !== targetId) return;
+
+    const originMeta = getRawLocalState(originRaw);
+    const originShape = getBlockStateProp(targetId, originMeta, "shape") || "north_south";
+    const { dxA, dzA, dxB, dzB, axis } = getRailStepDirs(originShape);
+
+    const sideB = [];
+    let cx = originX, cy = originY, cz = originZ;
+    for (let step = 0; step < 16; step++) {
+        const next = findNextSameAxisRail(cx, cy, cz, dxB, dzB, targetId, axis);
+        if (!next) break;
+        sideB.push(next);
+        cx = next.x; cy = next.y; cz = next.z;
+    }
+
+    const chain = [];
+    for (let i = sideB.length - 1; i >= 0; i--) chain.push(sideB[i]);
+    chain.push({ x: originX, y: originY, z: originZ, meta: originMeta });
+
+    cx = originX; cy = originY; cz = originZ;
+    for (let step = 0; step < 16; step++) {
+        const next = findNextSameAxisRail(cx, cy, cz, dxA, dzA, targetId, axis);
+        if (!next) break;
+        chain.push(next);
+        cx = next.x; cy = next.y; cz = next.z;
+    }
+
+    const len = chain.length;
+    const dist = new Int8Array(len);
+    for (let i = 0; i < len; i++) {
+        const node = chain[i];
+        dist[i] = engine.getTotalPowerAt(node.x, node.y, node.z) > 0 ? 0 : 99;
+    }
+    for (let i = 1; i < len; i++) {
+        if (dist[i - 1] + 1 < dist[i]) dist[i] = dist[i - 1] + 1;
+    }
+    for (let i = len - 2; i >= 0; i--) {
+        if (dist[i + 1] + 1 < dist[i]) dist[i] = dist[i + 1] + 1;
+    }
+
+    for (let i = 0; i < len; i++) {
+        const node = chain[i];
+        const shouldPower = dist[i] <= 8;
+        const curPower = !!getBlockStateProp(targetId, node.meta, "powered");
+        if (curPower !== shouldPower) {
+            const nextMeta = setBlockStateProp(targetId, node.meta, "powered", shouldPower);
+            setBlock(node.x, node.y, node.z, packRawBlock(targetId, nextMeta));
+        }
+    }
+}
+
+const _poweredRailRoleHandler = {
+    evaluate: ({ x, y, z, id, setBlock, engine }) => {
+        syncPoweredRailChain(x, y, z, id, engine, setBlock);
+    }
+};
+
+RedstoneEngine.registerRole("powered_rail", _poweredRailRoleHandler);
+RedstoneEngine.registerRole("activator_rail", _poweredRailRoleHandler);
+
+const MinecartManager = createMinecartManager({
+    scene,
+    chunkHeight: CHUNK_HEIGHT,
+    blockTypes: BLOCK_TYPES,
+    blockConfigFastArray: _blockConfigFastArray,
+    isChunkLoaded: (cx, cz) => loadedChunks.has(encodeChunkKey(cx, cz)),
+    getWorldRawLoaded: _getWorldRawLoaded,
+    setBlockFromWorldTick,
+    getWorldLightCell: _getWorldLightCell,
+    lightLevelFactors: LIGHT_LEVEL_FACTORS,
+    sharedSkyUniform: SHARED_SKY_UNIFORM,
+    sharedGammaUniform: SHARED_GAMMA_UNIFORM,
+    redstoneEngine: RedstoneEngine,
+    tickScheduler: TickScheduler,
+    getPlayer: () => player,
+    getPlayerHeight: getCurrentPlayerHeight,
+    getKeys: () => keys,
+    getYaw: () => yaw,
+    getSneakActive: () => sneakActive,
+    getGameMode: () => PlayerData.data.gameMode,
+    survivalMode: GAME_MODES.SURVIVAL,
+    entityManager: EntityManager,
+    onDropMinecart: (bx, by, bz) => {
+        if (BLOCK_TYPES.MINECART) {
+            ItemEntityManager.spawnBlockDrop(BLOCK_TYPES.MINECART, bx, by, bz, 1);
+        }
+    },
+    onDismount: () => InputController.clearSneakInput(),
+    onMessage: addChatMessage
+});
+
+RedstoneEngine.registerRole("detector_rail", {
+    getStrongPowerTo: ({ sx, sy, sz, tx, ty, tz, id, meta, targetIsConductor }) => {
+        if (!getBlockStateProp(id, meta, "powered")) return 0;
+        if (targetIsConductor) {
+            return (tx === sx && ty === sy - 1 && tz === sz) ? 15 : 0;
+        }
+        return 15;
+    },
+    onScheduledTick: ({ x, y, z, id, meta, setBlock }) => {
+        if (!getBlockStateProp(id, meta, "powered")) return false;
+        if (MinecartManager.isAnyMinecartInBox(x + 0.1, y, z + 0.1, x + 0.9, y + 0.8, z + 0.9)) {
+            TickScheduler.schedule(x, y, z, 20, "redstone_device", -1, 0);
+            return false;
+        }
+        const nextMeta = setBlockStateProp(id, meta, "powered", false);
+        setBlock(x, y, z, packRawBlock(id, nextMeta));
+        return true;
+    }
 });
 
 /* ======================================================
@@ -6155,9 +6591,20 @@ function runPhysicsStep() {
 
     player.prevPosition.copy(player.position);
     if (SurvivalSystem.isSleeping() || SurvivalSystem.isDead()) {
+        if (MinecartManager.isPlayerRiding()) MinecartManager.dismountPlayer();
         player.velocity.set(0, 0, 0);
         lastTrackedPlayerHealth = PlayerData.data.health;
         return;
+    }
+    if (MinecartManager.isPlayerRiding()) {
+        if (sneakActive || keys["shift"]) {
+            MinecartManager.dismountPlayer();
+        } else {
+            MinecartManager.syncRidingPlayerPosition(player);
+            PlayerData.data.fallDistance = 0;
+            PlayerAvatar.stepTick();
+            return;
+        }
     }
 
     const isSpectator = (PlayerData.data.gameMode === GAME_MODES.SPECTATOR);
@@ -6524,17 +6971,23 @@ function triggerEntityStepAt(x, y, z) {
 }
 
 /**
- * プレイヤー＋全モブの足元と重なるブロックの onEntityStep フックを実行（感圧板等）
+ * プレイヤー＋全モブの足元と重なるブロックの onEntityStep フックを実行（感圧板・ボタン等）
+ * ※自然生成チャンクには感圧板・ボタンが存在しないため、未編集チャンクは O(1) で即スキップ
  */
 function processEntityBlockSteps() {
+    const modKeys = ChunkSaveManager.playerModifiedKeys;
+    if (modKeys.size === 0) return;
+
     if (player) {
         const aabb = getPlayerAABB(player.position);
         const ix0 = Math.floor(aabb.min.x) | 0, ix1 = Math.floor(aabb.max.x) | 0;
         const iy0 = Math.floor(aabb.min.y) | 0, iy1 = Math.floor(aabb.max.y) | 0;
         const iz0 = Math.floor(aabb.min.z) | 0, iz1 = Math.floor(aabb.max.z) | 0;
-        for (let y = iy0; y <= iy1; y++) {
-            for (let x = ix0; x <= ix1; x++) {
-                for (let z = iz0; z <= iz1; z++) {
+        for (let x = ix0; x <= ix1; x++) {
+            const cx = x >> 4;
+            for (let z = iz0; z <= iz1; z++) {
+                if (!modKeys.has(encodeChunkKey(cx, z >> 4))) continue;
+                for (let y = iy0; y <= iy1; y++) {
                     triggerEntityStepAt(x, y, z);
                 }
             }
@@ -6544,19 +6997,25 @@ function processEntityBlockSteps() {
     const ents = EntityManager.entities;
     for (let i = 0; i < ents.length; i++) {
         const e = ents[i];
-        triggerEntityStepAt(Math.floor(e.x), Math.floor(e.y), Math.floor(e.z));
+        const ex = Math.floor(e.x), ez = Math.floor(e.z);
+        if (!modKeys.has(encodeChunkKey(ex >> 4, ez >> 4))) continue;
+        triggerEntityStepAt(ex, Math.floor(e.y), ez);
     }
 
     const droppedItems = ItemEntityManager.items;
     for (let i = 0; i < droppedItems.length; i++) {
         const it = droppedItems[i];
-        triggerEntityStepAt(Math.floor(it.x), Math.floor(it.y), Math.floor(it.z));
+        const ix = Math.floor(it.x), iz = Math.floor(it.z);
+        if (!modKeys.has(encodeChunkKey(ix >> 4, iz >> 4))) continue;
+        triggerEntityStepAt(ix, Math.floor(it.y), iz);
     }
 
     const arrows = EntityManager.projectiles;
     for (let i = 0; i < arrows.length; i++) {
         const pr = arrows[i];
-        const ax = Math.floor(pr.x), ay = Math.floor(pr.y), az = Math.floor(pr.z);
+        const ax = Math.floor(pr.x), az = Math.floor(pr.z);
+        if (!modKeys.has(encodeChunkKey(ax >> 4, az >> 4))) continue;
+        const ay = Math.floor(pr.y);
         triggerArrowButtonAt(ax, ay, az);
         triggerEntityStepAt(ax, ay, az);
         triggerEntityStepAt(ax, ay + 1, az);
@@ -6587,6 +7046,8 @@ function triggerArrowButtonAt(x, y, z) {
     TickScheduler.schedule(x, y, z, holdTicks, "redstone_device", -1, 0);
 }
 
+let _ambientParticleFlags = null;
+
 /**
  * 本家 Java Edition ClientLevel#doAnimateTick 準拠の周囲環境パーティクル
  * （松明の炎＆煙・燃焼中かまど・溶岩火花・通電レッドストーン火花）
@@ -6602,6 +7063,19 @@ function spawnAmbientBlockParticles() {
         REDSTONE_TORCH, REDSTONE_WIRE, REDSTONE_REPEATER_ON, REDSTONE_BLOCK
     } = BLOCK_TYPES;
 
+    if (!_ambientParticleFlags) {
+        _ambientParticleFlags = new Uint8Array(MAX_BLOCK_IDS);
+        const ids = [
+            TORCH, FURNACE, LAVA, FIRE, MOB_SPAWNER,
+            REDSTONE_TORCH, REDSTONE_WIRE, REDSTONE_REPEATER_ON, REDSTONE_BLOCK
+        ];
+        for (let k = 0; k < ids.length; k++) {
+            const bid = ids[k];
+            if (bid > 0 && bid < MAX_BLOCK_IDS) _ambientParticleFlags[bid] = 1;
+        }
+    }
+    const ambFlags = _ambientParticleFlags;
+
     for (let i = 0; i < 28; i++) {
         const r = nextTickRng();
         const wx = px + ((r % 29) - 14);
@@ -6612,6 +7086,7 @@ function spawnAmbientBlockParticles() {
         const raw = _getWorldRawLoaded(wx, wy, wz);
         if (raw <= 0) continue;
         const id = getRawBlockId(raw);
+        if (ambFlags[id] === 0) continue;
 
         if (id === TORCH) {
             if (Math.random() < 0.35) {
@@ -6705,6 +7180,7 @@ function runWorldTick(pCx, pCz) {
         EntityManager.tick();
         FallingBlockManager.tick();
         ItemEntityManager.tick();
+        MinecartManager.tick();
         BlockEntityManager.tick();
         processEntityBlockSteps();
         isHandlingScheduledTicks = true;
@@ -6872,46 +7348,48 @@ function animate() {
     const renderGameTime = (gameTime + worldTickAlpha * TIME_SPEED) % TICKS_PER_DAY;
     FallingBlockManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha);
     ItemEntityManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha);
+    MinecartManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha);
     SkySystem.update(renderGameTime);
 
     const curPCx = getChunkCoord(player.position.x);
     const curPCz = getChunkCoord(player.position.z);
 
-    // 3. -------- HUD（デバッグ情報）の更新（1秒ごと） --------
+    // 3. -------- HUD（デバッグ情報）の更新（1秒ごと・非表示時はDOM生成をスキップ） --------
     if (now - lastFpsTime > 1000) {
         const elapsedSec = (now - lastFpsTime) * 0.001;
         const fps = Math.round(frameCount / elapsedSec);
         measuredTps = isPaused ? 0 : Math.min(WORLD_TPS, Math.round((ticksInSecond / elapsedSec) * 10) / 10);
-
         measuredChunkUpdates = chunkUpdatesInSecond;
-        const queuedUpdates = pendingChunkUpdates.size + chunkQueue.length + priorityBuildQueue.length + chunkUpdateLookup.size + TerrainWorkerPool.pendingCount + DecorationWorkerPool.pendingCount + LightWorkerPool.pendingCount + MeshWorkerPool.pendingCount;
-        const editedCount = ChunkSaveManager.playerModifiedKeys.size;
-        const unsavedCount = ChunkSaveManager.dirtySaveKeys.size;
-        const cachedChunkCount = ChunkSaveManager.modifiedChunks.size;
-        const sparseChunkCount = ChunkSaveManager.sparseVoxelArchive.size;
 
-        const drawCalls = renderer.info.render.calls;
-        const triangles = renderer.info.render.triangles;
+        if (fpsCounter && fpsCounter.style.display !== "none") {
+            const queuedUpdates = pendingChunkUpdates.size + chunkQueue.length + priorityBuildQueue.length + chunkUpdateLookup.size + TerrainWorkerPool.pendingCount + DecorationWorkerPool.pendingCount + LightWorkerPool.pendingCount + MeshWorkerPool.pendingCount;
+            const editedCount = ChunkSaveManager.playerModifiedKeys.size;
+            const unsavedCount = ChunkSaveManager.dirtySaveKeys.size;
+            const cachedChunkCount = ChunkSaveManager.modifiedChunks.size;
+            const sparseChunkCount = ChunkSaveManager.sparseVoxelArchive.size;
 
-        const targetText = (typeof currentTargetBlockText !== 'undefined') ? currentTargetBlockText : "None";
-        const moveMode = flightMode ? "Flight" : (wasUnderwater ? "Swimming" : (wasInLava ? "In Lava" : "Walking"));
+            const drawCalls = renderer.info.render.calls;
+            const triangles = renderer.info.render.triangles;
 
-        const pxInt = Math.floor(player.position.x);
-        const py = player.position.y;
-        const pzInt = Math.floor(player.position.z);
-        const biome = _getBiomeAt(pxInt, pzInt);
-        const biomeName = biome ? biome.name : "Unknown";
-        const currentTemp = getBiomeTemperatureAt(biome, Math.floor(py), pxInt, pzInt);
-        const tempStateLabel = isSnowyTemperature(currentTemp)
-            ? "Snow"
-            : (biome && biome.hasPrecipitation === false ? "Dry" : "Rain");
+            const targetText = (typeof currentTargetBlockText !== 'undefined') ? currentTargetBlockText : "None";
+            const moveMode = flightMode ? "Flight" : (wasUnderwater ? "Swimming" : (wasInLava ? "In Lava" : "Walking"));
 
-        const safeWorldName = String(currentWorldName || "新しい世界")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;");
+            const pxInt = Math.floor(player.position.x);
+            const py = player.position.y;
+            const pzInt = Math.floor(player.position.z);
+            const biome = _getBiomeAt(pxInt, pzInt);
+            const biomeName = biome ? biome.name : "Unknown";
+            const currentTemp = getBiomeTemperatureAt(biome, Math.floor(py), pxInt, pzInt);
+            const tempStateLabel = isSnowyTemperature(currentTemp)
+                ? "Snow"
+                : (biome && biome.hasPrecipitation === false ? "Dry" : "Rain");
 
-        fpsCounter.innerHTML = `
+            const safeWorldName = String(currentWorldName || "新しい世界")
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;");
+
+            fpsCounter.innerHTML = `
         <b>Minecraft test 0.0.1</b> - ${safeWorldName}<br>
         Seed: ${currentSeed}<br>
         Time: ${getGameClock(gameTime)} (${Math.floor(gameTime)} ticks) / Weather: ${WeatherSystem.getWeatherLabel()}<br>
@@ -6929,6 +7407,7 @@ function animate() {
         --------------------------<br>
         TargetBlock: ${targetText}
     `;
+        }
 
         frameCount = 0;
         ticksInSecond = 0;
@@ -7124,29 +7603,48 @@ async function restorePlayerSaveState(savedPlayerState) {
 }
 
 /**
- * スポーン周囲チャンク（半径2チャンク）をローディング画面中に事前構築し、開始直後の空中浮遊・ポップインを防ぐ
+ * スポーン周囲3x3チャンクを並列ベース地形生成＋高速構築し、初期生成時間とポップインを両立抑制する
  */
 async function prewarmSpawnChunks(updateProgressFn, startPct, endPct) {
     const pCx = getChunkCoord(player.position.x);
     const pCz = getChunkCoord(player.position.z);
-    const radius = Math.min(CHUNK_VISIBLE_DISTANCE, 2);
+    const radius = Math.min(CHUNK_VISIBLE_DISTANCE, 1);
 
     const targets = [];
     for (let dx = -radius; dx <= radius; dx++) {
         for (let dz = -radius; dz <= radius; dz++) {
-            const d2 = dx * dx + dz * dz;
-            if (d2 <= (radius + 0.5) * (radius + 0.5)) {
-                targets.push({ cx: pCx + dx, cz: pCz + dz, d2, key: encodeChunkKey(pCx + dx, pCz + dz) });
-            }
+            targets.push({ cx: pCx + dx, cz: pCz + dz, d2: dx * dx + dz * dz, key: encodeChunkKey(pCx + dx, pCz + dz) });
         }
     }
     // プレイヤー至近（中央）から順に処理
     targets.sort((a, b) => a.d2 - b.d2);
 
     const total = targets.length || 1;
-    const midPct = Math.round((startPct + endPct) * 0.5);
+    const baseEndPct = Math.round(startPct + (endPct - startPct) * 0.40);
+    const midPct = Math.round(startPct + (endPct - startPct) * 0.72);
 
-    // Pass 1: 全対象チャンクのベース地形・デコレーション・ライトマップを先行構築（境界データ欠損を完全防止）
+    // Pass 0: 依存する周囲5x5(最大25チャンク)のベース地形を TerrainWorkerPool で全コア並列生成
+    if (TerrainWorkerPool.isAvailable()) {
+        const baseRadius = radius + 1;
+        const baseCoords = [];
+        for (let dx = -baseRadius; dx <= baseRadius; dx++) {
+            for (let dz = -baseRadius; dz <= baseRadius; dz++) {
+                baseCoords.push({ cx: pCx + dx, cz: pCz + dz, d2: dx * dx + dz * dz });
+            }
+        }
+        baseCoords.sort((a, b) => a.d2 - b.d2);
+        let lastPct = startPct;
+        await TerrainWorkerPool.prewarmBaseChunks(baseCoords, (done, tot) => {
+            const pct = Math.round(startPct + (done / Math.max(1, tot)) * (baseEndPct - startPct));
+            if (pct > lastPct) {
+                lastPct = pct;
+                WorldMenuUI.setLoadingProgress(pct);
+            }
+        });
+        await updateProgressFn(baseEndPct);
+    }
+
+    // Pass 1: 対象3x3チャンクのデコレーション・ライトマップを構築（ベース地形は並列生成済み）
     for (let i = 0; i < targets.length; i++) {
         const { cx, cz, key } = targets[i];
         let vData = ChunkSaveManager.modifiedChunks.get(key);
@@ -7156,8 +7654,8 @@ async function prewarmSpawnChunks(updateProgressFn, startPct, endPct) {
         if (vData && !chunkLightCache.has(key)) {
             generateChunkLightMap(key, vData);
         }
-        if ((i & 3) === 3 || i === targets.length - 1) {
-            const pct = Math.round(startPct + ((i + 1) / total) * (midPct - startPct));
+        if ((i & 2) === 2 || i === targets.length - 1) {
+            const pct = Math.round(baseEndPct + ((i + 1) / total) * (midPct - baseEndPct));
             await updateProgressFn(pct);
         }
     }
@@ -7335,6 +7833,7 @@ async function startGame(
     EntityManager.clear();
     FallingBlockManager.clear();
     ItemEntityManager.clear();
+    MinecartManager.clear();
     FirstPersonHand.reset();
     cameraPerspective = 0;
     syncCameraPerspectiveButton();
@@ -7414,6 +7913,9 @@ async function startGame(
         }
         if (savedWorldEntitiesState.fallingBlocks) {
             FallingBlockManager.importState(savedWorldEntitiesState.fallingBlocks);
+        }
+        if (Array.isArray(savedWorldEntitiesState.minecarts)) {
+            MinecartManager.importState(savedWorldEntitiesState.minecarts);
         }
     }
 
@@ -7522,7 +8024,8 @@ async function saveCurrentWorld() {
             blockEntities: BlockEntityManager.exportState(),
             entities: EntityManager.exportState(),
             items: ItemEntityManager.exportState(),
-            fallingBlocks: FallingBlockManager.exportState()
+            fallingBlocks: FallingBlockManager.exportState(),
+            minecarts: MinecartManager.exportState()
         };
         const result = await saveWorldData({
             seed: s,

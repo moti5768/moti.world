@@ -304,6 +304,81 @@ const GEOMETRY_BUILDERS = {
         uvAttr.needsUpdate = true;
         return splitGroupsByFaceNormal(geom);
     },
+    fence_gate: (config, meta = 0) => {
+        const hasId = !!(config && typeof config.id === "number");
+        const facingName = hasId
+            ? getBlockStateProp(config.id, meta, "facing")
+            : (['north', 'east', 'south', 'west'][meta & 3] || 'north');
+        const isOpen = hasId
+            ? !!getBlockStateProp(config.id, meta, "open")
+            : (((meta >> 2) & 1) !== 0);
+
+        const parts = [];
+        const addBoxPx = (x0, y0, z0, x1, y1, z1) => {
+            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
+            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
+            parts.push(b);
+        };
+
+        // 外側の固定柱2本（基準向き north: 門扉は X=0..16, Z=7..9）
+        addBoxPx(0, 5, 7, 2, 16, 9);
+        addBoxPx(14, 5, 7, 16, 16, 9);
+
+        if (!isOpen) {
+            // 閉状態: 中央合わせ柱＋左右上下の横桟
+            addBoxPx(6, 6, 7, 10, 15, 9);
+            addBoxPx(2, 12, 7, 6, 15, 9);
+            addBoxPx(2, 6, 7, 6, 9, 9);
+            addBoxPx(10, 12, 7, 14, 15, 9);
+            addBoxPx(10, 6, 7, 14, 9, 9);
+        } else {
+            // 開状態: facing(north=-Z) 方向へ両開き
+            addBoxPx(0, 6, 1, 2, 15, 3);
+            addBoxPx(0, 12, 3, 2, 15, 7);
+            addBoxPx(0, 6, 3, 2, 9, 7);
+            addBoxPx(14, 6, 1, 16, 15, 3);
+            addBoxPx(14, 12, 3, 16, 15, 7);
+            addBoxPx(14, 6, 3, 16, 9, 7);
+        }
+
+        const geom = BufferGeometryUtils.mergeBufferGeometries(parts, false);
+        for (let i = 0; i < parts.length; i++) parts[i].dispose();
+
+        const posAttr = geom.getAttribute('position');
+        const normAttr = geom.getAttribute('normal');
+        const uvAttr = geom.getAttribute('uv');
+        for (let i = 0; i < posAttr.count; i++) {
+            const nx = Math.abs(normAttr.getX(i));
+            const ny = Math.abs(normAttr.getY(i));
+            let u, v;
+            if (ny > 0.5) {
+                u = posAttr.getX(i);
+                v = posAttr.getZ(i);
+            } else if (nx > 0.5) {
+                u = posAttr.getZ(i);
+                v = posAttr.getY(i);
+            } else {
+                u = posAttr.getX(i);
+                v = posAttr.getY(i);
+            }
+            uvAttr.setXY(i, u, v);
+        }
+        uvAttr.needsUpdate = true;
+
+        let rotY = 0;
+        if (facingName === "east") rotY = -Math.PI / 2;
+        else if (facingName === "south") rotY = Math.PI;
+        else if (facingName === "west") rotY = Math.PI / 2;
+        if (rotY !== 0) {
+            geom.translate(-0.5, 0, -0.5);
+            geom.rotateY(rotY);
+            geom.translate(0.5, 0, 0.5);
+        }
+
+        geom.clearGroups();
+        geom.addGroup(0, geom.index.count, 0);
+        return splitGroupsByFaceNormal(geom);
+    },
     pane: (config, meta) => {
         const { n, s, e, w } = getSideConnections(meta);
         const thick = 0.125;
@@ -1096,6 +1171,145 @@ const GEOMETRY_BUILDERS = {
         lid.dispose();
         lock.dispose();
         return merged;
+    },
+    hopper: (config, meta = 0) => {
+        // meta: facing インデックス (0:down, 1:north, 2:east, 3:south, 4:west)
+        // matIdx: 0=hopper_outside(side), 2=hopper_top(top), 3=hopper_inside(bottom)
+        const facingIdx = meta & 7;
+        const parts = [];
+
+        const addPxBox = (x0, y0, z0, x1, y1, z1, topMatIdx = 0) => {
+            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
+            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
+
+            const pos = b.attributes.position;
+            const norm = b.attributes.normal;
+            const uv = b.attributes.uv;
+            const idx = b.index;
+            b.clearGroups();
+
+            for (let i = 0; i < idx.count; i += 6) {
+                const vi = idx.array[i] * 3;
+                const nx = norm.array[vi];
+                const ny = norm.array[vi + 1];
+                const nz = norm.array[vi + 2];
+                const matIdx = ny > 0.5 ? topMatIdx : 0;
+                b.addGroup(i, 6, matIdx);
+
+                for (let f = 0; f < 6; f++) {
+                    const k = idx.array[i + f];
+                    const vx = pos.array[k * 3];
+                    const vy = pos.array[k * 3 + 1];
+                    const vz = pos.array[k * 3 + 2];
+                    let u = 0, v = 0;
+                    if (Math.abs(ny) > 0.5) { u = vx; v = 1.0 - vz; }
+                    else if (Math.abs(nx) > 0.5) { u = vz; v = vy; }
+                    else { u = vx; v = vy; }
+                    uv.array[k * 2] = u;
+                    uv.array[k * 2 + 1] = v;
+                }
+            }
+            uv.needsUpdate = true;
+            parts.push(b);
+        };
+
+        // 1. 上部4辺のリム壁 (y = 10..16, 上面は hopper_top = matIdx 2)
+        addPxBox(0, 10, 0, 16, 16, 2, 2);
+        addPxBox(0, 10, 14, 16, 16, 16, 2);
+        addPxBox(0, 10, 2, 2, 16, 14, 2);
+        addPxBox(14, 10, 2, 16, 16, 14, 2);
+
+        // 2. 内底板 (y = 10..11, 上面は hopper_inside = matIdx 3)
+        addPxBox(2, 10, 2, 14, 11, 14, 3);
+
+        // 3. 中段漏斗ボディ (y = 4..10)
+        addPxBox(4, 4, 4, 12, 10, 12, 0);
+
+        // 4. 注ぎ口 (0:down, 1:north[-Z], 2:east[+X], 3:south[+Z], 4:west[-X])
+        if (facingIdx === 1) {
+            addPxBox(6, 4, 0, 10, 8, 4, 0);
+        } else if (facingIdx === 2) {
+            addPxBox(12, 4, 6, 16, 8, 10, 0);
+        } else if (facingIdx === 3) {
+            addPxBox(6, 4, 12, 10, 8, 16, 0);
+        } else if (facingIdx === 4) {
+            addPxBox(0, 4, 6, 4, 8, 10, 0);
+        } else {
+            addPxBox(6, 0, 6, 10, 4, 10, 0);
+        }
+
+        const merged = mergeGeometriesPreservingGroups(parts);
+        for (let i = 0; i < parts.length; i++) parts[i].dispose();
+        return splitGroupsByFaceNormal(merged);
+    },
+    rail: (config, meta = 0) => {
+        // shape: 0=N-S, 1=E-W, 2=asc_E, 3=asc_W, 4=asc_N, 5=asc_S, 6=SE, 7=SW, 8=NW, 9=NE
+        const shape = meta & 15;
+        const y0 = 1 / 16;
+        // 坂道の上端を 1.0575 にすることで法線が常に +Y 優先となり平地レールと明度が完全一致
+        const y1 = 1.0575;
+
+        let yNW = y0, yNE = y0, ySE = y0, ySW = y0;
+        if (shape === 2) { yNE = y1; ySE = y1; }       // ascending_east (+X上が高)
+        else if (shape === 3) { yNW = y1; ySW = y1; }  // ascending_west (-X上が高)
+        else if (shape === 4) { yNW = y1; yNE = y1; }  // ascending_north (-Z上が高)
+        else if (shape === 5) { ySW = y1; ySE = y1; }  // ascending_south (+Z上が高)
+
+        // 4頂点 [NW, NE, SE, SW] に対応する UV (rail_normal=縦N-S, rail_normal_turned=SEカーブ基準)
+        let uvs;
+        if (shape === 1 || shape === 2 || shape === 3) {
+            uvs = [[0, 0], [0, 1], [1, 1], [1, 0]]; // E-W 90度回転
+        } else if (shape === 7) {
+            uvs = [[0, 0], [0, 1], [1, 1], [1, 0]]; // south_west
+        } else if (shape === 8) {
+            uvs = [[1, 0], [0, 0], [0, 1], [1, 1]]; // north_west
+        } else if (shape === 9) {
+            uvs = [[1, 1], [1, 0], [0, 0], [0, 1]]; // north_east
+        } else {
+            uvs = [[0, 1], [1, 1], [1, 0], [0, 0]]; // north_south / asc_N / asc_S / south_east
+        }
+
+        const corners = [
+            [0, yNW, 0],
+            [1, yNE, 0],
+            [1, ySE, 1],
+            [0, ySW, 1]
+        ];
+
+        // 表面(+Y) と 裏面(-Y) の2グループ（下から見上げても透けない）
+        const pos = new Float32Array(24);
+        const norm = new Float32Array(24);
+        const uv = new Float32Array(16);
+        const idx = new Uint16Array([
+            0, 3, 2, 0, 2, 1, // 表面 (+Y)
+            4, 6, 7, 4, 5, 6  // 裏面 (-Y)
+        ]);
+
+        for (let k = 0; k < 4; k++) {
+            const c = corners[k];
+            const u = uvs[k];
+            const p3 = k * 3;
+            const u2 = k * 2;
+            pos[p3] = c[0]; pos[p3 + 1] = c[1]; pos[p3 + 2] = c[2];
+            norm[p3] = 0; norm[p3 + 1] = 1; norm[p3 + 2] = 0;
+            uv[u2] = u[0]; uv[u2 + 1] = u[1];
+
+            const bp3 = (k + 4) * 3;
+            const bu2 = (k + 4) * 2;
+            pos[bp3] = c[0]; pos[bp3 + 1] = c[1] - 0.004; pos[bp3 + 2] = c[2];
+            norm[bp3] = 0; norm[bp3 + 1] = -1; norm[bp3 + 2] = 0;
+            uv[bu2] = u[0]; uv[bu2 + 1] = u[1];
+        }
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+        geom.setIndex(new THREE.BufferAttribute(idx, 1));
+        geom.clearGroups();
+        geom.addGroup(0, 6, 0);
+        geom.addGroup(6, 6, 0);
+        return geom;
     },
     bed: (config, meta = 0) => {
         const hasId = !!(config && typeof config.id === "number");

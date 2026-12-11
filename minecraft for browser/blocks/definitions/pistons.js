@@ -33,7 +33,8 @@ let _deps = {
     notifyBlock: null,
     getEngine: null,
     getCurrentTick: null,
-    isHandlingScheduledTicks: null
+    isHandlingScheduledTicks: null,
+    onBreakBlock: null
 };
 
 // 座標ごとの独立 MovingBlock（Java Edition の PistonMovingBlockEntity 相当）
@@ -61,6 +62,12 @@ function isPistonId(id) {
 function isCoordInTransit(wx, wy, wz) {
     if (_movingBlocks.size === 0) return false;
     return _movingBlocks.has(pistonCoordKey(wx | 0, wy | 0, wz | 0));
+}
+
+function isCoordMovingBlock(wx, wy, wz) {
+    if (_movingBlocks.size === 0) return false;
+    const mb = _movingBlocks.get(pistonCoordKey(wx | 0, wy | 0, wz | 0));
+    return !!(mb && !mb.finished && !mb.isSourcePiston);
 }
 
 function registerMovingBlock(mb) {
@@ -228,8 +235,11 @@ function executeExtend(x, y, z, id, meta, facingIdx, dx, dy, dz, currentTick, ge
         oldTargetRaws[i] = getRaw(b.x + dx, b.y + dy, b.z + dz);
     }
 
-    // 1. 終端の破壊対象があれば静かに消去
+    // 1. 終端の破壊対象があればパーティクル＆ドロップを処理してから静かに消去
     if (plan.toDestroy) {
+        if (typeof _deps.onBreakBlock === "function") {
+            _deps.onBreakBlock(plan.toDestroy.x, plan.toDestroy.y, plan.toDestroy.z, plan.toDestroy.raw);
+        }
         setBlock(plan.toDestroy.x, plan.toDestroy.y, plan.toDestroy.z, BLOCK_TYPES.SKY, SILENT_WRITE);
     }
 
@@ -492,6 +502,7 @@ export const PistonEngine = {
     },
 
     isCoordInTransit,
+    isCoordMovingBlock,
 
     cancelAt(x, y, z) {
         finishMovingBlock(pistonCoordKey(x | 0, y | 0, z | 0), true);

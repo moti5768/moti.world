@@ -218,8 +218,57 @@ const VINE_SELECTION_BOXES = Object.freeze(
     })
 );
 
+// フェンスゲート: bit0..1=facing(0:north, 1:east, 2:south, 3:west), bit2=open(0:閉=高さ1.5遮蔽, 1:開=通行可)
+const FENCE_GATE_COLLISION_BOXES = Object.freeze(
+    Array.from({ length: 8 }, (_, meta) => {
+        if ((meta & 4) !== 0) return Object.freeze([]);
+        const facing = meta & 3;
+        const isNS = (facing === 0 || facing === 2);
+        return Object.freeze([
+            isNS
+                ? createBox(0, 0, 0.375, 1, 1.5, 0.625)
+                : createBox(0.375, 0, 0, 0.625, 1.5, 1)
+        ]);
+    })
+);
+
+const FENCE_GATE_SELECTION_BOXES = Object.freeze(
+    Array.from({ length: 8 }, (_, meta) => {
+        const facing = meta & 3;
+        const isNS = (facing === 0 || facing === 2);
+        return Object.freeze([
+            isNS
+                ? createBox(0, 0, 0.375, 1, 1.0, 0.625)
+                : createBox(0.375, 0, 0, 0.625, 1.0, 1)
+        ]);
+    })
+);
+
+// Java Edition HopperBlock 準拠: 下段ボディ + 上部4辺リム（中央の受け皿へアイテム・プレイヤーが入れる）
+const HOPPER_COLLISION_BOXES = Object.freeze([
+    createBox(0, 10 / 16, 0, 1, 1, 2 / 16),
+    createBox(0, 10 / 16, 14 / 16, 1, 1, 1),
+    createBox(0, 10 / 16, 2 / 16, 2 / 16, 1, 14 / 16),
+    createBox(14 / 16, 10 / 16, 2 / 16, 1, 1, 14 / 16),
+    createBox(0, 10 / 16, 0, 1, 11 / 16, 1),
+    createBox(4 / 16, 4 / 16, 4 / 16, 12 / 16, 10 / 16, 12 / 16),
+    createBox(6 / 16, 0, 6 / 16, 10 / 16, 4 / 16, 10 / 16)
+]);
+
+const HOPPER_SELECTION_BOXES = Object.freeze([
+    createBox(0, 10 / 16, 0, 1, 1, 1),
+    createBox(4 / 16, 4 / 16, 4 / 16, 12 / 16, 10 / 16, 12 / 16),
+    createBox(6 / 16, 0, 6 / 16, 10 / 16, 4 / 16, 10 / 16)
+]);
+
+// Java Edition BaseRailBlock 準拠: 平地 2/16、坂道(shape 2..5) 8/16 の選択枠
+const RAIL_FLAT_SELECTION_BOX = Object.freeze([createBox(0, 0, 0, 1, 2 / 16, 1)]);
+const RAIL_SLOPE_SELECTION_BOX = Object.freeze([createBox(0, 0, 0, 1, 8 / 16, 1)]);
+
 export function getCollisionBoxesReadOnly(type, meta = 0) {
     if (type === "fence") return FENCE_BOXES_PRECOMPUTED[meta & 15];
+    if (type === "fence_gate") return FENCE_GATE_COLLISION_BOXES[meta & 7];
+    if (type === "hopper") return HOPPER_COLLISION_BOXES;
     if (type === "pane") return PANE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "chest") return CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0];
     if (type === "snow_layer") return SNOW_LAYER_COLLISION_BOXES[meta & 7];
@@ -239,6 +288,12 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
 
     const preset = cfg.selectionPreset || cfg.geometryType;
     if (preset === "fence") return FENCE_SELECTION_BOXES_PRECOMPUTED[meta & 15];
+    if (preset === "fence_gate") return FENCE_GATE_SELECTION_BOXES[meta & 7];
+    if (preset === "hopper") return HOPPER_SELECTION_BOXES;
+    if (preset === "rail") {
+        const shapeIdx = cfg.railCanCurve ? (meta & 15) : (meta & 7);
+        return (shapeIdx >= 2 && shapeIdx <= 5) ? RAIL_SLOPE_SELECTION_BOX : RAIL_FLAT_SELECTION_BOX;
+    }
     if (preset === "pane") return PANE_BOXES_PRECOMPUTED[meta & 15];
     if (preset === "torch" || preset === "redstone_torch") return TORCH_SELECTION_BOXES[Math.min(meta & 7, 4)];
     if (preset === "lever") return LEVER_SELECTION_BOXES[Math.min(meta & 7, 5)];
@@ -268,6 +323,8 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
 
 export function getCollisionBoxes(type, meta = 0) {
     if (type === "fence") return getFenceCollisionBoxes(meta);
+    if (type === "fence_gate") return cloneCollisionArray(FENCE_GATE_COLLISION_BOXES[meta & 7]);
+    if (type === "hopper") return cloneCollisionArray(HOPPER_COLLISION_BOXES);
     if (type === "pane") return getPaneCollisionBoxes(meta);
     if (type === "chest") return cloneCollisionArray(CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0]);
     if (type === "snow_layer") return cloneCollisionArray(SNOW_LAYER_COLLISION_BOXES[meta & 7]);

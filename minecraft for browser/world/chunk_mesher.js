@@ -398,8 +398,8 @@ export function createChunkMesher(deps) {
             b.iCount = 0;
             return b;
         }
-        const initV = 256;
-        const initI = 384;
+        const initV = 512;
+        const initI = 768;
         return {
             pos: new Float32Array(initV * 3),
             col: new Uint8Array(initV * 3),
@@ -924,17 +924,35 @@ export function createChunkMesher(deps) {
      */
     function computeSectionVisibility(voxelData, sy) {
         const yStart = sy << 4;
-        const yEnd = yStart + SECTION_HEIGHT;
         let hasAnyBlock = false;
 
-        outer: for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-            const xOff = x << 12;
-            for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                const colBase = xOff | (z << 8);
-                for (let y = yStart; y < yEnd; y = (y + 1) | 0) {
-                    if (voxelData[colBase | y] !== 0) {
+        if (voxelData.byteOffset === 0 && (voxelData.byteLength & 3) === 0) {
+            const v32 = new Uint32Array(voxelData.buffer, 0, 32768);
+            const y32Start = yStart >>> 1;
+            outer32: for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                const x32 = (x << 11) | y32Start;
+                for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                    const b32 = x32 | (z << 7);
+                    if (
+                        (v32[b32] | v32[b32 + 1] | v32[b32 + 2] | v32[b32 + 3] |
+                            v32[b32 + 4] | v32[b32 + 5] | v32[b32 + 6] | v32[b32 + 7]) !== 0
+                    ) {
                         hasAnyBlock = true;
-                        break outer;
+                        break outer32;
+                    }
+                }
+            }
+        } else {
+            const yEnd = yStart + SECTION_HEIGHT;
+            outer: for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                const xOff = x << 12;
+                for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                    const colBase = xOff | (z << 8);
+                    for (let y = yStart; y < yEnd; y = (y + 1) | 0) {
+                        if (voxelData[colBase | y] !== 0) {
+                            hasAnyBlock = true;
+                            break outer;
+                        }
                     }
                 }
             }
@@ -1419,7 +1437,7 @@ export function createChunkMesher(deps) {
         if (!useInstancing) {
             const H_MAX = CH_H - 1;
 
-            // 1-A. Y軸スライス
+            // 1-A. Y軸スライス（両隣不透明セルを即スキップ）
             for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
                 let hasPos = false;
                 let hasNeg = false;
@@ -1428,23 +1446,33 @@ export function createChunkMesher(deps) {
                     const rowOff = z << 4;
                     const zShift = z << 8;
                     for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                        const cellIdx = rowOff | x;
                         const vIdx = y | zShift | (x << 12);
                         const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
+                        if (raw === 0) continue;
+
                         const type = getRawBlockId(raw);
                         const meta = getRawLocalState(raw);
+                        if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) continue;
 
-                        if (type === 0 || isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
+                        const upType = hasPistonAnim ? get(x, y + 1, z) : ((y < H_MAX) ? getRawBlockId(voxelData[vIdx + 1]) : 0);
+                        const dnType = hasPistonAnim ? get(x, y - 1, z) : ((y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0);
+                        const upBlocked = (upType !== 0 && isOpaqueBlock[upType] === 1);
+                        const dnBlocked = (dnType !== 0 && isOpaqueBlock[dnType] === 1);
+                        if (upBlocked && dnBlocked) continue;
 
                         const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
                         const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
+
+                        const showUp = !upBlocked && shouldShowFace(type, myOp, myCs, upType, x, y + 1, z);
+                        const showDn = !dnBlocked && shouldShowFace(type, myOp, myCs, dnType, x, y - 1, z);
+                        if (!showUp && !showDn) continue;
+
                         const mats = getBlockMaterialsFast(type, meta);
+                        if (!mats) continue;
+
+                        const cellIdx = rowOff | x;
                         const bCellIdx = (z << 4) | x;
                         const cellBiomeShift = biomeTintTable
                             ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
@@ -1452,28 +1480,22 @@ export function createChunkMesher(deps) {
                                 : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
                             : 0;
 
-                        const upType = hasPistonAnim ? get(x, y + 1, z) : ((y < H_MAX) ? getRawBlockId(voxelData[vIdx + 1]) : 0);
-                        if (shouldShowFace(type, myOp, myCs, upType, x, y + 1, z, isLeaf, 0, 1, 0) && mats) {
+                        if (showUp) {
                             const baseMat = mats[2] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
                             const aoPack = computeFaceAOPack(2, x, y, z);
                             _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y + 1, z);
                             hasPos = true;
-                        } else {
-                            _greedyMaskPos[cellIdx] = 0;
                         }
 
-                        const dnType = hasPistonAnim ? get(x, y - 1, z) : ((y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0);
-                        if (shouldShowFace(type, myOp, myCs, dnType, x, y - 1, z, isLeaf, 0, -1, 0) && mats) {
+                        if (showDn) {
                             const baseMat = mats[3] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
                             const aoPack = computeFaceAOPack(3, x, y, z);
                             _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y - 1, z);
                             hasNeg = true;
-                        } else {
-                            _greedyMaskNeg[cellIdx] = 0;
                         }
                     }
                 }
@@ -1482,7 +1504,7 @@ export function createChunkMesher(deps) {
                 if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, CH_S, 3, y, 0);
             }
 
-            // 1-B. X軸スライス
+            // 1-B. X軸スライス（両隣不透明セルを即スキップ）
             const vSizeXZ = secMaxY - secMinY + 1;
             for (let x = 0; x < CH_S; x = (x + 1) | 0) {
                 let hasPos = false;
@@ -1493,23 +1515,33 @@ export function createChunkMesher(deps) {
                     const y = secMinY + ly;
                     const rowOff = ly << 4;
                     for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                        const cellIdx = rowOff | z;
                         const vIdx = y | (z << 8) | xShift;
                         const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
+                        if (raw === 0) continue;
+
                         const type = getRawBlockId(raw);
                         const meta = getRawLocalState(raw);
+                        if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) continue;
 
-                        if (type === 0 || isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
+                        const pxType = hasPistonAnim ? get(x + 1, y, z) : ((x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z));
+                        const nxType = hasPistonAnim ? get(x - 1, y, z) : ((x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(x - 1, y, z));
+                        const pxBlocked = (pxType !== 0 && isOpaqueBlock[pxType] === 1);
+                        const nxBlocked = (nxType !== 0 && isOpaqueBlock[nxType] === 1);
+                        if (pxBlocked && nxBlocked) continue;
 
                         const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
                         const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
+
+                        const showPx = !pxBlocked && shouldShowFace(type, myOp, myCs, pxType, x + 1, y, z);
+                        const showNx = !nxBlocked && shouldShowFace(type, myOp, myCs, nxType, x - 1, y, z);
+                        if (!showPx && !showNx) continue;
+
                         const mats = getBlockMaterialsFast(type, meta);
+                        if (!mats) continue;
+
+                        const cellIdx = rowOff | z;
                         const bCellIdx = (z << 4) | x;
                         const cellBiomeShift = biomeTintTable
                             ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
@@ -1517,28 +1549,22 @@ export function createChunkMesher(deps) {
                                 : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
                             : 0;
 
-                        const pxType = hasPistonAnim ? get(x + 1, y, z) : ((x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z));
-                        if (shouldShowFace(type, myOp, myCs, pxType, x + 1, y, z, isLeaf, 1, 0, 0) && mats) {
+                        if (showPx) {
                             const baseMat = mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
                             const aoPack = computeFaceAOPack(0, x, y, z);
                             _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x + 1, y, z);
                             hasPos = true;
-                        } else {
-                            _greedyMaskPos[cellIdx] = 0;
                         }
 
-                        const nxType = hasPistonAnim ? get(x - 1, y, z) : ((x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(x - 1, y, z));
-                        if (shouldShowFace(type, myOp, myCs, nxType, x - 1, y, z, isLeaf, -1, 0, 0) && mats) {
+                        if (showNx) {
                             const baseMat = mats[1] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
                             const aoPack = computeFaceAOPack(1, x, y, z);
                             _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x - 1, y, z);
                             hasNeg = true;
-                        } else {
-                            _greedyMaskNeg[cellIdx] = 0;
                         }
                     }
                 }
@@ -1547,7 +1573,7 @@ export function createChunkMesher(deps) {
                 if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 1, x, secMinY);
             }
 
-            // 1-C. Z軸スライス
+            // 1-C. Z軸スライス（両隣不透明セルを即スキップ）
             for (let z = 0; z < CH_S; z = (z + 1) | 0) {
                 let hasPos = false;
                 let hasNeg = false;
@@ -1557,23 +1583,33 @@ export function createChunkMesher(deps) {
                     const y = secMinY + ly;
                     const rowOff = ly << 4;
                     for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                        const cellIdx = rowOff | x;
                         const vIdx = y | zShift | (x << 12);
                         const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
+                        if (raw === 0) continue;
+
                         const type = getRawBlockId(raw);
                         const meta = getRawLocalState(raw);
+                        if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) continue;
 
-                        if (type === 0 || isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) {
-                            _greedyMaskPos[cellIdx] = 0;
-                            _greedyMaskNeg[cellIdx] = 0;
-                            continue;
-                        }
+                        const pzType = hasPistonAnim ? get(x, y, z + 1) : ((z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1));
+                        const nzType = hasPistonAnim ? get(x, y, z - 1) : ((z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, z - 1));
+                        const pzBlocked = (pzType !== 0 && isOpaqueBlock[pzType] === 1);
+                        const nzBlocked = (nzType !== 0 && isOpaqueBlock[nzType] === 1);
+                        if (pzBlocked && nzBlocked) continue;
 
                         const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
                         const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
                         const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
                         const myCs = cullSameBlock[type];
+
+                        const showPz = !pzBlocked && shouldShowFace(type, myOp, myCs, pzType, x, y, z + 1);
+                        const showNz = !nzBlocked && shouldShowFace(type, myOp, myCs, nzType, x, y, z - 1);
+                        if (!showPz && !showNz) continue;
+
                         const mats = getBlockMaterialsFast(type, meta);
+                        if (!mats) continue;
+
+                        const cellIdx = rowOff | x;
                         const bCellIdx = (z << 4) | x;
                         const cellBiomeShift = biomeTintTable
                             ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
@@ -1581,28 +1617,22 @@ export function createChunkMesher(deps) {
                                 : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
                             : 0;
 
-                        const pzType = hasPistonAnim ? get(x, y, z + 1) : ((z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1));
-                        if (shouldShowFace(type, myOp, myCs, pzType, x, y, z + 1, isLeaf, 0, 0, 1) && mats) {
+                        if (showPz) {
                             const baseMat = mats[4] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
                             const aoPack = computeFaceAOPack(4, x, y, z);
                             _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y, z + 1);
                             hasPos = true;
-                        } else {
-                            _greedyMaskPos[cellIdx] = 0;
                         }
 
-                        const nzType = hasPistonAnim ? get(x, y, z - 1) : ((z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, z - 1));
-                        if (shouldShowFace(type, myOp, myCs, nzType, x, y, z - 1, isLeaf, 0, 0, -1) && mats) {
+                        if (showNz) {
                             const baseMat = mats[5] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
                             const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
                             const aoPack = computeFaceAOPack(5, x, y, z);
                             _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y, z - 1);
                             hasNeg = true;
-                        } else {
-                            _greedyMaskNeg[cellIdx] = 0;
                         }
                     }
                 }
@@ -3112,33 +3142,27 @@ export function createChunkMesher(deps) {
             }
         }
 
-        // 自チャンクの非空最高高度を 32bit×4 で高速算出し、隣接境界コピーを上空空気帯手前で打ち切る
+        // 疎ヘッダから最上位非空セクションを O(1) 特定し、最上位 16 層内のみで selfMaxY を厳密算出
         let selfMaxY = -1;
-        const v32 = (voxelData.byteOffset === 0 && (voxelData.byteLength & 3) === 0)
-            ? new Uint32Array(voxelData.buffer, 0, 32768)
-            : null;
-        for (let x = 0; x < 16; x++) {
-            const xBase = x << 12;
-            for (let z = 0; z < 16; z++) {
-                const xzBase = xBase | (z << 8);
-                if (v32) {
-                    const minY32 = xzBase >>> 1;
-                    const stopY32 = minY32 + ((selfMaxY >= 0 ? (selfMaxY >>> 1) : 0));
-                    let y32 = minY32 + 127;
-                    while (y32 >= stopY32 + 3 && (v32[y32] | v32[y32 - 1] | v32[y32 - 2] | v32[y32 - 3]) === 0) {
-                        y32 -= 4;
-                    }
-                    while (y32 >= stopY32 && v32[y32] === 0) y32--;
-                    if (y32 >= stopY32) {
-                        let y = ((y32 - minY32) << 1) + 1;
-                        if (voxelData[xzBase | y] === 0) y--;
-                        if (y > selfMaxY) selfMaxY = y;
-                    }
-                } else {
-                    for (let y = CH_H - 1; y > selfMaxY; y--) {
-                        if (voxelData[xzBase | y] !== 0) {
-                            selfMaxY = y;
-                            break;
+        const activeVoxMask = (voxelPacked.length >= 2) ? ((voxelPacked[0] | voxelPacked[1]) & 0xFFFF) : 0xFFFF;
+        if (activeVoxMask !== 0) {
+            const topVoxSy = 31 - Math.clz32(activeVoxMask);
+            const yMinTop = topVoxSy << 4;
+            const yMaxTop = yMinTop + 15;
+            if (voxelPacked.length >= 2 && (voxelPacked[1] & (1 << topVoxSy)) !== 0) {
+                selfMaxY = yMaxTop;
+            } else {
+                outerMaxY: for (let x = 0; x < 16; x++) {
+                    const xBase = x << 12;
+                    for (let z = 0; z < 16; z++) {
+                        const xzBase = xBase | (z << 8);
+                        for (let y = yMaxTop; y >= yMinTop; y--) {
+                            if (y <= selfMaxY) break;
+                            if (voxelData[xzBase | y] !== 0) {
+                                selfMaxY = y;
+                                if (selfMaxY === yMaxTop) break outerMaxY;
+                                break;
+                            }
                         }
                     }
                 }

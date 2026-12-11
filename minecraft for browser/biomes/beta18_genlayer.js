@@ -290,6 +290,16 @@ class GenLayerZoom extends GenLayerBase {
                 const dr = parentInts[pRow1 + ix + 1];
                 const tx = ix << 1;
 
+                if (ul === ur && ul === dl && ul === dr) {
+                    tmp[tRow0 + tx] = ul;
+                    tmp[tRow1 + tx] = ul;
+                    tmp[tRow0 + tx + 1] = ul;
+                    tmp[tRow1 + tx + 1] = ul;
+                    ul = ur;
+                    dl = dr;
+                    continue;
+                }
+
                 this.initChunkSeed((pxMin + ix) << 1, seedZ);
 
                 tmp[tRow0 + tx] = ul;
@@ -350,6 +360,7 @@ class GenLayerAddIsland extends GenLayerBase {
             const pRow1 = pRow0 + pw;
             const pRow2 = pRow1 + pw;
             const dstRow = z * areaW;
+            const wz = areaZ + z;
 
             for (let x = 0; x < areaW; x++) {
                 const nw = p[pRow0 + x];
@@ -358,9 +369,8 @@ class GenLayerAddIsland extends GenLayerBase {
                 const se = p[pRow2 + x + 2];
                 const c = p[pRow1 + x + 1];
 
-                this.initChunkSeed(areaX + x, areaZ + z);
-
                 if (c === 0 && (nw !== 0 || ne !== 0 || sw !== 0 || se !== 0)) {
+                    this.initChunkSeed(areaX + x, wz);
                     let k = 1;
                     let val = 1;
                     if (nw !== 0 && this.nextInt(k++) === 0) val = nw;
@@ -371,6 +381,7 @@ class GenLayerAddIsland extends GenLayerBase {
                     else if (val === 4) out[dstRow + x] = 4;
                     else out[dstRow + x] = 0;
                 } else if (c > 0 && (nw === 0 || ne === 0 || sw === 0 || se === 0)) {
+                    this.initChunkSeed(areaX + x, wz);
                     out[dstRow + x] = (this.nextInt(5) === 0) ? (c === 4 ? 4 : 0) : c;
                 } else {
                     out[dstRow + x] = c;
@@ -398,18 +409,21 @@ class GenLayerRemoveTooMuchOcean extends GenLayerBase {
             const pRow1 = pRow0 + pw;
             const pRow2 = pRow1 + pw;
             const dstRow = z * areaW;
+            const wz = areaZ + z;
 
             for (let x = 0; x < areaW; x++) {
                 const c = p[pRow1 + x + 1];
-                const u = p[pRow0 + x + 1];
-                const d = p[pRow2 + x + 1];
-                const l = p[pRow1 + x];
-                const r = p[pRow1 + x + 2];
-
-                out[dstRow + x] = c;
-                this.initChunkSeed(areaX + x, areaZ + z);
-                if (c === 0 && u === 0 && d === 0 && l === 0 && r === 0 && this.nextInt(2) === 0) {
-                    out[dstRow + x] = 1;
+                if (
+                    c === 0 &&
+                    p[pRow0 + x + 1] === 0 &&
+                    p[pRow2 + x + 1] === 0 &&
+                    p[pRow1 + x] === 0 &&
+                    p[pRow1 + x + 2] === 0
+                ) {
+                    this.initChunkSeed(areaX + x, wz);
+                    out[dstRow + x] = (this.nextInt(2) === 0) ? 1 : 0;
+                } else {
+                    out[dstRow + x] = c;
                 }
             }
         }
@@ -525,20 +539,21 @@ class GenLayerBiomeJava extends GenLayerBase {
             const row = z * areaW;
             const wz = areaZ + z;
             for (let x = 0; x < areaW; x++) {
-                const raw = p[row + x];
-                const climate = raw & ~0xF00;
-                this.initChunkSeed(areaX + x, wz);
+                const climate = p[row + x] & ~0xF00;
 
                 if (climate === 0) {
                     out[row + x] = BETA18_IDS.OCEAN;
                 } else if (climate === 1) {
+                    this.initChunkSeed(areaX + x, wz);
                     out[row + x] = WARM_BIOMES[this.nextInt(WARM_BIOMES.length)];
                 } else if (climate === 2) {
+                    this.initChunkSeed(areaX + x, wz);
                     out[row + x] = TEMPERATE_BIOMES[this.nextInt(TEMPERATE_BIOMES.length)];
                 } else if (climate === 3) {
+                    this.initChunkSeed(areaX + x, wz);
                     out[row + x] = COOL_BIOMES[this.nextInt(COOL_BIOMES.length)];
                 } else if (climate === 4) {
-                    out[row + x] = FREEZING_BIOMES[this.nextInt(FREEZING_BIOMES.length)];
+                    out[row + x] = FREEZING_BIOMES[0];
                 } else {
                     out[row + x] = BETA18_IDS.OCEAN;
                 }
@@ -587,35 +602,53 @@ class GenLayerHills extends GenLayerBase {
             const pRow1 = pRow0 + pw;
             const pRow2 = pRow1 + pw;
             const dstRow = z * areaW;
+            const wz = areaZ + z;
 
             for (let x = 0; x < areaW; x++) {
-                this.initChunkSeed(areaX + x, areaZ + z);
                 const bi = b[pRow1 + x + 1];
-                const ri = r[pRow1 + x + 1];
-                const isSpecial = (ri >= 2 && (ri - 2) % 29 === 0);
-
-                if (bi !== BETA18_IDS.OCEAN && ri >= 2 && (ri - 2) % 29 === 1) {
-                    out[dstRow + x] = (bi === BETA18_IDS.FOREST) ? BETA18_IDS.FLOWER_FOREST : bi;
-                } else if (this.nextInt(3) !== 0 && !isSpecial) {
+                if (bi !== BETA18_IDS.PLAINS && bi !== BETA18_IDS.FOREST) {
                     out[dstRow + x] = bi;
-                } else {
-                    let sub = bi;
-                    if (bi === BETA18_IDS.PLAINS) {
-                        sub = (this.nextInt(3) === 0) ? BETA18_IDS.FOREST : BETA18_IDS.PLAINS;
-                    } else if (bi === BETA18_IDS.FOREST && isSpecial) {
-                        sub = BETA18_IDS.FLOWER_FOREST;
-                    }
+                    continue;
+                }
 
-                    if (sub === bi) {
-                        out[dstRow + x] = bi;
-                    } else {
+                const ri = r[pRow1 + x + 1];
+                const mod29 = ri >= 2 ? ((ri - 2) % 29) : -1;
+
+                if (bi === BETA18_IDS.FOREST) {
+                    if (mod29 === 1) {
+                        out[dstRow + x] = BETA18_IDS.FLOWER_FOREST;
+                    } else if (mod29 === 0) {
                         let same = 0;
                         if (b[pRow0 + x + 1] === bi) same++;
                         if (b[pRow2 + x + 1] === bi) same++;
                         if (b[pRow1 + x] === bi) same++;
                         if (b[pRow1 + x + 2] === bi) same++;
-                        out[dstRow + x] = (same >= 3) ? sub : bi;
+                        out[dstRow + x] = (same >= 3) ? BETA18_IDS.FLOWER_FOREST : bi;
+                    } else {
+                        out[dstRow + x] = bi;
                     }
+                    continue;
+                }
+
+                // bi === BETA18_IDS.PLAINS
+                if (mod29 === 1) {
+                    out[dstRow + x] = bi;
+                    continue;
+                }
+
+                this.initChunkSeed(areaX + x, wz);
+                const isSpecial = (mod29 === 0);
+                if (this.nextInt(3) !== 0 && !isSpecial) {
+                    out[dstRow + x] = bi;
+                } else if (this.nextInt(3) === 0) {
+                    let same = 0;
+                    if (b[pRow0 + x + 1] === bi) same++;
+                    if (b[pRow2 + x + 1] === bi) same++;
+                    if (b[pRow1 + x] === bi) same++;
+                    if (b[pRow1 + x + 2] === bi) same++;
+                    out[dstRow + x] = (same >= 3) ? BETA18_IDS.FOREST : bi;
+                } else {
+                    out[dstRow + x] = bi;
                 }
             }
         }
@@ -797,6 +830,7 @@ class GenLayerVoronoiZoom extends GenLayerBase {
             const pRow1 = pRow0 + pw;
             const wz0 = (pzMin + iz) << 2;
             const wz1 = wz0 + 4;
+            const baseTz = iz << 2;
 
             let ul = p[pRow0];
             let dl = p[pRow1];
@@ -804,6 +838,22 @@ class GenLayerVoronoiZoom extends GenLayerBase {
             for (let ix = 0; ix < pw - 1; ix++) {
                 const ur = p[pRow0 + ix + 1];
                 const dr = p[pRow1 + ix + 1];
+                const baseTx = ix << 2;
+
+                if (ul === ur && ul === dl && ul === dr) {
+                    let rowOff = baseTz * tmpW + baseTx;
+                    tmp[rowOff] = ul; tmp[rowOff + 1] = ul; tmp[rowOff + 2] = ul; tmp[rowOff + 3] = ul;
+                    rowOff += tmpW;
+                    tmp[rowOff] = ul; tmp[rowOff + 1] = ul; tmp[rowOff + 2] = ul; tmp[rowOff + 3] = ul;
+                    rowOff += tmpW;
+                    tmp[rowOff] = ul; tmp[rowOff + 1] = ul; tmp[rowOff + 2] = ul; tmp[rowOff + 3] = ul;
+                    rowOff += tmpW;
+                    tmp[rowOff] = ul; tmp[rowOff + 1] = ul; tmp[rowOff + 2] = ul; tmp[rowOff + 3] = ul;
+                    ul = ur;
+                    dl = dr;
+                    continue;
+                }
+
                 const wx0 = (pxMin + ix) << 2;
                 const wx1 = wx0 + 4;
 
@@ -823,9 +873,6 @@ class GenLayerVoronoiZoom extends GenLayerBase {
                 this.initChunkSeed(wx1, wz1);
                 const x11 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
                 const z11 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
-
-                const baseTx = ix << 2;
-                const baseTz = iz << 2;
 
                 for (let sz = 0; sz < 4; sz++) {
                     const rowOff = (baseTz + sz) * tmpW + baseTx;

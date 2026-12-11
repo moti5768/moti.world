@@ -8,3 +8,4 @@ import './doors.js';
 import './pistons.js';
 import './tools.js';
 import './agriculture.js';
+import './redstone_mechanisms.js';

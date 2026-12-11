@@ -89,6 +89,7 @@ export function createBlockInteraction(deps) {
         getRedstoneEngine,
         getFluidEngine,
         getFlameEngine,
+        getMinecartManager = null,
         growFeature = null
     } = deps;
 
@@ -619,6 +620,15 @@ export function createBlockInteraction(deps) {
 
         const blockHit = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
         const maxDist = blockHit ? blockHit.distance : ENTITY_ATTACK_RANGE;
+        const mcMgr = (typeof getMinecartManager === "function") ? getMinecartManager() : null;
+        if (mcMgr) {
+            const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxDist);
+            if (cartHit && cartHit.cart) {
+                mcMgr.damageMinecart(cartHit.cart, 40);
+                getFirstPersonHand().triggerSwing();
+                return true;
+            }
+        }
         const entMgr = getEntityManager();
         const entHit = entMgr.raycastEntity(camera.position, _camDir, maxDist);
         if (!entHit || !entHit.entity) return false;
@@ -687,10 +697,23 @@ export function createBlockInteraction(deps) {
     }
 
     /**
-     * スマホタップ用: モブ専用操作 -> モブ近接攻撃の順で即座に評価
+     * スマホタップ用: トロッコ乗降 -> モブ専用操作 -> モブ近接攻撃の順で即座に評価
      */
     function handleTapAttackEntity() {
         if (getPlayerData().data.gameMode === GAME_MODES.SPECTATOR) return false;
+        const mcMgr = (typeof getMinecartManager === "function") ? getMinecartManager() : null;
+        if (mcMgr) {
+            camera.getWorldDirection(_camDir);
+            const blkHit = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
+            const maxDist = blkHit ? blkHit.distance : ENTITY_ATTACK_RANGE;
+            const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxDist);
+            if (cartHit && cartHit.cart) {
+                if (mcMgr.getRidingCart() === cartHit.cart) mcMgr.dismountPlayer();
+                else mcMgr.mountPlayer(cartHit.cart);
+                getFirstPersonHand().triggerSwing();
+                return true;
+            }
+        }
         const heldCfg = blockConfigFastArray[getActiveBlockType()];
         if (tryInteractHeldItemWithMob(heldCfg)) return true;
         return tryAttackEntity();
@@ -779,6 +802,22 @@ export function createBlockInteraction(deps) {
 
         const activeBlockType = getActiveBlockType();
         if (action === "place") {
+            const mcMgr = (typeof getMinecartManager === "function") ? getMinecartManager() : null;
+            if (mcMgr) {
+                camera.getWorldDirection(_camDir);
+                const blkHitForCart = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
+                const maxCartDist = blkHitForCart ? blkHitForCart.distance : ENTITY_ATTACK_RANGE;
+                const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxCartDist);
+                if (cartHit && cartHit.cart) {
+                    if (mcMgr.getRidingCart() === cartHit.cart) mcMgr.dismountPlayer();
+                    else mcMgr.mountPlayer(cartHit.cart);
+                    getFirstPersonHand().triggerSwing();
+                    stopInteraction("right");
+                    stopInteraction("touch");
+                    return;
+                }
+            }
+
             const heldCfg = blockConfigFastArray[activeBlockType];
             if (heldCfg && heldCfg.isArmor === true) {
                 const slotIdx = getSelectedHotbarIndex();
@@ -1005,6 +1044,31 @@ export function createBlockInteraction(deps) {
         const placeBlockId = activeBlockType;
         const newBlockCfg = getBlockConfiguration(placeBlockId);
         if (!newBlockCfg || placeBlockId === blockTypes.SKY) return;
+
+        // トロッコアイテム: レール上へ右クリック設置
+        if (newBlockCfg.isMinecartItem === true) {
+            const mcMgr = (typeof getMinecartManager === "function") ? getMinecartManager() : null;
+            const hitBlockCfg = blockConfigFastArray[hit.blockId];
+            if (mcMgr && hitBlockCfg && hitBlockCfg.isRail === true) {
+                if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                    const heldSlot = invUI.getSelectedSlotItem();
+                    if (!heldSlot || heldSlot.count <= 0) return;
+                }
+                const shape = getBlockStateProp(hit.blockId, hit.metadata, "shape") || "north_south";
+                const spawnY = (shape.startsWith("ascending_")) ? (hit.y + 0.5625) : (hit.y + 0.0625);
+                const initYaw = (shape === "east_west" || shape === "ascending_east" || shape === "ascending_west")
+                    ? (Math.PI * 0.5)
+                    : 0;
+                mcMgr.spawn(hit.x + 0.5, spawnY, hit.z + 0.5, { yaw: initYaw });
+                if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                    invUI.consumeSelectedSlot(1);
+                }
+                hand.triggerSwing();
+            }
+            stopInteraction("right");
+            stopInteraction("touch");
+            return;
+        }
 
         // スポーンエッグ
         if (newBlockCfg.isSpawnEgg === true && newBlockCfg.spawnMobType) {

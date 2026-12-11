@@ -61,6 +61,7 @@ let ID_MUSHROOM_RED = 0, ID_MUSHROOM_BROWN = 0, ID_VINE = 0, ID_SNOW_LAYER = 0;
 const _decoTopY = new Int16Array(256);
 const _decoLandY = new Int16Array(256);
 const _gridSlots = new Array(9).fill(null);
+const _gridFlat = new Array(9).fill(null);
 
 function encodeChunkKey(cx, cz) {
     return ((cx & 0xFFFF) << 16) | (cz & 0xFFFF);
@@ -74,11 +75,17 @@ function getRawLocalState(raw) {
     return rawToLocalState[raw & 0xFFFF];
 }
 
+function calcMaxSyFromSparse(sparse) {
+    if (!sparse || sparse.length < 2) return 15;
+    const activeMask = (sparse[0] | sparse[1]) & 0xFFFF;
+    return activeMask !== 0 ? (31 - Math.clz32(activeMask)) : 0;
+}
+
 // ======================================================
 // チャンクキャッシュ管理 ＆ 装飾／積雪実行
 // ======================================================
-// 直近利用チャンクのみフラット配列で保持する LRU キャッシュ（最大 32 チャンク = 4MB、連続装飾の展開/圧縮往復を約90%削減）
-const MAX_RESIDENT_FLAT = 32;
+// 直近利用チャンクをフラット配列で保持する LRU キャッシュ（最大 128 チャンク = 16MB、外周展開時の展開/圧縮スラッシングを根絶）
+const MAX_RESIDENT_FLAT = 128;
 const flatPool = [];
 const flatLru = new Set();
 
@@ -90,9 +97,23 @@ function touchFlatLru(entry) {
 function syncSparseFromFlat(entry) {
     if (!entry || !entry.flatData) return;
     if (entry.flatDirty || !entry.sparseData) {
-        entry.sparseData = packSparseVoxels(entry.flatData);
+        entry.sparseData = packSparseVoxels(entry.flatData, entry.maxSy);
         entry.flatDirty = false;
     }
+}
+
+function packEntryForTransfer(entry) {
+    if (entry.flatData) {
+        if (!entry.flatDirty && entry.sparseData) {
+            const existing = entry.sparseData;
+            entry.sparseData = null;
+            return existing;
+        }
+        entry.sparseData = null;
+        entry.flatDirty = true;
+        return packSparseVoxels(entry.flatData, entry.maxSy);
+    }
+    return new Uint16Array(entry.sparseData);
 }
 
 function releaseFlatFromEntry(entry, saveSparse = true) {
@@ -145,6 +166,7 @@ function getOrCreateChunkEntry(cx, cz) {
             sparseData: null,
             flatData: data,
             flatDirty: true,
+            maxSy: 7,
             biome24,
             featuresDone: false,
             decoratedDone: false,
@@ -193,17 +215,21 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
     const biomeRuleConfig = FEATURE_RULES[sampleBiome.id] ?? FEATURE_RULES[sampleBiome.name] ?? FEATURE_RULES['Default'];
     if (!biomeRuleConfig) return;
 
-    for (let i = 0; i < 9; i++) _gridSlots[i] = null;
+    for (let i = 0; i < 9; i++) {
+        _gridSlots[i] = null;
+        _gridFlat[i] = null;
+    }
     _gridSlots[4] = entry;
+    _gridFlat[4] = centerData;
 
     const ensureSlot = (dx, dz) => {
         const slot = dx * 3 + dz;
-        let e = _gridSlots[slot];
-        if (!e) {
-            e = getOrCreateChunkEntry((cx + dx - 1) | 0, (cz + dz - 1) | 0);
+        if (!_gridSlots[slot]) {
+            const e = getOrCreateChunkEntry((cx + dx - 1) | 0, (cz + dz - 1) | 0);
             _gridSlots[slot] = e;
+            _gridFlat[slot] = ensureFlatData(e);
         }
-        return e;
+        return slot;
     };
 
     const getBlockWorld = (wx, wy, wz) => {
@@ -215,19 +241,24 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
         }
         const dx = (wx >> 4) - cx + 1;
         const dz = (wz >> 4) - cz + 1;
-        const e = (dx >= 0 && dx <= 2 && dz >= 0 && dz <= 2)
-            ? ensureSlot(dx, dz)
-            : getOrCreateChunkEntry(wx >> 4, wz >> 4);
-        const eData = ensureFlatData(e);
+        let eData;
+        if (dx >= 0 && dx <= 2 && dz >= 0 && dz <= 2) {
+            eData = _gridFlat[ensureSlot(dx, dz)];
+        } else {
+            eData = ensureFlatData(getOrCreateChunkEntry(wx >> 4, wz >> 4));
+        }
         return getRawBlockId(eData[wy | ((wz & 15) << 8) | ((wx & 15) << 12)]);
     };
 
     const topYArr = _decoTopY;
     const landYArr = _decoLandY;
     let hasAnyLand = false;
+    const center32 = new Uint32Array(centerData.buffer, 0, 32768);
 
     const scanHeights = () => {
         hasAnyLand = false;
+        const maxScanY = Math.min(191, ((entry.maxSy + 1) << 4) - 1);
+        const maxY32Off = maxScanY >>> 1;
         for (let lz = 0; lz < 16; lz++) {
             const zOff = lz << 8;
             const rowOff = lz << 4;
@@ -237,14 +268,16 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
                 let landY = -1;
                 let foundTop = false;
 
-                let y = 191;
-                while (y >= 7) {
-                    if (
-                        (centerData[colBase | y] | centerData[colBase | (y - 1)] | centerData[colBase | (y - 2)] | centerData[colBase | (y - 3)] |
-                            centerData[colBase | (y - 4)] | centerData[colBase | (y - 5)] | centerData[colBase | (y - 6)] | centerData[colBase | (y - 7)]) !== 0
-                    ) break;
-                    y -= 8;
+                const minY32 = colBase >>> 1;
+                let y32 = minY32 + maxY32Off;
+                while (y32 >= minY32 + 3 && (center32[y32] | center32[y32 - 1] | center32[y32 - 2] | center32[y32 - 3]) === 0) {
+                    y32 -= 4;
                 }
+                while (y32 >= minY32 && center32[y32] === 0) y32--;
+                let y = ((y32 - minY32) << 1) + 1;
+                if (y > maxScanY) y = maxScanY;
+                if (y >= 1 && centerData[colBase | y] === 0) y--;
+
                 for (; y >= 1; y--) {
                     const raw = centerData[colBase | y];
                     if (raw === 0) continue;
@@ -283,6 +316,8 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
                 entry.flatDirty = true;
                 recordTouchedSent(touchedSentMap, entry, wy);
                 if (packed !== 0) {
+                    const sy = wy >> 4;
+                    if (sy > entry.maxSy) entry.maxSy = sy;
                     const cIdx = (lzLocal << 4) | lxLocal;
                     if ((wy + 1) > topYArr[cIdx]) topYArr[cIdx] = wy + 1;
                 }
@@ -292,12 +327,19 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
 
         const dx = (wx >> 4) - cx + 1;
         const dz = (wz >> 4) - cz + 1;
-        const nEntry = (dx >= 0 && dx <= 2 && dz >= 0 && dz <= 2)
-            ? ensureSlot(dx, dz)
-            : getOrCreateChunkEntry(wx >> 4, wz >> 4);
-        if (nEntry.playerMod) return;
+        let nEntry;
+        let dataArray;
+        if (dx >= 0 && dx <= 2 && dz >= 0 && dz <= 2) {
+            const slot = ensureSlot(dx, dz);
+            nEntry = _gridSlots[slot];
+            if (nEntry.playerMod) return;
+            dataArray = _gridFlat[slot];
+        } else {
+            nEntry = getOrCreateChunkEntry(wx >> 4, wz >> 4);
+            if (nEntry.playerMod) return;
+            dataArray = ensureFlatData(nEntry);
+        }
 
-        const dataArray = ensureFlatData(nEntry);
         const idx = (wy | ((wz & 15) << 8) | ((wx & 15) << 12)) | 0;
         const oldRaw = dataArray[idx];
         const currentId = getRawBlockId(oldRaw);
@@ -306,6 +348,10 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
             if (oldRaw === packed) return;
             dataArray[idx] = packed;
             nEntry.flatDirty = true;
+            if (packed !== 0) {
+                const sy = wy >> 4;
+                if (sy > nEntry.maxSy) nEntry.maxSy = sy;
+            }
             recordTouchedSent(touchedSentMap, nEntry, wy);
         }
     };
@@ -644,6 +690,10 @@ function applySnowLayerWorker(entry) {
     if (!hasPotentialSnow) return;
 
     const centerData = ensureFlatData(entry);
+    const center32 = new Uint32Array(centerData.buffer, 0, 32768);
+    const maxScanY = Math.min(192, ((entry.maxSy + 1) << 4) - 1);
+    const maxY32Off = maxScanY >>> 1;
+    const seaY32Off = seaLevel >>> 1;
 
     for (let lz = 0; lz < 16; lz++) {
         const wz = baseZ + lz;
@@ -655,14 +705,17 @@ function applySnowLayerWorker(entry) {
 
             const wx = baseX + lx;
             const colBase = (lz << 8) | (lx << 12);
-            let y = 192;
-            while (y >= seaLevel + 7) {
-                if (
-                    (centerData[colBase | y] | centerData[colBase | (y - 1)] | centerData[colBase | (y - 2)] | centerData[colBase | (y - 3)] |
-                        centerData[colBase | (y - 4)] | centerData[colBase | (y - 5)] | centerData[colBase | (y - 6)] | centerData[colBase | (y - 7)]) !== 0
-                ) break;
-                y -= 8;
+            const minY32 = colBase >>> 1;
+            const seaY32 = minY32 + seaY32Off;
+            let y32 = minY32 + maxY32Off;
+            while (y32 >= seaY32 + 3 && (center32[y32] | center32[y32 - 1] | center32[y32 - 2] | center32[y32 - 3]) === 0) {
+                y32 -= 4;
             }
+            while (y32 >= seaY32 && center32[y32] === 0) y32--;
+            let y = ((y32 - minY32) << 1) + 1;
+            if (y > maxScanY) y = maxScanY;
+            if (y >= seaLevel && centerData[colBase | y] === 0) y--;
+
             for (; y >= seaLevel; y--) {
                 const raw = centerData[colBase | y];
                 if (raw === 0) continue;
@@ -681,6 +734,8 @@ function applySnowLayerWorker(entry) {
                     if (isSnowyAt(bCfg, snowY, wx, wz)) {
                         if (isOpaqueBlock[topId] === 1 || isLeavesBlock[topId] === 1) {
                             centerData[colBase | snowY] = snowLayerRaw;
+                            const snowSy = snowY >> 4;
+                            if (snowSy > entry.maxSy) entry.maxSy = snowSy;
                             if (topId === ID_GRASS && snowyGrassRaw !== 0) {
                                 centerData[colBase | y] = snowyGrassRaw;
                             }
@@ -782,6 +837,7 @@ self.onmessage = (e) => {
             sparseData,
             flatData: null,
             flatDirty: false,
+            maxSy: calcMaxSyFromSparse(sparseData),
             biome24: msg.biome24Buffer ? new Uint8Array(msg.biome24Buffer) : null,
             featuresDone: !!msg.featuresDone,
             decoratedDone: !!msg.decoratedDone,
@@ -841,25 +897,22 @@ self.onmessage = (e) => {
         centerEntry.sentToMain = true;
         touchedSentMap.delete(key);
 
-        // 送信対象のみ疎パックを最新化し、周囲チャンクは次チャンク装飾のため LRU 内に展開保持
-        syncSparseFromFlat(centerEntry);
-
+        // LRU 内に展開保持中のチャンクは二重コピーせず転送用疎パックを直接生成してゼロコピー送信
         const transferables = [];
-        const outCopy = new Uint16Array(centerEntry.sparseData);
-        transferables.push(outCopy.buffer);
+        const outPacked = packEntryForTransfer(centerEntry);
+        transferables.push(outPacked.buffer);
 
         const touchedUpdates = [];
         for (const rec of touchedSentMap.values()) {
-            syncSparseFromFlat(rec.entry);
-            const uCopy = new Uint16Array(rec.entry.sparseData);
-            transferables.push(uCopy.buffer);
+            const uPacked = packEntryForTransfer(rec.entry);
+            transferables.push(uPacked.buffer);
             touchedUpdates.push({
                 key: rec.entry.key,
                 cx: rec.entry.cx,
                 cz: rec.entry.cz,
                 minY: rec.minY,
                 maxY: rec.maxY,
-                buffer: uCopy.buffer
+                buffer: uPacked.buffer
             });
         }
 
@@ -873,7 +926,7 @@ self.onmessage = (e) => {
             cx,
             cz,
             isSparse: true,
-            buffer: outCopy.buffer,
+            buffer: outPacked.buffer,
             featuresDoneKeys: outFeaturesDoneKeys,
             blockEntities: outBlockEntities,
             touchedUpdates

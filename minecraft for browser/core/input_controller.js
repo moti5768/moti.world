@@ -121,6 +121,7 @@ export function createInputController(deps) {
     let isOpenedFromPause = false;
     let touchInitialized = false;
     let onReleaseTouchState = null;
+    let onClearTouchSneak = null;
 
     // カスタマイズ可能なキーボード＆マウス動作設定
     let keybinds = { ...FALLBACK_KEYBINDS };
@@ -579,6 +580,15 @@ export function createInputController(deps) {
         stopInteraction("left", true);
         stopInteraction("right", true);
         stopInteraction("touch", true);
+    }
+
+    function clearSneakInput() {
+        kbSneakToggled = false;
+        keys["shift"] = false;
+        setSneakActive(false);
+        if (typeof onClearTouchSneak === "function") {
+            onClearTouchSneak();
+        }
     }
 
     function updatePauseUI() {
@@ -1048,6 +1058,12 @@ export function createInputController(deps) {
             if (actionBtnKind === null) {
                 stopInteraction("touch", !!cancelled);
             }
+        };
+
+        onClearTouchSneak = () => {
+            sneakToggled = false;
+            syncTouchToggleVisuals();
+            if (btnActionSneak) btnActionSneak.classList.remove("is-pressed");
         };
 
         onReleaseTouchState = () => {
@@ -1706,6 +1722,7 @@ export function createInputController(deps) {
         bindCanvasTouchControls,
         stopInteraction,
         releaseAllActiveInputs,
+        clearSneakInput,
         updatePauseUI
     };
 }

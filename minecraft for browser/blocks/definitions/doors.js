@@ -40,7 +40,7 @@ registerPlacementRule("trapdoor", (cfg, camDir, rawNormal, intersectPoint) => {
 });
 
 // トラップドア1行量産ヘルパー（Java Edition TrapDoorBlock 準拠：powered を BlockState 永続化）
-function trapdoorBlock(name, fallbackTexture = "textures/blocks/planks_oak.png", { hardness = 3.0, canHandOpen = true, ...options } = {}) {
+export function trapdoorBlock(name, fallbackTexture = "textures/blocks/planks_oak.png", { hardness = 3.0, canHandOpen = true, ...options } = {}) {
     return {
         name,
         blockstateFolder: TRAPDOOR_BLOCKSTATE_FOLDER,
@@ -131,7 +131,7 @@ function isReplaceableForDoorUpper(blockId) {
 }
 
 // ドア1行量産ヘルパー（今後 iron_door 等は canHandOpen: false を渡すだけで追加可能）
-function doorBlock(name, fallbackTexture, { hardness = 3.0, canHandOpen = true, itemIcon = null, ...options } = {}) {
+export function doorBlock(name, fallbackTexture, { hardness = 3.0, canHandOpen = true, itemIcon = null, ...options } = {}) {
     return {
         name,
         blockstateFolder: DOOR_BLOCKSTATE_FOLDER,

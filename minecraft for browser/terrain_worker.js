@@ -67,7 +67,8 @@ self.onmessage = (e) => {
             BIOME_LIST,
             biome24
         );
-        const packed = packSparseVoxels(_terrainScratch);
+        // ベース地形は Y=0..127 (sy=0..7) のみ生成するため、空確定の sy=8..15 を走査スキップ
+        const packed = packSparseVoxels(_terrainScratch, 7);
         self.postMessage({
             type: "chunk",
             gen: msg.gen,

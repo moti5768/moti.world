@@ -962,7 +962,7 @@ export function createFeaturesEngine({
 
             const next = makeCoordRng(worldX, baseY, worldZ, 0x7ED15);
             const height = 4 + (next() % 3);
-            if (!hasStructureClearance(baseX, baseY, baseZ, 3, height, getBlock)) return;
+            if (!hasStructureClearance(baseX, baseY, baseZ, 2, height, getBlock)) return;
 
             if (getBlock) {
                 const below = getBlock(baseX, baseY - 1, baseZ) & 0xFFF;

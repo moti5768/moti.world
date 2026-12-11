@@ -92,6 +92,8 @@ const _customIdxScratch = new Uint16Array(4096);
 const _crossIdxScratch = new Uint16Array(4096);
 const _rotLogIdxScratch = new Uint16Array(4096);
 const _bakedIdxScratch = new Uint16Array(4096);
+const _liqCornerH = new Float32Array(289);
+const _liqCornerKey = new Int32Array(289);
 let _innerLeafStamp = 2;
 
 // Java Edition VisGraph 準拠 6面間通り抜け可視マスク判定（world/vis_graph.js と完全共有）
@@ -110,8 +112,8 @@ function acquireBatch() {
         b.iCount = 0;
         return b;
     }
-    const initV = 256;
-    const initI = 384;
+    const initV = 1024;
+    const initI = 1536;
     return {
         pos: new Float32Array(initV * 3),
         col: new Uint8Array(initV * 3),
@@ -184,7 +186,7 @@ function releaseUsedBatches() {
         if (b) {
             b.vCount = 0;
             b.iCount = 0;
-            if (_batchPool.length < 32 && b.vCap <= 8192) {
+            if (_batchPool.length < 32 && b.vCap <= 32768) {
                 _batchPool.push(b);
             }
             _matBatches[mid] = null;
@@ -1057,7 +1059,7 @@ function buildChunkInWorker(msg) {
                 const isFullOpaque = (opaqueCount === 4096);
                 const sliceStep = isFullOpaque ? 15 : 1;
 
-                // 1-A. Y軸スライス（完全不透明ブロック塊は上下の境界面2層のみ走査）
+                // 1-A. Y軸スライス（完全不透明ブロック塊は上下の境界面2層のみ走査・両隣不透明セルを即スキップ）
                 for (let y = secMinY; y <= secMaxY; y = (y + sliceStep) | 0) {
                     let hasPos = false;
                     let hasNeg = false;
@@ -1066,28 +1068,32 @@ function buildChunkInWorker(msg) {
                         const rowOff = z << 4;
                         const zShift = z << 8;
                         for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                            const cellIdx = rowOff | x;
                             const vIdx = y | zShift | (x << 12);
                             const raw = voxelData[vIdx];
-                            if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
-                                _greedyMaskPos[cellIdx] = 0;
-                                _greedyMaskNeg[cellIdx] = 0;
-                                continue;
-                            }
+                            if (raw === 0) continue;
+                            const fl = rawFlags[raw];
+                            if ((fl & FLAG_GREEDY_CUBE) === 0) continue;
+
+                            const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
+                            const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
+                            const upBlocked = (upRaw !== 0 && (rawFlags[upRaw] & FLAG_OPAQUE) !== 0);
+                            const dnBlocked = (dnRaw !== 0 && (rawFlags[dnRaw] & FLAG_OPAQUE) !== 0);
+                            if (upBlocked && dnBlocked) continue;
 
                             const styleId = rawToCubeStyle[raw];
-                            if (styleId === 0) {
-                                _greedyMaskPos[cellIdx] = 0;
-                                _greedyMaskNeg[cellIdx] = 0;
-                                continue;
-                            }
+                            if (styleId === 0) continue;
 
-                            const fl = rawFlags[raw];
                             const myType = rawToBlockId[raw];
                             const isLeaf = (fl & FLAG_LEAVES) !== 0;
                             const isInnerLeaf = isLeaf && (fastLeaves || isInnerLeafAt(x, y, z));
                             const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
                             const myCs = (fl & FLAG_CULL_SAME);
+
+                            const showUp = !upBlocked && shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z);
+                            const showDn = !dnBlocked && shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z);
+                            if (!showUp && !showDn) continue;
+
+                            const cellIdx = rowOff | x;
                             const matBase = styleId * 6;
                             const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
                             const bCellIdx = (z << 4) | x;
@@ -1097,8 +1103,7 @@ function buildChunkInWorker(msg) {
                                     : (((biomeIds[bCellIdx] + 1) & 15) << 16))
                                 : 0;
 
-                            const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
-                            if (shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z)) {
+                            if (showUp) {
                                 const mId = matTable[matBase + 2];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1106,15 +1111,10 @@ function buildChunkInWorker(msg) {
                                     const upLight = (y < H_MAX) ? lightMap[vIdx + 1] : 0xF0;
                                     _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | upLight) >>> 0;
                                     hasPos = true;
-                                } else {
-                                    _greedyMaskPos[cellIdx] = 0;
                                 }
-                            } else {
-                                _greedyMaskPos[cellIdx] = 0;
                             }
 
-                            const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
-                            if (shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z)) {
+                            if (showDn) {
                                 const mId = matTable[matBase + 3];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1122,11 +1122,7 @@ function buildChunkInWorker(msg) {
                                     const dnLight = (y > 0) ? lightMap[vIdx - 1] : 0;
                                     _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | dnLight) >>> 0;
                                     hasNeg = true;
-                                } else {
-                                    _greedyMaskNeg[cellIdx] = 0;
                                 }
-                            } else {
-                                _greedyMaskNeg[cellIdx] = 0;
                             }
                         }
                     }
@@ -1135,7 +1131,7 @@ function buildChunkInWorker(msg) {
                     if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, CH_S, 3, y, 0);
                 }
 
-                // 1-B. X軸スライス（完全不透明ブロック塊は x=0, 15 の境界面のみ走査）
+                // 1-B. X軸スライス（完全不透明ブロック塊は x=0, 15 の境界面のみ走査・両隣不透明セルを即スキップ）
                 const vSizeXZ = secMaxY - secMinY + 1;
                 for (let x = 0; x < CH_S; x = (x + sliceStep) | 0) {
                     let hasPos = false;
@@ -1146,28 +1142,32 @@ function buildChunkInWorker(msg) {
                         const y = secMinY + ly;
                         const rowOff = ly << 4;
                         for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                            const cellIdx = rowOff | z;
                             const vIdx = y | (z << 8) | xShift;
                             const raw = voxelData[vIdx];
-                            if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
-                                _greedyMaskPos[cellIdx] = 0;
-                                _greedyMaskNeg[cellIdx] = 0;
-                                continue;
-                            }
+                            if (raw === 0) continue;
+                            const fl = rawFlags[raw];
+                            if ((fl & FLAG_GREEDY_CUBE) === 0) continue;
+
+                            const pxRaw = (x < 15) ? voxelData[vIdx + STRIDE_X] : getRawPadded(16, y, z);
+                            const nxRaw = (x > 0) ? voxelData[vIdx - STRIDE_X] : getRawPadded(-1, y, z);
+                            const pxBlocked = (pxRaw !== 0 && (rawFlags[pxRaw] & FLAG_OPAQUE) !== 0);
+                            const nxBlocked = (nxRaw !== 0 && (rawFlags[nxRaw] & FLAG_OPAQUE) !== 0);
+                            if (pxBlocked && nxBlocked) continue;
 
                             const styleId = rawToCubeStyle[raw];
-                            if (styleId === 0) {
-                                _greedyMaskPos[cellIdx] = 0;
-                                _greedyMaskNeg[cellIdx] = 0;
-                                continue;
-                            }
+                            if (styleId === 0) continue;
 
-                            const fl = rawFlags[raw];
                             const myType = rawToBlockId[raw];
                             const isLeaf = (fl & FLAG_LEAVES) !== 0;
                             const isInnerLeaf = isLeaf && (fastLeaves || isInnerLeafAt(x, y, z));
                             const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
                             const myCs = (fl & FLAG_CULL_SAME);
+
+                            const showPx = !pxBlocked && shouldShowFace(myType, myOp, myCs, pxRaw, x + 1, y, z);
+                            const showNx = !nxBlocked && shouldShowFace(myType, myOp, myCs, nxRaw, x - 1, y, z);
+                            if (!showPx && !showNx) continue;
+
+                            const cellIdx = rowOff | z;
                             const matBase = styleId * 6;
                             const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
                             const bCellIdx = (z << 4) | x;
@@ -1177,8 +1177,7 @@ function buildChunkInWorker(msg) {
                                     : (((biomeIds[bCellIdx] + 1) & 15) << 16))
                                 : 0;
 
-                            const pxRaw = (x < 15) ? voxelData[vIdx + STRIDE_X] : getRawPadded(16, y, z);
-                            if (shouldShowFace(myType, myOp, myCs, pxRaw, x + 1, y, z)) {
+                            if (showPx) {
                                 const mId = matTable[matBase + 0];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1186,15 +1185,10 @@ function buildChunkInWorker(msg) {
                                     const pxLight = (x < 15) ? lightMap[vIdx + STRIDE_X] : getLightPadded(16, y, z);
                                     _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | pxLight) >>> 0;
                                     hasPos = true;
-                                } else {
-                                    _greedyMaskPos[cellIdx] = 0;
                                 }
-                            } else {
-                                _greedyMaskPos[cellIdx] = 0;
                             }
 
-                            const nxRaw = (x > 0) ? voxelData[vIdx - STRIDE_X] : getRawPadded(-1, y, z);
-                            if (shouldShowFace(myType, myOp, myCs, nxRaw, x - 1, y, z)) {
+                            if (showNx) {
                                 const mId = matTable[matBase + 1];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1202,11 +1196,7 @@ function buildChunkInWorker(msg) {
                                     const nxLight = (x > 0) ? lightMap[vIdx - STRIDE_X] : getLightPadded(-1, y, z);
                                     _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | nxLight) >>> 0;
                                     hasNeg = true;
-                                } else {
-                                    _greedyMaskNeg[cellIdx] = 0;
                                 }
-                            } else {
-                                _greedyMaskNeg[cellIdx] = 0;
                             }
                         }
                     }
@@ -1215,7 +1205,7 @@ function buildChunkInWorker(msg) {
                     if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 1, x, secMinY);
                 }
 
-                // 1-C. Z軸スライス（完全不透明ブロック塊は z=0, 15 の境界面のみ走査）
+                // 1-C. Z軸スライス（完全不透明ブロック塊は z=0, 15 の境界面のみ走査・両隣不透明セルを即スキップ）
                 for (let z = 0; z < CH_S; z = (z + sliceStep) | 0) {
                     let hasPos = false;
                     let hasNeg = false;
@@ -1225,28 +1215,32 @@ function buildChunkInWorker(msg) {
                         const y = secMinY + ly;
                         const rowOff = ly << 4;
                         for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                            const cellIdx = rowOff | x;
                             const vIdx = y | zShift | (x << 12);
                             const raw = voxelData[vIdx];
-                            if (raw === 0 || (rawFlags[raw] & FLAG_GREEDY_CUBE) === 0) {
-                                _greedyMaskPos[cellIdx] = 0;
-                                _greedyMaskNeg[cellIdx] = 0;
-                                continue;
-                            }
+                            if (raw === 0) continue;
+                            const fl = rawFlags[raw];
+                            if ((fl & FLAG_GREEDY_CUBE) === 0) continue;
+
+                            const pzRaw = (z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawPadded(x, y, 16);
+                            const nzRaw = (z > 0) ? voxelData[vIdx - STRIDE_Z] : getRawPadded(x, y, -1);
+                            const pzBlocked = (pzRaw !== 0 && (rawFlags[pzRaw] & FLAG_OPAQUE) !== 0);
+                            const nzBlocked = (nzRaw !== 0 && (rawFlags[nzRaw] & FLAG_OPAQUE) !== 0);
+                            if (pzBlocked && nzBlocked) continue;
 
                             const styleId = rawToCubeStyle[raw];
-                            if (styleId === 0) {
-                                _greedyMaskPos[cellIdx] = 0;
-                                _greedyMaskNeg[cellIdx] = 0;
-                                continue;
-                            }
+                            if (styleId === 0) continue;
 
-                            const fl = rawFlags[raw];
                             const myType = rawToBlockId[raw];
                             const isLeaf = (fl & FLAG_LEAVES) !== 0;
                             const isInnerLeaf = isLeaf && (fastLeaves || isInnerLeafAt(x, y, z));
                             const myOp = isInnerLeaf ? 1 : (fl & FLAG_OPAQUE);
                             const myCs = (fl & FLAG_CULL_SAME);
+
+                            const showPz = !pzBlocked && shouldShowFace(myType, myOp, myCs, pzRaw, x, y, z + 1);
+                            const showNz = !nzBlocked && shouldShowFace(myType, myOp, myCs, nzRaw, x, y, z - 1);
+                            if (!showPz && !showNz) continue;
+
+                            const cellIdx = rowOff | x;
                             const matBase = styleId * 6;
                             const matTable = isInnerLeaf ? styleLeafCoreMats : styleFaceMats;
                             const bCellIdx = (z << 4) | x;
@@ -1256,8 +1250,7 @@ function buildChunkInWorker(msg) {
                                     : (((biomeIds[bCellIdx] + 1) & 15) << 16))
                                 : 0;
 
-                            const pzRaw = (z < 15) ? voxelData[vIdx + STRIDE_Z] : getRawPadded(x, y, 16);
-                            if (shouldShowFace(myType, myOp, myCs, pzRaw, x, y, z + 1)) {
+                            if (showPz) {
                                 const mId = matTable[matBase + 4];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1265,15 +1258,10 @@ function buildChunkInWorker(msg) {
                                     const pzLight = (z < 15) ? lightMap[vIdx + STRIDE_Z] : getLightPadded(x, y, 16);
                                     _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | pzLight) >>> 0;
                                     hasPos = true;
-                                } else {
-                                    _greedyMaskPos[cellIdx] = 0;
                                 }
-                            } else {
-                                _greedyMaskPos[cellIdx] = 0;
                             }
 
-                            const nzRaw = (z > 0) ? voxelData[vIdx - STRIDE_Z] : getRawPadded(x, y, -1);
-                            if (shouldShowFace(myType, myOp, myCs, nzRaw, x, y, z - 1)) {
+                            if (showNz) {
                                 const mId = matTable[matBase + 5];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1281,11 +1269,7 @@ function buildChunkInWorker(msg) {
                                     const nzLight = (z > 0) ? lightMap[vIdx - STRIDE_Z] : getLightPadded(x, y, -1);
                                     _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | nzLight) >>> 0;
                                     hasNeg = true;
-                                } else {
-                                    _greedyMaskNeg[cellIdx] = 0;
                                 }
-                            } else {
-                                _greedyMaskNeg[cellIdx] = 0;
                             }
                         }
                     }
@@ -1802,9 +1786,19 @@ function buildChunkInWorker(msg) {
                     return true;
                 };
 
+                const getLiquidCornerHeightCached = (cxCorner, yVal, czCorner, myType) => {
+                    const cIdx = czCorner * 17 + cxCorner;
+                    if (_liqCornerKey[cIdx] === myType) return _liqCornerH[cIdx];
+                    const h = computeLiquidCornerHeight(cxCorner, yVal, czCorner, myType);
+                    _liqCornerKey[cIdx] = myType;
+                    _liqCornerH[cIdx] = h;
+                    return h;
+                };
+
                 for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
                     let hasTop = false;
                     let hasBot = false;
+                    let liqCornerCacheInit = false;
                     const wyWorld = bedrockLevel + y;
 
                     for (let z = 0; z < CH_S; z = (z + 1) | 0) {
@@ -1844,10 +1838,14 @@ function buildChunkInWorker(msg) {
                                 h00 = h10 = h11 = h01 = 1.0;
                                 _greedyMaskPos[cellIdx] = 0;
                             } else {
-                                h00 = computeLiquidCornerHeight(x, y, z, myType);
-                                h10 = computeLiquidCornerHeight(x + 1, y, z, myType);
-                                h11 = computeLiquidCornerHeight(x + 1, y, z + 1, myType);
-                                h01 = computeLiquidCornerHeight(x, y, z + 1, myType);
+                                if (!liqCornerCacheInit) {
+                                    _liqCornerKey.fill(-1);
+                                    liqCornerCacheInit = true;
+                                }
+                                h00 = getLiquidCornerHeightCached(x, y, z, myType);
+                                h10 = getLiquidCornerHeightCached(x + 1, y, z, myType);
+                                h11 = getLiquidCornerHeightCached(x + 1, y, z + 1, myType);
+                                h01 = getLiquidCornerHeightCached(x, y, z + 1, myType);
 
                                 const flatRef = LIQUID_HEIGHTS[myRank] || 0.88;
                                 const isFlatTop = (

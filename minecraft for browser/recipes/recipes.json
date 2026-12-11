@@ -821,6 +821,207 @@
                 "key": "EMERALD",
                 "count": 9
             }
+        },
+        {
+            "id": "iron_door",
+            "type": "crafting_shaped",
+            "pattern": [
+                "II",
+                "II",
+                "II"
+            ],
+            "key": {
+                "I": "IRON_INGOT"
+            },
+            "result": {
+                "key": "IRON_DOOR",
+                "count": 3
+            }
+        },
+        {
+            "id": "iron_trapdoor",
+            "type": "crafting_shaped",
+            "pattern": [
+                "II",
+                "II"
+            ],
+            "key": {
+                "I": "IRON_INGOT"
+            },
+            "result": {
+                "key": "IRON_TRAPDOOR",
+                "count": 1
+            }
+        },
+        {
+            "id": "oak_fence_gate",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SPS",
+                "SPS"
+            ],
+            "key": {
+                "S": "STICK",
+                "P": "PLANKS_OAK"
+            },
+            "result": {
+                "key": "OAK_FENCE_GATE",
+                "count": 1
+            }
+        },
+        {
+            "id": "birch_fence_gate",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SPS",
+                "SPS"
+            ],
+            "key": {
+                "S": "STICK",
+                "P": "PLANKS_BIRCH"
+            },
+            "result": {
+                "key": "BIRCH_FENCE_GATE",
+                "count": 1
+            }
+        },
+        {
+            "id": "dropper",
+            "type": "crafting_shaped",
+            "pattern": [
+                "CCC",
+                "C C",
+                "CRC"
+            ],
+            "key": {
+                "C": "COBBLE_STONE",
+                "R": "REDSTONE_WIRE"
+            },
+            "result": {
+                "key": "DROPPER",
+                "count": 1
+            }
+        },
+        {
+            "id": "dispenser",
+            "type": "crafting_shaped",
+            "pattern": [
+                "CCC",
+                "CBC",
+                "CRC"
+            ],
+            "key": {
+                "C": "COBBLE_STONE",
+                "B": "BOW",
+                "R": "REDSTONE_WIRE"
+            },
+            "result": {
+                "key": "DISPENSER",
+                "count": 1
+            }
+        },
+        {
+            "id": "hopper",
+            "type": "crafting_shaped",
+            "pattern": [
+                "I I",
+                "ICI",
+                " I "
+            ],
+            "key": {
+                "I": "IRON_INGOT",
+                "C": "CHEST"
+            },
+            "result": {
+                "key": "HOPPER",
+                "count": 1
+            }
+        },
+        {
+            "id": "rail",
+            "type": "crafting_shaped",
+            "pattern": [
+                "I I",
+                "ISI",
+                "I I"
+            ],
+            "key": {
+                "I": "IRON_INGOT",
+                "S": "STICK"
+            },
+            "result": {
+                "key": "RAIL",
+                "count": 16
+            }
+        },
+        {
+            "id": "powered_rail",
+            "type": "crafting_shaped",
+            "pattern": [
+                "G G",
+                "GSG",
+                "GRG"
+            ],
+            "key": {
+                "G": "GOLD_INGOT",
+                "S": "STICK",
+                "R": "REDSTONE_WIRE"
+            },
+            "result": {
+                "key": "POWERED_RAIL",
+                "count": 6
+            }
+        },
+        {
+            "id": "detector_rail",
+            "type": "crafting_shaped",
+            "pattern": [
+                "I I",
+                "IPI",
+                "IRI"
+            ],
+            "key": {
+                "I": "IRON_INGOT",
+                "P": "STONE_PRESSURE_PLATE",
+                "R": "REDSTONE_WIRE"
+            },
+            "result": {
+                "key": "DETECTOR_RAIL",
+                "count": 6
+            }
+        },
+        {
+            "id": "activator_rail",
+            "type": "crafting_shaped",
+            "pattern": [
+                "ISI",
+                "ITI",
+                "ISI"
+            ],
+            "key": {
+                "I": "IRON_INGOT",
+                "S": "STICK",
+                "T": "REDSTONE_TORCH"
+            },
+            "result": {
+                "key": "ACTIVATOR_RAIL",
+                "count": 6
+            }
+        },
+        {
+            "id": "minecart",
+            "type": "crafting_shaped",
+            "pattern": [
+                "I I",
+                "III"
+            ],
+            "key": {
+                "I": "IRON_INGOT"
+            },
+            "result": {
+                "key": "MINECART",
+                "count": 1
+            }
         }
     ],
     "smelting": [
@@ -917,6 +1118,8 @@
         "CHEST": 300,
         "PLANKS_OAK_FENCE": 300,
         "PLANKS_BIRCH_FENCE": 300,
+        "OAK_FENCE_GATE": 300,
+        "BIRCH_FENCE_GATE": 300,
         "PLANKS_OAK_STAIRS": 300,
         "PLANKS_BIRCH_STAIRS": 300,
         "OAK_TRAPDOOR": 300,
