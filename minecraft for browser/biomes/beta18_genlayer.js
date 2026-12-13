@@ -998,7 +998,10 @@ export function createBeta18BiomeGenerator(seed = 0, biomeSize = 4) {
             const key = ((cx & 0xFFFF) << 16) | (cz & 0xFFFF);
 
             let arr = chunkCache.get(key);
-            if (!arr) {
+            if (arr) {
+                chunkCache.delete(key);
+                chunkCache.set(key, arr);
+            } else {
                 intCache.reset();
                 const pooled = finalLayer.getInts(cx << 4, cz << 4, 16, 16);
                 arr = new Uint8Array(256);

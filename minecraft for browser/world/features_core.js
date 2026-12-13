@@ -589,7 +589,6 @@ export function createFeaturesEngine({
                 }
             }
 
-            const leafOverwrite = !fromSapling;
             let cornerIdx = 0;
 
             for (let y = height - 3; y <= height; y++) {
@@ -607,7 +606,7 @@ export function createFeaturesEngine({
                             cornerIdx = (cornerIdx + 1) & 31;
                             if (skipCorner) continue;
                         }
-                        setBlock(baseX + x, baseY + y, baseZ + z, ID_LEAVES, leafOverwrite);
+                        setBlock(baseX + x, baseY + y, baseZ + z, ID_LEAVES, false);
                     }
                 }
             }
@@ -819,7 +818,7 @@ export function createFeaturesEngine({
                     for (let z = -curRadius; z <= curRadius; z++) {
                         const absZ = Math.abs(z);
                         if (absX === curRadius && absZ === curRadius && curRadius > 0) continue;
-                        setBlock(baseX + x, y, baseZ + z, ID_LEAVES, true);
+                        setBlock(baseX + x, y, baseZ + z, ID_LEAVES, false);
                     }
                 }
 

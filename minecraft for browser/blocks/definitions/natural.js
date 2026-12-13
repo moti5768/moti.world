@@ -1,22 +1,69 @@
 "use strict";
-import { getBlockStateProp, setBlockStateProp, packRawBlock, getRawBlockId, getRawLocalState } from '../../blockstate.js';
+import {
+    getBlockStateProp,
+    setBlockStateProp,
+    packRawBlock,
+    getRawBlockId,
+    getRawLocalState
+} from '../../blockstate.js';
 import { createBox, getCustomCollision } from '../collision.js';
-import { BLOCK_TYPES, defineBlocks, getBlockConfiguration, getValidVineFaceMask } from '../registry.js';
+import {
+    BLOCK_TYPES,
+    SUPPORT_TYPES,
+    canSupportTop,
+    defineBlocks,
+    getBlockConfiguration,
+    getValidVineFaceMask
+} from '../registry.js';
+import {
+    WORLD_HEIGHT,
+    isReplaceableBlock,
+    isSoilBlock,
+    getMaxLight,
+    matchesPartnerState,
+    placeVerticalPairUpper,
+    destroyVerticalPair
+} from './shared.js';
 
 const CACTUS_COLLISION = Object.freeze([
     createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)
 ]);
 
+function isSnowBlock(id) {
+    return id === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && id === BLOCK_TYPES.SNOW_LAYER);
+}
+
 function isCactusBlockedByNeighbor(blockId) {
     if (blockId === BLOCK_TYPES.SKY || blockId === BLOCK_TYPES.WATER) return false;
     if (blockId === BLOCK_TYPES.LAVA) return true;
     const cfg = getBlockConfiguration(blockId);
-    if (!cfg) return false;
-    return cfg.collision !== false || cfg.isOpaqueCube === true;
+    return !!(cfg && (cfg.collision !== false || cfg.isOpaqueCube === true));
 }
 
-// クロス植物の1行量産ヘルパー
-function plant(name, texture, size, offsetY, overwrite = false) {
+function hasCactusBlockingNeighbor(x, y, z, getBlockId) {
+    return (
+        isCactusBlockedByNeighbor(getBlockId(x + 1, y, z)) ||
+        isCactusBlockedByNeighbor(getBlockId(x - 1, y, z)) ||
+        isCactusBlockedByNeighbor(getBlockId(x, y, z + 1)) ||
+        isCactusBlockedByNeighbor(getBlockId(x, y, z - 1))
+    );
+}
+
+function stoneVariant(name, texture, fallbackTexture, creativeTab = null) {
+    const def = {
+        name,
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: { all: texture },
+        fallbackTexture
+    };
+    if (creativeTab) def.creativeTab = creativeTab;
+    return def;
+}
+
+function plant(name, texture, size, offsetY, overwrite = false, extra = null) {
     return {
         name,
         textures: { all: texture },
@@ -31,147 +78,76 @@ function plant(name, texture, size, offsetY, overwrite = false) {
         screenFill: false,
         previewType: "2D",
         selectionSize: { x: size, y: offsetY * 2, z: size },
-        selectionOffset: { x: 0.5, y: offsetY, z: 0.5 }
+        selectionOffset: { x: 0.5, y: offsetY, z: 0.5 },
+        ...extra
     };
 }
 
-function isReplaceableForDoublePlant(blockId) {
-    if (blockId === BLOCK_TYPES.SKY) return true;
-    const cfg = getBlockConfiguration(blockId);
-    return !!(cfg && (cfg.overwrite === true || cfg.geometryType === "water"));
-}
-
-// Java Edition DoublePlantBlock 準拠の 2マス高さ植物ヘルパー（上下ペア自動設置＆連鎖破壊）
+// Java Edition DoublePlantBlock 準拠（上下ペア自動設置＆連鎖破壊）
 function doublePlantBlock(name, bottomTex, topTex, { biomeTint = null, overwrite = false, extra = null } = {}) {
     return {
-        name,
+        ...plant(name, bottomTex, 0.8, 0.5, overwrite),
         creativeTab: "natural",
         biomeTint,
         properties: { half: ['lower', 'upper'] },
         defaultState: { half: "lower" },
         previewState: { half: "upper" },
         previewTexture: topTex,
-        textures: { all: bottomTex },
         stateVariants: {
-            "half=lower": {
-                biomeTint,
-                textures: { all: bottomTex }
-            },
-            "half=upper": {
-                biomeTint,
-                textures: { all: topTex }
-            }
+            "half=lower": { biomeTint, textures: { all: bottomTex } },
+            "half=upper": { biomeTint, textures: { all: topTex } }
         },
-        collision: false,
-        geometryType: "cross",
-        transparent: true,
-        lightOpacity: 0,
-        overwrite,
-        hardness: 0.0,
-        customCollision: () => getCustomCollision("cross"),
-        cullAdjacentFaces: false,
-        screenFill: false,
-        previewType: "2D",
-        selectionSize: { x: 0.8, y: 1.0, z: 0.8 },
-        selectionOffset: { x: 0.5, y: 0.5, z: 0.5 },
         canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
-            const half = getBlockStateProp(cfg.id, meta, "half");
-            if (half === "upper") {
-                if (wy <= 0) return false;
-                if (typeof getRawFn === "function") {
-                    const belowRaw = getRawFn(wx, wy - 1, wz);
-                    if (getRawBlockId(belowRaw) !== cfg.id) return false;
-                    return getBlockStateProp(cfg.id, getRawLocalState(belowRaw), "half") === "lower";
-                }
-                return getBlockIdFn(wx, wy - 1, wz) === cfg.id;
+            if (getBlockStateProp(cfg.id, meta, "half") === "upper") {
+                return wy > 0 && matchesPartnerState(wx, wy - 1, wz, cfg.id, "half", "lower", getBlockIdFn, getRawFn);
             }
-
-            if (wy <= 0 || wy >= 255) return false;
-            const belowId = getBlockIdFn(wx, wy - 1, wz);
-            if (
-                belowId !== BLOCK_TYPES.GRASS &&
-                belowId !== BLOCK_TYPES.DIRT &&
-                (!BLOCK_TYPES.FARMLAND || belowId !== BLOCK_TYPES.FARMLAND)
-            ) {
+            if (wy <= 0 || wy >= WORLD_HEIGHT - 1 || !isSoilBlock(getBlockIdFn(wx, wy - 1, wz))) {
                 return false;
             }
-
-            const aboveId = getBlockIdFn(wx, wy + 1, wz);
-            const alreadyPlaced = (getBlockIdFn(wx, wy, wz) === cfg.id);
-            if (alreadyPlaced) {
-                if (typeof getRawFn === "function") {
-                    const aboveRaw = getRawFn(wx, wy + 1, wz);
-                    if (getRawBlockId(aboveRaw) !== cfg.id) return false;
-                    return getBlockStateProp(cfg.id, getRawLocalState(aboveRaw), "half") === "upper";
-                }
-                return aboveId === cfg.id;
+            if (getBlockIdFn(wx, wy, wz) === cfg.id) {
+                return matchesPartnerState(wx, wy + 1, wz, cfg.id, "half", "upper", getBlockIdFn, getRawFn);
             }
-            return aboveId === cfg.id || isReplaceableForDoublePlant(aboveId);
+            const aboveId = getBlockIdFn(wx, wy + 1, wz);
+            return aboveId === cfg.id || isReplaceableBlock(aboveId);
         },
-        onAfterPlace: ({ x, y, z, blockId, state, setBlock }) => {
-            if (getBlockStateProp(blockId, state, "half") !== "lower") return;
-            if (y + 1 >= 256) return;
-            const upperState = setBlockStateProp(blockId, state, "half", "upper");
-            setBlock(x, y + 1, z, packRawBlock(blockId, upperState), {
-                notifyNC: false,
-                notifyRedstone: false
-            });
-        },
+        onAfterPlace: placeVerticalPairUpper,
+        onDestroy: destroyVerticalPair,
         ...extra
     };
+}
+
+function advanceSaplingStage({ x, y, z, blockId, state, setBlock, growFeature }, featureName) {
+    const stage = getBlockStateProp(blockId, state, "stage") | 0;
+    if (stage === 0) {
+        setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "stage", 1)), true);
+    } else if (typeof growFeature === "function") {
+        growFeature(featureName, x, y, z);
+    }
 }
 
 function saplingBlock(name, texture, featureName, extra = null) {
     return {
         ...plant(name, texture, 0.8, 0.4, false),
         properties: { stage: { min: 0, max: 1, default: 0 } },
-        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
-            if (wy <= 0 || wy >= 255) return false;
-            const belowId = getBlockIdFn(wx, wy - 1, wz);
-            return (
-                belowId === BLOCK_TYPES.GRASS ||
-                belowId === BLOCK_TYPES.DIRT ||
-                (BLOCK_TYPES.FARMLAND && belowId === BLOCK_TYPES.FARMLAND)
-            );
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) =>
+            wy > 0 && wy < WORLD_HEIGHT - 1 && isSoilBlock(getBlockIdFn(wx, wy - 1, wz)),
+        onRandomTick: (ctx) => {
+            if (getMaxLight(ctx.getLightLevel, ctx.x, ctx.y, ctx.z, ctx.skyDarken) < 9) return;
+            if ((ctx.nextRng() % 3) !== 0) return;
+            advanceSaplingStage(ctx, featureName);
         },
-        onRandomTick: ({ x, y, z, blockId, state, getLightLevel, setBlock, nextRng, growFeature }) => {
-            const light = getLightLevel(x, y, z);
-            if (light < 0) return;
-            const sky = (light >> 4) & 15;
-            const blk = light & 15;
-            if ((sky > blk ? sky : blk) < 9) return;
-            if ((nextRng() % 3) !== 0) return;
-
-            const stage = getBlockStateProp(blockId, state, "stage") | 0;
-            if (stage === 0) {
-                const nextMeta = setBlockStateProp(blockId, state, "stage", 1);
-                setBlock(x, y, z, packRawBlock(blockId, nextMeta), true);
-            } else if (typeof growFeature === "function") {
-                growFeature(featureName, x, y, z);
-            }
-        },
-        onBoneMeal: ({ x, y, z, blockId, state, setBlock, growFeature }) => {
-            // Java Edition SaplingBlock#isBonemealSuccess 準拠: 45% の確率で成長段階が進行
-            if (Math.random() >= 0.45) return true;
-            const stage = getBlockStateProp(blockId, state, "stage") | 0;
-            if (stage === 0) {
-                const nextMeta = setBlockStateProp(blockId, state, "stage", 1);
-                setBlock(x, y, z, packRawBlock(blockId, nextMeta), true);
-                return true;
-            }
-            if (typeof growFeature === "function") {
-                growFeature(featureName, x, y, z);
-            }
+        onBoneMeal: (ctx) => {
+            if (Math.random() < 0.45) advanceSaplingStage(ctx, featureName);
             return true;
         },
         ...extra
     };
 }
 
-// Java Edition LeavesBlock 準拠: 葉伝いにマンハッタン距離 6 以内で原木に繋がっているかゼロGC判定
+// Java Edition LeavesBlock 準拠: マンハッタン距離 6 以内で原木接続をゼロGC BFS 判定
 const LEAF_MAX_LOG_DIST = 6;
-const LEAF_BFS_SPAN = LEAF_MAX_LOG_DIST * 2 + 1; // 13
-const LEAF_BFS_CELLS = LEAF_BFS_SPAN * LEAF_BFS_SPAN * LEAF_BFS_SPAN; // 2197
+const LEAF_BFS_SPAN = LEAF_MAX_LOG_DIST * 2 + 1;
+const LEAF_BFS_CELLS = LEAF_BFS_SPAN * LEAF_BFS_SPAN * LEAF_BFS_SPAN;
 const _leafVisited = new Uint32Array(LEAF_BFS_CELLS);
 const _leafQueue = new Int16Array(LEAF_BFS_CELLS);
 const _leafDistQueue = new Uint8Array(LEAF_BFS_CELLS);
@@ -191,10 +167,9 @@ function isLeafSupportedByLog(ox, oy, oz, getBlockId) {
     _leafVisited[startIdx] = stamp;
 
     let head = 0;
-    let tail = 0;
-    _leafQueue[tail] = startIdx;
-    _leafDistQueue[tail] = 0;
-    tail++;
+    let tail = 1;
+    _leafQueue[0] = startIdx;
+    _leafDistQueue[0] = 0;
 
     while (head < tail) {
         const curIdx = _leafQueue[head];
@@ -216,22 +191,18 @@ function isLeafSupportedByLog(ox, oy, oz, getBlockId) {
             const nlx = lx + _LEAF_DX[d];
             const nly = ly + _LEAF_DY[d];
             const nlz = lz + _LEAF_DZ[d];
-            if (
-                nlx < 0 || nlx >= LEAF_BFS_SPAN ||
-                nly < 0 || nly >= LEAF_BFS_SPAN ||
-                nlz < 0 || nlz >= LEAF_BFS_SPAN
-            ) continue;
-
+            if (nlx < 0 || nlx >= LEAF_BFS_SPAN || nly < 0 || nly >= LEAF_BFS_SPAN || nlz < 0 || nlz >= LEAF_BFS_SPAN) {
+                continue;
+            }
             const nIdx = (nlx * LEAF_BFS_SPAN + nly) * LEAF_BFS_SPAN + nlz;
             if (_leafVisited[nIdx] === stamp) continue;
             _leafVisited[nIdx] = stamp;
 
             const ny = wy + _LEAF_DY[d];
-            if (ny < 0 || ny >= 256) continue;
+            if (ny < 0 || ny >= WORLD_HEIGHT) continue;
 
             const bid = getBlockId(wx + _LEAF_DX[d], ny, wz + _LEAF_DZ[d]);
-            // 未ロードチャンクに接触した場合は原木がある可能性を残し誤消滅を防止
-            if (bid < 0) return true;
+            if (bid < 0) return true; // 未ロードチャンク境界は誤消滅防止
             if (bid === BLOCK_TYPES.SKY) continue;
 
             const nCfg = getBlockConfiguration(bid);
@@ -262,14 +233,19 @@ function leavesBlock(name, texture, extra = null) {
         onPlace: ({ blockId, state }) => setBlockStateProp(blockId, state, "persistent", true),
         onRandomTick: ({ x, y, z, blockId, state, getBlockId, decayBlock }) => {
             if (getBlockStateProp(blockId, state, "persistent")) return;
-            if (isLeafSupportedByLog(x, y, z, getBlockId)) return;
-            if (typeof decayBlock === "function") {
+            if (!isLeafSupportedByLog(x, y, z, getBlockId) && typeof decayBlock === "function") {
                 decayBlock(x, y, z, blockId, state);
             }
         },
         ...extra
     };
 }
+
+const GRASS_NORMAL_TEX = Object.freeze({
+    top: "textures/blocks/grass_top.png",
+    side: "textures/blocks/grass_side.png",
+    bottom: "textures/blocks/dirt.png"
+});
 
 defineBlocks({
     SKY: {
@@ -290,20 +266,12 @@ defineBlocks({
         biomeTint: "grass",
         sideOverlay: "textures/blocks/grass_side_overlay.png",
         properties: { snowy: false },
-        textures: {
-            top: "textures/blocks/grass_top.png",
-            side: "textures/blocks/grass_side.png",
-            bottom: "textures/blocks/dirt.png"
-        },
+        textures: GRASS_NORMAL_TEX,
         stateVariants: {
             "snowy=false": {
                 biomeTint: "grass",
                 sideOverlay: "textures/blocks/grass_side_overlay.png",
-                textures: {
-                    top: "textures/blocks/grass_top.png",
-                    side: "textures/blocks/grass_side.png",
-                    bottom: "textures/blocks/dirt.png"
-                }
+                textures: GRASS_NORMAL_TEX
             },
             "snowy=true": {
                 biomeTint: null,
@@ -315,74 +283,68 @@ defineBlocks({
                 }
             }
         },
-        onPlace: ({ x, y, z, blockId, state, getBlockId }) => {
-            const aboveId = getBlockId(x, y + 1, z);
-            const shouldBeSnowy = (aboveId === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && aboveId === BLOCK_TYPES.SNOW_LAYER));
-            return setBlockStateProp(blockId, state, "snowy", shouldBeSnowy);
-        },
+        onPlace: ({ x, y, z, blockId, state, getBlockId }) =>
+            setBlockStateProp(blockId, state, "snowy", isSnowBlock(getBlockId(x, y + 1, z))),
         onNeighborChange: ({ x, y, z, blockId, state, getBlockId }) => {
-            const aboveId = getBlockId(x, y + 1, z);
-            const shouldBeSnowy = (aboveId === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && aboveId === BLOCK_TYPES.SNOW_LAYER));
-            if (getBlockStateProp(blockId, state, "snowy") !== shouldBeSnowy) {
-                return setBlockStateProp(blockId, state, "snowy", shouldBeSnowy);
-            }
-            return null;
+            const snowy = isSnowBlock(getBlockId(x, y + 1, z));
+            return getBlockStateProp(blockId, state, "snowy") !== snowy
+                ? setBlockStateProp(blockId, state, "snowy", snowy)
+                : null;
         },
-        onRandomTick: ({ x, y, z, blockId, state, getBlockId, getLightOpacity, getLightLevel, setBlock, nextRng, chunkHeight }) => {
+        onBoneMeal: ({ x, y, z, chunkHeight = WORLD_HEIGHT, getBlockId, setWorldBlock }) => {
+            if (y + 1 >= chunkHeight || getBlockId(x, y + 1, z) !== BLOCK_TYPES.SKY) return false;
+            let placedAny = false;
+            for (let attempt = 0; attempt < 24; attempt++) {
+                const gx = x + ((Math.random() * 5) | 0) - 2;
+                const gz = z + ((Math.random() * 5) | 0) - 2;
+                const gy = y + 1 + ((Math.random() * 3) | 0) - 1;
+                if (gy <= 1 || gy >= chunkHeight - 1) continue;
+                if (getBlockId(gx, gy, gz) !== BLOCK_TYPES.SKY) continue;
+                if (getBlockId(gx, gy - 1, gz) !== BLOCK_TYPES.GRASS) continue;
+                let plantId = BLOCK_TYPES.TALLGRASS || 0;
+                if (Math.random() < 0.12) {
+                    plantId = (Math.random() < 0.5 && BLOCK_TYPES.FLOWER)
+                        ? BLOCK_TYPES.FLOWER
+                        : (BLOCK_TYPES.FLOWER_ROSE || plantId);
+                }
+                if (plantId > 0 && setWorldBlock(gx, gy, gz, plantId)) {
+                    placedAny = true;
+                }
+            }
+            return placedAny;
+        },
+        onRandomTick: ({ x, y, z, blockId, state, skyDarken, getBlockId, getLightOpacity, getLightLevel, setBlock, nextRng, chunkHeight }) => {
             const aboveId = getBlockId(x, y + 1, z);
             if (aboveId < 0) return;
 
-            const isAboveSnow = (aboveId === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && aboveId === BLOCK_TYPES.SNOW_LAYER));
-            if (isAboveSnow) {
+            if (isSnowBlock(aboveId)) {
                 if (!getBlockStateProp(blockId, state, "snowy")) {
-                    const nextMeta = setBlockStateProp(blockId, state, "snowy", true);
-                    setBlock(x, y, z, packRawBlock(blockId, nextMeta));
+                    setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", true)));
                 }
                 return;
             }
-
             if (getLightOpacity(aboveId) >= 15 || aboveId === BLOCK_TYPES.WATER || aboveId === BLOCK_TYPES.LAVA) {
                 setBlock(x, y, z, BLOCK_TYPES.DIRT);
                 return;
             }
-
             if (getBlockStateProp(blockId, state, "snowy")) {
-                const nextMeta = setBlockStateProp(blockId, state, "snowy", false);
-                setBlock(x, y, z, packRawBlock(blockId, nextMeta));
+                setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", false)));
             }
-
-            const aboveLight = getLightLevel(x, y + 1, z);
-            if (aboveLight < 0) return;
-            const sky = (aboveLight >> 4) & 15;
-            const blk = aboveLight & 15;
-            if ((sky > blk ? sky : blk) < 9) return;
+            if (getMaxLight(getLightLevel, x, y + 1, z, skyDarken) < 9) return;
 
             const r = nextRng();
             const tx = x + ((r % 3) - 1);
             const tz = z + ((((r >>> 4) | 0) % 3) - 1);
             const ty = y + ((((r >>> 8) | 0) % 4) - 1);
-            if (ty <= 0 || ty >= chunkHeight - 1) return;
-
-            if (getBlockId(tx, ty, tz) !== BLOCK_TYPES.DIRT) return;
+            if (ty <= 0 || ty >= chunkHeight - 1 || getBlockId(tx, ty, tz) !== BLOCK_TYPES.DIRT) return;
 
             const targetAboveId = getBlockId(tx, ty + 1, tz);
             if (targetAboveId < 0) return;
-            const isTargetSnow = (targetAboveId === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && targetAboveId === BLOCK_TYPES.SNOW_LAYER));
+            const isTargetSnow = isSnowBlock(targetAboveId);
             if (!isTargetSnow && getLightOpacity(targetAboveId) >= 2) return;
+            if (getMaxLight(getLightLevel, tx, ty + 1, tz, skyDarken) < 4) return;
 
-            const targetAboveLight = getLightLevel(tx, ty + 1, tz);
-            if (targetAboveLight < 0) return;
-            const tSky = (targetAboveLight >> 4) & 15;
-            const tBlk = targetAboveLight & 15;
-            if ((tSky > tBlk ? tSky : tBlk) < 4) return;
-
-            const spreadMeta = setBlockStateProp(
-                BLOCK_TYPES.GRASS,
-                0,
-                "snowy",
-                isTargetSnow
-            );
-            setBlock(tx, ty, tz, packRawBlock(BLOCK_TYPES.GRASS, spreadMeta));
+            setBlock(tx, ty, tz, packRawBlock(BLOCK_TYPES.GRASS, setBlockStateProp(BLOCK_TYPES.GRASS, 0, "snowy", isTargetSnow)));
         }
     },
 
@@ -415,10 +377,8 @@ defineBlocks({
         cullAdjacentFaces: true,
         screenFill: false,
         onDestroy: ({ x, y, z, isSurvival, getRaw, setBlock }) => {
-            // Java Edition IceBlock#playerDestroy 準拠: サバイバル破壊時、真下に固体または液体があれば水源化
             if (!isSurvival || y <= 0 || !BLOCK_TYPES.WATER) return;
-            const belowRaw = getRaw(x, y - 1, z);
-            const belowId = getRawBlockId(belowRaw);
+            const belowId = getRawBlockId(getRaw(x, y - 1, z));
             if (belowId === BLOCK_TYPES.SKY) return;
             const belowCfg = getBlockConfiguration(belowId);
             if (belowCfg && (belowCfg.collision !== false || belowCfg.geometryType === "water")) {
@@ -426,18 +386,11 @@ defineBlocks({
             }
         },
         onRandomTick: ({ x, y, z, getLightLevel, setBlock, setWorldBlock }) => {
-            // Java Edition IceBlock#randomTick 準拠: ブロック光(松明等) 11 以上で水源へ融解（日光では溶けない）
             const light = getLightLevel(x, y, z);
-            if (light < 0) return;
-            const blockLight = light & 15;
-            if (blockLight > 10 && BLOCK_TYPES.WATER) {
-                const waterRaw = packRawBlock(BLOCK_TYPES.WATER, 0);
-                if (typeof setWorldBlock === "function") {
-                    setWorldBlock(x, y, z, waterRaw, { persist: false });
-                } else {
-                    setBlock(x, y, z, waterRaw);
-                }
-            }
+            if (light < 0 || (light & 15) <= 10 || !BLOCK_TYPES.WATER) return;
+            const waterRaw = packRawBlock(BLOCK_TYPES.WATER, 0);
+            if (typeof setWorldBlock === "function") setWorldBlock(x, y, z, waterRaw, { persist: false });
+            else setBlock(x, y, z, waterRaw);
         }
     },
     SNOW_LAYER: {
@@ -464,39 +417,19 @@ defineBlocks({
         previewType: "3D",
         pistonPushReaction: "destroy",
         canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
-            if (wy <= 0 || wy >= 255) return false;
-            const belowId = getBlockIdFn(wx, wy - 1, wz);
-            if (belowId <= 0 || belowId === BLOCK_TYPES.SKY || belowId === BLOCK_TYPES.WATER || belowId === BLOCK_TYPES.LAVA) {
-                return false;
+            if (wy <= 0 || wy >= WORLD_HEIGHT - 1) return false;
+            // 統一支持 API (FULL 上面・透過キューブ除外) ＋ 葉ブロック許可
+            if (canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: false })) {
+                return true;
             }
-            if (belowId === BLOCK_TYPES.SNOW_LAYER) {
-                if (typeof getRawFn !== "function") return false;
-                const belowRaw = getRawFn(wx, wy - 1, wz);
-                const belowLayers = getBlockStateProp(belowId, getRawLocalState(belowRaw), "layers") | 0;
-                return belowLayers >= 8;
-            }
-            const belowCfg = getBlockConfiguration(belowId);
-            if (!belowCfg) return false;
-            if (belowCfg.isOpaqueCube === true || belowCfg.geometryType === "leaves") return true;
-            if (belowCfg.isSlab === true && typeof getRawFn === "function") {
-                const belowRaw = getRawFn(wx, wy - 1, wz);
-                const slabType = getBlockStateProp(belowId, getRawLocalState(belowRaw), "type");
-                return slabType === "top" || slabType === "double";
-            }
-            return false;
+            const belowCfg = getBlockConfiguration(getBlockIdFn(wx, wy - 1, wz));
+            return !!(belowCfg && belowCfg.geometryType === "leaves");
         },
         onRandomTick: ({ x, y, z, getLightLevel, setBlock, setWorldBlock }) => {
-            // Java Edition SnowLayerBlock#randomTick 準拠: ブロック光(松明等)が11以上で融解（日光では溶けない）
             const light = getLightLevel(x, y, z);
-            if (light < 0) return;
-            const blockLight = light & 15;
-            if (blockLight > 11) {
-                if (typeof setWorldBlock === "function") {
-                    setWorldBlock(x, y, z, BLOCK_TYPES.SKY, { persist: false });
-                } else {
-                    setBlock(x, y, z, BLOCK_TYPES.SKY);
-                }
-            }
+            if (light < 0 || (light & 15) <= 11) return;
+            if (typeof setWorldBlock === "function") setWorldBlock(x, y, z, BLOCK_TYPES.SKY, { persist: false });
+            else setBlock(x, y, z, BLOCK_TYPES.SKY);
         }
     },
     GRAVEL: { name: "gravel", hardness: 0.6, isFallingBlock: true, textures: { all: "textures/blocks/gravel.png" } },
@@ -510,63 +443,12 @@ defineBlocks({
         textures: { all: "textures/blocks/clay.png" },
         fallbackTexture: "textures/blocks/gravel.png"
     },
-    GRANITE: {
-        name: "granite",
-        creativeTab: "natural",
-        hardness: 1.5,
-        harvestTool: "pickaxe",
-        requiresTool: true,
-        minToolTier: 0,
-        textures: { all: "textures/blocks/stone_granite.png" },
-        fallbackTexture: "textures/blocks/stone.png"
-    },
-    POLISHED_GRANITE: {
-        name: "polished_granite",
-        hardness: 1.5,
-        harvestTool: "pickaxe",
-        requiresTool: true,
-        minToolTier: 0,
-        textures: { all: "textures/blocks/stone_granite_smooth.png" },
-        fallbackTexture: "textures/blocks/stone_granite.png"
-    },
-    DIORITE: {
-        name: "diorite",
-        creativeTab: "natural",
-        hardness: 1.5,
-        harvestTool: "pickaxe",
-        requiresTool: true,
-        minToolTier: 0,
-        textures: { all: "textures/blocks/stone_diorite.png" },
-        fallbackTexture: "textures/blocks/stone.png"
-    },
-    POLISHED_DIORITE: {
-        name: "polished_diorite",
-        hardness: 1.5,
-        harvestTool: "pickaxe",
-        requiresTool: true,
-        minToolTier: 0,
-        textures: { all: "textures/blocks/stone_diorite_smooth.png" },
-        fallbackTexture: "textures/blocks/stone_diorite.png"
-    },
-    ANDESITE: {
-        name: "andesite",
-        creativeTab: "natural",
-        hardness: 1.5,
-        harvestTool: "pickaxe",
-        requiresTool: true,
-        minToolTier: 0,
-        textures: { all: "textures/blocks/stone_andesite.png" },
-        fallbackTexture: "textures/blocks/stone.png"
-    },
-    POLISHED_ANDESITE: {
-        name: "polished_andesite",
-        hardness: 1.5,
-        harvestTool: "pickaxe",
-        requiresTool: true,
-        minToolTier: 0,
-        textures: { all: "textures/blocks/stone_andesite_smooth.png" },
-        fallbackTexture: "textures/blocks/stone_andesite.png"
-    },
+    GRANITE: stoneVariant("granite", "textures/blocks/stone_granite.png", "textures/blocks/stone.png", "natural"),
+    POLISHED_GRANITE: stoneVariant("polished_granite", "textures/blocks/stone_granite_smooth.png", "textures/blocks/stone_granite.png"),
+    DIORITE: stoneVariant("diorite", "textures/blocks/stone_diorite.png", "textures/blocks/stone.png", "natural"),
+    POLISHED_DIORITE: stoneVariant("polished_diorite", "textures/blocks/stone_diorite_smooth.png", "textures/blocks/stone_diorite.png"),
+    ANDESITE: stoneVariant("andesite", "textures/blocks/stone_andesite.png", "textures/blocks/stone.png", "natural"),
+    POLISHED_ANDESITE: stoneVariant("polished_andesite", "textures/blocks/stone_andesite_smooth.png", "textures/blocks/stone_andesite.png"),
 
     LOG_OAK: {
         name: "log_oak",
@@ -578,7 +460,6 @@ defineBlocks({
             side: "textures/blocks/log_oak.png"
         }
     },
-
     LOG_BIRCH: {
         name: "log_birch",
         creativeTab: "natural",
@@ -604,7 +485,6 @@ defineBlocks({
             bottom: "textures/blocks/mushroom_block_inside.png"
         }
     },
-
     MUSHROOM_BLOCK_BROWN: {
         name: "brown_mushroom_block",
         creativeTab: "natural",
@@ -615,7 +495,6 @@ defineBlocks({
             bottom: "textures/blocks/mushroom_block_inside.png"
         }
     },
-
     MUSHROOM_STEM: {
         name: "mushroom_stem",
         creativeTab: "natural",
@@ -627,49 +506,31 @@ defineBlocks({
         }
     },
 
-    FLOWER: plant("flower", "textures/blocks/flower.png", 0.4, 0.3, false),
-    FLOWER_ROSE: plant("flower_rose", "textures/blocks/flower_rose.png", 0.4, 0.3, false),
-    FLOWER_BLUE_ORCHID: { ...plant("flower_blue_orchid", "textures/blocks/flower_blue_orchid.png", 0.5, 0.35, false), creativeTab: "natural" },
-    FLOWER_ALLIUM: { ...plant("flower_allium", "textures/blocks/flower_allium.png", 0.5, 0.35, false), creativeTab: "natural" },
-    FLOWER_HOUSTONIA: { ...plant("flower_houstonia", "textures/blocks/flower_houstonia.png", 0.5, 0.3, false), creativeTab: "natural" },
-    FLOWER_TULIP_RED: { ...plant("flower_tulip_red", "textures/blocks/flower_tulip_red.png", 0.4, 0.35, false), creativeTab: "natural" },
-    FLOWER_TULIP_ORANGE: { ...plant("flower_tulip_orange", "textures/blocks/flower_tulip_orange.png", 0.4, 0.35, false), creativeTab: "natural" },
-    FLOWER_TULIP_WHITE: { ...plant("flower_tulip_white", "textures/blocks/flower_tulip_white.png", 0.4, 0.35, false), creativeTab: "natural" },
-    FLOWER_TULIP_PINK: { ...plant("flower_tulip_pink", "textures/blocks/flower_tulip_pink.png", 0.4, 0.35, false), creativeTab: "natural" },
-    FLOWER_OXEYE_DAISY: { ...plant("flower_oxeye_daisy", "textures/blocks/flower_oxeye_daisy.png", 0.5, 0.35, false), creativeTab: "natural" },
-    TALLGRASS: { ...plant("tallgrass", "textures/blocks/tallgrass.png", 0.8, 0.4, true), biomeTint: "grass" },
-    FERN: { ...plant("fern", "textures/blocks/fern.png", 0.8, 0.4, true), creativeTab: "natural", biomeTint: "grass" },
-    DOUBLE_TALLGRASS: doublePlantBlock(
-        "double_tallgrass",
-        "textures/blocks/double_plant_grass_bottom.png",
-        "textures/blocks/double_plant_grass_top.png",
-        { biomeTint: "grass", overwrite: true }
-    ),
-    LARGE_FERN: doublePlantBlock(
-        "large_fern",
-        "textures/blocks/double_plant_fern_bottom.tga",
-        "textures/blocks/double_plant_fern_top.tga",
-        {
-            biomeTint: "grass",
-            overwrite: true,
-            extra: { previewTexture: "textures/blocks/double_plant_fern_carried.png" }
-        }
-    ),
-    ROSE_BUSH: doublePlantBlock(
-        "rose_bush",
-        "textures/blocks/double_plant_rose_bottom.png",
-        "textures/blocks/double_plant_rose_top.png"
-    ),
-    PEONY: doublePlantBlock(
-        "peony",
-        "textures/blocks/double_plant_paeonia_bottom.png",
-        "textures/blocks/double_plant_paeonia_top.png"
-    ),
-    MUSHROOM_RED: plant("mushroom_red", "textures/blocks/mushroom_red.png", 0.5, 0.25, true),
-    MUSHROOM_BROWN: plant("mushroom_brown", "textures/blocks/mushroom_brown.png", 0.5, 0.25, true),
+    FLOWER: plant("flower", "textures/blocks/flower.png", 0.4, 0.3),
+    FLOWER_ROSE: plant("flower_rose", "textures/blocks/flower_rose.png", 0.4, 0.3),
+    FLOWER_BLUE_ORCHID: plant("flower_blue_orchid", "textures/blocks/flower_blue_orchid.png", 0.5, 0.35, false, { creativeTab: "natural" }),
+    FLOWER_ALLIUM: plant("flower_allium", "textures/blocks/flower_allium.png", 0.5, 0.35, false, { creativeTab: "natural" }),
+    FLOWER_HOUSTONIA: plant("flower_houstonia", "textures/blocks/flower_houstonia.png", 0.5, 0.3, false, { creativeTab: "natural" }),
+    FLOWER_TULIP_RED: plant("flower_tulip_red", "textures/blocks/flower_tulip_red.png", 0.4, 0.35, false, { creativeTab: "natural" }),
+    FLOWER_TULIP_ORANGE: plant("flower_tulip_orange", "textures/blocks/flower_tulip_orange.png", 0.4, 0.35, false, { creativeTab: "natural" }),
+    FLOWER_TULIP_WHITE: plant("flower_tulip_white", "textures/blocks/flower_tulip_white.png", 0.4, 0.35, false, { creativeTab: "natural" }),
+    FLOWER_TULIP_PINK: plant("flower_tulip_pink", "textures/blocks/flower_tulip_pink.png", 0.4, 0.35, false, { creativeTab: "natural" }),
+    FLOWER_OXEYE_DAISY: plant("flower_oxeye_daisy", "textures/blocks/flower_oxeye_daisy.png", 0.5, 0.35, false, { creativeTab: "natural" }),
+    TALLGRASS: plant("tallgrass", "textures/blocks/tallgrass.png", 0.8, 0.4, true, { biomeTint: "grass" }),
+    FERN: plant("fern", "textures/blocks/fern.png", 0.8, 0.4, true, { creativeTab: "natural", biomeTint: "grass" }),
+    DOUBLE_TALLGRASS: doublePlantBlock("double_tallgrass", "textures/blocks/double_plant_grass_bottom.png", "textures/blocks/double_plant_grass_top.png", { biomeTint: "grass", overwrite: true }),
+    LARGE_FERN: doublePlantBlock("large_fern", "textures/blocks/double_plant_fern_bottom.tga", "textures/blocks/double_plant_fern_top.tga", {
+        biomeTint: "grass",
+        overwrite: true,
+        extra: { previewTexture: "textures/blocks/double_plant_fern_carried.png" }
+    }),
+    ROSE_BUSH: doublePlantBlock("rose_bush", "textures/blocks/double_plant_rose_bottom.png", "textures/blocks/double_plant_rose_top.png"),
+    PEONY: doublePlantBlock("peony", "textures/blocks/double_plant_paeonia_bottom.png", "textures/blocks/double_plant_paeonia_top.png"),
+    MUSHROOM_RED: plant("mushroom_red", "textures/blocks/mushroom_red.png", 0.5, 0.25, false),
+    MUSHROOM_BROWN: plant("mushroom_brown", "textures/blocks/mushroom_brown.png", 0.5, 0.25, false),
     SAPLING_OAK: saplingBlock("sapling_oak", "textures/blocks/sapling_oak.png", "OAK_TREE"),
     SAPLING_BIRCH: saplingBlock("sapling_birch", "textures/blocks/sapling_birch.png", "BIRCH_TREE", { creativeTab: "natural" }),
-    DEADBUSH: plant("deadbush", "textures/blocks/deadbush.png", 0.8, 0.4, false),
+    DEADBUSH: plant("deadbush", "textures/blocks/deadbush.png", 0.8, 0.4),
 
     CACTUS: {
         name: "cactus",
@@ -691,51 +552,32 @@ defineBlocks({
             bottom: "textures/blocks/cactus_bottom.tga"
         },
         canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
-            if (wy <= 0 || wy >= 255) return false;
+            if (wy <= 0 || wy >= WORLD_HEIGHT - 1) return false;
             const belowId = getBlockIdFn(wx, wy - 1, wz);
             if (belowId !== BLOCK_TYPES.SAND && belowId !== BLOCK_TYPES.CACTUS) return false;
-            if (isCactusBlockedByNeighbor(getBlockIdFn(wx + 1, wy, wz))) return false;
-            if (isCactusBlockedByNeighbor(getBlockIdFn(wx - 1, wy, wz))) return false;
-            if (isCactusBlockedByNeighbor(getBlockIdFn(wx, wy, wz + 1))) return false;
-            if (isCactusBlockedByNeighbor(getBlockIdFn(wx, wy, wz - 1))) return false;
-            return true;
+            return !hasCactusBlockingNeighbor(wx, wy, wz, getBlockIdFn);
         },
         onRandomTick: ({ x, y, z, getBlockId, setBlock, nextRng, chunkHeight }) => {
-            if (y + 1 >= chunkHeight) return;
-            if (getBlockId(x, y + 1, z) !== BLOCK_TYPES.SKY) return;
-            // 下方向に連続するサボテンの高さを数え、最大3段まで成長
-            let height = 1;
-            while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === BLOCK_TYPES.CACTUS) {
-                height++;
-            }
-            if (height >= 3) return;
-            if ((nextRng() & 15) !== 0) return;
-
             const ny = y + 1;
-            if (
-                isCactusBlockedByNeighbor(getBlockId(x + 1, ny, z)) ||
-                isCactusBlockedByNeighbor(getBlockId(x - 1, ny, z)) ||
-                isCactusBlockedByNeighbor(getBlockId(x, ny, z + 1)) ||
-                isCactusBlockedByNeighbor(getBlockId(x, ny, z - 1))
-            ) {
-                return;
-            }
+            if (ny >= chunkHeight || getBlockId(x, ny, z) !== BLOCK_TYPES.SKY) return;
+            let height = 1;
+            while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === BLOCK_TYPES.CACTUS) height++;
+            if (height >= 3 || (nextRng() & 15) !== 0) return;
+            if (hasCactusBlockingNeighbor(x, ny, z, getBlockId)) return;
             setBlock(x, ny, z, BLOCK_TYPES.CACTUS);
         }
     },
 
     SUGAR_CANE: {
-        ...plant("sugar_cane", "textures/blocks/reeds.png", 0.75, 0.5, false),
+        ...plant("sugar_cane", "textures/blocks/reeds.png", 0.75, 0.5),
         creativeTab: "natural",
         biomeTint: "grass",
         supportRule: "none",
         canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
-            if (wy <= 0 || wy >= 255) return false;
+            if (wy <= 0 || wy >= WORLD_HEIGHT - 1) return false;
             const belowId = getBlockIdFn(wx, wy - 1, wz);
             if (belowId === BLOCK_TYPES.SUGAR_CANE) return true;
-            if (belowId !== BLOCK_TYPES.GRASS && belowId !== BLOCK_TYPES.DIRT && belowId !== BLOCK_TYPES.SAND) {
-                return false;
-            }
+            if (belowId !== BLOCK_TYPES.GRASS && belowId !== BLOCK_TYPES.DIRT && belowId !== BLOCK_TYPES.SAND) return false;
             const by = wy - 1;
             return (
                 getBlockIdFn(wx + 1, by, wz) === BLOCK_TYPES.WATER ||
@@ -745,14 +587,10 @@ defineBlocks({
             );
         },
         onRandomTick: ({ x, y, z, getBlockId, setBlock, nextRng, chunkHeight }) => {
-            if (y + 1 >= chunkHeight) return;
-            if (getBlockId(x, y + 1, z) !== BLOCK_TYPES.SKY) return;
+            if (y + 1 >= chunkHeight || getBlockId(x, y + 1, z) !== BLOCK_TYPES.SKY) return;
             let height = 1;
-            while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === BLOCK_TYPES.SUGAR_CANE) {
-                height++;
-            }
-            if (height >= 3) return;
-            if ((nextRng() & 15) !== 0) return;
+            while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === BLOCK_TYPES.SUGAR_CANE) height++;
+            if (height >= 3 || (nextRng() & 15) !== 0) return;
             setBlock(x, y + 1, z, BLOCK_TYPES.SUGAR_CANE);
         }
     },
@@ -787,25 +625,20 @@ defineBlocks({
         previewType: "2D",
         onPlace: ({ x, y, z, state, getRaw }) => {
             const existingRaw = getRaw(x, y, z);
-            if (getRawBlockId(existingRaw) === BLOCK_TYPES.VINE) {
-                return (getRawLocalState(existingRaw) | state) & 31;
-            }
-            return state & 31;
+            return (getRawBlockId(existingRaw) === BLOCK_TYPES.VINE)
+                ? ((getRawLocalState(existingRaw) | state) & 31)
+                : (state & 31);
         },
         onNeighborChange: ({ x, y, z, state, getBlockId, getRaw }) => {
             const nextMask = getValidVineFaceMask(x, y, z, state, getBlockId, getRaw);
-            if (nextMask > 0 && nextMask !== (state & 31)) {
-                return nextMask;
-            }
-            return null;
+            return (nextMask > 0 && nextMask !== (state & 31)) ? nextMask : null;
         },
         onRandomTick: ({ x, y, z, state, getBlockId, setBlock, nextRng }) => {
-            if (y <= 1) return;
-            if ((nextRng() & 3) !== 0) return;
+            if (y <= 1 || (nextRng() & 3) !== 0) return;
             const horizMask = state & 15;
-            if (horizMask === 0) return;
-            if (getBlockId(x, y - 1, z) !== BLOCK_TYPES.SKY) return;
-            setBlock(x, y - 1, z, packRawBlock(BLOCK_TYPES.VINE, horizMask));
+            if (horizMask !== 0 && getBlockId(x, y - 1, z) === BLOCK_TYPES.SKY) {
+                setBlock(x, y - 1, z, packRawBlock(BLOCK_TYPES.VINE, horizMask));
+            }
         }
     },
 
@@ -865,5 +698,19 @@ defineBlocks({
         previewType: "2D",
         selectionSize: { x: 1, y: 0.0625, z: 1 },
         selectionOffset: { x: 0.5, y: 0.03125, z: 0.5 }
+    },
+
+    OBSIDIAN: {
+        name: "obsidian",
+        creativeTab: "natural",
+        textures: { all: "textures/blocks/obsidian.png" },
+        fallbackTexture: "textures/blocks/cobblestone.png",
+        hardness: 50.0,
+        blastResistance: 1200.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 3,
+        pistonPushReaction: "block",
+        redstoneConductive: true
     }
 });

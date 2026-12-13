@@ -62,6 +62,7 @@ const _decoTopY = new Int16Array(256);
 const _decoLandY = new Int16Array(256);
 const _gridSlots = new Array(9).fill(null);
 const _gridFlat = new Array(9).fill(null);
+const _replayBaseScratch = new Uint16Array(65536);
 
 function encodeChunkKey(cx, cz) {
     return ((cx & 0xFFFF) << 16) | (cz & 0xFFFF);
@@ -171,7 +172,9 @@ function getOrCreateChunkEntry(cx, cz) {
             featuresDone: false,
             decoratedDone: false,
             playerMod: false,
-            sentToMain: false
+            sentToMain: false,
+            receivedFeaturesMask: 0,
+            overhangMask: 0
         };
         chunkMap.set(key, entry);
         touchFlatLru(entry);
@@ -179,41 +182,59 @@ function getOrCreateChunkEntry(cx, cz) {
     return entry;
 }
 
-function recordTouchedSent(touchedMap, entry, wy) {
-    if (!entry.sentToMain) return;
+function recordTouchedSent(touchedMap, entry, wy, idx, packed, allowOverwrite, allowLeafOverwrite) {
+    if (!entry.sentToMain || entry.playerMod) return;
     let rec = touchedMap.get(entry.key);
     if (!rec) {
-        touchedMap.set(entry.key, { entry, minY: wy, maxY: wy });
+        rec = { entry, minY: wy, maxY: wy, edits: [] };
+        touchedMap.set(entry.key, rec);
     } else {
         if (wy < rec.minY) rec.minY = wy;
         if (wy > rec.maxY) rec.maxY = wy;
     }
+    const flags = (allowOverwrite ? 1 : 0) | (allowLeafOverwrite ? 2 : 0);
+    rec.edits.push(idx, packed, flags);
 }
 
-function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, touchedSentMap) {
+function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, touchedSentMap, replayOnly = false) {
     const entry = getOrCreateChunkEntry(cx, cz);
-    if (entry.featuresDone) return;
-    entry.featuresDone = true;
-    outFeaturesDoneKeys.push(entry.key);
-    if (entry.playerMod) return;
+    if (!replayOnly) {
+        if (entry.featuresDone || entry.playerMod) return;
+        entry.featuresDone = true;
+        outFeaturesDoneKeys.push(entry.key);
+    }
 
     const baseX = (cx << 4) | 0;
     const baseZ = (cz << 4) | 0;
     const seaLevel = SEA_LEVEL | 0;
-    const centerData = ensureFlatData(entry);
 
+    let centerData;
     let biome24 = entry.biome24;
-    if (!biome24) {
-        const area = terrainEngine.getBiomeArea(baseX - 4, baseZ - 4, 24, 24);
-        biome24 = new Uint8Array(576);
-        for (let i = 0; i < 576; i++) biome24[i] = area[i];
-        entry.biome24 = biome24;
+    let scanMaxSy;
+    if (replayOnly) {
+        centerData = _replayBaseScratch;
+        const needB24 = !biome24;
+        if (needB24) biome24 = new Uint8Array(576);
+        terrainEngine.generateChunkBaseTerrain(cx, cz, centerData, SEA_LEVEL, BLOCK_TYPES, BIOME_LIST, needB24 ? biome24 : null);
+        if (needB24) entry.biome24 = biome24;
+        scanMaxSy = 7;
+    } else {
+        centerData = ensureFlatData(entry);
+        if (!biome24) {
+            const area = terrainEngine.getBiomeArea(baseX - 4, baseZ - 4, 24, 24);
+            biome24 = new Uint8Array(576);
+            for (let i = 0; i < 576; i++) biome24[i] = area[i];
+            entry.biome24 = biome24;
+        }
+        scanMaxSy = entry.maxSy;
     }
     const getLocalBiomeId = (lx, lz) => biome24[((lz + 4) * 24) + (lx + 4)];
 
     const sampleBiome = BIOME_LIST[getLocalBiomeId(8, 8)] || BIOME_LIST[0];
     const biomeRuleConfig = FEATURE_RULES[sampleBiome.id] ?? FEATURE_RULES[sampleBiome.name] ?? FEATURE_RULES['Default'];
     if (!biomeRuleConfig) return;
+
+    let observedOverhangMask = 0;
 
     for (let i = 0; i < 9; i++) {
         _gridSlots[i] = null;
@@ -253,12 +274,10 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
     const topYArr = _decoTopY;
     const landYArr = _decoLandY;
     let hasAnyLand = false;
-    const center32 = new Uint32Array(centerData.buffer, 0, 32768);
 
     const scanHeights = () => {
         hasAnyLand = false;
-        const maxScanY = Math.min(191, ((entry.maxSy + 1) << 4) - 1);
-        const maxY32Off = maxScanY >>> 1;
+        const maxScanY = Math.min(191, ((scanMaxSy + 1) << 4) - 1);
         for (let lz = 0; lz < 16; lz++) {
             const zOff = lz << 8;
             const rowOff = lz << 4;
@@ -268,15 +287,14 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
                 let landY = -1;
                 let foundTop = false;
 
-                const minY32 = colBase >>> 1;
-                let y32 = minY32 + maxY32Off;
-                while (y32 >= minY32 + 3 && (center32[y32] | center32[y32 - 1] | center32[y32 - 2] | center32[y32 - 3]) === 0) {
-                    y32 -= 4;
+                let y = maxScanY;
+                while (
+                    y >= 7 &&
+                    (centerData[colBase | y] | centerData[colBase | (y - 1)] | centerData[colBase | (y - 2)] | centerData[colBase | (y - 3)] |
+                        centerData[colBase | (y - 4)] | centerData[colBase | (y - 5)] | centerData[colBase | (y - 6)] | centerData[colBase | (y - 7)]) === 0
+                ) {
+                    y -= 8;
                 }
-                while (y32 >= minY32 && center32[y32] === 0) y32--;
-                let y = ((y32 - minY32) << 1) + 1;
-                if (y > maxScanY) y = maxScanY;
-                if (y >= 1 && centerData[colBase | y] === 0) y--;
 
                 for (; y >= 1; y--) {
                     const raw = centerData[colBase | y];
@@ -313,13 +331,16 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
                 const packed = blockId & 0xFFFF;
                 if (oldRaw === packed) return;
                 centerData[idx] = packed;
-                entry.flatDirty = true;
-                recordTouchedSent(touchedSentMap, entry, wy);
                 if (packed !== 0) {
                     const sy = wy >> 4;
-                    if (sy > entry.maxSy) entry.maxSy = sy;
+                    if (sy > scanMaxSy) scanMaxSy = sy;
                     const cIdx = (lzLocal << 4) | lxLocal;
                     if ((wy + 1) > topYArr[cIdx]) topYArr[cIdx] = wy + 1;
+                }
+                if (!replayOnly) {
+                    entry.flatDirty = true;
+                    if (scanMaxSy > entry.maxSy) entry.maxSy = scanMaxSy;
+                    recordTouchedSent(touchedSentMap, entry, wy, idx, packed, allowOverwrite, allowLeafOverwrite);
                 }
             }
             return;
@@ -329,31 +350,45 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
         const dz = (wz >> 4) - cz + 1;
         let nEntry;
         let dataArray;
+        let oppBit = 0;
         if (dx >= 0 && dx <= 2 && dz >= 0 && dz <= 2) {
-            const slot = ensureSlot(dx, dz);
-            nEntry = _gridSlots[slot];
-            if (nEntry.playerMod) return;
-            dataArray = _gridFlat[slot];
+            const slot = dx * 3 + dz;
+            observedOverhangMask |= (1 << slot);
+            oppBit = 1 << ((2 - dx) * 3 + (2 - dz));
+            const s = ensureSlot(dx, dz);
+            nEntry = _gridSlots[s];
+            dataArray = _gridFlat[s];
         } else {
             nEntry = getOrCreateChunkEntry(wx >> 4, wz >> 4);
-            if (nEntry.playerMod) return;
             dataArray = ensureFlatData(nEntry);
+        }
+
+        // 保存済みチャンク(playerMod)は完全保護。再投影モード時は未装飾かつ未受信の隣接チャンクのみへ書き込む
+        if (nEntry.playerMod) return;
+        if (replayOnly && (nEntry.decoratedDone || (oppBit !== 0 && (nEntry.receivedFeaturesMask & oppBit) !== 0))) {
+            return;
         }
 
         const idx = (wy | ((wz & 15) << 8) | ((wx & 15) << 12)) | 0;
         const oldRaw = dataArray[idx];
         const currentId = getRawBlockId(oldRaw);
-        if (currentId === ID_SKY || (allowLeafOverwrite && repTbl[currentId] === 1) || allowOverwrite) {
-            const packed = blockId & 0xFFFF;
-            if (oldRaw === packed) return;
-            dataArray[idx] = packed;
-            nEntry.flatDirty = true;
-            if (packed !== 0) {
-                const sy = wy >> 4;
-                if (sy > nEntry.maxSy) nEntry.maxSy = sy;
-            }
-            recordTouchedSent(touchedSentMap, nEntry, wy);
+        if (
+            currentId !== ID_SKY &&
+            !(allowLeafOverwrite && repTbl[currentId] === 1) &&
+            !allowOverwrite
+        ) {
+            return;
         }
+
+        const packed = blockId & 0xFFFF;
+        if (oldRaw === packed) return;
+        dataArray[idx] = packed;
+        nEntry.flatDirty = true;
+        if (packed !== 0) {
+            const sy = wy >> 4;
+            if (sy > nEntry.maxSy) nEntry.maxSy = sy;
+        }
+        recordTouchedSent(touchedSentMap, nEntry, wy, idx, packed, allowOverwrite, allowLeafOverwrite);
     };
 
     const isShadedFast = (wx, wy, wz) => {
@@ -405,6 +440,19 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
 
     // 0-A2. 地下ダンジョンパス
     if (ID_COBBLE && ID_CHEST && ID_SPAWNER) {
+        const canEmitBlockEntityAt = (wx, wz) => {
+            const tcx = wx >> 4, tcz = wz >> 4;
+            if (tcx === cx && tcz === cz) return !replayOnly;
+            const tEntry = chunkMap.get(encodeChunkKey(tcx, tcz));
+            if (!tEntry || tEntry.playerMod) return false;
+            if (replayOnly) {
+                const ddx = tcx - cx + 1, ddz = tcz - cz + 1;
+                const oppBit = (ddx >= 0 && ddx <= 2 && ddz >= 0 && ddz <= 2) ? (1 << ((2 - ddx) * 3 + (2 - ddz))) : 0;
+                if (tEntry.decoratedDone || (oppBit !== 0 && (tEntry.receivedFeaturesMask & oppBit) !== 0)) return false;
+            }
+            return true;
+        };
+
         const dungeonCallbacks = {
             makeChestRaw: (facing) => (chestFacingRaw && chestFacingRaw[facing]) ? chestFacingRaw[facing] : ID_CHEST,
             onPlaceChest: (wx, wy, wz, dRng) => {
@@ -417,14 +465,18 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
                         slots[slotIdx] = { key: item.key, count };
                     }
                 }
-                outBlockEntities.push({ type: "minecraft:chest", x: wx, y: wy, z: wz, data: { slots } });
+                if (canEmitBlockEntityAt(wx, wz)) {
+                    outBlockEntities.push({ type: "minecraft:chest", x: wx, y: wy, z: wz, data: { slots } });
+                }
             },
             onPlaceSpawner: (wx, wy, wz, dRng) => {
                 const pick = dRng.nextInt(4);
                 const mobType = (pick === 0)
                     ? MOB_TYPES.SKELETON
                     : ((pick === 3) ? MOB_TYPES.SPIDER : MOB_TYPES.ZOMBIE);
-                outBlockEntities.push({ type: "minecraft:mob_spawner", x: wx, y: wy, z: wz, data: { mobType, delay: 20 } });
+                if (canEmitBlockEntityAt(wx, wz)) {
+                    outBlockEntities.push({ type: "minecraft:mob_spawner", x: wx, y: wy, z: wz, data: { mobType, delay: 20 } });
+                }
             }
         };
 
@@ -656,6 +708,20 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
             }
         }
     }
+
+    // 実績のはみ出し方向を記録し、存在している3x3隣接チャンクへ「このチャンクからの装飾受信済み」ビットを立てる
+    entry.overhangMask = observedOverhangMask;
+    if (!replayOnly) entry.receivedFeaturesMask |= (1 << 4);
+    for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+            if (dx === 0 && dz === 0) continue;
+            const nEntry = chunkMap.get(encodeChunkKey(cx + dx, cz + dz));
+            if (nEntry && !nEntry.playerMod) {
+                const oppSlot = (1 - dx) * 3 + (1 - dz);
+                nEntry.receivedFeaturesMask |= (1 << oppSlot);
+            }
+        }
+    }
 }
 
 function applySnowLayerWorker(entry) {
@@ -690,10 +756,7 @@ function applySnowLayerWorker(entry) {
     if (!hasPotentialSnow) return;
 
     const centerData = ensureFlatData(entry);
-    const center32 = new Uint32Array(centerData.buffer, 0, 32768);
     const maxScanY = Math.min(192, ((entry.maxSy + 1) << 4) - 1);
-    const maxY32Off = maxScanY >>> 1;
-    const seaY32Off = seaLevel >>> 1;
 
     for (let lz = 0; lz < 16; lz++) {
         const wz = baseZ + lz;
@@ -705,16 +768,14 @@ function applySnowLayerWorker(entry) {
 
             const wx = baseX + lx;
             const colBase = (lz << 8) | (lx << 12);
-            const minY32 = colBase >>> 1;
-            const seaY32 = minY32 + seaY32Off;
-            let y32 = minY32 + maxY32Off;
-            while (y32 >= seaY32 + 3 && (center32[y32] | center32[y32 - 1] | center32[y32 - 2] | center32[y32 - 3]) === 0) {
-                y32 -= 4;
+            let y = maxScanY;
+            while (
+                y >= seaLevel + 7 &&
+                (centerData[colBase | y] | centerData[colBase | (y - 1)] | centerData[colBase | (y - 2)] | centerData[colBase | (y - 3)] |
+                    centerData[colBase | (y - 4)] | centerData[colBase | (y - 5)] | centerData[colBase | (y - 6)] | centerData[colBase | (y - 7)]) === 0
+            ) {
+                y -= 8;
             }
-            while (y32 >= seaY32 && center32[y32] === 0) y32--;
-            let y = ((y32 - minY32) << 1) + 1;
-            if (y > maxScanY) y = maxScanY;
-            if (y >= seaLevel && centerData[colBase | y] === 0) y--;
 
             for (; y >= seaLevel; y--) {
                 const raw = centerData[colBase | y];
@@ -830,6 +891,9 @@ self.onmessage = (e) => {
         }
         const incoming = new Uint16Array(msg.buffer);
         const sparseData = msg.isSparse ? incoming : packSparseVoxels(incoming);
+        const isMod = !!msg.playerMod;
+        const isDeco = !!msg.decoratedDone;
+        const isFeat = !!msg.featuresDone || isMod;
         chunkMap.set(key, {
             key,
             cx: msg.cx | 0,
@@ -839,10 +903,12 @@ self.onmessage = (e) => {
             flatDirty: false,
             maxSy: calcMaxSyFromSparse(sparseData),
             biome24: msg.biome24Buffer ? new Uint8Array(msg.biome24Buffer) : null,
-            featuresDone: !!msg.featuresDone,
-            decoratedDone: !!msg.decoratedDone,
-            playerMod: !!msg.playerMod,
-            sentToMain: !!msg.sentToMain
+            featuresDone: isFeat,
+            decoratedDone: isDeco,
+            playerMod: isMod,
+            sentToMain: !!msg.sentToMain,
+            receivedFeaturesMask: (isDeco || isMod) ? 0x1FF : 0,
+            overhangMask: isFeat ? 0x1FF : 0
         });
         return;
     }
@@ -886,10 +952,23 @@ self.onmessage = (e) => {
         const touchedSentMap = new Map();
 
         const centerEntry = getOrCreateChunkEntry(cx, cz);
-        if (!centerEntry.decoratedDone) {
+        if (!centerEntry.decoratedDone && !centerEntry.playerMod) {
             for (let dx = -1; dx <= 1; dx++) {
                 for (let dz = -1; dz <= 1; dz++) {
-                    applyFeaturesOnlyWorker(cx + dx, cz + dz, outFeaturesDoneKeys, outBlockEntities, touchedSentMap);
+                    const ncx = cx + dx;
+                    const ncz = cz + dz;
+                    const nEntry = getOrCreateChunkEntry(ncx, ncz);
+                    const bitInCenter = (dx + 1) * 3 + (dz + 1);
+                    if (!nEntry.featuresDone && !nEntry.playerMod) {
+                        applyFeaturesOnlyWorker(ncx, ncz, outFeaturesDoneKeys, outBlockEntities, touchedSentMap, false);
+                    } else if (((centerEntry.receivedFeaturesMask >> bitInCenter) & 1) === 0) {
+                        const dirToCenter = (1 - dx) * 3 + (1 - dz);
+                        if ((nEntry.overhangMask & (1 << dirToCenter)) !== 0) {
+                            applyFeaturesOnlyWorker(ncx, ncz, outFeaturesDoneKeys, outBlockEntities, touchedSentMap, true);
+                        } else {
+                            centerEntry.receivedFeaturesMask |= (1 << bitInCenter);
+                        }
+                    }
                 }
             }
             applySnowLayerWorker(centerEntry);
@@ -904,15 +983,16 @@ self.onmessage = (e) => {
 
         const touchedUpdates = [];
         for (const rec of touchedSentMap.values()) {
-            const uPacked = packEntryForTransfer(rec.entry);
-            transferables.push(uPacked.buffer);
+            if (rec.edits.length === 0) continue;
+            const editArr = new Uint32Array(rec.edits);
+            transferables.push(editArr.buffer);
             touchedUpdates.push({
                 key: rec.entry.key,
                 cx: rec.entry.cx,
                 cz: rec.entry.cz,
                 minY: rec.minY,
                 maxY: rec.maxY,
-                buffer: uPacked.buffer
+                editsBuffer: editArr.buffer
             });
         }
 

@@ -601,6 +601,9 @@ export function registerMobType(id, def) {
         defaultTexSize: def.defaultTexSize || [64, 32],
         heldItem: def.heldItem ? Object.freeze({ ...def.heldItem }) : null,
         breedItems: Object.freeze(def.breedItems || []),
+        xpReward: Array.isArray(def.xpReward)
+            ? Object.freeze([def.xpReward[0] | 0, (def.xpReward[1] ?? def.xpReward[0]) | 0])
+            : null,
         drops: Object.freeze(def.drops || []),
         parts: Object.freeze(def.parts || [])
     });
@@ -641,6 +644,7 @@ registerMobType(MOB_TYPES.PIG, {
     texture: "textures/entity/pig/pig.png",
     defaultTexSize: [64, 32],
     breedItems: ["CARROT", "POTATO", "BEETROOT", "WHEAT"],
+    xpReward: [1, 3],
     drops: [{ key: "PORKCHOP", cookedKey: "COOKED_PORKCHOP", min: 1, max: 3 }],
     parts: [
         // 頭＋鼻（首関節 pivot: y=12px, z=+6px）
@@ -678,6 +682,7 @@ registerMobType(MOB_TYPES.SHEEP, {
     overlayTint: 0xffffff,
     defaultTexSize: [64, 64],
     breedItems: ["WHEAT"],
+    xpReward: [1, 3],
     drops: [{ key: "WHITE_WOOL", min: 1, max: 1 }],
     parts: [
         // 素体 (sheep.png 上半分 y=0..31)
@@ -721,6 +726,7 @@ registerMobType(MOB_TYPES.ZOMBIE, {
     spawnGroupMax: 4,
     texture: "textures/entity/zombie/zombie.png",
     defaultTexSize: [64, 64],
+    xpReward: [5, 5],
     drops: [{ key: "ROTTEN_FLESH", min: 0, max: 2 }],
     parts: [
         { role: "head", pivot: [0, 24, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0x568249 },
@@ -753,6 +759,7 @@ registerMobType(MOB_TYPES.COW, {
     texture: "textures/entity/cow/cow.png",
     defaultTexSize: [64, 32],
     breedItems: ["WHEAT"],
+    xpReward: [1, 3],
     drops: [
         { key: "BEEF", cookedKey: "COOKED_BEEF", min: 1, max: 3 },
         { key: "LEATHER", min: 0, max: 2 }
@@ -792,6 +799,7 @@ registerMobType(MOB_TYPES.CHICKEN, {
     texture: "textures/entity/chicken.png",
     defaultTexSize: [64, 32],
     breedItems: ["WHEAT_SEEDS"],
+    xpReward: [1, 3],
     drops: [
         { key: "RAW_CHICKEN", cookedKey: "COOKED_CHICKEN", min: 1, max: 1 },
         { key: "FEATHER", min: 0, max: 2 }
@@ -831,6 +839,7 @@ registerMobType(MOB_TYPES.CREEPER, {
     spawnGroupMax: 2,
     texture: "textures/entity/creeper/creeper.png",
     defaultTexSize: [64, 32],
+    xpReward: [5, 5],
     drops: [{ key: "GUNPOWDER", min: 0, max: 2 }],
     parts: [
         { role: "head", pivot: [0, 18, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0x4ca64c },
@@ -879,6 +888,7 @@ registerMobType(MOB_TYPES.SKELETON, {
         idleRot: [-0.25, Math.PI * 0.5, Math.PI * 0.75], // 待機時: 体の側面に沿って前後横向き＋下向き（プレイヤーへ面を向けない）
         aimRot: [0, Math.PI * 0.5, Math.PI * 0.75]       // 敵対時: 縦構え・正面照準
     },
+    xpReward: [5, 5],
     drops: [
         { key: "ARROW", min: 0, max: 2 },
         { key: "BONE", min: 0, max: 2 }
@@ -922,6 +932,7 @@ registerMobType(MOB_TYPES.SPIDER, {
     emissiveFallbackTextures: ["textures/entity/spider_eyes.png"],
     emissiveExtractRedFallback: true,
     defaultTexSize: [64, 32],
+    xpReward: [5, 5],
     drops: [{ key: "STRING", min: 0, max: 2 }],
     parts: [
         { role: "head", pivot: [0, 9, 3], offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], color: 0x342d27 },

@@ -3,15 +3,10 @@ import { getBlockStateProp, setBlockStateProp } from '../../blockstate.js';
 import { getCustomCollision } from '../collision.js';
 import { defineBlocks } from '../registry.js';
 
-// blockstates 配下のサブフォルダ設定（フォルダ構成を変えたらここ1行だけで全量産ブロックへ反映）
-const BUTTON_BLOCKSTATE_FOLDER = "buttons";
-const PRESSURE_PLATE_BLOCKSTATE_FOLDER = "pressure_plate";
-
-// ボタン1行量産ヘルパー（今後シラカバ・マツ等を追加しても1行で完了）
 function buttonBlock(name, pressTicks, options = {}) {
     return {
         name,
-        blockstateFolder: BUTTON_BLOCKSTATE_FOLDER,
+        blockstateFolder: "buttons",
         blockstateFile: name,
         redstoneRole: "button",
         redstoneConductive: false,
@@ -33,18 +28,17 @@ function buttonBlock(name, pressTicks, options = {}) {
         previewOptions: { rotation: { x: 0, y: 0, z: 0 }, scale: 4.2 },
         onInteract: ({ blockId, state, scheduleTick }) => {
             if (getBlockStateProp(blockId, state, "powered")) return "consumed";
-            scheduleTick(pressTicks, "redstone_device", -1, 0);
+            scheduleTick(pressTicks, "redstone_device", 0, 0);
             return setBlockStateProp(blockId, state, "powered", true);
         },
         ...options
     };
 }
 
-// 感圧板1行量産ヘルパー
 function pressurePlateBlock(name, holdTicks = 20, options = {}) {
     return {
         name,
-        blockstateFolder: PRESSURE_PLATE_BLOCKSTATE_FOLDER,
+        blockstateFolder: "pressure_plate",
         blockstateFile: name,
         redstoneRole: "pressure_plate",
         redstoneConductive: false,
@@ -63,12 +57,62 @@ function pressurePlateBlock(name, holdTicks = 20, options = {}) {
         onEntityStep: ({ blockId, state, setState, scheduleTick }) => {
             if (!getBlockStateProp(blockId, state, "powered")) {
                 setState(setBlockStateProp(blockId, state, "powered", true));
-                scheduleTick(holdTicks, "redstone_device", -1, 0);
+                scheduleTick(holdTicks, "redstone_device", 0, 0);
             }
         },
         ...options
     };
 }
+
+function repeaterBlock(name, isPowered) {
+    return {
+        name,
+        itemdisplay: !isPowered,
+        redstoneRole: "repeater",
+        redstoneConductive: false,
+        redstoneConnectsWire: "axis",
+        redstoneDevice: true,
+        repeaterPowered: isPowered,
+        properties: {
+            facing: ['east', 'north', 'west', 'south'],
+            delay: [2, 4, 6, 8],
+            locked: false
+        },
+        interactCycle: "delay",
+        placementRule: "facing_horizontal",
+        supportRule: "floor_opaque",
+        shapeMode: "raw",
+        geometryType: "repeater",
+        alphaCutout: true,
+        textures: {
+            top: isPowered ? "textures/blocks/repeater_on.png" : "textures/blocks/repeater_off.png",
+            side: "textures/blocks/stone_slab_side.png",
+            bottom: "textures/blocks/stone_slab_top.png",
+            south: isPowered ? "textures/blocks/redstone_torch_on.png" : "textures/blocks/redstone_torch_off.png",
+            north: "textures/blocks/bedrock.png"
+        },
+        lightLevel: 0,
+        isLightSource: false,
+        collision: true,
+        transparent: true,
+        lightOpacity: 0,
+        customCollision: () => getCustomCollision("repeater"),
+        cullAdjacentFaces: false,
+        screenFill: false,
+        hardness: 0.0,
+        selectionSize: { x: 1, y: 0.125, z: 1 },
+        selectionOffset: { x: 0.5, y: 0.0625, z: 0.5 }
+    };
+}
+
+const COMPARATOR_BASE_TEX = Object.freeze({
+    side: "textures/blocks/stone_slab_side.png",
+    bottom: "textures/blocks/stone_slab_top.png",
+    south: "textures/blocks/redstone_torch_off.png",
+    north: "textures/blocks/redstone_torch_on.png"
+});
+const COMPARATOR_OFF_TEX = Object.freeze({ top: "textures/blocks/comparator_off.png", ...COMPARATOR_BASE_TEX });
+const COMPARATOR_ON_TEX = Object.freeze({ top: "textures/blocks/comparator_on.png", ...COMPARATOR_BASE_TEX });
 
 defineBlocks({
     REDSTONE_WIRE: {
@@ -215,79 +259,8 @@ defineBlocks({
         selectionOffset: { x: 0.5, y: 0.3125, z: 0.5 }
     },
 
-    REDSTONE_REPEATER: {
-        name: "redstone_repeater",
-        redstoneRole: "repeater",
-        redstoneConductive: false,
-        redstoneConnectsWire: "axis",
-        redstoneDevice: true,
-        repeaterPowered: false,
-        properties: {
-            facing: ['east', 'north', 'west', 'south'],
-            delay: [2, 4, 6, 8],
-            locked: false
-        },
-        interactCycle: "delay",
-        placementRule: "facing_horizontal",
-        supportRule: "floor_opaque",
-        shapeMode: "raw",
-        geometryType: "repeater",
-        alphaCutout: true,
-        textures: {
-            top: "textures/blocks/repeater_off.png",
-            side: "textures/blocks/stone_slab_side.png",
-            bottom: "textures/blocks/stone_slab_top.png",
-            south: "textures/blocks/redstone_torch_off.png",
-            north: "textures/blocks/bedrock.png"
-        },
-        collision: true,
-        transparent: true,
-        lightOpacity: 0,
-        customCollision: () => getCustomCollision("repeater"),
-        cullAdjacentFaces: false,
-        screenFill: false,
-        hardness: 0.0,
-        selectionSize: { x: 1, y: 0.125, z: 1 },
-        selectionOffset: { x: 0.5, y: 0.0625, z: 0.5 }
-    },
-
-    REDSTONE_REPEATER_ON: {
-        name: "redstone_repeater_on",
-        itemdisplay: false,
-        redstoneRole: "repeater",
-        redstoneConductive: false,
-        redstoneConnectsWire: "axis",
-        redstoneDevice: true,
-        repeaterPowered: true,
-        properties: {
-            facing: ['east', 'north', 'west', 'south'],
-            delay: [2, 4, 6, 8],
-            locked: false
-        },
-        interactCycle: "delay",
-        placementRule: "facing_horizontal",
-        supportRule: "floor_opaque",
-        shapeMode: "raw",
-        geometryType: "repeater",
-        alphaCutout: true,
-        textures: {
-            top: "textures/blocks/repeater_on.png",
-            side: "textures/blocks/stone_slab_side.png",
-            bottom: "textures/blocks/stone_slab_top.png",
-            south: "textures/blocks/redstone_torch_on.png",
-            north: "textures/blocks/bedrock.png"
-        },
-        lightLevel: 7,
-        collision: true,
-        transparent: true,
-        lightOpacity: 0,
-        customCollision: () => getCustomCollision("repeater"),
-        cullAdjacentFaces: false,
-        screenFill: false,
-        hardness: 0.0,
-        selectionSize: { x: 1, y: 0.125, z: 1 },
-        selectionOffset: { x: 0.5, y: 0.0625, z: 0.5 }
-    },
+    REDSTONE_REPEATER: repeaterBlock("redstone_repeater", false),
+    REDSTONE_REPEATER_ON: repeaterBlock("redstone_repeater_on", true),
 
     REDSTONE_COMPARATOR: {
         name: "redstone_comparator",
@@ -308,32 +281,12 @@ defineBlocks({
         shapeMode: "raw",
         geometryType: "comparator",
         alphaCutout: true,
-        textures: {
-            top: "textures/blocks/comparator_off.png",
-            side: "textures/blocks/stone_slab_side.png",
-            bottom: "textures/blocks/stone_slab_top.png",
-            south: "textures/blocks/redstone_torch_off.png",
-            north: "textures/blocks/redstone_torch_on.png"
-        },
+        textures: COMPARATOR_OFF_TEX,
+        lightLevel: 0,
+        isLightSource: false,
         stateVariants: {
-            "powered=false": {
-                textures: {
-                    top: "textures/blocks/comparator_off.png",
-                    side: "textures/blocks/stone_slab_side.png",
-                    bottom: "textures/blocks/stone_slab_top.png",
-                    south: "textures/blocks/redstone_torch_off.png",
-                    north: "textures/blocks/redstone_torch_on.png"
-                }
-            },
-            "powered=true": {
-                textures: {
-                    top: "textures/blocks/comparator_on.png",
-                    side: "textures/blocks/stone_slab_side.png",
-                    bottom: "textures/blocks/stone_slab_top.png",
-                    south: "textures/blocks/redstone_torch_off.png",
-                    north: "textures/blocks/redstone_torch_on.png"
-                }
-            }
+            "powered=false": { textures: COMPARATOR_OFF_TEX, lightLevel: 0, isLightSource: false },
+            "powered=true": { textures: COMPARATOR_ON_TEX, lightLevel: 0, isLightSource: false }
         },
         collision: true,
         transparent: true,
@@ -347,7 +300,7 @@ defineBlocks({
     },
 
     STONE_BUTTON: buttonBlock("stone_button", 20),
-    OAK_BUTTON: buttonBlock("oak_button", 30),
+    OAK_BUTTON: buttonBlock("oak_button", 30, { arrowsCanPress: true }),
     STONE_PRESSURE_PLATE: pressurePlateBlock("stone_pressure_plate", 20),
     OAK_PRESSURE_PLATE: pressurePlateBlock("oak_pressure_plate", 20)
 });

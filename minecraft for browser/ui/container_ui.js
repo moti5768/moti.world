@@ -367,10 +367,46 @@ function injectContainerStyles() {
             image-rendering: pixelated;
             display: block;
         }
+        #mc-xp-hud {
+            position: fixed;
+            left: 50%;
+            bottom: calc(74px + env(safe-area-inset-bottom));
+            transform: translateX(-50%);
+            width: min(460px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            pointer-events: none;
+            z-index: 1505;
+            font-family: monospace, sans-serif;
+        }
+        #mc-xp-level {
+            color: #80ff20;
+            font-size: 14px;
+            font-weight: bold;
+            line-height: 1;
+            margin-bottom: -3px;
+            text-shadow: 1.5px 0 0 #000, -1.5px 0 0 #000, 0 1.5px 0 #000, 0 -1.5px 0 #000, 1.5px 1.5px 0 #000;
+            z-index: 2;
+        }
+        #mc-xp-bar-bg {
+            width: 100%;
+            height: 7px;
+            background: #232b1f;
+            border: 1px solid #000;
+            box-sizing: border-box;
+            overflow: hidden;
+            position: relative;
+        }
+        #mc-xp-bar-fill {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(to bottom, #9cff3a, #4fc312);
+        }
         #mc-survival-hud {
             position: fixed;
             left: 50%;
-            bottom: calc(84px + env(safe-area-inset-bottom));
+            bottom: calc(92px + env(safe-area-inset-bottom));
             transform: translateX(-50%);
             width: min(460px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
             display: none;
@@ -391,7 +427,7 @@ function injectContainerStyles() {
         #mc-hud-extra {
             position: fixed;
             left: 50%;
-            bottom: calc(112px + env(safe-area-inset-bottom));
+            bottom: calc(120px + env(safe-area-inset-bottom));
             transform: translateX(-50%);
             width: min(460px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
             display: none;
@@ -425,7 +461,8 @@ export function createContainerUI(deps) {
         onSyncInventoryUI = null,
         onDropOverflow = null,
         onOpenChanged = null,
-        onContainerModified = null
+        onContainerModified = null,
+        onTakeFurnaceOutput = null
     } = deps;
 
     injectContainerStyles();
@@ -463,6 +500,16 @@ export function createContainerUI(deps) {
     const fireVignetteEl = document.createElement("div");
     fireVignetteEl.id = "mc-fire-vignette";
     document.body.appendChild(fireVignetteEl);
+
+    const xpHudEl = document.createElement("div");
+    xpHudEl.id = "mc-xp-hud";
+    xpHudEl.innerHTML = `
+        <div id="mc-xp-level" style="display:none;"></div>
+        <div id="mc-xp-bar-bg"><div id="mc-xp-bar-fill"></div></div>
+    `;
+    document.body.appendChild(xpHudEl);
+    const xpLevelEl = xpHudEl.querySelector("#mc-xp-level");
+    const xpBarFillEl = xpHudEl.querySelector("#mc-xp-bar-fill");
 
     const isTouchPrimary = !!(
         (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) ||
@@ -1132,9 +1179,11 @@ export function createContainerUI(deps) {
         gridRefs = null;
         lastPlayerInvHash = "";
         const isLarge = !!partnerBE;
+        const isChestCart = (be.type === "minecraft:chest_minecart");
+        const chestTitle = isChestCart ? "チェスト付きトロッコ" : (isLarge ? "大きなチェスト" : "チェスト");
         panel.innerHTML = `
             <div class="mc-ui-header">
-                <span>${isLarge ? "大きなチェスト" : "チェスト"}</span>
+                <span>${chestTitle}</span>
                 <div class="mc-ui-header-right">
                     ${buildTouchModeBarHTML()}
                     <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
@@ -1142,7 +1191,7 @@ export function createContainerUI(deps) {
             </div>
             <div class="mc-container-body">
                 <div class="mc-pane">
-                    <div class="mc-slot-label">${isLarge ? "大きなチェスト（54）" : "チェスト（27）"}</div>
+                    <div class="mc-slot-label">${chestTitle}（${isLarge ? 54 : 27}）</div>
                     <div class="mc-slot-grid" id="mc-chest-grid"></div>
                 </div>
                 <div class="mc-pane">
@@ -1378,8 +1427,18 @@ export function createContainerUI(deps) {
             const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null);
             const left = (cur.count - moveCount) + rem;
             d.output = left > 0 ? cloneItemWithDurability(cur, left) : null;
+            if (left < cur.count && typeof onTakeFurnaceOutput === "function") {
+                onTakeFurnaceOutput(be);
+            }
         };
-        bindSlotEvents(outSlot, () => d.output, (next) => { d.output = next; }, {
+        bindSlotEvents(outSlot, () => d.output, (next) => {
+            const prevCount = d.output ? d.output.count : 0;
+            d.output = next;
+            const nextCount = next ? next.count : 0;
+            if (nextCount < prevCount && typeof onTakeFurnaceOutput === "function") {
+                onTakeFurnaceOutput(be);
+            }
+        }, {
             outputOnly: true,
             onShiftClick: (cur) => transferOutputToPlayer(cur, cur.count),
             onQuickTransfer: transferOutputToPlayer
@@ -1471,7 +1530,7 @@ export function createContainerUI(deps) {
         lastItemsHash = nextItemsHash;
         lastProgressHash = computeProgressHash(activeBE);
 
-        if (activeBE.type === "minecraft:chest") syncChestDOM(activeBE, activePartnerBE);
+        if (activeBE.type === "minecraft:chest" || activeBE.type === "minecraft:chest_minecart") syncChestDOM(activeBE, activePartnerBE);
         else if (activeBE.type === "minecraft:furnace") {
             syncFurnaceSlotsDOM(activeBE);
             syncFurnaceProgressDOM(activeBE);
@@ -1495,11 +1554,12 @@ export function createContainerUI(deps) {
         backdrop.style.display = "flex";
         lastItemsHash = computeItemsHash(activeBE, activePartnerBE);
         lastProgressHash = computeProgressHash(activeBE);
-        if (activeBE.type === "minecraft:chest") buildChestUI(activeBE, activePartnerBE);
+        if (activeBE.type === "minecraft:chest" || activeBE.type === "minecraft:chest_minecart") buildChestUI(activeBE, activePartnerBE);
         else if (activeBE.type === "minecraft:furnace") buildFurnaceUI(activeBE);
         else if (activeBE.type === "minecraft:dispenser") buildGridContainerUI(activeBE, "ディスペンサー", 3);
         else if (activeBE.type === "minecraft:dropper") buildGridContainerUI(activeBE, "ドロッパー", 3);
         else if (activeBE.type === "minecraft:hopper") buildGridContainerUI(activeBE, "ホッパー", 5);
+        else if (activeBE.type === "minecraft:hopper_minecart") buildGridContainerUI(activeBE, "ホッパー付きトロッコ", 5);
         renderCursor();
         if (typeof onOpenChanged === "function") onOpenChanged(true, activeBE, activePartnerBE);
     }
@@ -1557,7 +1617,7 @@ export function createContainerUI(deps) {
         const iHash = computeItemsHash(activeBE, activePartnerBE);
         if (iHash !== lastItemsHash) {
             lastItemsHash = iHash;
-            if (activeBE.type === "minecraft:chest") syncChestDOM(activeBE, activePartnerBE);
+            if (activeBE.type === "minecraft:chest" || activeBE.type === "minecraft:chest_minecart") syncChestDOM(activeBE, activePartnerBE);
             else if (gridRefs) syncGridContainerDOM(activeBE);
         }
         syncPlayerSlotsDOM();
@@ -1567,10 +1627,24 @@ export function createContainerUI(deps) {
         if (!playerDataObj || playerDataObj.gameMode !== GAME_MODES.SURVIVAL) {
             if (survivalHud.style.display !== "none") survivalHud.style.display = "none";
             if (survivalExtraHud.style.display !== "none") survivalExtraHud.style.display = "none";
+            if (xpHudEl.style.display !== "none") xpHudEl.style.display = "none";
             if (fireVignetteEl.style.display !== "none") fireVignetteEl.style.display = "none";
             return;
         }
         if (survivalHud.style.display !== "flex") survivalHud.style.display = "flex";
+        if (xpHudEl.style.display !== "flex") xpHudEl.style.display = "flex";
+
+        const xpLv = Math.max(0, playerDataObj.xpLevel | 0);
+        const xpPct = Math.max(0, Math.min(100, (Number(playerDataObj.xpProgress) || 0) * 100));
+        const xpWidthStr = `${xpPct.toFixed(1)}%`;
+        if (xpBarFillEl.style.width !== xpWidthStr) xpBarFillEl.style.width = xpWidthStr;
+        if (xpLv > 0) {
+            const lvStr = String(xpLv);
+            if (xpLevelEl.textContent !== lvStr) xpLevelEl.textContent = lvStr;
+            if (xpLevelEl.style.display !== "block") xpLevelEl.style.display = "block";
+        } else if (xpLevelEl.style.display !== "none") {
+            xpLevelEl.style.display = "none";
+        }
 
         const hearts = Math.max(0, Math.min(10, Math.ceil(playerDataObj.health / 2)));
         const foods = Math.max(0, Math.min(10, Math.ceil(playerDataObj.foodLevel / 2)));

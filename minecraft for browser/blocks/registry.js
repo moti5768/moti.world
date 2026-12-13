@@ -9,9 +9,10 @@ import {
 import { createBox, getSelectionBoxesForConfig } from './collision.js';
 
 /* ======================================================
-   【ブロック登録レジストリ＆配置・支持ルール】(blocks/registry.js)
+   【ブロック登録レジストリ＆統一配置・面支持エンジン】(blocks/registry.js)
    - BLOCK_CONFIG / BLOCK_TYPES / ID_TO_KEY を一元管理
-   - blocks/definitions/*.js から defineBlock() / defineBlocks() で登録する
+   - Java Edition SupportType (FULL / RIGID / CENTER) 準拠の面支持判定を一本化
+   - どのモジュールからも isFaceSturdy / canSupportTop / canSupportSide / canSupportBottom を共通利用可能
    ====================================================== */
 
 export const BLOCK_CONFIG = {};
@@ -19,6 +20,22 @@ export const BLOCK_TYPES = {};
 const ID_TO_KEY = {};
 export const blockConfigLookup = {};
 const _blockRegisterListeners = [];
+
+export const SUPPORT_TYPES = Object.freeze({
+    FULL: "full",     // 面全体が隙間なく埋まっている（石・木材・ガラス・上付きスラブ上面・階段背面など）
+    RIGID: "rigid",   // 縁を含めて剛性がある面（FULL ＋ ホッパー上面：レール・リピーター・コンパレーター等）
+    CENTER: "center"  // 中央に支持柱がある面（FULL ＋ フェンス・板ガラス上面：松明・トーチ・感圧板等）
+});
+
+const WORLD_HEIGHT = 256;
+const LADDER_SUPPORT_DX = [0, -1, 0, 1];
+const LADDER_SUPPORT_DZ = [-1, 0, 1, 0];
+const LADDER_SUPPORT_FACE = ['south', 'east', 'north', 'west'];
+const MOUNT_SUPPORT_FACE = [null, 'east', 'west', 'south', 'north', null];
+
+// ======================================================
+// 1. レジストリ基本 API
+// ======================================================
 
 export function onBlockRegistered(listener) {
     if (typeof listener === "function") _blockRegisterListeners.push(listener);
@@ -50,9 +67,254 @@ export function getSelectionBoxesReadOnly(blockId, meta = 0) {
     return getSelectionBoxesForConfig(blockConfigLookup[blockId], meta);
 }
 
-// --- データ駆動・配置メタ計算ストラテジーレジストリ ---
-const LADDER_SUPPORT_DX = [0, -1, 0, 1];
-const LADDER_SUPPORT_DZ = [-1, 0, 1, 0];
+// ======================================================
+// 2. 統一面支持判定エンジン（Single Source of Truth）
+// ======================================================
+
+/**
+ * ガラス・氷・モブスポナー等の「透過フルキューブ」判定
+ * （葉・チェスト・サボテン・フェンス・階段・スラブ・ドア等は除外）
+ */
+function isTransparentFullCube(cfg) {
+    if (!cfg || cfg.collision === false) return false;
+    if (cfg.isOpaqueCube === true) return false;
+    if (cfg.blockstateFolder) return false;
+    if (cfg.geometryType && cfg.geometryType !== "cube") return false;
+    if (cfg.isSlab === true || cfg.isStairs === true || cfg.isSnowLayer === true) return false;
+    if (cfg.redstoneRole === "piston" || cfg.redstoneRole === "door" || cfg.redstoneRole === "trapdoor") return false;
+    return true;
+}
+
+function readBlockIdAndMeta(wx, wy, wz, getBlockIdFn, getRawFn) {
+    if (wy < 0 || wy >= WORLD_HEIGHT) return null;
+    if (typeof getRawFn === "function") {
+        const raw = getRawFn(wx, wy, wz);
+        if (raw <= 0) return null;
+        return { id: getRawBlockId(raw), meta: getRawLocalState(raw), hasMeta: true };
+    }
+    if (typeof getBlockIdFn === "function") {
+        const id = getBlockIdFn(wx, wy, wz) & 0xFFF;
+        if (id <= 0) return null;
+        return { id, meta: 0, hasMeta: false };
+    }
+    return null;
+}
+
+/**
+ * 指定ブロック (id, meta) の指定面が、指定 SupportType (FULL / RIGID / CENTER) を満たすか判定する純粋関数
+ * @param {object} cfg
+ * @param {number} meta
+ * @param {boolean} hasMeta
+ * @param {'up'|'down'|'north'|'south'|'east'|'west'} face - 支える側の面（例: 下ブロックの上面なら 'up'）
+ * @param {'full'|'rigid'|'center'} supportType
+ * @param {boolean} allowTransparentCube
+ */
+function evaluateBlockFaceSturdy(cfg, meta, hasMeta, face, supportType, allowTransparentCube) {
+    if (!cfg || cfg.id === BLOCK_TYPES.SKY) return false;
+
+    // 1. ブロック定義側のカスタム判定フックがあれば最優先（将来の特殊形状はここだけで拡張可能）
+    if (typeof cfg.isFaceSturdy === "function") {
+        return !!cfg.isFaceSturdy(cfg, meta, face, supportType, { hasMeta, allowTransparentCube });
+    }
+
+    // 2. 宣言的プロファイル指定 (supportProfile: "none" | "full" | "rigid_top" | "center_top")
+    if (cfg.supportProfile === "none") return false;
+    if (cfg.supportProfile === "full") return true;
+    if (cfg.supportProfile === "rigid_top") {
+        return face === "up" && supportType === SUPPORT_TYPES.RIGID;
+    }
+    if (cfg.supportProfile === "center_top") {
+        return face === "up" && supportType === SUPPORT_TYPES.CENTER;
+    }
+
+    // 3. 基本フルブロック判定（不透明フルブロック / グロウストーン / 透過フルキューブ）
+    if (cfg.isOpaqueCube === true) return true;
+    if (BLOCK_TYPES.GLOWSTONE && cfg.id === BLOCK_TYPES.GLOWSTONE) return true;
+    if (allowTransparentCube && isTransparentFullCube(cfg)) return true;
+
+    // 4. 非フルブロックの特殊支持（ホッパー上面 = RIGID、フェンス・板ガラス上面 = CENTER）
+    if (face === "up") {
+        if (supportType === SUPPORT_TYPES.RIGID && cfg.geometryType === "hopper") {
+            return true;
+        }
+        if (supportType === SUPPORT_TYPES.CENTER && (cfg.geometryType === "fence" || cfg.geometryType === "pane")) {
+            return true;
+        }
+    }
+
+    // 以下は BlockState (meta) に依存する形状判定（全面 FULL として RIGID/CENTER も包含）
+    if (!hasMeta) return false;
+    const id = cfg.id;
+
+    // 5. スラブ（double: 全面 / top: 上面 / bottom: 下面）
+    if (cfg.isSlab === true) {
+        let slabType = "bottom";
+        if (hasBlockStateProp(id, "type")) {
+            slabType = getBlockStateProp(id, meta, "type");
+        } else {
+            slabType = ((meta >> 2) & 1) !== 0 ? "top" : "bottom";
+        }
+        if (slabType === "double") return true;
+        if (face === "up") return slabType === "top";
+        if (face === "down") return slabType === "bottom";
+        return false;
+    }
+
+    // 6. 階段（half=top で上面、half=bottom で下面、facing 一致かつ外角以外で側面）
+    if (cfg.isStairs === true) {
+        if (face === "up" && hasBlockStateProp(id, "half")) {
+            return getBlockStateProp(id, meta, "half") === "top";
+        }
+        if (face === "down" && hasBlockStateProp(id, "half")) {
+            return getBlockStateProp(id, meta, "half") === "bottom";
+        }
+        if (face !== "up" && face !== "down" && hasBlockStateProp(id, "facing")) {
+            if (getBlockStateProp(id, meta, "facing") === face) {
+                const shape = hasBlockStateProp(id, "shape") ? getBlockStateProp(id, meta, "shape") : "straight";
+                return shape !== "outer_left" && shape !== "outer_right";
+            }
+        }
+        return false;
+    }
+
+    // 7. 閉じているトラップドア（half=top で上面 / half=bottom で下面）
+    if (cfg.redstoneRole === "trapdoor" && hasBlockStateProp(id, "half") && hasBlockStateProp(id, "open")) {
+        if (getBlockStateProp(id, meta, "open")) return false;
+        const half = getBlockStateProp(id, meta, "half");
+        if (face === "up") return half === "top";
+        if (face === "down") return half === "bottom";
+        return false;
+    }
+
+    // 8. 8段積もった雪の層（全面 FULL）
+    if (cfg.isSnowLayer === true && hasBlockStateProp(id, "layers")) {
+        return (getBlockStateProp(id, meta, "layers") | 0) >= 8;
+    }
+
+    // 9. ピストン本体・ピストンヘッド
+    if (cfg.redstoneRole === "piston") {
+        if (BLOCK_TYPES.PISTON_HEAD && id === BLOCK_TYPES.PISTON_HEAD) {
+            return hasBlockStateProp(id, "facing") && getBlockStateProp(id, meta, "facing") === face;
+        }
+        if (hasBlockStateProp(id, "extended")) {
+            if (!getBlockStateProp(id, meta, "extended")) return true;
+            return hasBlockStateProp(id, "facing") && getBlockStateProp(id, meta, "facing") !== face;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * ワールド座標 (wx, wy, wz) のブロックの指定面が支持可能か判定する統一 API
+ * @param {number} wx
+ * @param {number} wy
+ * @param {number} wz
+ * @param {'up'|'down'|'north'|'south'|'east'|'west'} face
+ * @param {'full'|'rigid'|'center'} [supportType='full']
+ * @param {Function} getBlockIdFn
+ * @param {Function|null} [getRawFn=null]
+ * @param {{ allowTransparentCube?: boolean }} [options=null]
+ */
+export function isFaceSturdy(
+    wx,
+    wy,
+    wz,
+    face,
+    supportType = SUPPORT_TYPES.FULL,
+    getBlockIdFn = null,
+    getRawFn = null,
+    options = null
+) {
+    const info = readBlockIdAndMeta(wx, wy, wz, getBlockIdFn, getRawFn);
+    if (!info) return false;
+    const cfg = blockConfigLookup[info.id];
+    if (!cfg) return false;
+    const allowTransparent = (options && typeof options.allowTransparentCube === "boolean")
+        ? options.allowTransparentCube
+        : true;
+    return evaluateBlockFaceSturdy(cfg, info.meta, info.hasMeta, face, supportType, allowTransparent);
+}
+
+// 他モジュール（redstone_mechanisms.js / natural.js / doors.js / redstone_engine.js 等）向けショートカット API
+export function canSupportTop(wx, wy, wz, supportType = SUPPORT_TYPES.FULL, getBlockIdFn = null, getRawFn = null, options = null) {
+    return isFaceSturdy(wx, wy, wz, "up", supportType, getBlockIdFn, getRawFn, options);
+}
+
+export function canSupportBottom(wx, wy, wz, supportType = SUPPORT_TYPES.FULL, getBlockIdFn = null, getRawFn = null, options = null) {
+    return isFaceSturdy(wx, wy, wz, "down", supportType, getBlockIdFn, getRawFn, options);
+}
+
+export function canSupportSide(wx, wy, wz, face, supportType = SUPPORT_TYPES.FULL, getBlockIdFn = null, getRawFn = null, options = null) {
+    return isFaceSturdy(wx, wy, wz, face, supportType, getBlockIdFn, getRawFn, options);
+}
+
+// 既存互換ヘルパー（すべて isFaceSturdy へ委譲）
+export function hasFullTopSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTransparentCube = true) {
+    return isFaceSturdy(wx, wy, wz, "up", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube });
+}
+
+export function hasRigidTopSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTransparentCube = true) {
+    return isFaceSturdy(wx, wy, wz, "up", SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, { allowTransparentCube });
+}
+
+export function hasCenterTopSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTransparentCube = true) {
+    return isFaceSturdy(wx, wy, wz, "up", SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn, { allowTransparentCube });
+}
+
+export function hasFullSideSupport(wx, wy, wz, getBlockIdFn, getRawFn, sideDir = null, allowTransparentCube = true) {
+    return isFaceSturdy(wx, wy, wz, sideDir || "north", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube });
+}
+
+export function hasFullBottomSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTransparentCube = true) {
+    return isFaceSturdy(wx, wy, wz, "down", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube });
+}
+
+// ======================================================
+// 3. ツタ支持ヘルパー（Java Edition VineBlock 準拠）
+// ======================================================
+
+function hasVineFaceSupport(wx, wy, wz, face, getBlockIdFn, getRawFn) {
+    if (isFaceSturdy(wx, wy, wz, face, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: false })) {
+        return true;
+    }
+    const info = readBlockIdAndMeta(wx, wy, wz, getBlockIdFn, getRawFn);
+    if (!info) return false;
+    const cfg = blockConfigLookup[info.id];
+    return !!(cfg && cfg.geometryType === "leaves");
+}
+
+export function getValidVineFaceMask(wx, wy, wz, meta, getBlockIdFn, getRawFn) {
+    let validMask = 0;
+    let aboveVineMask = 0;
+    if (wy + 1 < WORLD_HEIGHT && BLOCK_TYPES.VINE && typeof getRawFn === "function") {
+        const aboveRaw = getRawFn(wx, wy + 1, wz);
+        if (aboveRaw > 0 && getRawBlockId(aboveRaw) === BLOCK_TYPES.VINE) {
+            aboveVineMask = getRawLocalState(aboveRaw) & 15;
+        }
+    }
+
+    if ((meta & 1) !== 0 && (hasVineFaceSupport(wx, wy, wz - 1, "south", getBlockIdFn, getRawFn) || (aboveVineMask & 1) !== 0)) {
+        validMask |= 1;
+    }
+    if ((meta & 2) !== 0 && (hasVineFaceSupport(wx, wy, wz + 1, "north", getBlockIdFn, getRawFn) || (aboveVineMask & 2) !== 0)) {
+        validMask |= 2;
+    }
+    if ((meta & 4) !== 0 && (hasVineFaceSupport(wx + 1, wy, wz, "west", getBlockIdFn, getRawFn) || (aboveVineMask & 4) !== 0)) {
+        validMask |= 4;
+    }
+    if ((meta & 8) !== 0 && (hasVineFaceSupport(wx - 1, wy, wz, "east", getBlockIdFn, getRawFn) || (aboveVineMask & 8) !== 0)) {
+        validMask |= 8;
+    }
+    if ((meta & 16) !== 0 && hasVineFaceSupport(wx, wy + 1, wz, "down", getBlockIdFn, getRawFn)) {
+        validMask |= 16;
+    }
+    return validMask;
+}
+
+// ======================================================
+// 4. 配置メタ計算ストラテジーレジストリ
+// ======================================================
 
 function _calcUpperHalfBit(rawNormal, intersectPoint) {
     if (rawNormal.y < -0.5) return 1;
@@ -64,19 +326,38 @@ function _calcUpperHalfBit(rawNormal, intersectPoint) {
     return 0;
 }
 
+function resolveMountPlacement(cfg, rawNormal, allowCeiling, wx, wy, wz, getBlockIdFn, getRawFn) {
+    const baseFlags = (cfg.defaultState ?? 0) & ~7;
+    let preferred = -1;
+    if (rawNormal.y > 0.5) preferred = baseFlags | 0;                      // floor
+    else if (allowCeiling && rawNormal.y < -0.5) preferred = baseFlags | 5; // ceiling
+    else if (rawNormal.x > 0.5) preferred = baseFlags | 1;                 // east
+    else if (rawNormal.x < -0.5) preferred = baseFlags | 2;                // west
+    else if (rawNormal.z > 0.5) preferred = baseFlags | 3;                 // south
+    else if (rawNormal.z < -0.5) preferred = baseFlags | 4;                // north
+
+    if (wx === null || wy === null || wz === null || typeof getBlockIdFn !== "function") {
+        return preferred;
+    }
+
+    if (preferred >= 0 && canPlaceBlockAt(cfg.id, preferred, wx, wy, wz, getBlockIdFn, getRawFn)) {
+        return preferred;
+    }
+
+    const candidates = allowCeiling ? [0, 5, 1, 2, 3, 4] : [0, 1, 2, 3, 4];
+    for (let i = 0; i < candidates.length; i++) {
+        const candMeta = baseFlags | candidates[i];
+        if (candMeta !== preferred && canPlaceBlockAt(cfg.id, candMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
+            return candMeta;
+        }
+    }
+    return -1;
+}
+
 const PLACEMENT_STRATEGIES = {
     default_state: (cfg) => (cfg.defaultState ?? 0) & (cfg.stateMask ?? 0xFFF),
-    wall_ladder: (
-        cfg,
-        camDir,
-        rawNormal,
-        intersectPoint,
-        wx = null,
-        wy = null,
-        wz = null,
-        getBlockIdFn = null,
-        getRawFn = null
-    ) => {
+
+    wall_ladder: (cfg, camDir, rawNormal, intersectPoint, wx = null, wy = null, wz = null, getBlockIdFn = null, getRawFn = null) => {
         let preferred = -1;
         if (Math.abs(rawNormal.y) <= 0.5) {
             if (rawNormal.z > 0.5) preferred = 0;       // 北壁 (-Z)
@@ -85,8 +366,6 @@ const PLACEMENT_STRATEGIES = {
             else if (rawNormal.x < -0.5) preferred = 3; // 東壁 (+X)
         }
 
-        // Java Edition LadderBlock#getStateForPlacement 準拠:
-        // クリック面に貼れない場合は視線方向に近い壁の順で隣接壁へフォールバック
         if (wx !== null && wy !== null && wz !== null && typeof getBlockIdFn === "function") {
             if (preferred >= 0 && canPlaceBlockAt(cfg.id, preferred, wx, wy, wz, getBlockIdFn, getRawFn)) {
                 return preferred;
@@ -107,21 +386,10 @@ const PLACEMENT_STRATEGIES = {
             }
             return -1;
         }
-
         return preferred;
     },
-    vine: (
-        cfg,
-        camDir,
-        rawNormal,
-        intersectPoint,
-        wx = null,
-        wy = null,
-        wz = null,
-        getBlockIdFn = null,
-        getRawFn = null
-    ) => {
-        // bit0:north(-Z壁), bit1:south(+Z壁), bit2:east(+X壁), bit3:west(-X壁), bit4:up(+Y天井)
+
+    vine: (cfg, camDir, rawNormal, intersectPoint, wx = null, wy = null, wz = null, getBlockIdFn = null, getRawFn = null) => {
         let preferred = 0;
         if (rawNormal.z > 0.5) preferred = 1;
         else if (rawNormal.z < -0.5) preferred = 2;
@@ -149,92 +417,15 @@ const PLACEMENT_STRATEGIES = {
             }
             return -1;
         }
-
         return preferred > 0 ? preferred : 1;
     },
-    mount_floor_or_wall: (
-        cfg,
-        camDir,
-        rawNormal,
-        intersectPoint,
-        wx = null,
-        wy = null,
-        wz = null,
-        getBlockIdFn = null,
-        getRawFn = null
-    ) => {
-        const baseFlags = (cfg.defaultState ?? 0) & ~7;
-        let preferred = -1;
-        if (rawNormal.y > 0.5) preferred = baseFlags | 0;       // floor
-        else if (rawNormal.x > 0.5) preferred = baseFlags | 1;  // east
-        else if (rawNormal.x < -0.5) preferred = baseFlags | 2; // west
-        else if (rawNormal.z > 0.5) preferred = baseFlags | 3;  // south
-        else if (rawNormal.z < -0.5) preferred = baseFlags | 4; // north
 
-        // Java Edition StandingAndWallBlockItem 準拠: クリック面に置けない場合は床→隣接壁の順でフォールバック
-        if (wx !== null && wy !== null && wz !== null && typeof getBlockIdFn === "function") {
-            if (preferred >= 0 && canPlaceBlockAt(cfg.id, preferred, wx, wy, wz, getBlockIdFn, getRawFn)) {
-                return preferred;
-            }
-            const floorMeta = baseFlags | 0;
-            if (preferred !== floorMeta && canPlaceBlockAt(cfg.id, floorMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
-                return floorMeta;
-            }
-            for (let m = 1; m <= 4; m++) {
-                const wallMeta = baseFlags | m;
-                if (wallMeta !== preferred && canPlaceBlockAt(cfg.id, wallMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
-                    return wallMeta;
-                }
-            }
-            return -1;
-        }
+    mount_floor_or_wall: (cfg, camDir, rawNormal, intersectPoint, wx = null, wy = null, wz = null, getBlockIdFn = null, getRawFn = null) =>
+        resolveMountPlacement(cfg, rawNormal, false, wx, wy, wz, getBlockIdFn, getRawFn),
 
-        return preferred;
-    },
-    mount_floor_wall_or_ceiling: (
-        cfg,
-        camDir,
-        rawNormal,
-        intersectPoint,
-        wx = null,
-        wy = null,
-        wz = null,
-        getBlockIdFn = null,
-        getRawFn = null
-    ) => {
-        const baseFlags = (cfg.defaultState ?? 0) & ~7;
-        let preferred = -1;
-        if (rawNormal.y > 0.5) preferred = baseFlags | 0;       // floor
-        else if (rawNormal.y < -0.5) preferred = baseFlags | 5; // ceiling
-        else if (rawNormal.x > 0.5) preferred = baseFlags | 1;  // east
-        else if (rawNormal.x < -0.5) preferred = baseFlags | 2; // west
-        else if (rawNormal.z > 0.5) preferred = baseFlags | 3;  // south
-        else if (rawNormal.z < -0.5) preferred = baseFlags | 4; // north
+    mount_floor_wall_or_ceiling: (cfg, camDir, rawNormal, intersectPoint, wx = null, wy = null, wz = null, getBlockIdFn = null, getRawFn = null) =>
+        resolveMountPlacement(cfg, rawNormal, true, wx, wy, wz, getBlockIdFn, getRawFn),
 
-        // クリック面に置けない場合は 床 → 天井 → 隣接4壁面 の順でフォールバック
-        if (wx !== null && wy !== null && wz !== null && typeof getBlockIdFn === "function") {
-            if (preferred >= 0 && canPlaceBlockAt(cfg.id, preferred, wx, wy, wz, getBlockIdFn, getRawFn)) {
-                return preferred;
-            }
-            const floorMeta = baseFlags | 0;
-            if (preferred !== floorMeta && canPlaceBlockAt(cfg.id, floorMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
-                return floorMeta;
-            }
-            const ceilingMeta = baseFlags | 5;
-            if (preferred !== ceilingMeta && canPlaceBlockAt(cfg.id, ceilingMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
-                return ceilingMeta;
-            }
-            for (let m = 1; m <= 4; m++) {
-                const wallMeta = baseFlags | m;
-                if (wallMeta !== preferred && canPlaceBlockAt(cfg.id, wallMeta, wx, wy, wz, getBlockIdFn, getRawFn)) {
-                    return wallMeta;
-                }
-            }
-            return -1;
-        }
-
-        return preferred;
-    },
     axis_log: (cfg, camDir, rawNormal) => {
         const ax = Math.abs(rawNormal.x);
         const ay = Math.abs(rawNormal.y);
@@ -243,6 +434,7 @@ const PLACEMENT_STRATEGIES = {
         if (az > ay && az > ax) return 2;
         return 0;
     },
+
     facing_horizontal: (cfg, camDir) => {
         const base = (cfg.defaultState ?? 0) & ~3;
         if (Math.abs(camDir.x) > Math.abs(camDir.z)) {
@@ -250,6 +442,7 @@ const PLACEMENT_STRATEGIES = {
         }
         return base | (camDir.z < 0 ? 1 : 3);
     },
+
     facing_6dir: (cfg, camDir) => {
         const ax = Math.abs(camDir.x);
         const ay = Math.abs(camDir.y);
@@ -264,13 +457,15 @@ const PLACEMENT_STRATEGIES = {
         }
         return setBlockStateProp(cfg.id, cfg.defaultState ?? 0, "facing", dirName);
     },
-    half_slab: (cfg, camDir, rawNormal, intersectPoint) => {
-        return (_calcUpperHalfBit(rawNormal, intersectPoint) << 2);
-    },
+
+    half_slab: (cfg, camDir, rawNormal, intersectPoint) =>
+        (_calcUpperHalfBit(rawNormal, intersectPoint) << 2),
+
     slab: (cfg, camDir, rawNormal, intersectPoint) => {
         const isTop = _calcUpperHalfBit(rawNormal, intersectPoint) === 1;
         return setBlockStateProp(cfg.id, 0, "type", isTop ? "top" : "bottom");
     },
+
     directional_half: (cfg, camDir, rawNormal, intersectPoint) => {
         const lookX = -camDir.x;
         const lookZ = -camDir.z;
@@ -309,154 +504,93 @@ export function calculatePlacementMeta(
     return strategy(cfg, camDir, rawNormal, intersectPoint, wx, wy, wz, getBlockIdFn, getRawFn);
 }
 
-// Java Edition 準拠: 上面支持判定（フル不透明・グロウストーン・上付き/ダブルスラブ・上付き階段）
-function hasFullTopSupport(wx, wy, wz, getBlockIdFn, getRawFn) {
-    if (wy < 0 || wy >= 256) return false;
-    if (typeof getRawFn === "function") {
-        const raw = getRawFn(wx, wy, wz);
-        const id = getRawBlockId(raw);
-        if (id === BLOCK_TYPES.SKY) return false;
-        if (BLOCK_TYPES.GLOWSTONE && id === BLOCK_TYPES.GLOWSTONE) return true;
-        const cfg = blockConfigLookup[id];
-        if (!cfg) return false;
-        if (cfg.isOpaqueCube === true) return true;
-        const state = getRawLocalState(raw);
-        if (cfg.isSlab === true) {
-            if (hasBlockStateProp(id, "type")) {
-                return getBlockStateProp(id, state, "type") !== "bottom";
-            }
-            return ((state >> 2) & 1) !== 0;
-        }
-        if (cfg.isStairs === true && hasBlockStateProp(id, "half")) {
-            return getBlockStateProp(id, state, "half") === "top";
-        }
-        return false;
-    }
-    const supportId = getBlockIdFn(wx, wy, wz) & 0xFFF;
-    const supportCfg = blockConfigLookup[supportId];
-    return !!(supportCfg && supportCfg.isOpaqueCube === true);
-}
+// ======================================================
+// 5. 支持条件バリデータレジストリ（全ルールが isFaceSturdy を参照）
+// ======================================================
 
-// Java Edition 準拠: 側面支持判定（フル不透明・ダブルスラブのみ）
-function hasFullSideSupport(wx, wy, wz, getBlockIdFn, getRawFn) {
-    if (wy < 0 || wy >= 256) return false;
-    if (typeof getRawFn === "function") {
-        const raw = getRawFn(wx, wy, wz);
-        const id = getRawBlockId(raw);
-        if (id === BLOCK_TYPES.SKY) return false;
-        const cfg = blockConfigLookup[id];
-        if (!cfg) return false;
-        if (cfg.isOpaqueCube === true) return true;
-        if (cfg.isSlab === true && hasBlockStateProp(id, "type")) {
-            return getBlockStateProp(id, getRawLocalState(raw), "type") === "double";
-        }
-        return false;
-    }
-    const supportId = getBlockIdFn(wx, wy, wz) & 0xFFF;
-    const supportCfg = blockConfigLookup[supportId];
-    return !!(supportCfg && supportCfg.isOpaqueCube === true);
-}
-
-// Java Edition 準拠: 下面支持判定（フル不透明・グロウストーン・下付き/ダブルスラブ・下付き階段）
-function hasFullBottomSupport(wx, wy, wz, getBlockIdFn, getRawFn) {
-    if (wy < 0 || wy >= 256) return false;
-    if (typeof getRawFn === "function") {
-        const raw = getRawFn(wx, wy, wz);
-        const id = getRawBlockId(raw);
-        if (id === BLOCK_TYPES.SKY) return false;
-        if (BLOCK_TYPES.GLOWSTONE && id === BLOCK_TYPES.GLOWSTONE) return true;
-        const cfg = blockConfigLookup[id];
-        if (!cfg) return false;
-        if (cfg.isOpaqueCube === true) return true;
-        const state = getRawLocalState(raw);
-        if (cfg.isSlab === true) {
-            if (hasBlockStateProp(id, "type")) {
-                return getBlockStateProp(id, state, "type") !== "top";
-            }
-            return ((state >> 2) & 1) === 0;
-        }
-        if (cfg.isStairs === true && hasBlockStateProp(id, "half")) {
-            return getBlockStateProp(id, state, "half") === "bottom";
-        }
-        return false;
-    }
-    const supportId = getBlockIdFn(wx, wy, wz) & 0xFFF;
-    const supportCfg = blockConfigLookup[supportId];
-    return !!(supportCfg && supportCfg.isOpaqueCube === true);
-}
-
-function hasVineSupport(wx, wy, wz, isCeiling, getBlockIdFn, getRawFn) {
-    if (isCeiling ? hasFullBottomSupport(wx, wy, wz, getBlockIdFn, getRawFn) : hasFullSideSupport(wx, wy, wz, getBlockIdFn, getRawFn)) {
-        return true;
-    }
-    if (wy < 0 || wy >= 256) return false;
-    const id = (typeof getRawFn === "function")
-        ? getRawBlockId(getRawFn(wx, wy, wz))
-        : (getBlockIdFn(wx, wy, wz) & 0xFFF);
-    const cfg = blockConfigLookup[id];
-    return !!(cfg && cfg.geometryType === "leaves");
-}
-
-// Java Edition VineBlock 準拠: 各面の壁/葉/天井支持または真上ツタからの垂れ下がり継承を判定
-export function getValidVineFaceMask(wx, wy, wz, meta, getBlockIdFn, getRawFn) {
-    let validMask = 0;
-    let aboveVineMask = 0;
-    if (wy + 1 < 256 && BLOCK_TYPES.VINE && typeof getRawFn === "function") {
-        const aboveRaw = getRawFn(wx, wy + 1, wz);
-        if (getRawBlockId(aboveRaw) === BLOCK_TYPES.VINE) {
-            aboveVineMask = getRawLocalState(aboveRaw) & 15;
-        }
-    }
-
-    if ((meta & 1) !== 0 && (hasVineSupport(wx, wy, wz - 1, false, getBlockIdFn, getRawFn) || (aboveVineMask & 1) !== 0)) {
-        validMask |= 1;
-    }
-    if ((meta & 2) !== 0 && (hasVineSupport(wx, wy, wz + 1, false, getBlockIdFn, getRawFn) || (aboveVineMask & 2) !== 0)) {
-        validMask |= 2;
-    }
-    if ((meta & 4) !== 0 && (hasVineSupport(wx + 1, wy, wz, false, getBlockIdFn, getRawFn) || (aboveVineMask & 4) !== 0)) {
-        validMask |= 4;
-    }
-    if ((meta & 8) !== 0 && (hasVineSupport(wx - 1, wy, wz, false, getBlockIdFn, getRawFn) || (aboveVineMask & 8) !== 0)) {
-        validMask |= 8;
-    }
-    if ((meta & 16) !== 0 && hasVineSupport(wx, wy + 1, wz, true, getBlockIdFn, getRawFn)) {
-        validMask |= 16;
-    }
-    return validMask;
-}
-
-// --- データ駆動・支持条件バリデータレジストリ ---
 const SUPPORT_VALIDATORS = {
     none: () => true,
+
     wall_opaque: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         const dir = meta & 3;
         if (meta < 0 || dir > 3) return false;
-        return hasFullSideSupport(
+        return canSupportSide(
             wx + LADDER_SUPPORT_DX[dir], wy, wz + LADDER_SUPPORT_DZ[dir],
-            getBlockIdFn, getRawFn
+            LADDER_SUPPORT_FACE[dir],
+            SUPPORT_TYPES.FULL,
+            getBlockIdFn,
+            getRawFn,
+            { allowTransparentCube: false }
         );
     },
+
     mount_opaque: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         const mount = meta & 7;
         const maxMount = cfg.stateSchema?.mount?.values ? (cfg.stateSchema.mount.values.length - 1) : 4;
         if (meta < 0 || mount > maxMount || mount > 5) return false;
+
         const sx = wx + MOUNT_SUPPORT_DX[mount];
         const sy = wy + MOUNT_SUPPORT_DY[mount];
         const sz = wz + MOUNT_SUPPORT_DZ[mount];
-        if (sy < 0 || sy >= 256) return false;
+        if (sy < 0 || sy >= WORLD_HEIGHT) return false;
+
+        const allowTrans = cfg.mountAllowTransparent !== false;
         if (mount === 0) {
-            return hasFullTopSupport(sx, sy, sz, getBlockIdFn, getRawFn);
+            const topType = cfg.mountSupportType ||
+                ((cfg.geometryType === "torch" || cfg.geometryType === "redstone_torch")
+                    ? SUPPORT_TYPES.CENTER
+                    : SUPPORT_TYPES.FULL);
+            return canSupportTop(sx, sy, sz, topType, getBlockIdFn, getRawFn, { allowTransparentCube: allowTrans });
         }
         if (mount === 5) {
-            return hasFullBottomSupport(sx, sy, sz, getBlockIdFn, getRawFn);
+            return canSupportBottom(sx, sy, sz, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: allowTrans });
         }
-        return hasFullSideSupport(sx, sy, sz, getBlockIdFn, getRawFn);
+        return canSupportSide(sx, sy, sz, MOUNT_SUPPORT_FACE[mount], SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: allowTrans });
     },
+
+    floor_full: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+        if (wy <= 0) return false;
+        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, {
+            allowTransparentCube: cfg.floorAllowTransparent !== false
+        });
+    },
+
+    floor_rigid: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+        if (wy <= 0) return false;
+        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, {
+            allowTransparentCube: cfg.floorAllowTransparent !== false
+        });
+    },
+
+    floor_center: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+        if (wy <= 0) return false;
+        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn, {
+            allowTransparentCube: cfg.floorAllowTransparent !== false
+        });
+    },
+
     floor_opaque: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         if (wy <= 0) return false;
-        return hasFullTopSupport(wx, wy - 1, wz, getBlockIdFn, getRawFn);
+        if (cfg.floorSupportType) {
+            return canSupportTop(wx, wy - 1, wz, cfg.floorSupportType, getBlockIdFn, getRawFn, {
+                allowTransparentCube: cfg.floorAllowTransparent !== false
+            });
+        }
+        if (cfg.geometryType === "cross") {
+            return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: false });
+        }
+        if (cfg.redstoneRole === "pressure_plate") {
+            return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn) ||
+                canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn);
+        }
+        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn);
     },
+
+    floor_redstone_wire: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+        if (wy <= 0) return false;
+        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn);
+    },
+
     floor_non_liquid: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
         if (wy <= 0) return false;
         const belowId = getBlockIdFn(wx, wy - 1, wz) & 0xFFF;
@@ -464,16 +598,19 @@ const SUPPORT_VALIDATORS = {
         const belowCfg = blockConfigLookup[belowId];
         return !!(belowCfg && belowCfg.geometryType !== "water");
     },
+
     soil_grass: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
         if (wy <= 0) return false;
         const belowId = getBlockIdFn(wx, wy - 1, wz) & 0xFFF;
         return belowId === BLOCK_TYPES.GRASS || belowId === BLOCK_TYPES.DIRT;
     },
+
     soil_desert: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
         if (wy <= 0) return false;
         const belowId = getBlockIdFn(wx, wy - 1, wz) & 0xFFF;
         return belowId === BLOCK_TYPES.SAND || belowId === BLOCK_TYPES.DIRT;
     },
+
     vine: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         if (meta <= 0) return false;
         return getValidVineFaceMask(wx, wy, wz, meta, getBlockIdFn, getRawFn) !== 0;
@@ -491,7 +628,7 @@ export function isSupportDependentBlock(blockId) {
 }
 
 export function canPlaceBlockAt(blockId, meta, wx, wy, wz, getBlockIdFn, getRawFn = null) {
-    if (wy < 0 || wy >= 256) return false;
+    if (wy < 0 || wy >= WORLD_HEIGHT) return false;
     const cfg = blockConfigLookup[blockId & 0xFFF];
     if (!cfg || blockId === BLOCK_TYPES.SKY) return false;
 
@@ -502,7 +639,10 @@ export function canPlaceBlockAt(blockId, meta, wx, wy, wz, getBlockIdFn, getRawF
     return validator ? validator(cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) : true;
 }
 
-// ── 共通デフォルト設定 ──
+// ======================================================
+// 6. ブロック定義コンパイル＆登録
+// ======================================================
+
 const defaultBlockConfig = {
     isOpaqueCube: true,
     itemdisplay: true,
@@ -546,6 +686,12 @@ const defaultBlockConfig = {
     transformMask: null,
     placementRule: null,
     supportRule: null,
+    supportProfile: null,
+    isFaceSturdy: null,
+    floorSupportType: null,
+    mountSupportType: null,
+    floorAllowTransparent: true,
+    mountAllowTransparent: true,
     shapeMode: null,
     autoSyncConnection: false,
     hasStateMaterials: false,
@@ -556,7 +702,7 @@ const defaultBlockConfig = {
     redstoneDevice: false,
     redstoneRole: "none",
 
-    pistonPushReaction: "normal",
+    pistonPushReaction: null,
     onPlace: null,
     onAfterPlace: null,
     onDestroy: null,
@@ -633,6 +779,23 @@ function compileBlockConfig(config) {
         ? !!config.redstoneConductive
         : isOpaqueCube;
 
+    // 登録時にピストン挙動 ("normal" | "destroy" | "block") を1回だけ確定し、ランタイム重複判定を削減
+    let pistonPushReaction = config.pistonPushReaction ?? null;
+    if (!pistonPushReaction) {
+        if (config.blockEntityType || (config.hardness !== undefined && config.hardness < 0)) {
+            pistonPushReaction = "block";
+        } else if (
+            config.overwrite === true ||
+            gType === "water" ||
+            (supportRule && supportRule !== "none") ||
+            typeof config.canSurvive === "function"
+        ) {
+            pistonPushReaction = "destroy";
+        } else {
+            pistonPushReaction = "normal";
+        }
+    }
+
     const cfg = {
         ...defaultBlockConfig,
         ...config,
@@ -648,7 +811,8 @@ function compileBlockConfig(config) {
         shapeMode,
         autoSyncConnection,
         hasStateMaterials,
-        redstoneConductive
+        redstoneConductive,
+        pistonPushReaction
     };
 
     compileAndRegisterBlockState(cfg);

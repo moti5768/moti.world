@@ -150,8 +150,23 @@ const TOOL_AND_MATERIAL_DEFS = {
     FEATHER: makeMaterialItem("feather", "textures/items/feather.png"),
     FLINT: makeMaterialItem("flint", "textures/items/flint.png"),
     BONE: makeMaterialItem("bone", "textures/items/bone.png", { isHandheld: true }),
+    BONE_MEAL: makeMaterialItem("bone_meal", "textures/items/dye_powder_white.png", { isBoneMeal: true }),
     GUNPOWDER: makeMaterialItem("gunpowder", "textures/items/gunpowder.png"),
+    SLIME_BALL: makeMaterialItem("slime_ball", "textures/items/slimeball.png"),
+    BOWL: makeMaterialItem("bowl", "textures/items/bowl.png"),
+    SUGAR: makeMaterialItem("sugar", "textures/items/sugar.png"),
+    PAPER: makeMaterialItem("paper", "textures/items/paper.png"),
+    BOOK: makeMaterialItem("book", "textures/items/book_normal.png"),
     // --- Java Edition / Beta 1.8 準拠 食料 (nutrition, saturationModifier) ---
+    APPLE: makeFoodItem("apple", "textures/items/apple.png", 4, 0.3),
+    GOLDEN_APPLE: makeFoodItem("golden_apple", "textures/items/apple_golden.png", 4, 1.2, {
+        alwaysEdible: true,
+        isGoldenApple: true
+    }),
+    MUSHROOM_STEW: makeFoodItem("mushroom_stew", "textures/items/mushroom_stew.png", 6, 0.6, {
+        maxStackSize: 1,
+        returnItemKey: "BOWL"
+    }),
     PORKCHOP: makeFoodItem("porkchop", "textures/items/porkchop_raw.png", 3, 0.3),
     COOKED_PORKCHOP: makeFoodItem("cooked_porkchop", "textures/items/porkchop_cooked.png", 8, 0.8),
     BEEF: makeFoodItem("beef", "textures/items/beef_raw.png", 3, 0.3),

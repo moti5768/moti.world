@@ -1350,13 +1350,44 @@ export function createChunkWorkerPools(deps) {
             const pCz = pPos ? getChunkCoord(pPos.z) : 0;
 
             if (Array.isArray(msg.touchedUpdates)) {
+                const repTblMain = (typeof ChunkSaveManager._getDecoReplaceableTable === "function")
+                    ? ChunkSaveManager._getDecoReplaceableTable()
+                    : null;
                 for (let i = 0; i < msg.touchedUpdates.length; i++) {
                     const u = msg.touchedUpdates[i];
-                    if (ChunkSaveManager.playerModifiedKeys.has(u.key)) continue;
-                    const uRaw = new Uint16Array(u.buffer);
-                    const uFlat = msg.isSparse ? unpackSparseVoxels(uRaw) : uRaw;
-                    ChunkSaveManager.modifiedChunks.set(u.key, uFlat);
-                    if (ChunkSaveManager.sparseVoxelArchive) ChunkSaveManager.sparseVoxelArchive.delete(u.key);
+                    if (!u.editsBuffer || ChunkSaveManager.playerModifiedKeys.has(u.key)) continue;
+                    const edits = new Uint32Array(u.editsBuffer);
+
+                    let targetFlat = ChunkSaveManager.modifiedChunks.get(u.key);
+                    if (!targetFlat && ChunkSaveManager.sparseVoxelArchive && ChunkSaveManager.sparseVoxelArchive.has(u.key)) {
+                        targetFlat = unpackSparseVoxels(ChunkSaveManager.sparseVoxelArchive.get(u.key));
+                        ChunkSaveManager.sparseVoxelArchive.delete(u.key);
+                        ChunkSaveManager.modifiedChunks.set(u.key, targetFlat);
+                    }
+                    if (!targetFlat) continue;
+
+                    let changedAny = false;
+                    for (let j = 0; j + 2 < edits.length; j += 3) {
+                        const idx = edits[j];
+                        const newRaw = edits[j + 1] & 0xFFFF;
+                        const flags = edits[j + 2];
+                        const allowOw = (flags & 1) !== 0;
+                        const allowLeafOw = (flags & 2) !== 0;
+                        const curRaw = targetFlat[idx];
+                        if (curRaw === newRaw) continue;
+                        const curId = getRawBlockId(curRaw);
+                        if (
+                            curId !== BLOCK_TYPES.SKY &&
+                            !(allowLeafOw && repTblMain && repTblMain[curId] === 1) &&
+                            !allowOw
+                        ) {
+                            continue;
+                        }
+                        targetFlat[idx] = newRaw;
+                        changedAny = true;
+                    }
+                    if (!changedAny) continue;
+
                     if (typeof invalidateVoxelReadCache === "function") invalidateVoxelReadCache(u.key);
                     if (typeof bumpChunkEditVersion === "function") bumpChunkEditVersion(u.key);
                     ChunkSaveManager._markByKey(u.key, u.minY);

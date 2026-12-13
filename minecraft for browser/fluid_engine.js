@@ -50,7 +50,8 @@ export function createFluidEngine(deps) {
         getWorldRawLoaded,
         setBlockFromWorldTick,
         tickScheduler,
-        onFluidReplacedBlock = null
+        onFluidReplacedBlock = null,
+        onFluidReaction = null
     } = deps;
 
     const fluidConfigs = new Map();
@@ -93,26 +94,78 @@ export function createFluidEngine(deps) {
         infiniteSource: false
     });
 
-    // 標準接触反応（Minecraft Java Edition 準拠）
-    // 水 -> 溶岩源流: 黒曜石(未定義時は丸石) / 溶岩流水: 丸石
+    function emitReactionEffect(wx, wy, wz, resultId) {
+        if (typeof onFluidReaction === "function") {
+            onFluidReaction(wx, wy, wz, resultId);
+        }
+    }
+
+    // 標準接触反応（Minecraft Java Edition LiquidBlock#shouldSpreadLiquid / LavaFluid#spreadTo 完全準拠）
+    // 1. 水 -> 溶岩: 溶岩側 (tx,ty,tz) が 源流なら黒曜石 / 流水なら丸石
     registerReaction(BLOCK_TYPES.WATER, BLOCK_TYPES.LAVA, ({ sx, sz, tx, ty, tz, targetRaw }) => {
         const targetMeta = getRawLocalState(targetRaw);
         const resultId = (isMetaSource(targetMeta) && BLOCK_TYPES.OBSIDIAN)
             ? BLOCK_TYPES.OBSIDIAN
             : BLOCK_TYPES.COBBLE_STONE;
         setBlockFromWorldTick(tx, ty, tz, resultId, sx, sz);
-        return true;
+        emitReactionEffect(tx, ty, tz, resultId);
+        return { rx: tx, ry: ty, rz: tz };
     });
 
-    // 溶岩 -> 下の水: 石 / 横の水: 丸石
+    // 2. 溶岩 -> 水:
+    //    * 真下の水 (ty === sy - 1): 下の水 (tx,ty,tz) が 石 (STONE)
+    //    * 横の水   (ty === sy)    : 溶岩側 (sx,sy,sz) が 源流なら黒曜石 / 流水なら丸石（水は消さない＝丸石製造機準拠）
     registerReaction(BLOCK_TYPES.LAVA, BLOCK_TYPES.WATER, ({ sx, sy, sz, tx, ty, tz }) => {
         const isVerticalDrop = (ty === sy - 1);
-        const resultId = (isVerticalDrop && BLOCK_TYPES.STONE)
-            ? BLOCK_TYPES.STONE
+        if (isVerticalDrop) {
+            const resultId = BLOCK_TYPES.STONE || BLOCK_TYPES.COBBLE_STONE;
+            setBlockFromWorldTick(tx, ty, tz, resultId, sx, sz);
+            emitReactionEffect(tx, ty, tz, resultId);
+            return { rx: tx, ry: ty, rz: tz };
+        }
+        const selfRaw = getRaw(sx, sy, sz);
+        const selfMeta = selfRaw >= 0 ? getRawLocalState(selfRaw) : 1;
+        const resultId = (isMetaSource(selfMeta) && BLOCK_TYPES.OBSIDIAN)
+            ? BLOCK_TYPES.OBSIDIAN
             : BLOCK_TYPES.COBBLE_STONE;
-        setBlockFromWorldTick(tx, ty, tz, resultId, sx, sz);
-        return true;
+        setBlockFromWorldTick(sx, sy, sz, resultId, sx, sz);
+        emitReactionEffect(sx, sy, sz, resultId);
+        return { rx: sx, ry: sy, rz: sz };
     });
+
+    /**
+     * Java Edition LiquidBlock#shouldSpreadLiquid 準拠:
+     * 溶岩セルの上または水平4方向に水が接していれば、遅延ゼロで即座に黒曜石/丸石へ固化する
+     */
+    function checkImmediateLavaMix(lx, ly, lz, srcX = lx, srcZ = lz) {
+        if (ly < 0 || ly >= chunkHeight) return false;
+        const lavaRaw = getRaw(lx, ly, lz);
+        if (lavaRaw <= 0 || getRawBlockId(lavaRaw) !== BLOCK_TYPES.LAVA) return false;
+
+        let touchesWater = false;
+        const upRaw = (ly + 1 < chunkHeight) ? getRaw(lx, ly + 1, lz) : -1;
+        if (upRaw > 0 && getRawBlockId(upRaw) === BLOCK_TYPES.WATER) {
+            touchesWater = true;
+        } else {
+            for (let d = 0; d < 4; d++) {
+                const nRaw = getRaw(lx + HORIZ_DX[d], ly, lz + HORIZ_DZ[d]);
+                if (nRaw > 0 && getRawBlockId(nRaw) === BLOCK_TYPES.WATER) {
+                    touchesWater = true;
+                    break;
+                }
+            }
+        }
+        if (!touchesWater) return false;
+
+        const lavaMeta = getRawLocalState(lavaRaw);
+        const resultId = (isMetaSource(lavaMeta) && BLOCK_TYPES.OBSIDIAN)
+            ? BLOCK_TYPES.OBSIDIAN
+            : BLOCK_TYPES.COBBLE_STONE;
+        setBlockFromWorldTick(lx, ly, lz, resultId, srcX, srcZ);
+        emitReactionEffect(lx, ly, lz, resultId);
+        scheduleFluidAround(lx, ly, lz);
+        return true;
+    }
 
     function getRaw(wx, wy, wz) {
         if (wy < 0 || wy >= chunkHeight) return -1;
@@ -167,15 +220,17 @@ export function createFluidEngine(deps) {
 
     function tryFluidReaction(sourceId, sx, sy, sz, tx, ty, tz, targetRaw) {
         const targetId = getRawBlockId(targetRaw);
-        if (targetId === sourceId || !fluidConfigs.has(targetId)) return false;
+        if (targetId === sourceId || !fluidConfigs.has(targetId)) return null;
 
         for (let i = 0; i < reactions.length; i++) {
             const r = reactions[i];
             if (r.sourceId === sourceId && r.targetId === targetId) {
-                return !!r.handler({ sourceId, sx, sy, sz, tx, ty, tz, targetId, targetRaw });
+                const res = r.handler({ sourceId, sx, sy, sz, tx, ty, tz, targetId, targetRaw });
+                if (!res) return null;
+                return (typeof res === "object") ? res : { rx: tx, ry: ty, rz: tz };
             }
         }
-        return false;
+        return null;
     }
 
     /**
@@ -296,8 +351,9 @@ export function createFluidEngine(deps) {
 
         // 他種流体との接触反応
         if (nId !== id && fluidConfigs.has(nId)) {
-            if (tryFluidReaction(id, sx, sy, sz, nx, sy, nz, nRaw)) {
-                scheduleFluidAround(nx, sy, nz);
+            const reacted = tryFluidReaction(id, sx, sy, sz, nx, sy, nz, nRaw);
+            if (reacted) {
+                scheduleFluidAround(reacted.rx, reacted.ry, reacted.rz);
             }
             return;
         }
@@ -380,8 +436,9 @@ export function createFluidEngine(deps) {
 
                 // 他種流体との接触反応（水->下の溶岩=黒曜石/丸石、溶岩->下の水=石）
                 if (belowId !== id && fluidConfigs.has(belowId)) {
-                    if (tryFluidReaction(id, x, y, z, x, y - 1, z, belowRaw)) {
-                        scheduleFluidAround(x, y - 1, z);
+                    const reacted = tryFluidReaction(id, x, y, z, x, y - 1, z, belowRaw);
+                    if (reacted) {
+                        scheduleFluidAround(reacted.rx, reacted.ry, reacted.rz);
                     }
                     return;
                 }
@@ -432,6 +489,8 @@ export function createFluidEngine(deps) {
         for (let d = 0; d < 4; d++) {
             if (slopes[d] > minSlope) continue;
             spreadToSide(x, y, z, x + HORIZ_DX[d], z + HORIZ_DZ[d], id, fCfg, spreadAmount);
+            // 接触反応で自分自身（溶岩）が黒曜石・丸石へ固化した場合は残り方向の拡散を中断
+            if (getRawBlockId(getRaw(x, y, z)) !== id) break;
         }
     }
 
@@ -583,7 +642,13 @@ export function createFluidEngine(deps) {
 
     return {
         onBlockChanged(wx, wy, wz) {
-            scheduleFluidAround(wx | 0, wy | 0, wz | 0);
+            const x = wx | 0, y = wy | 0, z = wz | 0;
+            // 溶岩または水が置かれて隣接した瞬間に、Java版同様に即座に黒曜石/丸石へ反応
+            checkImmediateLavaMix(x, y, z, x, z);
+            for (let i = 0; i < 6; i++) {
+                checkImmediateLavaMix(x + DIR6_DX[i], y + DIR6_DY[i], z + DIR6_DZ[i], x, z);
+            }
+            scheduleFluidAround(x, y, z);
         },
         onChunkLoaded,
         onChunkEvicted(chunkKey) {

@@ -88,15 +88,19 @@ export function createPhysicsEngine(deps) {
         getWasUnderwater,
         getWasInLava = () => false,
         getJumpRequest,
-        setJumpRequest
+        setJumpRequest,
+        collectExtraCollisionBoxes = null,
+        checkExtraAABBCollision = null
     } = deps;
 
     let jumpCooldown = 0;
     let lastHorizontalCollision = false;
     let lastLandedThisStep = false;
+    let lastBouncedOnSlime = false;
     let pendingPhysicsMode = "normal";   // "normal" | "flight" | "water"
     let pendingGroundFriction = JAVA_AIR_DRAG_XZ;
     let pendingOnLadder = false;
+    let pendingOnSlime = false;
     let pendingWaterSprint = false;
     let stepStartY = 0;
     let stepStartVelY = 0;
@@ -229,9 +233,15 @@ export function createPhysicsEngine(deps) {
             }
         }
 
+        if (typeof collectExtraCollisionBoxes === "function" && count < MAX_COLL_BOXES) {
+            count = collectExtraCollisionBoxes(
+                sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
+                _collBoxes, count, MAX_COLL_BOXES
+            );
+        }
+
         return count;
     }
-
     function clipAxisY(aMinX, aMinY, aMinZ, aMaxX, aMaxY, aMaxZ, dy, boxCount) {
         if (dy === 0 || boxCount === 0) return dy;
 
@@ -388,6 +398,10 @@ export function createPhysicsEngine(deps) {
             }
         }
 
+        if (typeof checkExtraAABBCollision === "function" && checkExtraAABBCollision(aabb)) {
+            return true;
+        }
+
         return false;
     }
 
@@ -422,6 +436,16 @@ export function createPhysicsEngine(deps) {
         return _backoffOut;
     }
 
+    function isSlimeBlockUnderPlayer() {
+        const fx = Math.floor(player.position.x);
+        const fy = Math.floor(player.position.y - 0.05);
+        const fz = Math.floor(player.position.z);
+        if (fy < 0 || fy >= CHUNK_HEIGHT) return false;
+        const floorId = getVoxelAtWorld(fx, fy, fz, false);
+        const floorCfg = floorId > 0 ? blockConfigFastArray[floorId] : null;
+        return !!(floorCfg && floorCfg.isSlimeBlock === true);
+    }
+
     function axisSeparatedCollisionResolve(dt) {
         const pos = player.position;
         const vel = player.velocity;
@@ -429,6 +453,7 @@ export function createPhysicsEngine(deps) {
         stepStartVelY = vel.y;
         lastHorizontalCollision = false;
         lastLandedThisStep = false;
+        lastBouncedOnSlime = false;
 
         let dx = vel.x * dt;
         let dy = vel.y * dt;
@@ -525,9 +550,26 @@ export function createPhysicsEngine(deps) {
         lastLandedThisStep = landed;
         if (hitX) vel.x = 0;
         if (hitZ) vel.z = 0;
-        if (hitGround || hitCeiling || (steppedUp && !inFluid)) vel.y = 0;
-        else if (steppedUp && inFluid && vel.y < 0) vel.y = 0;
-        if (landed) player.onGround = true;
+
+        // Java Edition SlimeBlock#updateEntityAfterFallOn 準拠: 非スニーク落下着地で反発跳ね返り
+        const bouncedOnSlime = (
+            hitGround &&
+            !flightMode &&
+            !inFluid &&
+            !sneakActive &&
+            stepStartVelY < -0.15 &&
+            isSlimeBlockUnderPlayer()
+        );
+        if (bouncedOnSlime) {
+            vel.y = Math.min(2.5, -stepStartVelY);
+            player.onGround = false;
+            lastLandedThisStep = false;
+            lastBouncedOnSlime = true;
+        } else {
+            if (hitGround || hitCeiling || (steppedUp && !inFluid)) vel.y = 0;
+            else if (steppedUp && inFluid && vel.y < 0) vel.y = 0;
+            if (landed) player.onGround = true;
+        }
     }
 
     function isColumnBlockedForPlayer(bx, bz, minY, maxY) {
@@ -791,6 +833,7 @@ export function createPhysicsEngine(deps) {
         // 3. 本家 LivingEntity#travel: 移動前の onGround と足元ブロックの slipperiness から摩擦と加速度を決定
         const wasOnGround = player.onGround;
         let floorFriction = JAVA_BLOCK_FRICTION;
+        let floorIsSlime = false;
         if (wasOnGround) {
             const fx = Math.floor(player.position.x);
             const fy = Math.floor(player.position.y - 0.05);
@@ -800,7 +843,9 @@ export function createPhysicsEngine(deps) {
             if (floorCfg && typeof floorCfg.slipperiness === "number") {
                 floorFriction = Math.max(0.4, Math.min(0.99, floorCfg.slipperiness));
             }
+            floorIsSlime = !!(floorCfg && floorCfg.isSlimeBlock === true);
         }
+        pendingOnSlime = floorIsSlime;
         pendingGroundFriction = wasOnGround ? (floorFriction * JAVA_AIR_DRAG_XZ) : JAVA_AIR_DRAG_XZ;
 
         let accel;
@@ -848,6 +893,10 @@ export function createPhysicsEngine(deps) {
     }
 
     function updateOnGround() {
+        if (lastBouncedOnSlime) {
+            player.onGround = false;
+            return;
+        }
         // Java Edition Entity#move (verticalCollisionBelow) 準拠:
         // このTick内で段差・床に着地していれば、同一Tickの水平移動で段から滑り出しても着地扱いを維持する
         if (lastLandedThisStep) {
@@ -1201,6 +1250,12 @@ export function createPhysicsEngine(deps) {
 
             vel.x *= pendingGroundFriction;
             vel.z *= pendingGroundFriction;
+            // Java Edition SlimeBlock#stepOn 準拠: スライムブロック上の歩行を粘着減速
+            if (pendingOnSlime && !lastBouncedOnSlime && !getSneakActive() && Math.abs(vel.y) < 0.1) {
+                const slimeSlow = 0.55 + Math.abs(vel.y) * 0.2;
+                vel.x *= slimeSlow;
+                vel.z *= slimeSlow;
+            }
         }
 
         // 本家 LivingEntity#aiStep: 0.003 未満の微小速度をゼロカット
@@ -1438,6 +1493,8 @@ export function createPhysicsEngine(deps) {
         updateFlightPhysics,
         updateOnGround,
         isOnLadder,
+        isOnSlimeBlock: isSlimeBlockUnderPlayer,
+        didBounceOnSlime: () => lastBouncedOnSlime,
         isPlayerEntireBodyInWater,
         isPlayerInLava,
         getFluidIdAtPoint,
@@ -1450,9 +1507,11 @@ export function createPhysicsEngine(deps) {
             jumpCooldown = 0;
             lastHorizontalCollision = false;
             lastLandedThisStep = false;
+            lastBouncedOnSlime = false;
             pendingPhysicsMode = "normal";
             pendingGroundFriction = JAVA_AIR_DRAG_XZ;
             pendingOnLadder = false;
+            pendingOnSlime = false;
             pendingWaterSprint = false;
             stepStartY = 0;
             stepStartVelY = 0;

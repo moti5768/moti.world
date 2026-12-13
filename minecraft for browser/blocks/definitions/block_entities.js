@@ -7,13 +7,13 @@ import {
     packRawBlock
 } from '../../blockstate.js';
 import { defineBlocks } from '../registry.js';
+import { openBlockContainer } from './shared.js';
 
-// facing 4方向（プレイヤー側を正面に向ける: placementRule="facing_horizontal" 準拠）
+// facing 4方向（placementRule="facing_horizontal" のビット順に厳密一致）
 const FACING_VALUES = ['west', 'south', 'east', 'north'];
-
-// 各 facing に正対したときの「プレイヤーから見て右(+Zローカル)」方向のワールド差分
-const CHEST_RIGHT_DX = [0, 1, 0, -1]; // west->+Z, south->+X, east->-Z, north->-X
+const CHEST_RIGHT_DX = [0, 1, 0, -1];
 const CHEST_RIGHT_DZ = [1, 0, -1, 0];
+const DOUBLE_CHEST_VARIANT = Object.freeze({ textures: { all: "textures/entity/chest/double_normal.png" } });
 
 function getChestSideOffsets(facing) {
     const idx = FACING_VALUES.indexOf(facing);
@@ -21,6 +21,28 @@ function getChestSideOffsets(facing) {
     const rdx = CHEST_RIGHT_DX[idx];
     const rdz = CHEST_RIGHT_DZ[idx];
     return { ldx: -rdx, ldz: -rdz, rdx, rdz };
+}
+
+function findChestPartner(x, y, z, blockId, state, expectedPartnerType, getRaw) {
+    const type = getBlockStateProp(blockId, state, "type");
+    if (type === "single") return null;
+    const facing = getBlockStateProp(blockId, state, "facing");
+    const off = getChestSideOffsets(facing);
+    if (!off) return null;
+
+    const px = (type === "left") ? (x + off.rdx) : (x + off.ldx);
+    const pz = (type === "left") ? (z + off.rdz) : (z + off.ldz);
+    const pRaw = getRaw(px, y, pz);
+    if (pRaw <= 0 || getRawBlockId(pRaw) !== blockId) return null;
+
+    const pMeta = getRawLocalState(pRaw);
+    if (
+        getBlockStateProp(blockId, pMeta, "facing") !== facing ||
+        getBlockStateProp(blockId, pMeta, "type") !== expectedPartnerType
+    ) {
+        return null;
+    }
+    return { x: px, y, z: pz, meta: pMeta, selfType: type };
 }
 
 function buildDirectionalFaceVariants(frontOffTex, sideTex, topTex, bottomTex, frontOnTex = null, litLight = 0) {
@@ -61,18 +83,15 @@ defineBlocks({
         cullAdjacentFaces: false,
         screenFill: false,
         fallbackTexture: "textures/entity/chest/normal.png",
-        textures: {
-            all: "textures/entity/chest/normal.png"
-        },
+        textures: { all: "textures/entity/chest/normal.png" },
         stateVariants: {
             "type=single": { textures: { all: "textures/entity/chest/normal.png" } },
-            "type=left": { textures: { all: "textures/entity/chest/double_normal.png" } },
-            "type=right": { textures: { all: "textures/entity/chest/double_normal.png" } }
+            "type=left": DOUBLE_CHEST_VARIANT,
+            "type=right": DOUBLE_CHEST_VARIANT
         },
         previewOptions: { rotation: { x: 0, y: 90, z: 0 }, scale: 2.3 },
         hardness: 2.5,
 
-        // 設置時: 左右どちらかに同じ向きの単体チェストがあればラージチェストとして結合
         onPlace: ({ x, y, z, blockId, state, getRaw }) => {
             const facing = getBlockStateProp(blockId, state, "facing");
             const off = getChestSideOffsets(facing);
@@ -88,98 +107,38 @@ defineBlocks({
                 );
             };
 
-            if (isSinglePartner(x + off.ldx, z + off.ldz)) {
-                return setBlockStateProp(blockId, state, "type", "right");
-            }
-            if (isSinglePartner(x + off.rdx, z + off.rdz)) {
-                return setBlockStateProp(blockId, state, "type", "left");
-            }
+            if (isSinglePartner(x + off.ldx, z + off.ldz)) return setBlockStateProp(blockId, state, "type", "right");
+            if (isSinglePartner(x + off.rdx, z + off.rdz)) return setBlockStateProp(blockId, state, "type", "left");
             return setBlockStateProp(blockId, state, "type", "single");
         },
 
-        // 設置直後: 結合相手の単体チェストも対応する left / right 状態へ同期
         onAfterPlace: ({ x, y, z, blockId, state, getRaw, setBlock }) => {
-            const type = getBlockStateProp(blockId, state, "type");
-            if (type === "single") return;
-            const facing = getBlockStateProp(blockId, state, "facing");
-            const off = getChestSideOffsets(facing);
-            if (!off) return;
-
-            const px = (type === "left") ? (x + off.rdx) : (x + off.ldx);
-            const pz = (type === "left") ? (z + off.rdz) : (z + off.ldz);
-            const partnerType = (type === "left") ? "right" : "left";
-
-            const pRaw = getRaw(px, y, pz);
-            if (pRaw > 0 && getRawBlockId(pRaw) === blockId) {
-                const pMeta = getRawLocalState(pRaw);
-                if (
-                    getBlockStateProp(blockId, pMeta, "facing") === facing &&
-                    getBlockStateProp(blockId, pMeta, "type") === "single"
-                ) {
-                    const nextPMeta = setBlockStateProp(blockId, pMeta, "type", partnerType);
-                    setBlock(px, y, pz, packRawBlock(blockId, nextPMeta), {
-                        notifyNC: false,
-                        notifyRedstone: false
-                    });
-                }
-            }
+            const partner = findChestPartner(x, y, z, blockId, state, "single", getRaw);
+            if (!partner) return;
+            const partnerType = (partner.selfType === "left") ? "right" : "left";
+            setBlock(partner.x, partner.y, partner.z, packRawBlock(blockId, setBlockStateProp(blockId, partner.meta, "type", partnerType)), {
+                notifyFluid: false
+            });
         },
 
-        // 破壊時: 結合相手を単体チェストへ復帰（相手の中身はそのまま維持）
         onDestroy: ({ x, y, z, blockId, state, getRaw, setBlock }) => {
-            const type = getBlockStateProp(blockId, state, "type");
-            if (type === "single") return;
-            const facing = getBlockStateProp(blockId, state, "facing");
-            const off = getChestSideOffsets(facing);
-            if (!off) return;
-
-            const px = (type === "left") ? (x + off.rdx) : (x + off.ldx);
-            const pz = (type === "left") ? (z + off.rdz) : (z + off.ldz);
-            const expectedPartnerType = (type === "left") ? "right" : "left";
-
-            const pRaw = getRaw(px, y, pz);
-            if (pRaw > 0 && getRawBlockId(pRaw) === blockId) {
-                const pMeta = getRawLocalState(pRaw);
-                if (
-                    getBlockStateProp(blockId, pMeta, "facing") === facing &&
-                    getBlockStateProp(blockId, pMeta, "type") === expectedPartnerType
-                ) {
-                    const nextPMeta = setBlockStateProp(blockId, pMeta, "type", "single");
-                    setBlock(px, y, pz, packRawBlock(blockId, nextPMeta), {
-                        notifyNC: false,
-                        notifyRedstone: false
-                    });
-                }
-            }
+            const expected = (getBlockStateProp(blockId, state, "type") === "left") ? "right" : "left";
+            const partner = findChestPartner(x, y, z, blockId, state, expected, getRaw);
+            if (!partner) return;
+            setBlock(partner.x, partner.y, partner.z, packRawBlock(blockId, setBlockStateProp(blockId, partner.meta, "type", "single")), {
+                notifyFluid: false
+            });
         },
 
         onInteract: ({ x, y, z, blockId, state, blockEntity, getRaw, openContainer }) => {
             if (!blockEntity || typeof openContainer !== "function") return "consumed";
-
-            const type = getBlockStateProp(blockId, state, "type");
-            const facing = getBlockStateProp(blockId, state, "facing");
-            const off = getChestSideOffsets(facing);
-
-            if (type !== "single" && off) {
-                const px = (type === "left") ? (x + off.rdx) : (x + off.ldx);
-                const pz = (type === "left") ? (z + off.rdz) : (z + off.ldz);
-                const expectedPartnerType = (type === "left") ? "right" : "left";
-                const pRaw = getRaw(px, y, pz);
-
-                if (pRaw > 0 && getRawBlockId(pRaw) === blockId) {
-                    const pMeta = getRawLocalState(pRaw);
-                    if (
-                        getBlockStateProp(blockId, pMeta, "facing") === facing &&
-                        getBlockStateProp(blockId, pMeta, "type") === expectedPartnerType
-                    ) {
-                        // 常に左チェストを上段(0..26)、右チェストを下段(27..53)で開く
-                        openContainer(blockEntity, { x: px, y, z: pz }, type === "right");
-                        return "consumed";
-                    }
-                }
+            const expected = (getBlockStateProp(blockId, state, "type") === "left") ? "right" : "left";
+            const partner = findChestPartner(x, y, z, blockId, state, expected, getRaw);
+            if (partner) {
+                openContainer(blockEntity, { x: partner.x, y: partner.y, z: partner.z }, partner.selfType === "right");
+            } else {
+                openContainer(blockEntity);
             }
-
-            openContainer(blockEntity);
             return "consumed";
         }
     },
@@ -208,12 +167,7 @@ defineBlocks({
             13
         ),
         hardness: 3.5,
-        onInteract: ({ blockEntity, openContainer }) => {
-            if (blockEntity && typeof openContainer === "function") {
-                openContainer(blockEntity);
-            }
-            return "consumed";
-        }
+        onInteract: openBlockContainer
     },
 
     CRAFTING_TABLE: {
@@ -230,9 +184,7 @@ defineBlocks({
         },
         hardness: 2.5,
         onInteract: ({ openCraftingTable }) => {
-            if (typeof openCraftingTable === "function") {
-                openCraftingTable();
-            }
+            if (typeof openCraftingTable === "function") openCraftingTable();
             return "consumed";
         }
     }

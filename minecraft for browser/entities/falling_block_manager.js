@@ -1,6 +1,6 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
-import { getRawBlockId, getRawLocalState } from '../blockstate.js';
+import { getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
 
 /* ======================================================
    【落下ブロックエンティティ管理】(entities/falling_block_manager.js)
@@ -31,6 +31,8 @@ export function createFallingBlockManager(deps) {
         onBreakDrop = null,
         onTntExplode = null,
         spawnEffectParticle = null,
+        idToKey = null,
+        keyToId = null,
         tickScheduler,
         isChunkLoaded
     } = deps;
@@ -506,13 +508,16 @@ export function createFallingBlockManager(deps) {
         const falling = [];
         for (let i = 0; i < entities.length; i++) {
             const e = entities[i];
+            const bid = getRawBlockId(e.rawVoxel);
+            const meta = getRawLocalState(e.rawVoxel);
             falling.push({
                 x: e.x,
                 y: e.y,
                 z: e.z,
                 vy: e.vy,
                 age: e.age | 0,
-                rawVoxel: e.rawVoxel & 0xFFFF
+                key: typeof idToKey === "function" ? idToKey(bid) : null,
+                meta
             });
         }
 
@@ -542,7 +547,14 @@ export function createFallingBlockManager(deps) {
             for (let i = 0; i < savedState.falling.length; i++) {
                 const s = savedState.falling[i];
                 if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.z)) continue;
-                const rawVoxel = (s.rawVoxel | 0) & 0xFFFF;
+                let rawVoxel = 0;
+                if (typeof s.key === "string" && typeof keyToId === "function") {
+                    const resolvedId = keyToId(s.key);
+                    if (resolvedId <= 0) continue;
+                    rawVoxel = packRawBlock(resolvedId, (s.meta | 0));
+                } else {
+                    rawVoxel = (s.rawVoxel | 0) & 0xFFFF;
+                }
                 const blockId = getRawBlockId(rawVoxel);
                 const meta = getRawLocalState(rawVoxel);
                 const mats = getBlockMaterialsFast(blockId, meta);

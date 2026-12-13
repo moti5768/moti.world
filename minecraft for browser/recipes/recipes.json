@@ -585,7 +585,10 @@
                 "P"
             ],
             "key": {
-                "C": "CACTUS",
+                "C": [
+                    "SLIME_BALL",
+                    "CACTUS"
+                ],
                 "P": "PISTON"
             },
             "result": {
@@ -1022,6 +1025,172 @@
                 "key": "MINECART",
                 "count": 1
             }
+        },
+        {
+            "id": "bowl",
+            "type": "crafting_shaped",
+            "pattern": [
+                "P P",
+                " P "
+            ],
+            "key": {
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ]
+            },
+            "result": {
+                "key": "BOWL",
+                "count": 4
+            }
+        },
+        {
+            "id": "mushroom_stew",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "BOWL",
+                "MUSHROOM_RED",
+                "MUSHROOM_BROWN"
+            ],
+            "result": {
+                "key": "MUSHROOM_STEW",
+                "count": 1
+            }
+        },
+        {
+            "id": "golden_apple",
+            "type": "crafting_shaped",
+            "pattern": [
+                "GGG",
+                "GAG",
+                "GGG"
+            ],
+            "key": {
+                "G": "GOLD_INGOT",
+                "A": "APPLE"
+            },
+            "result": {
+                "key": "GOLDEN_APPLE",
+                "count": 1
+            }
+        },
+        {
+            "id": "sugar",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "SUGAR_CANE"
+            ],
+            "result": {
+                "key": "SUGAR",
+                "count": 1
+            }
+        },
+        {
+            "id": "paper",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SSS"
+            ],
+            "key": {
+                "S": "SUGAR_CANE"
+            },
+            "result": {
+                "key": "PAPER",
+                "count": 3
+            }
+        },
+        {
+            "id": "book",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "PAPER",
+                "PAPER",
+                "PAPER",
+                "LEATHER"
+            ],
+            "result": {
+                "key": "BOOK",
+                "count": 1
+            }
+        },
+        {
+            "id": "bookshelf",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PPP",
+                "BBB",
+                "PPP"
+            ],
+            "key": {
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH"
+                ],
+                "B": "BOOK"
+            },
+            "result": {
+                "key": "BOOKSHELF",
+                "count": 1
+            }
+        },
+        {
+            "id": "chest_minecart",
+            "type": "crafting_shaped",
+            "pattern": [
+                "C",
+                "M"
+            ],
+            "key": {
+                "C": "CHEST",
+                "M": "MINECART"
+            },
+            "result": {
+                "key": "CHEST_MINECART",
+                "count": 1
+            }
+        },
+        {
+            "id": "hopper_minecart",
+            "type": "crafting_shaped",
+            "pattern": [
+                "H",
+                "M"
+            ],
+            "key": {
+                "H": "HOPPER",
+                "M": "MINECART"
+            },
+            "result": {
+                "key": "HOPPER_MINECART",
+                "count": 1
+            }
+        },
+        {
+            "id": "slime_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SSS",
+                "SSS",
+                "SSS"
+            ],
+            "key": {
+                "S": "SLIME_BALL"
+            },
+            "result": {
+                "key": "SLIME_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "slime_ball_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "SLIME_BLOCK"
+            ],
+            "result": {
+                "key": "SLIME_BALL",
+                "count": 9
+            }
         }
     ],
     "smelting": [
@@ -1125,6 +1294,7 @@
         "OAK_TRAPDOOR": 300,
         "OAK_PRESSURE_PLATE": 300,
         "LADDER": 300,
+        "BOOKSHELF": 300,
         "OAK_DOOR": 200,
         "WOODEN_PICKAXE": 200,
         "WOODEN_AXE": 200,
@@ -1134,6 +1304,7 @@
         "PLANKS_OAK_SLAB": 150,
         "PLANKS_BIRCH_SLAB": 150,
         "STICK": 100,
+        "BOWL": 100,
         "OAK_BUTTON": 100,
         "SAPLING_OAK": 100,
         "SAPLING_BIRCH": 100,

@@ -237,7 +237,17 @@ const ITEM_NAME_ALIASES = Object.freeze({
     wheat_seeds: "WHEAT_SEEDS",
     seeds: "WHEAT_SEEDS",
     wheat: "WHEAT",
-    bread: "BREAD"
+    bread: "BREAD",
+    obsidian: "OBSIDIAN",
+    diamond_ore: "DIAMOND_ORE",
+    apple: "APPLE",
+    golden_apple: "GOLDEN_APPLE",
+    bowl: "BOWL",
+    mushroom_stew: "MUSHROOM_STEW",
+    sugar: "SUGAR",
+    paper: "PAPER",
+    book: "BOOK",
+    bookshelf: "BOOKSHELF"
 });
 function stripNamespace(str) {
     if (typeof str !== "string") return "";
@@ -542,15 +552,24 @@ export function createLootTableEngine(deps) {
             if (withShears) {
                 return [{ blockId: bid, key: idToKey(bid), count: 1 }];
             }
+            const leafDrops = [];
             if (Math.random() < 0.05) {
                 const sapling = (bid === BLOCK_TYPES.LEAVES_OAK)
                     ? BLOCK_TYPES.SAPLING_OAK
                     : BLOCK_TYPES.SAPLING_BIRCH;
                 if (sapling) {
-                    return [{ blockId: sapling, key: idToKey(sapling), count: 1 }];
+                    leafDrops.push({ blockId: sapling, key: idToKey(sapling), count: 1 });
                 }
             }
-            return [];
+            // Java Edition 準拠: オークの葉は 0.5% の確率でリンゴをドロップ（シラカバからは出ない）
+            if (bid === BLOCK_TYPES.LEAVES_OAK && BLOCK_TYPES.APPLE && Math.random() < 0.005) {
+                leafDrops.push({ blockId: BLOCK_TYPES.APPLE, key: "APPLE", count: 1 });
+            }
+            return leafDrops;
+        }
+
+        if (BLOCK_TYPES.BOOKSHELF && bid === BLOCK_TYPES.BOOKSHELF && BLOCK_TYPES.BOOK) {
+            return [{ blockId: BLOCK_TYPES.BOOK, key: "BOOK", count: 3 }];
         }
 
         if (BLOCK_TYPES.FARMLAND && bid === BLOCK_TYPES.FARMLAND && BLOCK_TYPES.DIRT) {
@@ -600,6 +619,16 @@ export function createLootTableEngine(deps) {
             const count = 4 + ((Math.random() * 2) | 0); // 4〜5個
             return [{ blockId: dust, key: idToKey(dust), count }];
         }
+        if (BLOCK_TYPES.DIAMOND_ORE && bid === BLOCK_TYPES.DIAMOND_ORE && BLOCK_TYPES.DIAMOND) {
+            return [{ blockId: BLOCK_TYPES.DIAMOND, key: "DIAMOND", count: 1 }];
+        }
+        if (BLOCK_TYPES.EMERALD_ORE && bid === BLOCK_TYPES.EMERALD_ORE && BLOCK_TYPES.EMERALD) {
+            return [{ blockId: BLOCK_TYPES.EMERALD, key: "EMERALD", count: 1 }];
+        }
+        if (BLOCK_TYPES.LAPIS_ORE && bid === BLOCK_TYPES.LAPIS_ORE && BLOCK_TYPES.BLUE_DYE) {
+            const count = 4 + ((Math.random() * 6) | 0); // Java Edition 準拠: 4〜9個
+            return [{ blockId: BLOCK_TYPES.BLUE_DYE, key: "BLUE_DYE", count }];
+        }
 
         return [{ blockId: bid, key: idToKey(bid), count: 1 }];
     }
@@ -648,10 +677,38 @@ export function createLootTableEngine(deps) {
         return resolveFallbackDrops(bid, meta, heldCfg);
     }
 
+    /**
+     * Java Edition 準拠のブロック破壊時ドロップ経験値 (XP) を返す
+     */
+    function resolveBlockXp(blockId) {
+        const bid = blockId | 0;
+        if (bid <= 0) return 0;
+        if (BLOCK_TYPES.COAL_ORE && bid === BLOCK_TYPES.COAL_ORE) {
+            return (Math.random() * 3) | 0; // 0〜2
+        }
+        if (BLOCK_TYPES.REDSTONE_ORE && bid === BLOCK_TYPES.REDSTONE_ORE) {
+            return 1 + ((Math.random() * 5) | 0); // 1〜5
+        }
+        if (BLOCK_TYPES.LAPIS_ORE && bid === BLOCK_TYPES.LAPIS_ORE) {
+            return 2 + ((Math.random() * 4) | 0); // 2〜5
+        }
+        if (
+            (BLOCK_TYPES.DIAMOND_ORE && bid === BLOCK_TYPES.DIAMOND_ORE) ||
+            (BLOCK_TYPES.EMERALD_ORE && bid === BLOCK_TYPES.EMERALD_ORE)
+        ) {
+            return 3 + ((Math.random() * 5) | 0); // 3〜7
+        }
+        if (BLOCK_TYPES.MOB_SPAWNER && bid === BLOCK_TYPES.MOB_SPAWNER) {
+            return 15 + ((Math.random() * 15) | 0) + ((Math.random() * 15) | 0); // 15〜43
+        }
+        return 0;
+    }
+
     return {
         resolveItemNameToBlockId,
         prefetchBlockLoot,
         preloadManifest,
-        resolveBlockDrops
+        resolveBlockDrops,
+        resolveBlockXp
     };
 }

@@ -8,40 +8,38 @@ import {
 } from '../../blockstate.js';
 import { getCustomCollision } from '../collision.js';
 import { BLOCK_TYPES, defineBlocks, getBlockConfiguration } from '../registry.js';
-
-/* ======================================================
-   【農業ブロック＆アイテム定義】(blocks/definitions/agriculture.js)
-   - Minecraft Beta 1.8 / Java Edition FarmBlock & CropBlock 準拠
-   - 耕地 (FARMLAND): 周囲4マス以内の水で湿潤化・乾燥で土へ復帰・上面塞ぎで土へ戻る
-   - 小麦 (WHEAT_CROPS): age 0..7 の8段階成長・光量と周囲湿潤耕地による成長速度計算
-   - 種 (WHEAT_SEEDS) / 小麦 (WHEAT) / パン (BREAD)
-   ====================================================== */
+import { WORLD_HEIGHT, getMaxLight } from './shared.js';
 
 function isNearWaterForFarmland(x, y, z, getBlockId) {
     for (let dy = 0; dy <= 1; dy++) {
         for (let dx = -4; dx <= 4; dx++) {
             for (let dz = -4; dz <= 4; dz++) {
-                if (getBlockId(x + dx, y + dy, z + dz) === BLOCK_TYPES.WATER) {
-                    return true;
-                }
+                if (getBlockId(x + dx, y + dy, z + dz) === BLOCK_TYPES.WATER) return true;
             }
         }
     }
     return false;
 }
 
+const NON_SOLID_ABOVE_FARMLAND = new Set([
+    "fence",
+    "pane",
+    "fence_gate",
+    "carpet",
+    "ladder",
+    "repeater",
+    "comparator"
+]);
+
 function isSolidAboveFarmland(aboveId) {
     if (aboveId <= 0 || aboveId === BLOCK_TYPES.SKY) return false;
     const cfg = getBlockConfiguration(aboveId);
     if (!cfg) return false;
     if (cfg.isOpaqueCube === true) return true;
-    return cfg.collision !== false && cfg.geometryType !== "fence" && cfg.geometryType !== "pane";
+    return cfg.collision !== false && !NON_SOLID_ABOVE_FARMLAND.has(cfg.geometryType);
 }
 
-/**
- * Java Edition CropBlock#getGrowthSpeed 準拠:
- * 足元と周囲3x3の耕地状態＋同作物の隣接配置から成長速度スコアを算出
- */
+// Java Edition CropBlock#getGrowthSpeed 準拠
 function getCropGrowthSpeed(cropId, x, y, z, getRaw) {
     let speed = 1.0;
     const fy = y - 1;
@@ -50,58 +48,55 @@ function getCropGrowthSpeed(cropId, x, y, z, getRaw) {
             const fRaw = getRaw(x + dx, fy, z + dz);
             if (fRaw <= 0 || getRawBlockId(fRaw) !== BLOCK_TYPES.FARMLAND) continue;
             const moisture = getBlockStateProp(BLOCK_TYPES.FARMLAND, getRawLocalState(fRaw), "moisture") | 0;
-            let contrib = (moisture > 0) ? 3.0 : 1.0;
-            if (dx !== 0 || dz !== 0) contrib *= 0.25;
-            speed += contrib;
+            speed += ((moisture > 0) ? 3.0 : 1.0) * ((dx !== 0 || dz !== 0) ? 0.25 : 1.0);
         }
     }
 
-    const sameN = (getRawBlockId(getRaw(x, y, z - 1)) === cropId);
-    const sameS = (getRawBlockId(getRaw(x, y, z + 1)) === cropId);
-    const sameW = (getRawBlockId(getRaw(x - 1, y, z)) === cropId);
-    const sameE = (getRawBlockId(getRaw(x + 1, y, z)) === cropId);
-    const sameNS = sameN || sameS;
-    const sameEW = sameW || sameE;
-
-    if (sameNS && sameEW) {
-        speed *= 0.5;
-    } else if (
-        getRawBlockId(getRaw(x - 1, y, z - 1)) === cropId ||
-        getRawBlockId(getRaw(x + 1, y, z - 1)) === cropId ||
-        getRawBlockId(getRaw(x - 1, y, z + 1)) === cropId ||
-        getRawBlockId(getRaw(x + 1, y, z + 1)) === cropId
+    const isSame = (wx, wz) => getRawBlockId(getRaw(wx, y, wz)) === cropId;
+    const sameNS = isSame(x, z - 1) || isSame(x, z + 1);
+    const sameEW = isSame(x - 1, z) || isSame(x + 1, z);
+    if (
+        (sameNS && sameEW) ||
+        isSame(x - 1, z - 1) || isSame(x + 1, z - 1) || isSame(x - 1, z + 1) || isSame(x + 1, z + 1)
     ) {
         speed *= 0.5;
     }
-
     return speed;
 }
 
-const FARMLAND_VARIANTS = {
-    "moisture=0": {
-        textures: {
-            top: "textures/blocks/farmland_dry.png",
-            side: "textures/blocks/dirt.png",
-            bottom: "textures/blocks/dirt.png"
-        }
-    }
-};
-for (let m = 1; m <= 7; m++) {
-    FARMLAND_VARIANTS[`moisture=${m}`] = {
-        textures: {
-            top: "textures/blocks/farmland_wet.png",
-            side: "textures/blocks/dirt.png",
-            bottom: "textures/blocks/dirt.png"
-        }
-    };
-}
+const FARMLAND_DRY_TEX = Object.freeze({
+    top: "textures/blocks/farmland_dry.png",
+    side: "textures/blocks/dirt.png",
+    bottom: "textures/blocks/dirt.png"
+});
+const FARMLAND_WET_VARIANT = Object.freeze({
+    textures: Object.freeze({
+        top: "textures/blocks/farmland_wet.png",
+        side: "textures/blocks/dirt.png",
+        bottom: "textures/blocks/dirt.png"
+    })
+});
+const FARMLAND_VARIANTS = { "moisture=0": { textures: FARMLAND_DRY_TEX } };
+for (let m = 1; m <= 7; m++) FARMLAND_VARIANTS[`moisture=${m}`] = FARMLAND_WET_VARIANT;
 
 const WHEAT_STAGE_VARIANTS = {};
 for (let age = 0; age <= 7; age++) {
-    WHEAT_STAGE_VARIANTS[`age=${age}`] = {
-        textures: { all: `textures/blocks/wheat_stage_${age}.png` }
-    };
+    WHEAT_STAGE_VARIANTS[`age=${age}`] = { textures: { all: `textures/blocks/wheat_stage_${age}.png` } };
 }
+
+const simpleItem = (name, creativeTab, itemIcon, extra = null) => ({
+    name,
+    creativeTab,
+    isItemOnly: true,
+    maxStackSize: 64,
+    geometryType: "none",
+    collision: false,
+    transparent: true,
+    previewType: "2D",
+    itemIcon,
+    textures: {},
+    ...extra
+});
 
 defineBlocks({
     FARMLAND: {
@@ -110,11 +105,7 @@ defineBlocks({
         hardness: 0.6,
         geometryType: "farmland",
         properties: { moisture: { min: 0, max: 7, default: 0 } },
-        textures: {
-            top: "textures/blocks/farmland_dry.png",
-            side: "textures/blocks/dirt.png",
-            bottom: "textures/blocks/dirt.png"
-        },
+        textures: FARMLAND_DRY_TEX,
         stateVariants: FARMLAND_VARIANTS,
         collision: true,
         customCollision: () => getCustomCollision("farmland"),
@@ -125,20 +116,23 @@ defineBlocks({
         selectionSize: { x: 1, y: 15 / 16, z: 1 },
         selectionOffset: { x: 0.5, y: 15 / 32, z: 0.5 },
 
-        onNeighborChange: ({ x, y, z, getBlockId }) => {
-            if (isSolidAboveFarmland(getBlockId(x, y + 1, z))) {
-                return { id: BLOCK_TYPES.DIRT, state: 0 };
-            }
-            return null;
-        },
+        onNeighborChange: ({ x, y, z, getBlockId }) =>
+            isSolidAboveFarmland(getBlockId(x, y + 1, z)) ? { id: BLOCK_TYPES.DIRT, state: 0 } : null,
 
-        onRandomTick: ({ x, y, z, blockId, state, getBlockId, setBlock, isRainingAt }) => {
+        onRandomTick: ({ x, y, z, blockId, state, getBlockId, setBlock, setWorldBlock, isRainingAt }) => {
+            const turnToDirt = () => {
+                if (typeof setWorldBlock === "function") {
+                    setWorldBlock(x, y, z, BLOCK_TYPES.DIRT, { persist: false });
+                } else {
+                    setBlock(x, y, z, BLOCK_TYPES.DIRT);
+                }
+            };
+
             const aboveId = getBlockId(x, y + 1, z);
             if (isSolidAboveFarmland(aboveId)) {
-                setBlock(x, y, z, BLOCK_TYPES.DIRT);
+                turnToDirt();
                 return;
             }
-
             const moisture = getBlockStateProp(blockId, state, "moisture") | 0;
             const wetByRain = (typeof isRainingAt === "function") && isRainingAt(x, y + 1, z);
             if (isNearWaterForFarmland(x, y, z, getBlockId) || wetByRain) {
@@ -147,9 +141,11 @@ defineBlocks({
                 }
             } else if (moisture > 0) {
                 setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "moisture", moisture - 1)));
-            } else if (!BLOCK_TYPES.WHEAT_CROPS || aboveId !== BLOCK_TYPES.WHEAT_CROPS) {
-                // 乾いた耕地で作物が植わっていなければ土へ戻る
-                setBlock(x, y, z, BLOCK_TYPES.DIRT);
+            } else {
+                const aboveCfg = aboveId > 0 ? getBlockConfiguration(aboveId) : null;
+                if (!aboveCfg || aboveCfg.geometryType !== "crop") {
+                    turnToDirt();
+                }
             }
         }
     },
@@ -170,72 +166,31 @@ defineBlocks({
         cullAdjacentFaces: false,
         screenFill: false,
         previewType: "2D",
-
-        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
-            if (wy <= 0 || wy >= 255) return false;
-            return getBlockIdFn(wx, wy - 1, wz) === BLOCK_TYPES.FARMLAND;
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) =>
+            wy > 0 && wy < WORLD_HEIGHT - 1 && getBlockIdFn(wx, wy - 1, wz) === BLOCK_TYPES.FARMLAND,
+        onBoneMeal: ({ x, y, z, blockId, state, setWorldBlock }) => {
+            const curAge = getBlockStateProp(blockId, state, "age") | 0;
+            if (curAge >= 7) return false;
+            const nextAge = Math.min(7, curAge + 2 + ((Math.random() * 4) | 0));
+            const nextMeta = setBlockStateProp(blockId, state, "age", nextAge);
+            return !!setWorldBlock(x, y, z, packRawBlock(blockId, nextMeta));
         },
-
-        onRandomTick: ({ x, y, z, blockId, state, getRaw, getLightLevel, setBlock, nextRng }) => {
+        onRandomTick: ({ x, y, z, blockId, state, skyDarken, getRaw, getLightLevel, setBlock, nextRng }) => {
             const age = getBlockStateProp(blockId, state, "age") | 0;
-            if (age >= 7) return;
-
-            const light = getLightLevel(x, y, z);
-            if (light < 0) return;
-            const sky = (light >> 4) & 15;
-            const blk = light & 15;
-            if ((sky > blk ? sky : blk) < 9) return;
-
-            const speed = getCropGrowthSpeed(blockId, x, y, z, getRaw);
-            const bound = Math.max(1, Math.floor(25.0 / speed) + 1);
+            if (age >= 7 || getMaxLight(getLightLevel, x, y, z, skyDarken) < 9) return;
+            const bound = Math.max(1, Math.floor(25.0 / getCropGrowthSpeed(blockId, x, y, z, getRaw)) + 1);
             if ((nextRng() % bound) === 0) {
-                const nextMeta = setBlockStateProp(blockId, state, "age", age + 1);
-                setBlock(x, y, z, packRawBlock(blockId, nextMeta));
+                setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "age", age + 1)));
             }
         }
     },
 
-    WHEAT_SEEDS: {
-        name: "wheat_seeds",
-        creativeTab: "natural",
-        isItemOnly: true,
-        plantsCropKey: "WHEAT_CROPS",
-        maxStackSize: 64,
-        geometryType: "none",
-        collision: false,
-        transparent: true,
-        previewType: "2D",
-        itemIcon: "textures/items/seeds_wheat.png",
-        textures: {}
-    },
-
-    WHEAT: {
-        name: "wheat",
-        creativeTab: "tools",
-        isItemOnly: true,
-        maxStackSize: 64,
-        geometryType: "none",
-        collision: false,
-        transparent: true,
-        previewType: "2D",
-        itemIcon: "textures/items/wheat.png",
-        textures: {}
-    },
-
-    BREAD: {
-        name: "bread",
-        creativeTab: "tools",
-        isItemOnly: true,
+    WHEAT_SEEDS: simpleItem("wheat_seeds", "natural", "textures/items/seeds_wheat.png", { plantsCropKey: "WHEAT_CROPS" }),
+    WHEAT: simpleItem("wheat", "tools", "textures/items/wheat.png"),
+    BREAD: simpleItem("bread", "tools", "textures/items/bread.png", {
         isFood: true,
         foodNutrition: 5,
         foodSaturation: 6.0,
-        eatDuration: 1.6,
-        maxStackSize: 64,
-        geometryType: "none",
-        collision: false,
-        transparent: true,
-        previewType: "2D",
-        itemIcon: "textures/items/bread.png",
-        textures: {}
-    }
+        eatDuration: 1.6
+    })
 });

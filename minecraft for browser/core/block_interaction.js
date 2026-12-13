@@ -90,6 +90,7 @@ export function createBlockInteraction(deps) {
         getFluidEngine,
         getFlameEngine,
         getMinecartManager = null,
+        onSpawnXpOrbs = null,
         growFeature = null
     } = deps;
 
@@ -390,12 +391,17 @@ export function createBlockInteraction(deps) {
         if (isSurvival) {
             addPlayerExhaustion(0.005);
             const heldCfg = blockConfigFastArray[activeBlockType];
-            if (cfg?.noDrop !== true && canHarvestBlockWithTool(cfg, heldCfg)) {
+            const canHarvest = canHarvestBlockWithTool(cfg, heldCfg);
+            if (cfg?.noDrop !== true && canHarvest) {
                 const drops = getLootTableEngine().resolveBlockDrops(voxelIdOnly, voxelMeta, heldCfg);
                 const itemMgr = getItemEntityManager();
                 for (let i = 0; i < drops.length; i++) {
                     itemMgr.spawnBlockDrop(drops[i].blockId, bx, by, bz, drops[i].count);
                 }
+            }
+            if (canHarvest && typeof onSpawnXpOrbs === "function") {
+                const xp = getLootTableEngine().resolveBlockXp(voxelIdOnly);
+                if (xp > 0) onSpawnXpOrbs(bx + 0.5, by + 0.5, bz + 0.5, xp);
             }
             const wearCost = getBlockBreakWearCost(heldCfg, cfg);
             if (wearCost > 0) {
@@ -643,6 +649,7 @@ export function createBlockInteraction(deps) {
 
         const kbMult = getDashActive() ? 0.65 : 0.42;
         const hitApplied = entMgr.damageEntity(ent, damage, {
+            fromPlayer: true,
             knockbackX: _camDir.x,
             knockbackZ: _camDir.z,
             knockback: kbMult
@@ -708,8 +715,7 @@ export function createBlockInteraction(deps) {
             const maxDist = blkHit ? blkHit.distance : ENTITY_ATTACK_RANGE;
             const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxDist);
             if (cartHit && cartHit.cart) {
-                if (mcMgr.getRidingCart() === cartHit.cart) mcMgr.dismountPlayer();
-                else mcMgr.mountPlayer(cartHit.cart);
+                mcMgr.interactMinecart(cartHit.cart);
                 getFirstPersonHand().triggerSwing();
                 return true;
             }
@@ -809,8 +815,7 @@ export function createBlockInteraction(deps) {
                 const maxCartDist = blkHitForCart ? blkHitForCart.distance : ENTITY_ATTACK_RANGE;
                 const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxCartDist);
                 if (cartHit && cartHit.cart) {
-                    if (mcMgr.getRidingCart() === cartHit.cart) mcMgr.dismountPlayer();
-                    else mcMgr.mountPlayer(cartHit.cart);
+                    mcMgr.interactMinecart(cartHit.cart);
                     getFirstPersonHand().triggerSwing();
                     stopInteraction("right");
                     stopInteraction("touch");
@@ -1059,7 +1064,10 @@ export function createBlockInteraction(deps) {
                 const initYaw = (shape === "east_west" || shape === "ascending_east" || shape === "ascending_west")
                     ? (Math.PI * 0.5)
                     : 0;
-                mcMgr.spawn(hit.x + 0.5, spawnY, hit.z + 0.5, { yaw: initYaw });
+                mcMgr.spawn(hit.x + 0.5, spawnY, hit.z + 0.5, {
+                    yaw: initYaw,
+                    cartType: newBlockCfg.minecartType || "rideable"
+                });
                 if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
                     invUI.consumeSelectedSlot(1);
                 }
@@ -1244,19 +1252,12 @@ export function createBlockInteraction(deps) {
             return;
         }
 
-        // 骨粉 (WHITE_DYE) による小麦・苗木(onBoneMeal)の成長促進
-        if (blockTypes.WHITE_DYE && placeBlockId === blockTypes.WHITE_DYE) {
+        // 骨粉 (BONE_MEAL) による草ブロック・小麦・苗木 (onBoneMeal) の成長促進
+        if (newBlockCfg.isBoneMeal === true) {
             const hitCfgBone = blockConfigFastArray[hit.blockId];
             let usedBoneMeal = false;
 
-            if (blockTypes.WHEAT_CROPS && hit.blockId === blockTypes.WHEAT_CROPS) {
-                const curAge = getBlockStateProp(hit.blockId, hit.metadata, "age") | 0;
-                if (curAge < 7) {
-                    const nextAge = Math.min(7, curAge + 2 + ((Math.random() * 4) | 0));
-                    const nextMeta = setBlockStateProp(hit.blockId, hit.metadata, "age", nextAge);
-                    usedBoneMeal = !!setWorldBlock(hit.x, hit.y, hit.z, packRawBlock(hit.blockId, nextMeta));
-                }
-            } else if (hitCfgBone && typeof hitCfgBone.onBoneMeal === "function") {
+            if (hitCfgBone && typeof hitCfgBone.onBoneMeal === "function") {
                 usedBoneMeal = !!hitCfgBone.onBoneMeal({
                     x: hit.x,
                     y: hit.y,
@@ -1266,17 +1267,19 @@ export function createBlockInteraction(deps) {
                     chunkHeight,
                     getBlockId: getWorldBlockIdLoaded,
                     setBlock: (wx, wy, wz, raw) => setWorldBlock(wx, wy, wz, raw, { notifyNC: false, notifyRedstone: false }),
+                    setWorldBlock,
                     growFeature
                 });
             }
 
             if (usedBoneMeal) {
+                const particleBaseY = (hit.blockId === blockTypes.GRASS) ? (hit.y + 1.05) : (hit.y + 0.15);
                 hand.triggerSwing();
                 for (let i = 0; i < 8; i++) {
                     spawnEffectParticle(
                         "smoke",
                         hit.x + 0.15 + Math.random() * 0.7,
-                        hit.y + 0.15 + Math.random() * 0.6,
+                        particleBaseY + Math.random() * 0.55,
                         hit.z + 0.15 + Math.random() * 0.7,
                         0, 0.04, 0, 0.75
                     );
@@ -1284,10 +1287,10 @@ export function createBlockInteraction(deps) {
                 if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
                     invUI.consumeSelectedSlot(1);
                 }
-                stopInteraction("right");
-                stopInteraction("touch");
-                return;
             }
+            stopInteraction("right");
+            stopInteraction("touch");
+            return;
         }
 
         if (newBlockCfg.isItemOnly === true || by < 0 || by >= chunkHeight) return;

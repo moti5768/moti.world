@@ -12,6 +12,52 @@ export const MOUNT_SUPPORT_DX = Object.freeze([0, -1, 1, 0, 0, 0]);
 export const MOUNT_SUPPORT_DY = Object.freeze([-1, 0, 0, 0, 0, 1]);
 export const MOUNT_SUPPORT_DZ = Object.freeze([0, 0, 0, -1, 1, 0]);
 
+// Java Edition 1.10 準拠の統一6方向定義（ベクトル・逆方向・水平CW/CCW）
+export const DIRECTION_VECTORS = Object.freeze({
+    north: Object.freeze({ dx: 0, dy: 0, dz: -1 }),
+    south: Object.freeze({ dx: 0, dy: 0, dz: 1 }),
+    east: Object.freeze({ dx: 1, dy: 0, dz: 0 }),
+    west: Object.freeze({ dx: -1, dy: 0, dz: 0 }),
+    up: Object.freeze({ dx: 0, dy: 1, dz: 0 }),
+    down: Object.freeze({ dx: 0, dy: -1, dz: 0 })
+});
+
+export const DIRECTION_OPPOSITE = Object.freeze({
+    north: 'south',
+    south: 'north',
+    east: 'west',
+    west: 'east',
+    up: 'down',
+    down: 'up'
+});
+
+export const DIRECTION_CW = Object.freeze({
+    north: 'east',
+    east: 'south',
+    south: 'west',
+    west: 'north'
+});
+
+export const DIRECTION_CCW = Object.freeze({
+    north: 'west',
+    west: 'south',
+    south: 'east',
+    east: 'north'
+});
+
+/**
+ * 水平 facing ('north'|'south'|'east'|'west') 基準で front / back / left / right を一意に返す
+ */
+export function getHorizontalFacingAxes(facing) {
+    const front = DIRECTION_VECTORS[facing] ? facing : 'north';
+    return {
+        front,
+        back: DIRECTION_OPPOSITE[front],
+        left: DIRECTION_CCW[front],
+        right: DIRECTION_CW[front]
+    };
+}
+
 // 標準 BlockState スキーマ定義（registerStateSchema で後から自由に拡張可能）
 export const STATE_SCHEMAS = {
     NONE: Object.freeze({}),

@@ -194,18 +194,21 @@ registerBlockEntityType("minecraft:hopper", {
             for (let i = 0; i < slots.length; i++) {
                 const s = slots[i];
                 if (!s || !s.key || s.count <= 0) continue;
-                const moved = ctx.insertItem(tx, ty, tz, s.key, 1, s.durability ?? null, dir.targetSide);
+                let moved = ctx.insertItem(tx, ty, tz, s.key, 1, s.durability ?? null, dir.targetSide);
+                if (moved < 0 && typeof ctx.insertIntoMinecart === "function") {
+                    moved = ctx.insertIntoMinecart(tx, ty, tz, s.key, 1, s.durability ?? null);
+                }
                 if (moved > 0) {
                     s.count -= moved;
                     if (s.count <= 0) slots[i] = null;
                     changed = true;
                     break;
                 }
-                if (moved < 0) break; // 出力先にコンテナ無し
+                if (moved < 0) break; // 出力先にブロックコンテナもコンテナ付きトロッコも無し
             }
         }
 
-        // 2. 搬入 (Pull): 真上のコンテナから 1 個吸い出し、無ければドロップアイテムを吸い込む
+        // 2. 搬入 (Pull): 真上のコンテナ -> コンテナ付きトロッコ -> ドロップアイテム の順で吸い込む
         const aboveY = be.y + 1;
         if (aboveY < 256) {
             const aboveBE = ctx.getEntity(be.x, aboveY, be.z);
@@ -219,14 +222,28 @@ registerBlockEntityType("minecraft:hopper", {
                     ctx.insertItem(be.x, be.y, be.z, extracted.key, extracted.count, extracted.durability ?? null, "up");
                     changed = true;
                 }
-            } else if (typeof ctx.pullWorldItem === "function") {
-                const pulled = ctx.pullWorldItem(
-                    be.x, be.y + 0.625, be.z,
-                    be.x + 1.0, be.y + 2.0, be.z + 1.0,
-                    (itemKey, availCount) => ctx.insertItem(be.x, be.y, be.z, itemKey, availCount, null, "up")
-                );
-                if (pulled) {
-                    changed = true;
+            } else {
+                let pulledFromCart = false;
+                if (typeof ctx.extractFromMinecart === "function") {
+                    const extractedCart = ctx.extractFromMinecart(
+                        be.x, aboveY, be.z,
+                        (candKey, candDur) => ctx.canAcceptInSlots(slots, candKey, candDur)
+                    );
+                    if (extractedCart) {
+                        ctx.insertItem(be.x, be.y, be.z, extractedCart.key, extractedCart.count, extractedCart.durability ?? null, "up");
+                        changed = true;
+                        pulledFromCart = true;
+                    }
+                }
+                if (!pulledFromCart && typeof ctx.pullWorldItem === "function") {
+                    const pulled = ctx.pullWorldItem(
+                        be.x, be.y + 0.625, be.z,
+                        be.x + 1.0, be.y + 2.0, be.z + 1.0,
+                        (itemKey, availCount) => ctx.insertItem(be.x, be.y, be.z, itemKey, availCount, null, "up")
+                    );
+                    if (pulled) {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -246,6 +263,7 @@ registerBlockEntityType("minecraft:furnace", {
         burnDuration: 0,
         cookTime: 0,
         cookTimeTotal: 200, // Java Edition 標準: 200 ticks (10秒)
+        storedXp: 0,        // 精錬完了ごとに蓄積する経験値（取り出し・破壊時に放出）
         input: null,        // { key, count } | null
         fuel: null,         // { key, count } | null
         output: null        // { key, count } | null
@@ -262,6 +280,7 @@ registerBlockEntityType("minecraft:furnace", {
             burnDuration: Math.max(0, s.burnDuration | 0),
             cookTime: Math.max(0, s.cookTime | 0),
             cookTimeTotal: Math.max(20, (s.cookTimeTotal | 0) || 200),
+            storedXp: (Number.isFinite(s.storedXp) && s.storedXp > 0) ? s.storedXp : 0,
             input: sanitizeSlotItem(s.input),
             fuel,
             output: sanitizeSlotItem(s.output)
@@ -273,6 +292,13 @@ registerBlockEntityType("minecraft:furnace", {
         if (d.input && d.input.key && d.input.count > 0) ctx.dropSlotItem(d.input.key, be.x, be.y, be.z, d.input.count);
         if (d.fuel && d.fuel.key && d.fuel.count > 0) ctx.dropSlotItem(d.fuel.key, be.x, be.y, be.z, d.fuel.count);
         if (d.output && d.output.key && d.output.count > 0) ctx.dropSlotItem(d.output.key, be.x, be.y, be.z, d.output.count);
+        if (d.storedXp > 0 && typeof ctx.spawnXpOrbs === "function") {
+            const whole = Math.floor(d.storedXp);
+            const frac = d.storedXp - whole;
+            const totalXp = whole + (Math.random() < frac ? 1 : 0);
+            d.storedXp = 0;
+            if (totalXp > 0) ctx.spawnXpOrbs(be.x + 0.5, be.y + 0.5, be.z + 0.5, totalXp);
+        }
     },
     tick: (be, ctx) => {
         const d = be.data;
@@ -326,6 +352,10 @@ registerBlockEntityType("minecraft:furnace", {
                     d.output = { key: recipe.resultKey, count: 1 };
                 } else {
                     d.output.count++;
+                }
+                const recipeXp = Number.isFinite(recipe.experience) ? recipe.experience : 0.1;
+                if (recipeXp > 0) {
+                    d.storedXp = (Number.isFinite(d.storedXp) ? d.storedXp : 0) + recipeXp;
                 }
                 invChanged = true;
             }
@@ -467,7 +497,10 @@ export function createBlockEntityManager(deps) {
         countNearbyMobs = null,
         spawnMob = null,
         spawnEffectParticle = null,
-        pullWorldItem = null
+        pullWorldItem = null,
+        insertIntoMinecart = null,
+        extractFromMinecart = null,
+        onSpawnXpOrbs = null
     } = deps;
 
     const entitiesByKey = new Map();
@@ -543,6 +576,11 @@ export function createBlockEntityManager(deps) {
         spawnMob,
         spawnEffectParticle,
         pullWorldItem,
+        insertIntoMinecart,
+        extractFromMinecart,
+        spawnXpOrbs: (x, y, z, xp) => {
+            if (typeof onSpawnXpOrbs === "function") onSpawnXpOrbs(x, y, z, xp);
+        },
         getEntity: (wx, wy, wz) => get(wx, wy, wz),
         markTouched: (be) => markTouched(be),
         insertItem: (wx, wy, wz, key, count, durability, fromSide) => insertItem(wx, wy, wz, key, count, durability, fromSide),
@@ -940,6 +978,21 @@ export function createBlockEntityManager(deps) {
         }
     }
 
+    /**
+     * かまどに蓄積された精錬 XP を整数化して取り出す（Java Edition AbstractFurnaceBlockEntity 準拠）
+     */
+    function consumeFurnaceXp(be) {
+        if (!be || be.type !== "minecraft:furnace" || !be.data) return 0;
+        const stored = Number.isFinite(be.data.storedXp) ? be.data.storedXp : 0;
+        if (stored <= 0) return 0;
+        const whole = Math.floor(stored);
+        const frac = stored - whole;
+        const xp = whole + (Math.random() < frac ? 1 : 0);
+        be.data.storedXp = 0;
+        markTouched(be);
+        return xp;
+    }
+
     return {
         get count() { return entitiesByKey.size; },
         create,
@@ -951,6 +1004,8 @@ export function createBlockEntityManager(deps) {
         clear,
         insertItem,
         extractItem,
+        extractMatchingItem,
+        consumeFurnaceXp,
         getAnalogSignal,
         exportState,
         importState,

@@ -50,6 +50,7 @@ export function createPlayerSurvivalSystem(deps) {
         keyToId = null,
         resolveItemNameToBlockId = null,
         getItemEntityManager = null,
+        onSpawnXpOrbs = null,
         getRenderer = null
     } = deps;
 
@@ -209,6 +210,7 @@ export function createPlayerSurvivalSystem(deps) {
         if (!Number.isFinite(d.foodExhaustion)) d.foodExhaustion = 0.0;
         if (!Number.isFinite(d.foodTickTimer)) d.foodTickTimer = 0;
         if (!Number.isFinite(d.hungerEffectTicks)) d.hungerEffectTicks = 0;
+        if (!Number.isFinite(d.regenEffectTicks)) d.regenEffectTicks = 0;
         return d;
     }
 
@@ -219,6 +221,7 @@ export function createPlayerSurvivalSystem(deps) {
         d.foodExhaustion = 0.0;
         d.foodTickTimer = 0;
         d.hungerEffectTicks = 0;
+        d.regenEffectTicks = 0;
     }
 
     function addPlayerExhaustion(amount) {
@@ -302,12 +305,39 @@ export function createPlayerSurvivalSystem(deps) {
         if (pd.data.gameMode === survivalMode) {
             const invUI = getInventoryUI();
             if (!invUI || !invUI.consumeSelectedSlot(1)) return;
+
+            // Java Edition BowlFoodItem 準拠: キノコシチュー完食後に空ボウルを返却
+            if (cfg.returnItemKey && typeof keyToId === "function") {
+                const retId = keyToId(cfg.returnItemKey);
+                if (retId > 0) {
+                    const selIdx = pd.data.selectedItemSlot | 0;
+                    if (!pd.getSlot(selIdx)) {
+                        pd.setSlot(selIdx, cfg.returnItemKey, 1);
+                        invUI.syncFromPlayerData();
+                    } else if (!invUI.addPickedBlock(retId, 1)) {
+                        const itemMgr = typeof getItemEntityManager === "function" ? getItemEntityManager() : null;
+                        if (itemMgr) {
+                            itemMgr.spawnBlockDrop(
+                                retId,
+                                Math.floor(player.position.x),
+                                Math.floor(player.position.y + 0.4),
+                                Math.floor(player.position.z),
+                                1
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         d.foodLevel = Math.min(20, (d.foodLevel | 0) + nutrition);
         d.foodSaturationLevel = Math.min(d.foodLevel, d.foodSaturationLevel + satAdd);
 
-        if (cfg.hungerEffectChance && Math.random() < cfg.hungerEffectChance) {
+        if (cfg.isGoldenApple === true) {
+            // Java Edition 準拠: 金のリンゴ完食で再生 II (5秒 = 100 ticks、25 ticksごとに HP+1)
+            d.regenEffectTicks = Math.max(d.regenEffectTicks, 100);
+            addChatMessage("golden_apple を食べた（再生 II: 5秒）", "#ffd84d");
+        } else if (cfg.hungerEffectChance && Math.random() < cfg.hungerEffectChance) {
             d.hungerEffectTicks = Math.max(d.hungerEffectTicks, 600);
             addChatMessage(`${cfg.name} を食べてお腹を壊した... (30秒)`, "#a3d955");
         } else {
@@ -367,6 +397,13 @@ export function createPlayerSurvivalSystem(deps) {
         if (d.hungerEffectTicks > 0) {
             d.hungerEffectTicks--;
             d.foodExhaustion += 0.005;
+        }
+
+        if (d.regenEffectTicks > 0) {
+            d.regenEffectTicks--;
+            if ((d.regenEffectTicks % 25) === 0 && d.health > 0 && d.health < d.maxHealth) {
+                d.health = Math.min(d.maxHealth, d.health + 1);
+            }
         }
 
         if (d.foodExhaustion >= 4.0) {
@@ -608,6 +645,8 @@ export function createPlayerSurvivalSystem(deps) {
         pd.data.health = 0;
         pd.data.fireTicks = 0;
         pd.data.fallDistance = 0;
+        pd.data.hungerEffectTicks = 0;
+        pd.data.regenEffectTicks = 0;
         player.velocity.set(0, 0, 0);
 
         cancelBowCharge();
@@ -625,9 +664,16 @@ export function createPlayerSurvivalSystem(deps) {
             document.exitPointerLock();
         }
 
-        // Java Edition 準拠: サバイバル死亡時に所持アイテムをすべてその場へドロップ
+        // Java Edition 準拠: サバイバル死亡時に所持アイテムと経験値(上限100XP)をその場へドロップ
         if (pd.data.gameMode === survivalMode) {
             dropAllInventoryOnDeath();
+            const dropXp = Math.min(100, Math.max(0, (pd.data.xpLevel | 0) * 7));
+            if (dropXp > 0 && typeof onSpawnXpOrbs === "function") {
+                onSpawnXpOrbs(player.position.x, player.position.y + 0.5, player.position.z, dropXp);
+            }
+            if (typeof pd.resetExperience === "function") {
+                pd.resetExperience();
+            }
         }
 
         if (cUI) cUI.updateSurvivalHUD(pd.data, false);

@@ -926,34 +926,18 @@ export function createChunkMesher(deps) {
         const yStart = sy << 4;
         let hasAnyBlock = false;
 
-        if (voxelData.byteOffset === 0 && (voxelData.byteLength & 3) === 0) {
-            const v32 = new Uint32Array(voxelData.buffer, 0, 32768);
-            const y32Start = yStart >>> 1;
-            outer32: for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                const x32 = (x << 11) | y32Start;
-                for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                    const b32 = x32 | (z << 7);
-                    if (
-                        (v32[b32] | v32[b32 + 1] | v32[b32 + 2] | v32[b32 + 3] |
-                            v32[b32 + 4] | v32[b32 + 5] | v32[b32 + 6] | v32[b32 + 7]) !== 0
-                    ) {
-                        hasAnyBlock = true;
-                        break outer32;
-                    }
-                }
-            }
-        } else {
-            const yEnd = yStart + SECTION_HEIGHT;
-            outer: for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                const xOff = x << 12;
-                for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                    const colBase = xOff | (z << 8);
-                    for (let y = yStart; y < yEnd; y = (y + 1) | 0) {
-                        if (voxelData[colBase | y] !== 0) {
-                            hasAnyBlock = true;
-                            break outer;
-                        }
-                    }
+        outer: for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+            const xOff = x << 12;
+            for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                const b = xOff | (z << 8) | yStart;
+                if (
+                    (voxelData[b] | voxelData[b + 1] | voxelData[b + 2] | voxelData[b + 3] |
+                        voxelData[b + 4] | voxelData[b + 5] | voxelData[b + 6] | voxelData[b + 7] |
+                        voxelData[b + 8] | voxelData[b + 9] | voxelData[b + 10] | voxelData[b + 11] |
+                        voxelData[b + 12] | voxelData[b + 13] | voxelData[b + 14] | voxelData[b + 15]) !== 0
+                ) {
+                    hasAnyBlock = true;
+                    break outer;
                 }
             }
         }
@@ -3694,7 +3678,7 @@ export function createChunkMesher(deps) {
 
                     const logAtlasBind = getRuntimeAtlasBinding(targetMat);
                     const batch = getOrAcquireBatch(_opaqueBatchMap, logAtlasBind ? logAtlasBind.atlasMat : targetMat);
-                    ensureBatchCapOrAlias(batch, 4, 6);
+                    ensureBatchCapacity(batch, 4, 6);
                     if (logAtlasBind) fillBatchAtlas(batch, batch.vCount, 4, logAtlasBind);
 
                     const fw255 = ((wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65) * 255.0;
@@ -3849,10 +3833,6 @@ export function createChunkMesher(deps) {
         releaseBatchMap(_opaqueBatchMap);
         releaseBatchMap(_waterBatchMap);
         return { customOpaqueMesh, waterMesh };
-    }
-
-    function ensureBatchCapOrAlias(batch, v, i) {
-        ensureBatchCapacity(batch, v, i);
     }
 
     /**

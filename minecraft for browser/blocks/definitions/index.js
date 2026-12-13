@@ -1,5 +1,5 @@
 "use strict";
-// 新しいカテゴリファイル（例: doors.js, pistons.js）を増やしたらここに 1 行追加するだけ
+// 新しいカテゴリファイルを追加したらここへ 1 行追記（SKY=0 を持つ natural.js を先頭固定）
 import './natural.js';
 import './building.js';
 import './redstone.js';

@@ -31,6 +31,8 @@ import {
 } from './blocks/models/model_compiler.js';
 import {
     BLOCK_CONFIG, BLOCK_TYPES, blockConfigLookup,
+    SUPPORT_TYPES, isFaceSturdy, canSupportTop, canSupportBottom, canSupportSide,
+    hasFullTopSupport, hasRigidTopSupport, hasCenterTopSupport, hasFullSideSupport, hasFullBottomSupport,
     onBlockRegistered, idToKey, keyToId, getBlockConfiguration,
     usesConnectionMeta, isRedstoneComponent, getSelectionBoxesReadOnly,
     registerPlacementRule, calculatePlacementMeta,
@@ -60,6 +62,8 @@ export {
     registerGeometryBuilder, getBlockGeometry, clearBlockGeometryCache,
     applyJavaAssetsToBlockConfig, resolveJavaTexturePath,
     BLOCK_CONFIG, BLOCK_TYPES,
+    SUPPORT_TYPES, isFaceSturdy, canSupportTop, canSupportBottom, canSupportSide,
+    hasFullTopSupport, hasRigidTopSupport, hasCenterTopSupport, hasFullSideSupport, hasFullBottomSupport,
     onBlockRegistered, idToKey, keyToId, getBlockConfiguration,
     usesConnectionMeta, isRedstoneComponent, getSelectionBoxesReadOnly,
     registerPlacementRule, calculatePlacementMeta,

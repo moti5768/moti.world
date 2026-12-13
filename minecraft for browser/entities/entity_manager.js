@@ -140,6 +140,7 @@ export function createEntityManager(deps) {
         onDamagePlayer = null,
         onMobExplode = null,
         onMobDrop = null,
+        onMobXp = null,
         onPickupArrow = null,
         onSheepEatGrass = null,
         onProjectileTouchBlock = null,
@@ -825,6 +826,8 @@ export function createEntityManager(deps) {
                                     }
                                     damageEntity(ent, dmg, {
                                         ignoreInvuln: false,
+                                        fromPlayer: !!pr.isPlayerArrow,
+                                        attackerUuid: (!pr.isPlayerArrow && pr.ownerUuid && !pr.ownerUuid.startsWith("__")) ? pr.ownerUuid : null,
                                         knockbackX: pr.vx,
                                         knockbackZ: pr.vz,
                                         knockback: 0.45 + Math.min(0.35, curSpeed * 0.12)
@@ -1081,12 +1084,15 @@ export function createEntityManager(deps) {
             health: (saved && Number.isFinite(saved.health)) ? saved.health : def.maxHealth,
             maxHealth: def.maxHealth,
             hurtTime: 0,
+            lastHurtByPlayerTicks: 0,
             deathTime: 0,
             prevDeathTime: 0,
             fireTicks: (saved && Number.isFinite(saved.fireTicks)) ? (saved.fireTicks | 0) : 0,
             diedOnFire: false,
             attackCooldown: 0,
             panicTicks: 0,
+            revengeTargetUuid: null,
+            revengeTimer: 0,
             age: (saved && Number.isFinite(saved.age)) ? (saved.age | 0) : 0,
             // Java Edition LivingEntity 歩行アニメーション状態
             limbSwing: 0,
@@ -1300,6 +1306,9 @@ export function createEntityManager(deps) {
 
         ent.health = Math.max(0, ent.health - amount);
         ent.hurtTime = ENTITY_HURT_INVULN_TICKS;
+        if (options && options.fromPlayer) {
+            ent.lastHurtByPlayerTicks = 100; // Java Edition 準拠: 5秒以内の死亡でXPドロップ
+        }
         ent.noActionTime = 0;
 
         const kbStrength = (options && Number.isFinite(options.knockback)) ? options.knockback : 0.4;
@@ -1328,9 +1337,23 @@ export function createEntityManager(deps) {
             ent.path = null;
             ent.pathRepathCooldown = 0;
             ent.lookMode = "none";
-        } else if (ent.def.neutralInDaylight) {
-            // 昼間中立のクモは攻撃されると30秒間反撃敵対
-            ent.hostileTicks = 600;
+        } else {
+            if (ent.def.neutralInDaylight) {
+                // 昼間中立のクモは攻撃されると30秒間反撃敵対
+                ent.hostileTicks = 600;
+            }
+            // Java Edition HurtByTargetGoal 準拠: 他のモブ（スケルトンの誤射など）から攻撃されたら反撃
+            if (
+                options &&
+                typeof options.attackerUuid === "string" &&
+                options.attackerUuid &&
+                options.attackerUuid !== ent.uuid
+            ) {
+                ent.revengeTargetUuid = options.attackerUuid;
+                ent.revengeTimer = 300; // 15秒間は同士討ち反撃を継続
+                ent.path = null;
+                ent.pathRepathCooldown = 0;
+            }
         }
 
         return true;
@@ -1423,6 +1446,34 @@ export function createEntityManager(deps) {
         return false;
     }
 
+    function shearSheepEntity(ent) {
+        if (!ent || ent.type !== MOB_TYPES.SHEEP || ent.deathTime > 0 || ent.sheared || ent.isBaby) {
+            return false;
+        }
+        ent.sheared = true;
+        ent.persistent = true;
+        if (typeof ent.mesh.userData.setSheepAppearance === "function") {
+            ent.mesh.userData.setSheepAppearance(ent.woolColor, true);
+        }
+        ent._lastTintState = -1;
+        const woolKey = (SHEEP_COLORS[ent.woolColor] || SHEEP_COLORS[0]).woolKey;
+        const dropCount = 1 + ((Math.random() * 3) | 0);
+        if (typeof onMobDrop === "function") {
+            onMobDrop(woolKey, Math.floor(ent.x), Math.floor(ent.y + 0.5), Math.floor(ent.z), dropCount);
+        }
+        return true;
+    }
+
+    function shearSheepInBox(minX, minY, minZ, maxX, maxY, maxZ) {
+        let sheared = false;
+        forEachEntityInBox(minX, minY, minZ, maxX, maxY, maxZ, (ent) => {
+            if (!sheared && shearSheepEntity(ent)) {
+                sheared = true;
+            }
+        });
+        return sheared;
+    }
+
     function interactWithEntity(origin, dir, maxDistance, heldCfg) {
         if (!heldCfg) return null;
         const heldKey = getHeldItemKey() || (heldCfg.name ? String(heldCfg.name).toUpperCase() : "");
@@ -1441,18 +1492,7 @@ export function createEntityManager(deps) {
 
         if (ent.type === MOB_TYPES.SHEEP && ent.deathTime === 0 && isSpecial) {
             // 1. ハサミによる毛刈り (Java Edition Sheep#shear: 大人のみ・1〜3個ドロップ・耐久1消費)
-            if (heldCfg.isShears === true && !ent.sheared && !ent.isBaby) {
-                ent.sheared = true;
-                ent.persistent = true;
-                if (typeof ent.mesh.userData.setSheepAppearance === "function") {
-                    ent.mesh.userData.setSheepAppearance(ent.woolColor, true);
-                }
-                ent._lastTintState = -1;
-                const woolKey = (SHEEP_COLORS[ent.woolColor] || SHEEP_COLORS[0]).woolKey;
-                const dropCount = 1 + ((Math.random() * 3) | 0);
-                if (typeof onMobDrop === "function") {
-                    onMobDrop(woolKey, Math.floor(ent.x), Math.floor(ent.y + 0.5), Math.floor(ent.z), dropCount);
-                }
+            if (heldCfg.isShears === true && shearSheepEntity(ent)) {
                 return { handled: true, action: "shear", toolWear: 1, consumeItem: false };
             }
 
@@ -1544,6 +1584,15 @@ export function createEntityManager(deps) {
                 }
             }
         }
+
+        if (!ent.isBaby && ent.lastHurtByPlayerTicks > 0 && typeof onMobXp === "function" && ent.def.xpReward) {
+            const minXp = ent.def.xpReward[0] | 0;
+            const maxXp = ent.def.xpReward[1] | 0;
+            const xp = minXp + ((Math.random() * (Math.max(0, maxXp - minXp) + 1)) | 0);
+            if (xp > 0) {
+                onMobXp(xp, ent.x, ent.y + ent.def.height * 0.5, ent.z);
+            }
+        }
     }
 
     function isDirectHazardBlockId(id) {
@@ -1594,7 +1643,8 @@ export function createEntityManager(deps) {
             if (isDirectHazardBlockId(id)) return NODE_BLOCKED;
             if (blockTypes && id === blockTypes.WATER) { hasWater = true; continue; }
             const cfg = blockConfigFastArray[id];
-            if (cfg && cfg.collision !== false) return NODE_BLOCKED;
+            // Java Edition WalkNodeEvaluator 準拠: レール上へは通常経路探索で踏み込まない
+            if (cfg && (cfg.collision !== false || cfg.isRail === true)) return NODE_BLOCKED;
         }
         if (hasWater) return NODE_WATER;
 
@@ -2332,10 +2382,12 @@ export function createEntityManager(deps) {
         if (ent.rangedCooldown > 0) ent.rangedCooldown--;
         if (ent.leapCooldown > 0) ent.leapCooldown--;
         if (ent.hostileTicks > 0) ent.hostileTicks--;
+        if (ent.revengeTimer > 0) ent.revengeTimer--;
+        else ent.revengeTargetUuid = null;
         ent.bowAiming = false;
 
         // ------------------------------------------------------
-        // 1. 優先度付きゴール選択 (Float -> Panic -> Hostile AI -> WaterAvoidingRandomStroll)
+        // 1. 優先度付きゴール選択 (Float -> Panic -> Revenge/Hostile AI -> WaterAvoidingRandomStroll)
         // ------------------------------------------------------
         let isHostileAI = (def.aiType === "chase_player" || def.aiType === "creeper" || def.aiType === "skeleton");
         if (def.aiType === "spider") {
@@ -2350,6 +2402,35 @@ export function createEntityManager(deps) {
                 }
             }
             isHostileAI = (ent.hostileTicks > 0 || isDark);
+        }
+
+        // 同士討ち反撃対象 (HurtByTargetGoal) またはプレイヤーを統一戦闘ターゲットへ解決
+        let combatTarget = null;
+        if (ent.revengeTargetUuid && !def.fleeOnHurt) {
+            const revMob = getByUuid(ent.revengeTargetUuid);
+            if (revMob && revMob.chunkActive && revMob.deathTime === 0 && revMob !== ent) {
+                combatTarget = {
+                    isMob: true,
+                    mob: revMob,
+                    x: revMob.x,
+                    y: revMob.y,
+                    z: revMob.z,
+                    height: revMob.def.height
+                };
+            } else {
+                ent.revengeTargetUuid = null;
+                ent.revengeTimer = 0;
+            }
+        }
+        if (!combatTarget && isHostileAI && targetable && playerPos) {
+            combatTarget = {
+                isMob: false,
+                mob: null,
+                x: playerPos.x,
+                y: playerPos.y,
+                z: playerPos.z,
+                height: getPlayerHeight()
+            };
         }
 
         let skeletonStrafeMove = false;
@@ -2381,7 +2462,6 @@ export function createEntityManager(deps) {
                 }
                 ent.pathRepathCooldown = 6;
             }
-            // A* 経路が取れないほど広く燃えている場合でも、直接ステアリングで炎の外へ押し出す
             if (!ent.path || ent.pathIndex >= ent.path.length) {
                 const sx = Math.floor(ent.x), sy = Math.floor(ent.y + 0.5), sz = Math.floor(ent.z);
                 let bestScore = -Infinity;
@@ -2405,8 +2485,7 @@ export function createEntityManager(deps) {
                     }
                 }
             }
-        } else if (ent.inWater && ent.panicTicks <= 0 && !(isHostileAI && targetable) && !(def.burnsInSunlight && isDaylight)) {
-            // 水中に入った場合は最寄りの乾いた岸辺へ脱出（ただし昼に避難中のアンデッドは水に留まる）
+        } else if (ent.inWater && ent.panicTicks <= 0 && !combatTarget && !(def.burnsInSunlight && isDaylight)) {
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
                 const shore = findDryShoreTarget(ent, 8);
                 if (shore) {
@@ -2419,7 +2498,7 @@ export function createEntityManager(deps) {
             }
         } else if (ent.panicTicks > 0 || (ent.fireTicks > 0 && def.fleeOnHurt && !ent.inWater)) {
             if (ent.panicTicks > 0) ent.panicTicks--;
-            speedModifier = 1.25; // Java Edition PanicGoal 準拠
+            speedModifier = 1.25;
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
                 const waterTarget = (ent.fireTicks > 0) ? findNearbyWaterTarget(ent, 6) : null;
                 const target = waterTarget || findRandomLandTarget(ent, 7, 3);
@@ -2437,7 +2516,6 @@ export function createEntityManager(deps) {
                 ent.pathRepathCooldown = 10;
             }
         } else if (needsSunShelter) {
-            // Java Edition FleeSunGoal 準拠: 昼間の直射日光下または炎上中のアンデッドは日陰・水へ最優先避難
             speedModifier = 1.15;
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
                 const shelter = findShadeOrWaterTarget(ent, 12, 4);
@@ -2453,34 +2531,45 @@ export function createEntityManager(deps) {
                 }
                 ent.pathRepathCooldown = 12;
             }
-            // 避難中でもプレイヤーが至近距離に来たら反撃（ゾンビの接触攻撃）
-            if (isHostileAI && targetable && playerPos && def.attackDamage > 0 && ent.attackCooldown <= 0) {
-                const dx = playerPos.x - ent.x;
-                const dy = playerPos.y - ent.y;
-                const dz = playerPos.z - ent.z;
+            if (combatTarget && !combatTarget.isMob && def.attackDamage > 0 && ent.attackCooldown <= 0) {
+                const dx = combatTarget.x - ent.x;
+                const dy = combatTarget.y - ent.y;
+                const dz = combatTarget.z - ent.z;
                 const reach = def.attackRange + 0.3;
-                if ((dx * dx + dy * dy + dz * dz) <= reach * reach && Math.abs(dy) <= 1.8 && typeof onDamagePlayer === "function") {
+                if (
+                    (dx * dx + dy * dy + dz * dz) <= reach * reach &&
+                    Math.abs(dy) <= 1.8 &&
+                    hasLineOfSight(ent.x, ent.y + def.eyeHeight, ent.z, combatTarget.x, combatTarget.y + combatTarget.height * 0.6, combatTarget.z) &&
+                    typeof onDamagePlayer === "function"
+                ) {
                     ent.attackCooldown = def.attackCooldown;
-                    onDamagePlayer(def.attackDamage, dx, dz, def.name);
+                    const fireOpts = (ent.type === MOB_TYPES.ZOMBIE && ent.fireTicks > 0 && Math.random() < 0.5)
+                        ? { fireTicks: 80 }
+                        : null;
+                    onDamagePlayer(def.attackDamage, dx, dz, def.name, fireOpts);
                 }
             }
-        } else if (isHostileAI && targetable && playerPos) {
-            const dx = playerPos.x - ent.x;
-            const dy = playerPos.y - ent.y;
-            const dz = playerPos.z - ent.z;
+        } else if (combatTarget) {
+            const dx = combatTarget.x - ent.x;
+            const dy = combatTarget.y - ent.y;
+            const dz = combatTarget.z - ent.z;
             const distSq = dx * dx + dy * dy + dz * dz;
             const rangeSq = def.chaseRange * def.chaseRange;
 
             if (distSq < rangeSq) {
                 isChasingPlayer = true;
+                const canSeeTarget = hasLineOfSight(
+                    ent.x, ent.y + def.eyeHeight, ent.z,
+                    combatTarget.x, combatTarget.y + combatTarget.height * 0.65, combatTarget.z
+                );
 
                 if (def.aiType === "creeper") {
-                    // Java Edition SwellGoal 準拠: 火打石で着火済みなら解除不可、通常は 3.0m 以内で起爆・7.0m 超で解除
+                    // Java Edition SwellGoal 準拠: 視線が通る 3.0m 以内で起爆、7.0m 超または壁遮蔽で解除
                     if (ent.ignited) {
                         ent.swelling = true;
-                    } else if (!ent.swelling && distSq <= 9.0) {
+                    } else if (!ent.swelling && canSeeTarget && distSq <= 9.0) {
                         ent.swelling = true;
-                    } else if (ent.swelling && distSq > 49.0) {
+                    } else if (ent.swelling && (distSq > 49.0 || !canSeeTarget)) {
                         ent.swelling = false;
                     }
 
@@ -2488,9 +2577,9 @@ export function createEntityManager(deps) {
                         ent.path = null;
                         ent.yaw = rotlerp(ent.yaw, Math.atan2(dx, dz), 0.25);
                     } else if (ent.pathRepathCooldown <= 0) {
-                        const ptx = Math.floor(playerPos.x);
-                        const pty = Math.floor(playerPos.y + 0.5);
-                        const ptz = Math.floor(playerPos.z);
+                        const ptx = Math.floor(combatTarget.x);
+                        const pty = Math.floor(combatTarget.y + 0.5);
+                        const ptz = Math.floor(combatTarget.z);
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
                         ent.pathAllowsWater = true;
@@ -2498,14 +2587,10 @@ export function createEntityManager(deps) {
                         ent.pathRepathCooldown = 12;
                     }
                 } else if (def.aiType === "skeleton") {
-                    // Java Edition RangedBowAttackGoal 準拠: 視線通過＆射程内で弓構え・ストレイフ・矢発射
                     const rRange = def.rangedRange || 15.0;
-                    const canSee = (distSq <= rRange * rRange) && hasLineOfSight(
-                        ent.x, ent.y + def.eyeHeight, ent.z,
-                        playerPos.x, playerPos.y + getPlayerHeight() * 0.7, playerPos.z
-                    );
+                    const canShoot = (distSq <= rRange * rRange) && canSeeTarget;
 
-                    if (canSee) {
+                    if (canShoot) {
                         ent.bowAiming = true;
                         ent.path = null;
                         const aimYaw = Math.atan2(dx, dz);
@@ -2526,7 +2611,6 @@ export function createEntityManager(deps) {
                         const mz = sideZ * 0.65 + fwdZ * backMult;
                         const mLen = Math.hypot(mx, mz);
                         if (mLen > 0.05) {
-                            // 昼間に日陰から直射日光へ踏み出さないようストレイフ先をチェック
                             const candX = mx / mLen;
                             const candZ = mz / mLen;
                             const stepIntoSun = def.burnsInSunlight && isDaylight && !ent.inWater &&
@@ -2540,12 +2624,12 @@ export function createEntityManager(deps) {
 
                         if (ent.rangedCooldown <= 0) {
                             ent.rangedCooldown = def.rangedCooldown || 40;
-                            spawnSkeletonArrow(ent, playerPos.x, playerPos.y + getPlayerHeight() * 0.55, playerPos.z);
+                            spawnSkeletonArrow(ent, combatTarget.x, combatTarget.y + combatTarget.height * 0.55, combatTarget.z);
                         }
                     } else if (ent.pathRepathCooldown <= 0) {
-                        const ptx = Math.floor(playerPos.x);
-                        const pty = Math.floor(playerPos.y + 0.5);
-                        const ptz = Math.floor(playerPos.z);
+                        const ptx = Math.floor(combatTarget.x);
+                        const pty = Math.floor(combatTarget.y + 0.5);
+                        const ptz = Math.floor(combatTarget.z);
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
                         ent.pathAllowsWater = true;
@@ -2554,9 +2638,9 @@ export function createEntityManager(deps) {
                     }
                 } else {
                     if (ent.pathRepathCooldown <= 0) {
-                        const ptx = Math.floor(playerPos.x);
-                        const pty = Math.floor(playerPos.y + 0.5);
-                        const ptz = Math.floor(playerPos.z);
+                        const ptx = Math.floor(combatTarget.x);
+                        const pty = Math.floor(combatTarget.y + 0.5);
+                        const ptz = Math.floor(combatTarget.z);
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
                         ent.pathAllowsWater = true;
@@ -2564,11 +2648,11 @@ export function createEntityManager(deps) {
                         ent.pathRepathCooldown = 12;
                     }
 
-                    // Java Edition LeapAtTargetGoal 準拠: クモは 2.0〜4.0m の距離で飛びかかる
                     if (
                         def.aiType === "spider" &&
                         ent.onGround &&
                         ent.leapCooldown <= 0 &&
+                        canSeeTarget &&
                         distSq >= 4.0 &&
                         distSq <= 16.0 &&
                         Math.abs(dy) <= 2.5 &&
@@ -2586,12 +2670,27 @@ export function createEntityManager(deps) {
                     if (
                         def.attackDamage > 0 &&
                         ent.attackCooldown <= 0 &&
+                        canSeeTarget &&
                         distSq <= reach * reach &&
-                        Math.abs(dy) <= 1.8 &&
-                        typeof onDamagePlayer === "function"
+                        Math.abs(dy) <= 1.8
                     ) {
                         ent.attackCooldown = def.attackCooldown;
-                        onDamagePlayer(def.attackDamage, dx, dz, def.name);
+                        if (combatTarget.isMob && combatTarget.mob) {
+                            damageEntity(combatTarget.mob, def.attackDamage, {
+                                attackerUuid: ent.uuid,
+                                knockbackX: dx,
+                                knockbackZ: dz,
+                                knockback: 0.4
+                            });
+                            if (ent.type === MOB_TYPES.ZOMBIE && ent.fireTicks > 0 && Math.random() < 0.5) {
+                                if (combatTarget.mob.fireTicks < 80) combatTarget.mob.fireTicks = 80;
+                            }
+                        } else if (typeof onDamagePlayer === "function") {
+                            const fireOpts = (ent.type === MOB_TYPES.ZOMBIE && ent.fireTicks > 0 && Math.random() < 0.5)
+                                ? { fireTicks: 80 }
+                                : null;
+                            onDamagePlayer(def.attackDamage, dx, dz, def.name, fireOpts);
+                        }
                     }
                 }
             } else {
@@ -2744,6 +2843,50 @@ export function createEntityManager(deps) {
             }
         }
 
+        // Java Edition FollowParentGoal 準拠: 子供動物は 3〜8m 以内の同種大人の後を追いかける
+        if (
+            ent.isBaby && !isBreedOrTemptMoving && !isSeekingFireEscape && !needsSunShelter &&
+            !isChasingPlayer && ent.panicTicks <= 0 && ent.eatGrassTicks <= 0
+        ) {
+            let parentMob = null;
+            let bestParentDistSq = 64.0;
+            const pMinCx = Math.floor(ent.x - 8.0) >> 4;
+            const pMaxCx = Math.floor(ent.x + 8.0) >> 4;
+            const pMinCz = Math.floor(ent.z - 8.0) >> 4;
+            const pMaxCz = Math.floor(ent.z + 8.0) >> 4;
+
+            for (let cx = pMinCx; cx <= pMaxCx; cx++) {
+                for (let cz = pMinCz; cz <= pMaxCz; cz++) {
+                    const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                    if (!bucket) continue;
+                    for (let k = 0; k < bucket.length; k++) {
+                        const cand = bucket[k];
+                        if (!cand.chunkActive || cand.deathTime > 0 || cand.isBaby || cand.type !== ent.type) continue;
+                        const pdx = cand.x - ent.x;
+                        const pdy = cand.y - ent.y;
+                        const pdz = cand.z - ent.z;
+                        const pdSq = pdx * pdx + pdy * pdy + pdz * pdz;
+                        if (pdSq < bestParentDistSq) {
+                            bestParentDistSq = pdSq;
+                            parentMob = cand;
+                        }
+                    }
+                }
+            }
+
+            if (parentMob && bestParentDistSq > 9.0) {
+                isBreedOrTemptMoving = true;
+                speedModifier = 1.1;
+                if (ent.pathRepathCooldown <= 0) {
+                    ent.path = computeGridPath(ent, Math.floor(parentMob.x), Math.floor(parentMob.y + 0.5), Math.floor(parentMob.z), false);
+                    ent.pathIndex = 0;
+                    ent.pathAllowsWater = false;
+                    ent.pathTargetIsWater = false;
+                    ent.pathRepathCooldown = 12;
+                }
+            }
+        }
+
         // 平常時の WaterAvoidingRandomStrollGoal（Java Edition: 平均120 ticks間隔で乾燥地面へ散歩）
         if (!isBreedOrTemptMoving && !isSeekingFireEscape && !needsSunShelter && !isChasingPlayer && ent.panicTicks <= 0 && !ent.inWater && ent.eatGrassTicks <= 0 && !ent.ignited) {
             const isStaringAtPlayer = (ent.lookMode === "player");
@@ -2869,14 +3012,14 @@ export function createEntityManager(deps) {
                 speedModifier = 0.72;
                 wantsMove = true;
             }
-        } else if (isChasingPlayer && !ent.swelling && !ent.bowAiming && playerPos) {
-            const dx = playerPos.x - ent.x;
-            const dz = playerPos.z - ent.z;
+        } else if (isChasingPlayer && !ent.swelling && !ent.bowAiming && combatTarget) {
+            const dx = combatTarget.x - ent.x;
+            const dz = combatTarget.z - ent.z;
             const horizDistSq = dx * dx + dz * dz;
             if (
                 horizDistSq > 0.85 &&
                 horizDistSq < 9.0 &&
-                hasLineOfSight(ent.x, ent.y + def.eyeHeight, ent.z, playerPos.x, playerPos.y + getPlayerHeight() * 0.5, playerPos.z)
+                hasLineOfSight(ent.x, ent.y + def.eyeHeight, ent.z, combatTarget.x, combatTarget.y + combatTarget.height * 0.5, combatTarget.z)
             ) {
                 const targetMoveYaw = Math.atan2(dx, dz);
                 if (!isHazardousAhead(ent, Math.sin(targetMoveYaw), Math.cos(targetMoveYaw))) {
@@ -2934,9 +3077,13 @@ export function createEntityManager(deps) {
         let desiredHeadYaw = (moveTargetYaw !== null) ? moveTargetYaw : ent.yaw;
         let desiredHeadPitch = 0;
 
-        if (isChasingPlayer && playerPos) {
-            desiredHeadYaw = Math.atan2(playerDx, playerDz);
-            desiredHeadPitch = -Math.atan2(playerDyEye, Math.max(0.1, playerHorizDist));
+        if (isChasingPlayer && combatTarget) {
+            const tdx = combatTarget.x - ent.x;
+            const tdz = combatTarget.z - ent.z;
+            const tHoriz = Math.hypot(tdx, tdz);
+            const tDyEye = (combatTarget.y + combatTarget.height * 0.85) - (ent.y + def.eyeHeight);
+            desiredHeadYaw = Math.atan2(tdx, tdz);
+            desiredHeadPitch = -Math.atan2(tDyEye, Math.max(0.1, tHoriz));
             ent.lookMode = "none";
         } else if (ent.panicTicks > 0 || ent.fireTicks > 0 || isSeekingFireEscape || needsSunShelter) {
             ent.lookMode = "none";
@@ -3029,6 +3176,196 @@ export function createEntityManager(deps) {
             // 停止終了時に次の移動開始向きが胴体から滑らかに繋がるよう同期
             ent.yaw = ent.bodyYaw;
         }
+    }
+
+    /**
+     * トロッコ乗車中モブ用の Java Edition 準拠 LookControl・攻撃/弓/起爆・環境ダメージ更新
+     */
+    function updateMountedMobState(ent, playerPos, targetable) {
+        const def = ent.def;
+        if (ent.attackCooldown > 0) ent.attackCooldown--;
+        if (ent.rangedCooldown > 0) ent.rangedCooldown--;
+        if (ent.hostileTicks > 0) ent.hostileTicks--;
+        ent.bowAiming = false;
+        ent.path = null;
+        ent.vx = 0;
+        ent.vy = 0;
+        ent.vz = 0;
+        ent.fallDistance = 0;
+        ent.onGround = true;
+
+        // 1. 周囲ブロック環境ダメージ（溶岩・炎・サボテン・日光炎上・水/雨消火）
+        let inWater = false, inLava = false, inFire = false, inCactus = false;
+        if (blockTypes) {
+            const halfW = def.width * 0.5;
+            const minX = Math.floor(ent.x - halfW), maxX = Math.floor(ent.x + halfW);
+            const minY = Math.floor(ent.y), maxY = Math.floor(ent.y + def.height - 0.05);
+            const minZ = Math.floor(ent.z - halfW), maxZ = Math.floor(ent.z + halfW);
+            for (let y = minY; y <= maxY; y++) {
+                if (y < 0 || y >= chunkHeight) continue;
+                for (let x = minX; x <= maxX; x++) {
+                    for (let z = minZ; z <= maxZ; z++) {
+                        const bid = getWorldBlockIdLoaded(x, y, z);
+                        if (bid === blockTypes.WATER) inWater = true;
+                        else if (bid === blockTypes.LAVA) inLava = true;
+                        else if (blockTypes.FIRE && bid === blockTypes.FIRE) inFire = true;
+                        else if (blockTypes.CACTUS && bid === blockTypes.CACTUS) inCactus = true;
+                    }
+                }
+            }
+        }
+        ent.inWater = inWater;
+        ent.inLava = inLava;
+        ent.inFire = inFire;
+
+        const mobBx = Math.floor(ent.x);
+        const mobBz = Math.floor(ent.z);
+        const mobFootY = Math.floor(ent.y);
+        const mobHeadY = Math.min(chunkHeight - 1, Math.floor(ent.y + def.height - 0.1));
+        const inRainNow = !inLava && !inFire && (isRainingAt(mobBx, mobFootY, mobBz) || isRainingAt(mobBx, mobHeadY, mobBz));
+
+        if (inWater || inRainNow) {
+            ent.fireTicks = 0;
+        } else {
+            if (inLava) {
+                if (ent.fireTicks < 300) ent.fireTicks = 300;
+                damageEntity(ent, 4);
+            } else if (inFire) {
+                if (ent.fireTicks < 160) ent.fireTicks = 160;
+                damageEntity(ent, 1);
+            }
+            if (def.burnsInSunlight && isExposedToSun(mobBx, ent.y, mobBz, def.height)) {
+                if (ent.fireTicks <= 20) ent.fireTicks = 160;
+            }
+        }
+        if (inCactus && ent.deathTime === 0) damageEntity(ent, 1);
+
+        if (ent.fireTicks > 0 && ent.deathTime === 0) {
+            ent.fireTicks--;
+            if ((ent.age % 10) === 0 && typeof spawnEffectParticle === "function") {
+                spawnEffectParticle(
+                    "smoke",
+                    ent.x + (Math.random() - 0.5) * def.width,
+                    ent.y + def.height * 0.75 + Math.random() * 0.25,
+                    ent.z + (Math.random() - 0.5) * def.width,
+                    0, 0.04, 0, 1.0
+                );
+            }
+            if (!inLava && !inFire && (ent.fireTicks % 20) === 0 && ent.fireTicks > 0) {
+                damageEntity(ent, 1, { ignoreInvuln: true });
+            }
+        }
+        if (ent.deathTime > 0) return;
+
+        // 2. 敵対判定と乗車中の攻撃・弓射撃・クリーパー起爆
+        let isHostileAI = (def.aiType === "chase_player" || def.aiType === "creeper" || def.aiType === "skeleton");
+        if (def.aiType === "spider") {
+            let isDark = true;
+            if (def.neutralInDaylight && typeof getWorldLightCell === "function") {
+                const cell = getWorldLightCell(mobBx, Math.floor(ent.y + 0.5), mobBz);
+                if (cell >= 0) {
+                    const effSky = Math.floor(((cell >> 4) & 15) * getSkyLightFactor());
+                    const blk = cell & 15;
+                    isDark = Math.max(effSky, blk) < 11;
+                }
+            }
+            isHostileAI = (ent.hostileTicks > 0 || isDark);
+        }
+
+        let playerDx = 0, playerDy = 0, playerDz = 0, playerHorizDist = Infinity, playerDistSq = Infinity;
+        let playerDyEye = 0;
+        if (playerPos) {
+            playerDx = playerPos.x - ent.x;
+            playerDy = playerPos.y - ent.y;
+            playerDz = playerPos.z - ent.z;
+            playerHorizDist = Math.hypot(playerDx, playerDz);
+            playerDistSq = playerDx * playerDx + playerDy * playerDy + playerDz * playerDz;
+            playerDyEye = (playerPos.y + PLAYER_EYE_HEIGHT) - (ent.y + def.eyeHeight);
+        }
+
+        let isTargetingPlayer = false;
+        if (isHostileAI && targetable && playerPos && playerDistSq < def.chaseRange * def.chaseRange) {
+            isTargetingPlayer = true;
+            const canSeePlayer = hasLineOfSight(
+                ent.x, ent.y + def.eyeHeight, ent.z,
+                playerPos.x, playerPos.y + getPlayerHeight() * 0.7, playerPos.z
+            );
+
+            if (def.aiType === "creeper") {
+                if (ent.ignited) ent.swelling = true;
+                else if (!ent.swelling && canSeePlayer && playerDistSq <= 9.0) ent.swelling = true;
+                else if (ent.swelling && (playerDistSq > 49.0 || !canSeePlayer)) ent.swelling = false;
+            } else if (def.aiType === "skeleton") {
+                const rRange = def.rangedRange || 15.0;
+                if (canSeePlayer && playerDistSq <= rRange * rRange) {
+                    ent.bowAiming = true;
+                    if (ent.rangedCooldown <= 0) {
+                        ent.rangedCooldown = def.rangedCooldown || 40;
+                        spawnSkeletonArrow(ent, playerPos.x, playerPos.y + getPlayerHeight() * 0.55, playerPos.z);
+                    }
+                }
+            } else if (def.attackDamage > 0 && ent.attackCooldown <= 0 && canSeePlayer) {
+                const reach = def.attackRange + 0.3;
+                if (playerDistSq <= reach * reach && Math.abs(playerDy) <= 1.8 && typeof onDamagePlayer === "function") {
+                    ent.attackCooldown = def.attackCooldown;
+                    onDamagePlayer(def.attackDamage, playerDx, playerDz, def.name);
+                }
+            }
+        } else if (ent.swelling && !ent.ignited) {
+            ent.swelling = false;
+        }
+
+        // 3. 視線制御 (LookAtPlayerGoal + RandomLookAroundGoal) — トロッコ乗車中でも自然に首を動かす
+        const lookRange = def.lookRange ?? 6.0;
+        let desiredHeadYaw = ent.bodyYaw;
+        let desiredHeadPitch = 0;
+
+        if (isTargetingPlayer && playerPos) {
+            desiredHeadYaw = Math.atan2(playerDx, playerDz);
+            desiredHeadPitch = -Math.atan2(playerDyEye, Math.max(0.1, playerHorizDist));
+            ent.lookMode = "none";
+        } else {
+            if (ent.lookMode === "player") {
+                ent.lookTimer--;
+                if (!playerPos || ent.lookTimer <= 0 || playerHorizDist > lookRange + 1.0) {
+                    ent.lookMode = "none";
+                } else {
+                    desiredHeadYaw = Math.atan2(playerDx, playerDz);
+                    desiredHeadPitch = -Math.atan2(playerDyEye, Math.max(0.1, playerHorizDist));
+                }
+            } else if (ent.lookMode === "random") {
+                ent.lookTimer--;
+                if (ent.lookTimer <= 0) {
+                    ent.lookMode = "none";
+                } else {
+                    desiredHeadYaw = ent.lookTargetYaw;
+                    desiredHeadPitch = ent.lookTargetPitch;
+                }
+            }
+
+            if (ent.lookMode === "none") {
+                if (playerPos && playerHorizDist <= lookRange && Math.random() < 0.03) {
+                    ent.lookMode = "player";
+                    ent.lookTimer = 40 + ((Math.random() * 40) | 0);
+                    desiredHeadYaw = Math.atan2(playerDx, playerDz);
+                    desiredHeadPitch = -Math.atan2(playerDyEye, Math.max(0.1, playerHorizDist));
+                } else if (Math.random() < 0.025) {
+                    ent.lookMode = "random";
+                    ent.lookTimer = 20 + ((Math.random() * 25) | 0);
+                    ent.lookTargetYaw = wrapAngle(ent.bodyYaw + (Math.random() - 0.5) * 2.2);
+                    ent.lookTargetPitch = (Math.random() - 0.5) * 0.35;
+                    desiredHeadYaw = ent.lookTargetYaw;
+                    desiredHeadPitch = ent.lookTargetPitch;
+                }
+            }
+        }
+
+        if (desiredHeadPitch > MAX_HEAD_PITCH) desiredHeadPitch = MAX_HEAD_PITCH;
+        else if (desiredHeadPitch < -MAX_HEAD_PITCH) desiredHeadPitch = -MAX_HEAD_PITCH;
+
+        const turnSpd = (isTargetingPlayer || ent.bowAiming) ? MOVE_HEAD_TURN_SPEED : HEAD_TURN_SPEED;
+        ent.headYaw = rotlerp(ent.headYaw, desiredHeadYaw, turnSpd);
+        ent.headPitch += Math.max(-HEAD_TURN_SPEED, Math.min(HEAD_TURN_SPEED, desiredHeadPitch - ent.headPitch));
     }
 
     function stepEntityPhysics(ent) {
@@ -3164,10 +3501,27 @@ export function createEntityManager(deps) {
         ent.z += resZ;
         ent.horizontalCollision = hitX || hitZ;
 
+        let onSlimeFloor = false;
+        if (hitGround || steppedUp) {
+            const sfy = Math.floor(ent.y - 0.05);
+            if (sfy >= 0 && sfy < chunkHeight) {
+                const sfId = getWorldBlockIdLoaded(Math.floor(ent.x), sfy, Math.floor(ent.z));
+                const sfCfg = sfId > 0 ? blockConfigFastArray[sfId] : null;
+                onSlimeFloor = !!(sfCfg && sfCfg.isSlimeBlock === true);
+            }
+        }
+
         if (hitX) ent.vx = 0;
         if (hitZ) ent.vz = 0;
-        if (hitGround || hitCeiling || steppedUp) ent.vy = 0;
-        ent.onGround = hitGround || steppedUp;
+        if (onSlimeFloor && hitGround && !inWater && !inLava && dy < -0.15) {
+            ent.vy = Math.min(2.5, -dy);
+            ent.onGround = false;
+            ent.fallDistance = 0;
+        } else {
+            if (hitGround || hitCeiling || steppedUp) ent.vy = 0;
+            ent.onGround = hitGround || steppedUp;
+            if (onSlimeFloor) ent.fallDistance = 0;
+        }
 
         // Java Edition Spider#tick / LivingEntity#onClimbable 準拠: 壁に接触中は垂直登攀
         if (ent.def.climbsWalls && ent.deathTime === 0 && ent.horizontalCollision && !hitCeiling) {
@@ -3705,6 +4059,7 @@ export function createEntityManager(deps) {
             ent.age++;
 
             if (ent.hurtTime > 0) ent.hurtTime--;
+            if (ent.lastHurtByPlayerTicks > 0) ent.lastHurtByPlayerTicks--;
             if (ent.mountCooldown > 0) ent.mountCooldown--;
             if (ent.breedCooldown > 0) ent.breedCooldown--;
             if (ent.inLoveTicks > 0) {
@@ -3738,12 +4093,7 @@ export function createEntityManager(deps) {
                 }
                 syncEntityChunkIndex(ent);
             } else if (ent.ridingMinecart) {
-                ent.path = null;
-                ent.vx = 0;
-                ent.vy = 0;
-                ent.vz = 0;
-                ent.fallDistance = 0;
-                ent.onGround = true;
+                updateMountedMobState(ent, playerPos, targetable);
                 syncEntityChunkIndex(ent);
             } else {
                 updateMobAI(ent, playerPos, targetable);
@@ -3947,8 +4297,16 @@ export function createEntityManager(deps) {
             }
 
             const baseScale = ent.isBaby ? 0.5 : 1.0;
+            const isRiding = !!(ent.ridingMinecart && ent.deathTime === 0);
+            const isHumanoidRiding = isRiding && (ent.def.modelType === "zombie" || ent.def.modelType === "skeleton");
             const pivot = ent.mesh.userData.visualPivot;
             if (pivot) {
+                if (isHumanoidRiding) {
+                    pivot.position.set(0, -0.42 * baseScale, -0.12 * baseScale);
+                } else {
+                    pivot.position.set(0, 0, 0);
+                }
+
                 if (ent.deathTime > 0) {
                     const dtInterp = ent.prevDeathTime + (ent.deathTime - ent.prevDeathTime) * t;
                     const f = Math.min(1.0, Math.sqrt(Math.max(0, (dtInterp - 1) / (ENTITY_DEATH_TICKS - 1))));
@@ -3989,11 +4347,16 @@ export function createEntityManager(deps) {
             const limbSwing = ent.prevLimbSwing + (ent.limbSwing - ent.prevLimbSwing) * t;
             const limbSwingAmount = ent.prevLimbSwingAmount + (ent.limbSwingAmount - ent.prevLimbSwingAmount) * t;
             const ageInTicks = Math.max(0, ent.age - 1) + t;
-            const legAngle = Math.cos(limbSwing * 0.6662) * 1.4 * limbSwingAmount;
+            const legAngle = isRiding ? 0 : (Math.cos(limbSwing * 0.6662) * 1.4 * limbSwingAmount);
 
             if (ent.def.modelType === "zombie") {
-                if (parts.legBR) parts.legBR.rotation.x = legAngle;
-                if (parts.legBL) parts.legBL.rotation.x = -legAngle;
+                if (isRiding) {
+                    if (parts.legBR) { parts.legBR.rotation.order = "ZYX"; parts.legBR.rotation.set(-1.4137, -0.314, -0.0785); }
+                    if (parts.legBL) { parts.legBL.rotation.order = "ZYX"; parts.legBL.rotation.set(-1.4137, 0.314, 0.0785); }
+                } else {
+                    if (parts.legBR) parts.legBR.rotation.set(legAngle, 0, 0);
+                    if (parts.legBL) parts.legBL.rotation.set(-legAngle, 0, 0);
+                }
 
                 // AnimationUtils#animateZombieArms 準拠（前方 -PI/2 + 緩やかな呼吸揺れ）
                 const breathX = Math.sin(ageInTicks * 0.067) * 0.05;
@@ -4007,8 +4370,13 @@ export function createEntityManager(deps) {
                     parts.armL.rotation.z = breathZ;
                 }
             } else if (ent.def.modelType === "skeleton") {
-                if (parts.legBR) parts.legBR.rotation.x = legAngle;
-                if (parts.legBL) parts.legBL.rotation.x = -legAngle;
+                if (isRiding) {
+                    if (parts.legBR) { parts.legBR.rotation.order = "ZYX"; parts.legBR.rotation.set(-1.4137, -0.314, -0.0785); }
+                    if (parts.legBL) { parts.legBL.rotation.order = "ZYX"; parts.legBL.rotation.set(-1.4137, 0.314, 0.0785); }
+                } else {
+                    if (parts.legBR) parts.legBR.rotation.set(legAngle, 0, 0);
+                    if (parts.legBL) parts.legBL.rotation.set(-legAngle, 0, 0);
+                }
                 const breathX = Math.sin(ageInTicks * 0.067) * 0.05;
                 const breathZ = Math.cos(ageInTicks * 0.09) * 0.05 + 0.05;
                 const heldGroup = ent.mesh.userData.heldItemGroup;
@@ -4016,7 +4384,6 @@ export function createEntityManager(deps) {
                 const hi = ent.def.heldItem;
 
                 if (ent.bowAiming) {
-                    // SkeletonModel 弓構えポーズ: 両腕を前へ構えて狙い、発射直前にかけて弦を引き絞る
                     if (parts.armR) {
                         parts.armR.rotation.x = -Math.PI * 0.5 + (ent.headPitch * 0.6) + breathX;
                         parts.armR.rotation.z = -breathZ;
@@ -4035,12 +4402,13 @@ export function createEntityManager(deps) {
                         setHeldStage(stage);
                     }
                 } else {
+                    const rideArm = isRiding ? -(Math.PI / 5) : 0;
                     if (parts.armR) {
-                        parts.armR.rotation.x = -legAngle * 0.7 + breathX;
+                        parts.armR.rotation.x = -legAngle * 0.7 + rideArm + breathX;
                         parts.armR.rotation.z = -breathZ;
                     }
                     if (parts.armL) {
-                        parts.armL.rotation.x = legAngle * 0.7 - breathX;
+                        parts.armL.rotation.x = legAngle * 0.7 + rideArm - breathX;
                         parts.armL.rotation.z = breathZ;
                     }
                     if (heldGroup && hi && hi.idleRot) {
@@ -4049,7 +4417,6 @@ export function createEntityManager(deps) {
                     if (typeof setHeldStage === "function") setHeldStage(-1);
                 }
             } else if (ent.def.modelType === "spider") {
-                // SpiderModel#setupAnim 完全準拠: 8本脚の位相差シャカシャカ歩行
                 const c0 = -Math.cos(limbSwing * 0.6662 * 2.0 + 0.0) * 0.4 * limbSwingAmount;
                 const c1 = -Math.cos(limbSwing * 0.6662 * 2.0 + Math.PI) * 0.4 * limbSwingAmount;
                 const c2 = -Math.cos(limbSwing * 0.6662 * 2.0 + Math.PI * 0.5) * 0.4 * limbSwingAmount;
@@ -4068,21 +4435,18 @@ export function createEntityManager(deps) {
                 if (parts.legR3) { parts.legR3.rotation.y = Math.PI / 4 + c3; parts.legR3.rotation.z = Math.PI / 4 - s3; }
                 if (parts.legL3) { parts.legL3.rotation.y = -Math.PI / 4 - c3; parts.legL3.rotation.z = -Math.PI / 4 + s3; }
             } else if (ent.def.modelType === "chicken") {
-                // ChickenModel#setupAnim 準拠: 2本脚歩行 ＋ 空中羽ばたき
-                if (parts.legBR) parts.legBR.rotation.x = legAngle;
-                if (parts.legBL) parts.legBL.rotation.x = -legAngle;
+                if (parts.legBR) parts.legBR.rotation.set(legAngle, 0, 0);
+                if (parts.legBL) parts.legBL.rotation.set(-legAngle, 0, 0);
                 const interpFlap = ent.prevFlap + (ent.flap - ent.prevFlap) * t;
                 const interpFlapSpeed = ent.prevFlapSpeed + (ent.flapSpeed - ent.prevFlapSpeed) * t;
                 const wingAngle = (Math.sin(interpFlap) + 1.0) * interpFlapSpeed;
                 if (parts.wingR) parts.wingR.rotation.z = -wingAngle;
                 if (parts.wingL) parts.wingL.rotation.z = wingAngle;
             } else {
-                // QuadrupedModel / CreeperModel 準拠:
-                // rightHind(legBR) & leftFront(legFL) が同位相、leftHind(legBL) & rightFront(legFR) が逆位相
-                if (parts.legBR) parts.legBR.rotation.x = legAngle;
-                if (parts.legFL) parts.legFL.rotation.x = legAngle;
-                if (parts.legBL) parts.legBL.rotation.x = -legAngle;
-                if (parts.legFR) parts.legFR.rotation.x = -legAngle;
+                if (parts.legBR) parts.legBR.rotation.set(legAngle, 0, 0);
+                if (parts.legFL) parts.legFL.rotation.set(legAngle, 0, 0);
+                if (parts.legBL) parts.legBL.rotation.set(-legAngle, 0, 0);
+                if (parts.legFR) parts.legFR.rotation.set(-legAngle, 0, 0);
             }
         }
 
@@ -4298,7 +4662,7 @@ export function createEntityManager(deps) {
         return null;
     }
 
-    function syncMountedEntity(ent, x, y, z, bodyYaw = null) {
+    function syncMountedEntity(ent, x, y, z, bodyYaw = null, syncHead = false) {
         if (!ent) return;
         ent.x = x;
         ent.y = y;
@@ -4311,7 +4675,9 @@ export function createEntityManager(deps) {
         if (Number.isFinite(bodyYaw)) {
             ent.yaw = bodyYaw;
             ent.bodyYaw = bodyYaw;
-            ent.headYaw = bodyYaw;
+            if (syncHead) {
+                ent.headYaw = bodyYaw;
+            }
         }
         syncEntityChunkIndex(ent);
     }
@@ -4328,6 +4694,7 @@ export function createEntityManager(deps) {
         clear,
         raycastEntity,
         interactWithEntity,
+        shearSheepInBox,
         damageEntity,
         damageEntitiesInRadius,
         strikeEntitiesWithLightning,

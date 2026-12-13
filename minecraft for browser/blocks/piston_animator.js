@@ -26,6 +26,9 @@ export function createPistonAnimator(deps) {
         getCustomGeometryMatrix,
         getLogRotationMatrixReadOnly,
         getWorldLightCell,
+        getWorldBlockIdLoaded = null,
+        isOpaqueBlock = null,
+        getBiomeTintColorAt = null,
         lightLevelFactors,
         requestChunkUpdate,
         blockTypes
@@ -73,7 +76,15 @@ export function createPistonAnimator(deps) {
      * 静止チャンクと同じ 8bit 正規化カラー（天空光R・ブロック光G・面陰影）を付与して
      * 共有マテリアル直結の軽量メッシュを 1 個生成する
      */
-    function buildBlockMesh(raw, lightSampleX, lightSampleY, lightSampleZ, headDir = null) {
+    const AO_LEVELS = [1.0, 0.80, 0.62, 0.45];
+
+    function isOpaqueWorldCell(wx, wy, wz) {
+        if (!isOpaqueBlock || typeof getWorldBlockIdLoaded !== "function") return false;
+        const bid = getWorldBlockIdLoaded(wx, wy, wz);
+        return bid > 0 && isOpaqueBlock[bid] === 1;
+    }
+
+    function buildBlockMesh(raw, lightSampleX, lightSampleY, lightSampleZ, headDir = null, fallbackLightPos = null) {
         const id = getRawBlockId(raw);
         const meta = getRawLocalState(raw);
         const cfg = getBlockConfiguration(id);
@@ -116,33 +127,133 @@ export function createPistonAnimator(deps) {
 
         const vertCount = posAttr.count;
         const colArr = new Uint8Array(vertCount * 3);
-        const selfCell = getWorldLightCell(lightSampleX, lightSampleY, lightSampleZ);
+        const biomeArr = new Uint8Array(vertCount * 3);
+        let selfCell = getWorldLightCell(lightSampleX, lightSampleY, lightSampleZ);
+        if ((selfCell < 0 || selfCell === 0) && fallbackLightPos) {
+            const fb = getWorldLightCell(fallbackLightPos.x, fallbackLightPos.y, fallbackLightPos.z);
+            if (fb > 0) selfCell = fb;
+        }
         const fallbackCell = selfCell >= 0 ? selfCell : 0xF0;
 
+        // 草・葉ブロックは静止チャンクと同じバイオーム色 (aBiomeColor) を設定して色ズレを防止
+        if (cfg.biomeTint && typeof getBiomeTintColorAt === "function") {
+            const hex = getBiomeTintColorAt(lightSampleX, lightSampleZ, cfg.biomeTint);
+            const br = (hex >> 16) & 255;
+            const bg = (hex >> 8) & 255;
+            const bb = hex & 255;
+            for (let i = 0; i < vertCount; i++) {
+                const p3 = i * 3;
+                biomeArr[p3] = br;
+                biomeArr[p3 + 1] = bg;
+                biomeArr[p3 + 2] = bb;
+            }
+        }
+
+        const sampleSmoothVertex = (bx, by, bz, d1x, d1y, d1z, d2x, d2y, d2z) => {
+            const o1 = isOpaqueWorldCell(bx + d1x, by + d1y, bz + d1z);
+            const o2 = isOpaqueWorldCell(bx + d2x, by + d2y, bz + d2z);
+            const oc = (o1 && o2) ? true : isOpaqueWorldCell(bx + d1x + d2x, by + d1y + d2y, bz + d1z + d2z);
+            const occ = (o1 ? 1 : 0) + (o2 ? 1 : 0) + (oc ? 1 : 0);
+
+            let c0 = getWorldLightCell(bx, by, bz);
+            if (c0 < 0) c0 = fallbackCell;
+            let sumSky = lightLevelFactors[(c0 >> 4) & 15];
+            let sumBlk = lightLevelFactors[c0 & 15];
+            let cnt = 1;
+
+            if (!o1) {
+                const c1 = getWorldLightCell(bx + d1x, by + d1y, bz + d1z);
+                if (c1 >= 0) {
+                    sumSky += lightLevelFactors[(c1 >> 4) & 15];
+                    sumBlk += lightLevelFactors[c1 & 15];
+                    cnt++;
+                }
+            }
+            if (!o2) {
+                const c2 = getWorldLightCell(bx + d2x, by + d2y, bz + d2z);
+                if (c2 >= 0) {
+                    sumSky += lightLevelFactors[(c2 >> 4) & 15];
+                    sumBlk += lightLevelFactors[c2 & 15];
+                    cnt++;
+                }
+            }
+            if (!o1 || !o2) {
+                if (!oc) {
+                    const c3 = getWorldLightCell(bx + d1x + d2x, by + d1y + d2y, bz + d1z + d2z);
+                    if (c3 >= 0) {
+                        sumSky += lightLevelFactors[(c3 >> 4) & 15];
+                        sumBlk += lightLevelFactors[c3 & 15];
+                        cnt++;
+                    }
+                }
+            }
+            const ao = AO_LEVELS[occ];
+            return { sky: (sumSky / cnt) * ao, blk: (sumBlk / cnt) * ao };
+        };
+
         for (let i = 0; i < vertCount; i++) {
+            const vx = posAttr.getX(i);
+            const vy = posAttr.getY(i);
+            const vz = posAttr.getZ(i);
             const nx = normAttr.getX(i);
             const ny = normAttr.getY(i);
             const nz = normAttr.getZ(i);
             const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
 
-            let wdx = 0, wdy = 0, wdz = 0, fw = 1.0;
+            let skyVal, blkVal, fw;
             if (ax >= ay && ax >= az) {
-                wdx = nx > 0 ? 1 : -1;
+                const wdx = nx > 0 ? 1 : -1;
                 fw = 0.8;
+                const isOuter = (wdx > 0) ? (vx > 0.98) : (vx < 0.02);
+                if (isOuter) {
+                    const sy = vy >= 0.5 ? 1 : -1;
+                    const sz = vz >= 0.5 ? 1 : -1;
+                    const lit = sampleSmoothVertex(lightSampleX + wdx, lightSampleY, lightSampleZ, 0, sy, 0, 0, 0, sz);
+                    skyVal = lit.sky; blkVal = lit.blk;
+                } else {
+                    const c = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
+                        ? fallbackCell
+                        : Math.max(0, getWorldLightCell(lightSampleX + wdx, lightSampleY, lightSampleZ));
+                    skyVal = lightLevelFactors[(c >> 4) & 15];
+                    blkVal = lightLevelFactors[c & 15];
+                }
             } else if (ay >= ax && ay >= az) {
-                wdy = ny > 0 ? 1 : -1;
+                const wdy = ny > 0 ? 1 : -1;
                 fw = ny > 0 ? 1.0 : 0.5;
+                const isOuter = (wdy > 0) ? (vy > 0.98) : (vy < 0.02);
+                if (isOuter) {
+                    const sx = vx >= 0.5 ? 1 : -1;
+                    const sz = vz >= 0.5 ? 1 : -1;
+                    const lit = sampleSmoothVertex(lightSampleX, lightSampleY + wdy, lightSampleZ, sx, 0, 0, 0, 0, sz);
+                    skyVal = lit.sky; blkVal = lit.blk;
+                } else {
+                    const c = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
+                        ? fallbackCell
+                        : Math.max(0, getWorldLightCell(lightSampleX, lightSampleY + wdy, lightSampleZ));
+                    skyVal = lightLevelFactors[(c >> 4) & 15];
+                    blkVal = lightLevelFactors[c & 15];
+                }
             } else {
-                wdz = nz > 0 ? 1 : -1;
+                const wdz = nz > 0 ? 1 : -1;
                 fw = 0.65;
+                const isOuter = (wdz > 0) ? (vz > 0.98) : (vz < 0.02);
+                if (isOuter) {
+                    const sx = vx >= 0.5 ? 1 : -1;
+                    const sy = vy >= 0.5 ? 1 : -1;
+                    const lit = sampleSmoothVertex(lightSampleX, lightSampleY, lightSampleZ + wdz, sx, 0, 0, 0, sy, 0);
+                    skyVal = lit.sky; blkVal = lit.blk;
+                } else {
+                    const c = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
+                        ? fallbackCell
+                        : Math.max(0, getWorldLightCell(lightSampleX, lightSampleY, lightSampleZ + wdz));
+                    skyVal = lightLevelFactors[(c >> 4) & 15];
+                    blkVal = lightLevelFactors[c & 15];
+                }
             }
 
-            let cell = getWorldLightCell(lightSampleX + wdx, lightSampleY + wdy, lightSampleZ + wdz);
-            if (cell < 0 || cell === 0) cell = fallbackCell;
-
             const fw255 = fw * 255.0;
-            let sByte = (lightLevelFactors[(cell >> 4) & 15] * fw255 + 0.5) | 0;
-            let bByte = (lightLevelFactors[cell & 15] * fw255 + 0.5) | 0;
+            let sByte = (skyVal * fw255 + 0.5) | 0;
+            let bByte = (blkVal * fw255 + 0.5) | 0;
             if (sByte > 255) sByte = 255;
             if (bByte > 255) bByte = 255;
 
@@ -152,6 +263,7 @@ export function createPistonAnimator(deps) {
             colArr[p3 + 2] = 0;
         }
         geom.setAttribute('color', new THREE.BufferAttribute(colArr, 3, true));
+        geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(biomeArr, 3, true));
 
         // ピストンヘッドの棒が本体背面へ突き出ないよう、0..1 範囲外の棒後端頂点を記録
         let rodClip = null;
@@ -291,7 +403,7 @@ export function createPistonAnimator(deps) {
                 });
             }
 
-            const headObj = buildBlockMesh(headRaw, hx, hy, hz, headDir);
+            const headObj = buildBlockMesh(headRaw, hx, hy, hz, headDir, { x, y, z });
             if (headObj) {
                 updateRodExtension(headObj.rodClip, 1.0);
                 headObj.mesh.position.set(hx, hy, hz);

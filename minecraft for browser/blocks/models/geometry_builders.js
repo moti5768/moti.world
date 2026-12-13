@@ -135,6 +135,69 @@ function splitGroupsByFaceNormal(geom) {
     return geom;
 }
 
+// リピーター・コンパレーター共通の土台プレート (16x2x16)
+function createDiodeBaseGeometry() {
+    const base = new THREE.BoxGeometry(1.0, 0.125, 1.0);
+    base.translate(0.5, 0.0625, 0.5);
+
+    const bNorm = base.attributes.normal;
+    const bUv = base.attributes.uv;
+    const bIdx = base.index;
+    base.clearGroups();
+    for (let i = 0; i < bIdx.count; i += 6) {
+        const ny = bNorm.array[bIdx.array[i] * 3 + 1];
+        base.addGroup(i, 6, ny > 0.5 ? 2 : (ny < -0.5 ? 3 : 0));
+    }
+    for (let vIdx = 0; vIdx < bUv.count; vIdx++) {
+        const ny = bNorm.getY(vIdx);
+        const u = bUv.getX(vIdx), v = bUv.getY(vIdx);
+        if (ny > 0.5) bUv.setXY(vIdx, 1.0 - v, u);
+        else if (ny > -0.5) bUv.setXY(vIdx, u, v * 0.125);
+    }
+    bUv.needsUpdate = true;
+    return base;
+}
+
+// リピーター・コンパレーター共通の透過プレート＋2x2キャップ式トーチピン
+// capY: トーチ芯の上端高さ (通常=7/16, コンパレーター前面ON=5/16, 前面OFF=4/16)
+function addDiodeTorchPin(parts, px, pz, capY, matIdx, halfThick = 0.0625) {
+    const planeH = capY;
+    const vStart = (12 / 16) - planeH;
+
+    const cap = new THREE.PlaneGeometry(0.125, 0.125);
+    cap.rotateX(-Math.PI / 2);
+    cap.translate(px, capY, pz);
+    const cUv = cap.attributes.uv;
+    for (let i = 0; i < cUv.count; i++) {
+        cUv.setXY(i, (7 / 16) + cUv.getX(i) * (2 / 16), (8 / 16) + cUv.getY(i) * (2 / 16));
+    }
+    cUv.needsUpdate = true;
+    cap.clearGroups();
+    cap.addGroup(0, cap.index.count, matIdx);
+    parts.push(cap);
+
+    const makeSide = (rotY, ox, oz) => {
+        const g = new THREE.PlaneGeometry(6 / 16, planeH);
+        if (rotY !== 0) g.rotateY(rotY);
+        g.translate(px + ox, (2 / 16) + planeH * 0.5, pz + oz);
+        const uv = g.attributes.uv;
+        for (let i = 0; i < uv.count; i++) {
+            uv.setXY(i, (5 / 16) + uv.getX(i) * (6 / 16), vStart + uv.getY(i) * planeH);
+        }
+        uv.needsUpdate = true;
+        g.clearGroups();
+        g.addGroup(0, g.index.count, matIdx);
+        return g;
+    };
+
+    parts.push(
+        makeSide(0, 0, halfThick),
+        makeSide(Math.PI, 0, -halfThick),
+        makeSide(Math.PI / 2, halfThick, 0),
+        makeSide(-Math.PI / 2, -halfThick, 0)
+    );
+}
+
 // 形状ごとのビルダー関数マップ（ストラテジーパターン）
 const GEOMETRY_BUILDERS = {
     cube: () => {
@@ -543,6 +606,50 @@ const GEOMETRY_BUILDERS = {
     leaves: () => {
         const geom = new THREE.BoxGeometry(1, 1, 1);
         geom.translate(0.5, 0.5, 0.5);
+        return geom;
+    },
+    slime_block: () => {
+        // Java Edition models/block/slime_block.json 完全準拠:
+        // 先に内側コア [3..13] (UV 3..13)、後に外側シェル [0..16] (UV 0..16) を6面別グループで構築
+        const pos = [];
+        const norm = [];
+        const uv = [];
+        const idx = [];
+        const geom = new THREE.BufferGeometry();
+        let vBase = 0;
+
+        const appendCube = (min, max, u0, u1) => {
+            const faces = [
+                { n: [1, 0, 0], c: [[max, max, max], [max, max, min], [max, min, min], [max, min, max]] },
+                { n: [-1, 0, 0], c: [[min, max, min], [min, max, max], [min, min, max], [min, min, min]] },
+                { n: [0, 1, 0], c: [[min, max, min], [max, max, min], [max, max, max], [min, max, max]] },
+                { n: [0, -1, 0], c: [[min, min, max], [max, min, max], [max, min, min], [min, min, min]] },
+                { n: [0, 0, 1], c: [[min, max, max], [max, max, max], [max, min, max], [min, min, max]] },
+                { n: [0, 0, -1], c: [[max, max, min], [min, max, min], [min, min, min], [max, min, min]] }
+            ];
+            for (let f = 0; f < 6; f++) {
+                const fd = faces[f];
+                const iStart = idx.length;
+                for (let k = 0; k < 4; k++) {
+                    pos.push(fd.c[k][0], fd.c[k][1], fd.c[k][2]);
+                    norm.push(fd.n[0], fd.n[1], fd.n[2]);
+                }
+                uv.push(u0, u1, u1, u1, u1, u0, u0, u0);
+                idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
+                geom.addGroup(iStart, 6, 0);
+                vBase += 4;
+            }
+        };
+
+        // 1. 内側コアキューブ (3/16 .. 13/16)
+        appendCube(3 / 16, 13 / 16, 3 / 16, 13 / 16);
+        // 2. 外側スライムシェル (0 .. 1)
+        appendCube(0, 1, 0, 1);
+
+        geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+        geom.setIndex(idx);
         return geom;
     },
     cactus: () => {
@@ -986,65 +1093,12 @@ const GEOMETRY_BUILDERS = {
             ? !!getBlockStateProp(config.id, meta, "locked")
             : false;
 
-        const base = new THREE.BoxGeometry(1.0, 0.125, 1.0);
-        base.translate(0.5, 0.0625, 0.5);
+        const parts = [createDiodeBaseGeometry()];
+        addDiodeTorchPin(parts, 13 / 16, 8 / 16, 7 / 16, 4, 0.0625);
 
-        const bNorm = base.attributes.normal;
-        const bUv = base.attributes.uv;
-        const bIdx = base.index;
-        base.clearGroups();
-        for (let i = 0; i < bIdx.count; i += 6) {
-            const vi = bIdx.array[i] * 3;
-            const ny = bNorm.array[vi + 1];
-            const matIdx = ny > 0.5 ? 2 : (ny < -0.5 ? 3 : 0);
-            base.addGroup(i, 6, matIdx);
-        }
-        for (let vIdx = 0; vIdx < bUv.count; vIdx++) {
-            const ny = bNorm.getY(vIdx);
-            const u = bUv.getX(vIdx), v = bUv.getY(vIdx);
-            if (ny > 0.5) bUv.setXY(vIdx, 1.0 - v, u);
-            else if (ny > -0.5) bUv.setXY(vIdx, u, v * 0.125);
-        }
-        bUv.needsUpdate = true;
-
-        const parts = [base];
-        const addTorchPin = (px, halfThick) => {
-            const cap = new THREE.PlaneGeometry(0.125, 0.125);
-            cap.rotateX(-Math.PI / 2);
-            cap.translate(px, 7 / 16, 0.5);
-            const cUv = cap.attributes.uv;
-            for (let i = 0; i < cUv.count; i++) {
-                cUv.setXY(i, (7 / 16) + cUv.getX(i) * (2 / 16), (8 / 16) + cUv.getY(i) * (2 / 16));
-            }
-            cUv.needsUpdate = true;
-            cap.clearGroups();
-            cap.addGroup(0, cap.index.count, 4);
-            parts.push(cap);
-
-            const makeSide = (rotY, ox, oz) => {
-                const g = new THREE.PlaneGeometry(6 / 16, 7 / 16);
-                if (rotY !== 0) g.rotateY(rotY);
-                g.translate(px + ox, (2 / 16) + (7 / 32), 0.5 + oz);
-                const uv = g.attributes.uv;
-                for (let i = 0; i < uv.count; i++) {
-                    uv.setXY(i, (5 / 16) + uv.getX(i) * (6 / 16), (5 / 16) + uv.getY(i) * (7 / 16));
-                }
-                uv.needsUpdate = true;
-                g.clearGroups();
-                g.addGroup(0, g.index.count, 4);
-                return g;
-            };
-
-            parts.push(
-                makeSide(0, 0, halfThick),
-                makeSide(Math.PI, 0, -halfThick),
-                makeSide(Math.PI / 2, halfThick, 0),
-                makeSide(-Math.PI / 2, -halfThick, 0)
-            );
-        };
-
-        const addLockBar = (px) => {
-            // Java Edition 準拠: 遅延ピン位置に幅2px・高さ2px・長さ12pxの岩盤バーを描画 (matIdx = 5)
+        const delayPinX = [9 / 16, 7 / 16, 5 / 16, 3 / 16][delayIdx];
+        if (isLocked) {
+            // Java Edition 準拠: 遅延ピン位置に幅2px・高さ2px・長さ12pxの岩盤バー (matIdx = 5)
             const bar = new THREE.BoxGeometry(2 / 16, 2 / 16, 12 / 16);
             const norm = bar.attributes.normal;
             const uv = bar.attributes.uv;
@@ -1052,27 +1106,17 @@ const GEOMETRY_BUILDERS = {
                 const nx = Math.abs(norm.getX(i));
                 const ny = Math.abs(norm.getY(i));
                 const su = uv.getX(i), sv = uv.getY(i);
-                if (ny > 0.5) {
-                    uv.setXY(i, (7 / 16) + su * (2 / 16), (2 / 16) + sv * (12 / 16));
-                } else if (nx > 0.5) {
-                    uv.setXY(i, (2 / 16) + su * (12 / 16), (7 / 16) + sv * (2 / 16));
-                } else {
-                    uv.setXY(i, (7 / 16) + su * (2 / 16), (7 / 16) + sv * (2 / 16));
-                }
+                if (ny > 0.5) uv.setXY(i, (7 / 16) + su * (2 / 16), (2 / 16) + sv * (12 / 16));
+                else if (nx > 0.5) uv.setXY(i, (2 / 16) + su * (12 / 16), (7 / 16) + sv * (2 / 16));
+                else uv.setXY(i, (7 / 16) + su * (2 / 16), (7 / 16) + sv * (2 / 16));
             }
             uv.needsUpdate = true;
-            bar.translate(px, 3 / 16, 0.5);
+            bar.translate(delayPinX, 3 / 16, 0.5);
             bar.clearGroups();
             bar.addGroup(0, bar.index.count, 5);
             parts.push(bar);
-        };
-
-        const delayPinX = [0.5625, 0.4375, 0.3125, 0.1875][delayIdx];
-        addTorchPin(0.8125, 0.0625);
-        if (isLocked) {
-            addLockBar(delayPinX);
         } else {
-            addTorchPin(delayPinX, 0.0628);
+            addDiodeTorchPin(parts, delayPinX, 8 / 16, 7 / 16, 4, 0.0628);
         }
 
         const merged = mergeGeometriesPreservingGroups(parts);
@@ -1084,80 +1128,15 @@ const GEOMETRY_BUILDERS = {
         const isPowered = hasId ? !!getBlockStateProp(config.id, meta, "powered") : false;
         const isSubtract = hasId ? (getBlockStateProp(config.id, meta, "mode") === "subtract") : false;
 
-        // 1. 土台プレート（リピーターと同一の 16x2x16 構造）
-        const base = new THREE.BoxGeometry(1.0, 0.125, 1.0);
-        base.translate(0.5, 0.0625, 0.5);
-
-        const bNorm = base.attributes.normal;
-        const bUv = base.attributes.uv;
-        const bIdx = base.index;
-        base.clearGroups();
-        for (let i = 0; i < bIdx.count; i += 6) {
-            const vi = bIdx.array[i] * 3;
-            const ny = bNorm.array[vi + 1];
-            const matIdx = ny > 0.5 ? 2 : (ny < -0.5 ? 3 : 0);
-            base.addGroup(i, 6, matIdx);
-        }
-        for (let vIdx = 0; vIdx < bUv.count; vIdx++) {
-            const ny = bNorm.getY(vIdx);
-            const u = bUv.getX(vIdx), v = bUv.getY(vIdx);
-            if (ny > 0.5) bUv.setXY(vIdx, 1.0 - v, u);
-            else if (ny > -0.5) bUv.setXY(vIdx, u, v * 0.125);
-        }
-        bUv.needsUpdate = true;
-
-        const parts = [base];
-
         // matIdx: 4 = redstone_torch_off, 5 = redstone_torch_on
-        // リピーターと同じ 6px 幅透過プレート＋2px 角キャップ方式（赤い発光縁を正しく描画）
-        const addTorchPin = (px, pz, lowered, matIdx, halfThick = 0.0625) => {
-            const capY = lowered ? (4 / 16) : (7 / 16);
-            const planeH = lowered ? (4 / 16) : (7 / 16);
-            const vStart = lowered ? (8 / 16) : (5 / 16);
-            const vSpan = planeH;
-
-            const cap = new THREE.PlaneGeometry(0.125, 0.125);
-            cap.rotateX(-Math.PI / 2);
-            cap.translate(px, capY, pz);
-            const cUv = cap.attributes.uv;
-            for (let i = 0; i < cUv.count; i++) {
-                cUv.setXY(i, (7 / 16) + cUv.getX(i) * (2 / 16), (8 / 16) + cUv.getY(i) * (2 / 16));
-            }
-            cUv.needsUpdate = true;
-            cap.clearGroups();
-            cap.addGroup(0, cap.index.count, matIdx);
-            parts.push(cap);
-
-            const makeSide = (rotY, ox, oz) => {
-                const g = new THREE.PlaneGeometry(6 / 16, planeH);
-                if (rotY !== 0) g.rotateY(rotY);
-                g.translate(px + ox, (2 / 16) + planeH * 0.5, pz + oz);
-                const uv = g.attributes.uv;
-                for (let i = 0; i < uv.count; i++) {
-                    uv.setXY(i, (5 / 16) + uv.getX(i) * (6 / 16), vStart + uv.getY(i) * vSpan);
-                }
-                uv.needsUpdate = true;
-                g.clearGroups();
-                g.addGroup(0, g.index.count, matIdx);
-                return g;
-            };
-
-            parts.push(
-                makeSide(0, 0, halfThick),
-                makeSide(Math.PI, 0, -halfThick),
-                makeSide(Math.PI / 2, halfThick, 0),
-                makeSide(-Math.PI / 2, -halfThick, 0)
-            );
-        };
-
-        // 背面トーチ2本（Java Edition comparator.json: 入力側 X=4/16, Z=5/16・11/16）
         const rearMat = isPowered ? 5 : 4;
-        addTorchPin(4 / 16, 5 / 16, false, rearMat, 0.0625);
-        addTorchPin(4 / 16, 11 / 16, false, rearMat, 0.0626);
-
-        // 前面トーチ1本（Java Edition comparator.json: 出力側 X=13/16, Z=8/16）
         const frontMat = isSubtract ? 5 : 4;
-        addTorchPin(13 / 16, 8 / 16, !isSubtract, frontMat, 0.0627);
+        const frontCapY = isSubtract ? (5 / 16) : (4 / 16);
+
+        const parts = [createDiodeBaseGeometry()];
+        addDiodeTorchPin(parts, 4 / 16, 5 / 16, 7 / 16, rearMat, 0.0625);
+        addDiodeTorchPin(parts, 4 / 16, 11 / 16, 7 / 16, rearMat, 0.0626);
+        addDiodeTorchPin(parts, 13 / 16, 8 / 16, frontCapY, frontMat, 0.0627);
 
         const merged = mergeGeometriesPreservingGroups(parts);
         for (let i = 0; i < parts.length; i++) parts[i].dispose();

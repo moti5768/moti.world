@@ -499,12 +499,59 @@ export function createPlayerData(options = null) {
         };
     }
 
+    function getXpNeededForNextLevel(level = data.xpLevel) {
+        const lv = Math.max(0, level | 0);
+        if (lv >= 30) return 112 + (lv - 30) * 9;
+        if (lv >= 15) return 37 + (lv - 15) * 5;
+        return 7 + lv * 2;
+    }
+
+    function addExperience(points) {
+        const add = Math.max(0, points | 0);
+        if (add <= 0) return { gained: 0, leveledUp: false, level: data.xpLevel | 0 };
+
+        const prevLevel = Math.max(0, data.xpLevel | 0);
+        data.xpTotal = Math.max(0, data.xpTotal | 0) + add;
+        data.score = Math.max(0, data.score | 0) + add;
+
+        let rem = add;
+        let level = prevLevel;
+        let progress = Number.isFinite(data.xpProgress) ? Math.max(0, Math.min(0.999999, data.xpProgress)) : 0;
+
+        while (rem > 0) {
+            const needed = getXpNeededForNextLevel(level);
+            const currentPts = progress * needed;
+            const toNext = needed - currentPts;
+            if (rem >= toNext - 1e-6) {
+                rem -= toNext;
+                level++;
+                progress = 0;
+            } else {
+                progress = (currentPts + rem) / needed;
+                rem = 0;
+            }
+        }
+
+        data.xpLevel = level;
+        data.xpProgress = Math.max(0, Math.min(0.999999, progress));
+        return { gained: add, leveledUp: level > prevLevel, level };
+    }
+
+    function resetExperience() {
+        data.xpLevel = 0;
+        data.xpProgress = 0.0;
+        data.xpTotal = 0;
+    }
+
     return {
         data,
         reset,
         syncFromRuntime,
         exportNBT,
         importNBT,
+        getXpNeededForNextLevel,
+        addExperience,
+        resetExperience,
         getSlot,
         setSlot,
         clearSlot,
