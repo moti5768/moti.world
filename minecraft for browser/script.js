@@ -4137,6 +4137,7 @@ function updateNeighborBlockStates(originX, originY, originZ, outLightDirty = _l
         const wz = _cascadeQueueZ[head];
         head++;
 
+        if (PistonEngine.isCoordMovingBlock(wx, wy, wz)) continue;
         const raw = getVoxelAtWorld(wx, wy, wz, true);
         const id = getRawBlockId(raw);
         if (id === BLOCK_TYPES.SKY) continue;

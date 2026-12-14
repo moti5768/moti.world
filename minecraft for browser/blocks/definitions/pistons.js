@@ -332,6 +332,7 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
 function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRaw, setBlock, sourcePistonKey = null) {
     const animatedBlocks = [];
     const vacated = [];
+    const movedTargets = [];
     const destKeySet = new Set();
 
     // 1. 書き込み前に全移動先の旧状態スナップショットを取得
@@ -347,12 +348,17 @@ function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRa
     }
 
     // 2. 破壊対象（松明・草・レール等）をドロップ処理して空気化
-    for (let i = 0; i < plan.toDestroy.length; i++) {
-        const d = plan.toDestroy[i];
-        if (typeof _deps.onBreakBlock === "function") {
-            _deps.onBreakBlock(d.x, d.y, d.z, d.raw);
+    let destroyedKeySet = null;
+    if (plan.toDestroy.length > 0) {
+        destroyedKeySet = new Set();
+        for (let i = 0; i < plan.toDestroy.length; i++) {
+            const d = plan.toDestroy[i];
+            destroyedKeySet.add(d.key);
+            if (typeof _deps.onBreakBlock === "function") {
+                _deps.onBreakBlock(d.x, d.y, d.z, d.raw);
+            }
+            setBlock(d.x, d.y, d.z, BLOCK_TYPES.SKY, SILENT_WRITE);
         }
-        setBlock(d.x, d.y, d.z, BLOCK_TYPES.SKY, SILENT_WRITE);
     }
 
     // 3. どの移動先にも重ならない移動元マスを空気化
@@ -370,12 +376,19 @@ function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRa
         const b = plan.toMove[i];
         const snap = targetSnapshots[i];
         setBlock(snap.tx, snap.ty, snap.tz, b.raw, SILENT_WRITE);
+        // 0gt 時点で oldTargetRaw -> B36(SKY) を通知するため、2gt 到着時は B36(SKY) -> b.raw で通知
         registerMovingBlock(
             snap.tx, snap.ty, snap.tz,
-            b.raw, snap.oldTargetRaw,
+            b.raw, BLOCK_TYPES.SKY,
             pushDx, pushDy, pushDz,
             extending, false, false, null, sourcePistonKey
         );
+        if (!destroyedKeySet || !destroyedKeySet.has(snap.tKey)) {
+            movedTargets.push({
+                x: snap.tx, y: snap.ty, z: snap.tz,
+                oldRaw: snap.oldTargetRaw
+            });
+        }
         animatedBlocks.push({
             fromX: b.x, fromY: b.y, fromZ: b.z,
             toX: snap.tx, toY: snap.ty, toZ: snap.tz,
@@ -383,7 +396,7 @@ function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRa
         });
     }
 
-    return { animatedBlocks, vacated, destKeySet };
+    return { animatedBlocks, vacated, movedTargets, destKeySet };
 }
 
 function checkPistonIfExtend(x, y, z) {
@@ -436,13 +449,14 @@ function executeExtend(x, y, z, id, meta, facingIdx, dx, dy, dz, getRaw, setBloc
     const oldBaseRaw = packRawBlock(id, meta);
     const oldHeadSpotRaw = getRaw(hx, hy, hz);
 
-    const { animatedBlocks, vacated } = applyPistonStructureMove(plan, dx, dy, dz, true, getRaw, setBlock, selfKey);
+    const { animatedBlocks, vacated, movedTargets } = applyPistonStructureMove(plan, dx, dy, dz, true, getRaw, setBlock, selfKey);
 
     const headRaw = makePistonHeadRaw(facingName, isSticky);
     setBlock(hx, hy, hz, headRaw, SILENT_WRITE);
-    registerMovingBlock(hx, hy, hz, headRaw, oldHeadSpotRaw, dx, dy, dz, true, false, true, null, selfKey);
+    registerMovingBlock(hx, hy, hz, headRaw, BLOCK_TYPES.SKY, dx, dy, dz, true, false, true, null, selfKey);
 
-    // 1. 本体 extended=false のまま破壊先・移動元・ヘッド跡地へ通知（自己遮断による誤0-tick収縮を防止）
+    // 1. 本体 extended=false のまま破壊先・移動元・全移動中ブロック(B36)・ヘッド跡地へ 0gt 通知
+    //    （玉突き移動の中間座標が B36 の間に、取り付けられたリピーター・コンパレーター・粉・松明等を即破壊）
     if (typeof notifyBlock === "function") {
         for (let i = plan.toDestroy.length - 1; i >= 0; i--) {
             const d = plan.toDestroy[i];
@@ -453,7 +467,11 @@ function executeExtend(x, y, z, id, meta, facingIdx, dx, dy, dz, getRaw, setBloc
             if (v.x === hx && v.y === hy && v.z === hz) continue;
             notifyBlock(v.x, v.y, v.z, v.raw, BLOCK_TYPES.SKY);
         }
-        notifyBlock(hx, hy, hz, oldHeadSpotRaw, headRaw);
+        for (let i = 0; i < movedTargets.length; i++) {
+            const mt = movedTargets[i];
+            notifyBlock(mt.x, mt.y, mt.z, mt.oldRaw, BLOCK_TYPES.SKY);
+        }
+        notifyBlock(hx, hy, hz, oldHeadSpotRaw, BLOCK_TYPES.SKY);
     }
 
     // 2. 本体 extended=true を確定してアニメーション開始・本体隣接へ通知（高速クロックの上向き更新ピストン連動）
@@ -495,6 +513,7 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
 
     let animatedBlocks = [];
     let vacated = [];
+    let movedTargets = [];
     let destroyedList = [];
     let headFilledByPull = false;
     let spitBlocks = null;
@@ -523,6 +542,7 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
                 const res = applyPistonStructureMove(plan, -dx, -dy, -dz, false, getRaw, setBlock, selfKey);
                 animatedBlocks = res.animatedBlocks;
                 vacated = res.vacated;
+                movedTargets = res.movedTargets;
                 destroyedList = plan.toDestroy;
                 headFilledByPull = res.destKeySet.has(headKey);
                 if (hasOwnHead && !headFilledByPull) {
@@ -555,6 +575,10 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
         for (let i = vacated.length - 1; i >= 0; i--) {
             const v = vacated[i];
             notifyBlock(v.x, v.y, v.z, v.raw, BLOCK_TYPES.SKY);
+        }
+        for (let i = 0; i < movedTargets.length; i++) {
+            const mt = movedTargets[i];
+            notifyBlock(mt.x, mt.y, mt.z, mt.oldRaw, BLOCK_TYPES.SKY);
         }
         if (hasOwnHead && !headFilledByPull) {
             notifyBlock(hx, hy, hz, oldHeadRaw, BLOCK_TYPES.SKY);

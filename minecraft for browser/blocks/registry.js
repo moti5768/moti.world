@@ -754,6 +754,10 @@ function compileBlockConfig(config) {
     let supportRule = config.supportRule;
     if (!supportRule) {
         if (config.isLadder) supportRule = "wall_opaque";
+        else if (gType === "torch" || gType === "redstone_torch" || gType === "lever") supportRule = "mount_opaque";
+        else if (gType === "wire") supportRule = "floor_redstone_wire";
+        else if (gType === "repeater" || gType === "comparator") supportRule = "floor_rigid";
+        else if (gType === "vine") supportRule = "vine";
         else if (gType === "carpet") supportRule = "floor_non_liquid";
         else if (gType === "cross") {
             if (config.name === "mushroom_red" || config.name === "mushroom_brown") supportRule = "floor_opaque";
