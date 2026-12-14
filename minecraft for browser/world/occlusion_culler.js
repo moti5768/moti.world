@@ -197,6 +197,14 @@ export function createOcclusionCuller(deps) {
         _lastGridVersion = _sceneVersion;
     }
 
+    function replaceVisibleSection(oldSec, newSec) {
+        if (!oldSec || !newSec || _usingFallback) return false;
+        const idx = _prevVisibleSections.indexOf(oldSec);
+        if (idx < 0) return false;
+        _prevVisibleSections[idx] = newSec;
+        return true;
+    }
+
     function reset() {
         _sceneVersion++;
         _lastSceneVersion = -1;
@@ -598,6 +606,7 @@ export function createOcclusionCuller(deps) {
         notifyChunkReplaced,
         notifyChunkRemoved,
         notifyChunkMutated,
+        replaceVisibleSection,
         reset,
         isBoxSectionVisible,
         getFrustum: () => _frustum,

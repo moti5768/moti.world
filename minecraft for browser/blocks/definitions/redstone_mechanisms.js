@@ -275,18 +275,25 @@ function canNeighborRailConnectFrom(rx, ry, rz, fromDirBit, getRawFn) {
     return (mutualMask & fromDirBit) !== 0 || count !== 2;
 }
 
+const _poweredNormalRails = new Set();
+
+function railPosKey(x, y, z) {
+    return `${x | 0},${y | 0},${z | 0}`;
+}
+
 function applyRailAscendingSlope(x, y, z, shape, getBlockIdFn, getRawFn) {
     if (y + 1 >= WORLD_HEIGHT) return shape;
-    const hasRailAt = (wx, wy, wz) =>
-        isRailBlockId(getBlockIdFn ? getBlockIdFn(wx, wy, wz) : getRawBlockId(getRawFn(wx, wy, wz)));
+    const idFn = getBlockIdFn || ((wx, wy, wz) => getRawBlockId(getRawFn(wx, wy, wz)));
+    const hasRailAt = (wx, wy, wz) => isRailBlockId(idFn(wx, wy, wz));
+    let out = shape;
     if (shape === 'north_south') {
-        if (hasRailAt(x, y + 1, z - 1) && isSolidRailSupport(x, y, z - 1, getBlockIdFn, getRawFn)) return 'ascending_north';
-        if (hasRailAt(x, y + 1, z + 1) && isSolidRailSupport(x, y, z + 1, getBlockIdFn, getRawFn)) return 'ascending_south';
+        if (hasRailAt(x, y + 1, z - 1) && isSolidRailSupport(x, y, z - 1, idFn, getRawFn)) out = 'ascending_north';
+        if (hasRailAt(x, y + 1, z + 1) && isSolidRailSupport(x, y, z + 1, idFn, getRawFn)) out = 'ascending_south';
     } else if (shape === 'east_west') {
-        if (hasRailAt(x + 1, y + 1, z) && isSolidRailSupport(x + 1, y, z, getBlockIdFn, getRawFn)) return 'ascending_east';
-        if (hasRailAt(x - 1, y + 1, z) && isSolidRailSupport(x - 1, y, z, getBlockIdFn, getRawFn)) return 'ascending_west';
+        if (hasRailAt(x + 1, y + 1, z) && isSolidRailSupport(x + 1, y, z, idFn, getRawFn)) out = 'ascending_east';
+        if (hasRailAt(x - 1, y + 1, z) && isSolidRailSupport(x - 1, y, z, idFn, getRawFn)) out = 'ascending_west';
     }
-    return shape;
+    return out;
 }
 
 function resolveSimpleRailShape(n, s, e, w, canCurve) {
@@ -310,10 +317,9 @@ function computeJavaRailPlaceShape(x, y, z, canCurve, defaultShape, powered, get
 
     let shape = resolveSimpleRailShape(n, s, e, w, canCurve);
     if (shape === null) {
-        const hasNS = n || s, hasEW = w || e;
-        if (hasNS && hasEW) shape = defaultShape || 'north_south';
-        else if (hasNS) shape = 'north_south';
-        else if (hasEW) shape = 'east_west';
+        // Java Edition 1.10 BlockRailBase.Rail#place 準拠: 両軸とも接続可能なら east_west 優先
+        if (n || s) shape = 'north_south';
+        if (w || e) shape = 'east_west';
 
         if (canCurve) {
             if (powered) {
@@ -366,8 +372,9 @@ function connectPlacedRailToEndpoints(x, y, z, placedShape, getBlockIdFn, getRaw
     }
 }
 
-registerPlacementRule("rail", (cfg, camDir) =>
-    setBlockStateProp(cfg.id, 0, "shape", Math.abs(camDir.x) > Math.abs(camDir.z) ? "east_west" : "north_south")
+// Java Edition 1.10 BlockRailBase 準拠: 単独配置時の初期向きは常に north_south
+registerPlacementRule("rail", (cfg) =>
+    setBlockStateProp(cfg.id, 0, "shape", "north_south")
 );
 
 function railCanSurvive(cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) {
@@ -465,15 +472,23 @@ defineBlocks({
         previewState: { shape: 'north_south' },
         stateVariants: NORMAL_RAIL_VARIANTS,
         onRedstoneUpdate: ({ x, y, z, id, meta, power, getRaw, setBlock }) => {
-            // T字路（接続可能隣接レールがちょうど3本）のときのみ通電状態に応じて分岐切替
-            let conn = 0;
+            const pKey = railPosKey(x, y, z);
+            const isPowered = power > 0;
+            const wasPowered = _poweredNormalRails.has(pKey);
+            if (isPowered) _poweredNormalRails.add(pKey);
+            else _poweredNormalRails.delete(pKey);
+
+            // Java Edition 1.10 BlockRail#updateState 準拠: 動力変化がない通常隣接更新では既存レールを曲げない
+            if (isPowered === wasPowered) return;
+
+            // T字路（隣接レールがちょうど3本）のときのみ通電状態に応じて分岐切替
+            let adjRails = 0;
             for (let i = 0; i < 4; i++) {
                 const d = RAIL_DIR_INFO[i];
-                if (canNeighborRailConnectFrom(x + d.dx, y, z + d.dz, d.oppBit, getRaw)) conn++;
+                if (findRailInCol(x + d.dx, y, z + d.dz, getRaw)) adjRails++;
             }
-            if (conn !== 3) return;
+            if (adjRails !== 3) return;
 
-            const isPowered = power > 0;
             const curShape = getBlockStateProp(id, meta, "shape") || "north_south";
             const nextShape = computeJavaRailPlaceShape(x, y, z, true, curShape, isPowered, null, getRaw);
             if (nextShape !== curShape) {

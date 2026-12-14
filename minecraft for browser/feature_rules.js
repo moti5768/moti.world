@@ -21,7 +21,10 @@ const JAVA_DECORATOR_BASE = {
     deadBushPerChunk: 0,
     mushroomsPerChunk: 0,
     reedsPerChunk: 10,
-    cactiPerChunk: 0
+    cactiPerChunk: 0,
+    sandDisksPerChunk: 3,
+    clayDisksPerChunk: 1,
+    gravelDisksPerChunk: 1
 };
 
 function decoratorRule(overrides) {
@@ -39,10 +42,11 @@ export const FeatureRules = {
         reedsPerChunk: 10
     }),
 
-    // 川 (River): 河岸の草地にのみ草・花・サトウキビが生成
+    // 川 (River): Java BiomeRiver 準拠（河岸の陸地にのみ稀に木・草・花・サトウキビ）
     [BIOME_TYPES.RIVER]: decoratorRule({
-        treesPerChunk: -999,
-        extraTreeChance: 0.0,
+        treesPerChunk: 0,
+        extraTreeChance: 0.1,
+        treePicker: 'oak',
         flowersPerChunk: 2,
         grassPerChunk: 1,
         reedsPerChunk: 10
@@ -87,7 +91,7 @@ export const FeatureRules = {
         reedsPerChunk: 10
     }),
 
-    // 湿地 (Swampland): 沼地の木2本、巨大赤・茶キノコ1、ヒスイラン1、枯れ木1、キノコ8、サトウキビ20
+    // 湿地 (Swampland): 沼地の木2、巨大キノコ1、ヒスイラン1、草5、枯れ木1、キノコ8、サトウキビ10、砂/砂利ディスク0、粘土1
     [BIOME_TYPES.SWAMPLAND]: decoratorRule({
         treesPerChunk: 2,
         extraTreeChance: 0.1,
@@ -95,10 +99,13 @@ export const FeatureRules = {
         bigMushroomsPerChunk: 1,
         flowersPerChunk: 1,
         flowerMode: 'swamp',
-        grassPerChunk: 1,
+        grassPerChunk: 5,
         deadBushPerChunk: 1,
         mushroomsPerChunk: 8,
-        reedsPerChunk: 20
+        reedsPerChunk: 10,
+        sandDisksPerChunk: 0,
+        gravelDisksPerChunk: 0,
+        clayDisksPerChunk: 1
     }),
 
     // 山岳丘陵 (Extreme Hills): Java BiomeHills 準拠（疎らな木: 針葉樹2/3・オーク1/3）
@@ -112,14 +119,14 @@ export const FeatureRules = {
         reedsPerChunk: 10
     }),
 
-    // 砂漠 (Desert): Java BiomeDesert 準拠（木なし、枯れ木2、サトウキビ60、サボテン10）
+    // 砂漠 (Desert): Java 1.10 BiomeDesert 準拠（木なし、枯れ木2、サトウキビ50、サボテン10）
     [BIOME_TYPES.DESERT]: decoratorRule({
         treesPerChunk: -999,
         extraTreeChance: 0.0,
         flowersPerChunk: 0,
         grassPerChunk: 0,
         deadBushPerChunk: 2,
-        reedsPerChunk: 60,
+        reedsPerChunk: 50,
         cactiPerChunk: 10
     }),
 

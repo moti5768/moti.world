@@ -1,5 +1,6 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
+import { syncRuntimeAtlasAnimatedTile } from './materials.js';
 
 /* ======================================================
    【汎用ブロックテクスチャ・アニメーションエンジン】(blocks/texture_animator.js)
@@ -82,6 +83,7 @@ export function createTextureAnimator() {
             ctx.clearRect(0, 0, frameSize, frameSize);
             ctx.drawImage(img, 0, curFrame * frameSize, frameSize, frameSize, 0, 0, frameSize, frameSize);
             entry.texture.needsUpdate = true;
+            syncRuntimeAtlasAnimatedTile(entry.texturePath, entry.canvas);
             return;
         }
 
@@ -100,6 +102,7 @@ export function createTextureAnimator() {
         entry.lastDrawnFrame = curFrame;
         entry.lastSubTick = subTick;
         entry.texture.needsUpdate = true;
+        syncRuntimeAtlasAnimatedTile(entry.texturePath, entry.canvas);
     }
 
     function getOrCreateEntry(texturePath, options = null) {
@@ -246,7 +249,9 @@ export function createTextureAnimator() {
                 if (!animTex) continue;
 
                 mat.map = animTex;
-                if (cfg.geometryType === "fire" || animCfg.doubleSide === true) {
+                mat.userData.isAnimated = true;
+                mat.userData.texPath = texPath;
+                if (animCfg.doubleSide === true) {
                     mat.side = THREE.DoubleSide;
                 }
                 if (cfg.alphaCutout === true) {
@@ -255,6 +260,9 @@ export function createTextureAnimator() {
                     mat.depthWrite = true;
                 }
                 mat.needsUpdate = true;
+                if (animTex.image) {
+                    syncRuntimeAtlasAnimatedTile(texPath, animTex.image);
+                }
             }
         }
     }

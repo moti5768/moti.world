@@ -212,6 +212,17 @@ function drawImageToAtlasSlot(slot, img) {
     RUNTIME_ATLAS_TEXTURE.needsUpdate = true;
 }
 
+/**
+ * Java Edition TextureAtlas#tick 準拠: アニメーション済み 16x16 キャンバスをランタイムアトラスへ動的転送
+ */
+export function syncRuntimeAtlasAnimatedTile(texPath, sourceCanvas) {
+    if (!texPath || !sourceCanvas) return;
+    const slot = _atlasPathToSlot.get(texPath);
+    if (slot !== undefined) {
+        drawImageToAtlasSlot(slot, sourceCanvas);
+    }
+}
+
 function applyImageToBlockTexture(targetTex, image, texPath = null) {
     const w = image ? (image.naturalWidth || image.width || 0) : 0;
     const h = image ? (image.naturalHeight || image.height || 0) : 0;
@@ -540,6 +551,7 @@ export function getOrCreateSharedBlockMaterial(texPath, config, props, override 
     mat.userData.noRuntimeAtlas = (
         config.geometryType === "chest" ||
         config.blockEntityType === "minecraft:chest" ||
+        config.geometryType === "water" ||
         config.noRuntimeAtlas === true
     );
     mat.userData.isShared = true;
@@ -750,19 +762,20 @@ export function getRuntimeAtlasBinding(mat) {
         return null;
     }
 
+    const isAnim = mat.userData.isAnimated === true;
     const cachedTex = textureCache.get(texPath);
     if (
-        !cachedTex ||
-        mat.map !== cachedTex ||
+        (!isAnim && (!cachedTex || mat.map !== cachedTex)) ||
         mat.map.repeat.x !== 1 || mat.map.repeat.y !== 1 ||
         mat.map.offset.x !== 0 || mat.map.offset.y !== 0
     ) {
         _matToAtlasBindingCache.set(mat, null);
         return null;
     }
-    if (cachedTex.image && cachedTex.image !== ERROR_TEXTURE.image) {
-        const imgW = cachedTex.image.naturalWidth || cachedTex.image.width || 0;
-        const imgH = cachedTex.image.naturalHeight || cachedTex.image.height || 0;
+    const img = mat.map.image;
+    if (img && img !== ERROR_TEXTURE.image) {
+        const imgW = img.naturalWidth || img.width || 0;
+        const imgH = img.naturalHeight || img.height || 0;
         if (imgW > ATLAS_TILE_SIZE || (imgH > ATLAS_TILE_SIZE && (imgH % imgW) !== 0)) {
             _matToAtlasBindingCache.set(mat, null);
             return null;
@@ -773,6 +786,9 @@ export function getRuntimeAtlasBinding(mat) {
     if (slot <= 0) {
         _matToAtlasBindingCache.set(mat, null);
         return null;
+    }
+    if (isAnim && img) {
+        drawImageToAtlasSlot(slot, img);
     }
 
     const su = mat.userData.shaderUniforms;
@@ -818,7 +834,8 @@ export function createMaterialsFromBlockConfig(config, stateOverride = null) {
     const isTranslucent = config.isTranslucent === true;
     const effOpacity = (stateOverride && stateOverride.opacity !== undefined) ? stateOverride.opacity : (config.opacity ?? 1.0);
     const isBlendTransparent = isTranslucent || (isWater && (effOpacity < 1.0));
-    const isDoubleSide = (gType === "cross" || gType === "ladder" || gType === "wire" || gType === "vine");
+    // cross / ladder / wire / vine はジオメトリ側で表裏出力し、cutout 1マテリアルへ完全統一
+    const isDoubleSide = false;
 
     const isAlphaCutout = !isWater && !isTranslucent && (
         config.alphaCutout === true ||

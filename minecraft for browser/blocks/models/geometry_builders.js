@@ -14,6 +14,55 @@ const cachedBlockGeometries = {};
 const cachedCustomGeometries = {};
 const SHARED_PLANE = new THREE.PlaneGeometry(1, 1);
 
+/**
+ * 片面 PlaneGeometry 等を FrontSide 用に表裏両面ジオメトリへ複製する（UV完全一致・背面カリングでZファイティングゼロ）
+ */
+function makeDoubleSidedPlane(geom, matIdx = 0, separateGroups = false) {
+    const posAttr = geom.attributes.position;
+    const normAttr = geom.attributes.normal;
+    const uvAttr = geom.attributes.uv;
+    const idxAttr = geom.index;
+    if (!posAttr || !normAttr || !uvAttr || !idxAttr) return geom;
+
+    const vc = posAttr.count;
+    const ic = idxAttr.count;
+    const pos = new Float32Array(vc * 6);
+    const norm = new Float32Array(vc * 6);
+    const uv = new Float32Array(vc * 4);
+    const idx = new Uint16Array(ic * 2);
+
+    pos.set(posAttr.array, 0);
+    pos.set(posAttr.array, vc * 3);
+    norm.set(normAttr.array, 0);
+    for (let i = 0, len = vc * 3; i < len; i++) {
+        norm[len + i] = -normAttr.array[i];
+    }
+    uv.set(uvAttr.array, 0);
+    uv.set(uvAttr.array, vc * 2);
+
+    const srcIdx = idxAttr.array;
+    idx.set(srcIdx, 0);
+    for (let i = 0; i + 2 < ic; i += 3) {
+        idx[ic + i] = srcIdx[i] + vc;
+        idx[ic + i + 1] = srcIdx[i + 2] + vc;
+        idx[ic + i + 2] = srcIdx[i + 1] + vc;
+    }
+
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    out.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+    out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    out.setIndex(new THREE.BufferAttribute(idx, 1));
+    out.clearGroups();
+    if (separateGroups) {
+        out.addGroup(0, ic, matIdx);
+        out.addGroup(ic, ic, matIdx);
+    } else {
+        out.addGroup(0, ic * 2, matIdx);
+    }
+    return out;
+}
+
 function adjustSideUVs(geom, scaleY = 0.5) {
     const normals = geom.attributes.normal.array;
     const uvs = geom.attributes.uv.array;
@@ -307,12 +356,12 @@ const GEOMETRY_BUILDERS = {
         p1.rotateY(THREE.MathUtils.degToRad(45));
         const p2 = SHARED_PLANE.clone();
         p2.rotateY(THREE.MathUtils.degToRad(-45));
-        const geom = BufferGeometryUtils.mergeBufferGeometries([p1, p2], false);
+        const single = BufferGeometryUtils.mergeBufferGeometries([p1, p2], false);
         p1.dispose();
         p2.dispose();
-        geom.translate(0.5, 0.5, 0.5);
-        geom.clearGroups();
-        geom.addGroup(0, geom.index.count, 0);
+        single.translate(0.5, 0.5, 0.5);
+        const geom = makeDoubleSidedPlane(single, 0, false);
+        single.dispose();
         return geom;
     },
     fence: (config, meta) => {
@@ -858,9 +907,10 @@ const GEOMETRY_BUILDERS = {
         return geom;
     },
     ladder: () => {
-        const geom = new THREE.PlaneGeometry(1, 1);
-        geom.translate(0.5, 0.5, 0.05);
-        geom.addGroup(0, 6, 0);
+        const front = new THREE.PlaneGeometry(1, 1);
+        front.translate(0.5, 0.5, 0.05);
+        const geom = makeDoubleSidedPlane(front, 0, true);
+        front.dispose();
         return geom;
     },
     wire: (config, meta = 0) => {
@@ -887,9 +937,9 @@ const GEOMETRY_BUILDERS = {
                 uvFn(uv, i, pos.getX(i), pos.getZ(i));
             }
             uv.needsUpdate = true;
-            g.clearGroups();
-            g.addGroup(0, g.index.count, matIdx);
-            return g;
+            const ds = makeDoubleSidedPlane(g, matIdx, false);
+            g.dispose();
+            return ds;
         };
 
         if (!hasEW && !hasNS) {
@@ -924,9 +974,9 @@ const GEOMETRY_BUILDERS = {
                 uv.setXY(i, v, u);
             }
             uv.needsUpdate = true;
-            g.clearGroups();
-            g.addGroup(0, g.index.count, 0);
-            return g;
+            const ds = makeDoubleSidedPlane(g, 0, false);
+            g.dispose();
+            return ds;
         };
 
         if (upE) geoms.push(makeUpQuad(-Math.PI / 2, 0.984, 0.5));
@@ -1518,6 +1568,22 @@ const GEOMETRY_BUILDERS = {
             }
             idx.push(base, base + 3, base + 2, base, base + 2, base + 1);
             vCount += 4;
+
+            const backBase = vCount;
+            pos.push(
+                c1[0], c1[1], c1[2],
+                c0[0], c0[1], c0[2],
+                c3[0], c3[1], c3[2],
+                c2[0], c2[1], c2[2]
+            );
+            for (let k = 0; k < 4; k++) norm.push(-nx, -ny, -nz);
+            if (flipU) {
+                uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+            } else {
+                uv.push(1, 1, 0, 1, 0, 0, 1, 0);
+            }
+            idx.push(backBase, backBase + 3, backBase + 2, backBase, backBase + 2, backBase + 1);
+            vCount += 4;
         };
 
         const h = 22.4 / 16; // 1.4 ブロック（本家 template_fire_side / floor 共通高さ）
@@ -1587,6 +1653,18 @@ const GEOMETRY_BUILDERS = {
             for (let k = 0; k < 4; k++) norm.push(nx, ny, nz);
             uv.push(0, 1, 1, 1, 1, 0, 0, 0);
             idx.push(base, base + 3, base + 2, base, base + 2, base + 1);
+            vCount += 4;
+
+            const backBase = vCount;
+            pos.push(
+                c1[0], c1[1], c1[2],
+                c0[0], c0[1], c0[2],
+                c3[0], c3[1], c3[2],
+                c2[0], c2[1], c2[2]
+            );
+            for (let k = 0; k < 4; k++) norm.push(-nx, -ny, -nz);
+            uv.push(1, 1, 0, 1, 0, 0, 1, 0);
+            idx.push(backBase, backBase + 3, backBase + 2, backBase, backBase + 2, backBase + 1);
             vCount += 4;
         };
 

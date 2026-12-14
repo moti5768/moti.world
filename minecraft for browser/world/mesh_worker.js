@@ -69,6 +69,7 @@ let connectBakedModels = null;
 
 // Worker 内再利用スクラッチバッファ（ゼロGC）
 const _voxelScratch = new Uint16Array(65536);
+const _voxelScratch32 = new Uint32Array(_voxelScratch.buffer, 0, 32768);
 const _lightScratch = new Uint8Array(65536);
 const _chunkColTopY = new Int16Array(256);
 const _wBiomeIds = new Uint8Array(256);
@@ -563,31 +564,49 @@ function buildChunkInWorker(msg) {
         return occ >= 3 ? 0 : (3 - occ);
     }
 
-    // Java Edition Heightmap 準拠: 32bit×4 (8ブロック単位) で 256 列の最上段高度を 1 回だけ算出し空セクションを O(1) スキップ
+    // Java Edition Heightmap 準拠: 疎パック先頭ヘッダから最上位非空セクションを O(1) 特定し、空の上空走査を省略
+    const activeVoxMask = (msg.isSparseVoxels && rawVoxIn.length >= 2)
+        ? ((rawVoxIn[0] | rawVoxIn[1]) & 0xFFFF)
+        : 0xFFFF;
     let chunkMaxY = -1;
-    const v32 = (voxelData.byteOffset === 0 && (voxelData.byteLength & 3) === 0)
-        ? new Uint32Array(voxelData.buffer, 0, 32768)
-        : null;
-    for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-        const xBase = x << 12;
-        const xCol = x << 4;
-        for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-            const xzBase = xBase | (z << 8);
-            let y = 255;
-            if (v32) {
-                const minY32 = xzBase >>> 1;
-                let y32 = minY32 + 127;
-                while (y32 >= minY32 + 3 && (v32[y32] | v32[y32 - 1] | v32[y32 - 2] | v32[y32 - 3]) === 0) {
-                    y32 -= 4;
+
+    if (activeVoxMask !== 0) {
+        const topVoxSy = 31 - Math.clz32(activeVoxMask);
+        const scanStartY = ((topVoxSy + 1) << 4) - 1;
+        const isTopUniform = msg.isSparseVoxels && rawVoxIn.length >= 2 && ((rawVoxIn[1] & (1 << topVoxSy)) !== 0);
+
+        if (isTopUniform) {
+            _chunkColTopY.fill(scanStartY);
+            chunkMaxY = scanStartY;
+        } else {
+            const scanStartY32 = scanStartY >>> 1;
+            const v32 = (voxelData === _voxelScratch)
+                ? _voxelScratch32
+                : ((voxelData.byteOffset === 0 && (voxelData.byteLength & 3) === 0)
+                    ? new Uint32Array(voxelData.buffer, 0, 32768)
+                    : null);
+            for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                const xBase = x << 12;
+                const xCol = x << 4;
+                for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                    const xzBase = xBase | (z << 8);
+                    let y = scanStartY;
+                    if (v32) {
+                        const minY32 = xzBase >>> 1;
+                        let y32 = minY32 + scanStartY32;
+                        while (y32 >= minY32 + 3 && (v32[y32] | v32[y32 - 1] | v32[y32 - 2] | v32[y32 - 3]) === 0) {
+                            y32 -= 4;
+                        }
+                        while (y32 >= minY32 && v32[y32] === 0) y32--;
+                        y = ((y32 - minY32) << 1) + 1;
+                        if (y >= 0 && voxelData[xzBase | y] === 0) y--;
+                    } else {
+                        while (y >= 0 && voxelData[xzBase | y] === 0) y = (y - 1) | 0;
+                    }
+                    _chunkColTopY[xCol | z] = y;
+                    if (y > chunkMaxY) chunkMaxY = y;
                 }
-                while (y32 >= minY32 && v32[y32] === 0) y32--;
-                y = ((y32 - minY32) << 1) + 1;
-                if (y >= 0 && voxelData[xzBase | y] === 0) y--;
-            } else {
-                while (y >= 0 && voxelData[xzBase | y] === 0) y = (y - 1) | 0;
             }
-            _chunkColTopY[xCol | z] = y;
-            if (y > chunkMaxY) chunkMaxY = y;
         }
     }
     const maxActiveSy = chunkMaxY >= 0 ? (chunkMaxY >> 4) : -1;
@@ -690,6 +709,7 @@ function buildChunkInWorker(msg) {
     };
 
     for (let sy = 0; sy <= maxActiveSy; sy++) {
+        if (((activeVoxMask >> sy) & 1) === 0) continue;
         const yStart = sy << 4;
         const yEnd = yStart + SECTION_HEIGHT - 1;
 

@@ -77,6 +77,7 @@ import {
     NEIGHBOR_BIT_PX, NEIGHBOR_BIT_NX, NEIGHBOR_BIT_PZ, NEIGHBOR_BIT_NZ
 } from './world/chunk_mesher.js';
 import { createOcclusionCuller } from './world/occlusion_culler.js';
+import { createFarRegionBatcher } from './world/far_region_batcher.js';
 import { createChunkWorkerPools } from './world/chunk_worker_pools.js';
 import {
     packSparseVoxels,
@@ -245,7 +246,13 @@ const _getRawHeightAt = (wx, wz) => {
 };
 
 const chunkEditVersions = new Map();     // プレイヤー編集・Tick更新ごとのバージョン（Worker再構築の巻き戻り防止）
+const _chunkVisDirtyMasks = new Map();   // 不透明ブロック変化があったセクションの 16bit VisGraph 再計算マスク
 const _decoTouchedNeighbors = new Set(); // applyDecorations 中に越境書き込みされた隣接チャンクの一括集約用
+
+function markChunkSectionVisDirty(chunkKey, sy) {
+    if (sy < 0 || sy >= 16) return;
+    _chunkVisDirtyMasks.set(chunkKey, (_chunkVisDirtyMasks.get(chunkKey) || 0) | (1 << sy));
+}
 
 let invalidateSparseRelay = null;
 
@@ -300,7 +307,13 @@ export const ChunkSaveManager = {
         }
 
         // 5. ブロック配置 ＋ プレイヤー編集チャンクおよび未保存差分として登録
-        dataArray[this.getBlockIndex(lxInt, yInt, lzInt)] = blockType & 0xFFFF;
+        const bIdx = this.getBlockIndex(lxInt, yInt, lzInt);
+        const prevRaw = dataArray[bIdx];
+        const nextRaw = blockType & 0xFFFF;
+        dataArray[bIdx] = nextRaw;
+        if (_isOpaqueBlock[getRawBlockId(prevRaw)] !== _isOpaqueBlock[getRawBlockId(nextRaw)]) {
+            markChunkSectionVisDirty(key, yInt >> 4);
+        }
         bumpChunkEditVersion(key);
         this.playerModifiedKeys.add(key);
         this.dirtySaveKeys.add(key);
@@ -883,7 +896,7 @@ export const ChunkSaveManager = {
 
             for (let d = 0; d < 8; d++) {
                 const lx = geoRng.nextInt(16);
-                const ly = geoRng.nextInt(128);
+                const ly = geoRng.nextInt(256);
                 const lz = geoRng.nextInt(16);
                 if (ly <= 6 || ly >= maxDungeonY - 4) continue;
                 Features.JAVA_DUNGEON(
@@ -893,8 +906,11 @@ export const ChunkSaveManager = {
             }
         }
 
-        // 0-B. 水底の砂・砂利・粘土ディスクパス（Java BiomeDecorator: 砂3回・粘土1回・砂利1回）
+        // 0-B. 水底の砂・砂利・粘土ディスクパス（Java 1.10 BiomeDecorator 準拠: 湿地は砂/砂利0・粘土1）
         if (WATER) {
+            const sandDisks = biomeRuleConfig.sandDisksPerChunk ?? 3;
+            const clayDisks = biomeRuleConfig.clayDisksPerChunk ?? 1;
+            const gravelDisks = biomeRuleConfig.gravelDisksPerChunk ?? 1;
             const findWaterBedY = (lx, lz) => {
                 const colBase = (lz << 8) | (lx << 12);
                 const startY = Math.min(CHUNK_HEIGHT - 2, topYArr[(lz << 4) | lx] - 1);
@@ -908,8 +924,8 @@ export const ChunkSaveManager = {
                 return -1;
             };
 
-            if (SAND) {
-                for (let i = 0; i < 3; i++) {
+            if (SAND && sandDisks > 0) {
+                for (let i = 0; i < sandDisks; i++) {
                     const lx = geoRng.nextInt(16);
                     const lz = geoRng.nextInt(16);
                     const bedWaterY = findWaterBedY(lx, lz);
@@ -918,20 +934,24 @@ export const ChunkSaveManager = {
                     }
                 }
             }
-            if (CLAY) {
-                const lx = geoRng.nextInt(16);
-                const lz = geoRng.nextInt(16);
-                const bedWaterY = findWaterBedY(lx, lz);
-                if (bedWaterY > 0) {
-                    Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, CLAY, 4, 1, false);
+            if (CLAY && clayDisks > 0) {
+                for (let i = 0; i < clayDisks; i++) {
+                    const lx = geoRng.nextInt(16);
+                    const lz = geoRng.nextInt(16);
+                    const bedWaterY = findWaterBedY(lx, lz);
+                    if (bedWaterY > 0) {
+                        Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, CLAY, 4, 1, false);
+                    }
                 }
             }
-            if (GRAVEL) {
-                const lx = geoRng.nextInt(16);
-                const lz = geoRng.nextInt(16);
-                const bedWaterY = findWaterBedY(lx, lz);
-                if (bedWaterY > 0) {
-                    Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, GRAVEL, 7, 2, true);
+            if (GRAVEL && gravelDisks > 0) {
+                for (let i = 0; i < gravelDisks; i++) {
+                    const lx = geoRng.nextInt(16);
+                    const lz = geoRng.nextInt(16);
+                    const bedWaterY = findWaterBedY(lx, lz);
+                    if (bedWaterY > 0) {
+                        Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, GRAVEL, 7, 2, true);
+                    }
                 }
             }
         }
@@ -1976,15 +1996,26 @@ function refreshChunkSections(cx, cz, syMask) {
     // 全16セクション更新時のみフラグを上書きし、部分更新時は未更新層の欠損ビットを保持する
     container.userData.missingNeighborMask = (mask === 0xFFFF) ? nextMissingMask : (prevMissingMask | nextMissingMask);
     const sections = container.userData.sections;
+    let forceVisAll = isNewChunk;
     if (!container.userData.sectionVis) {
         container.userData.sectionVis = new Uint16Array(SECTIONS_PER_CHUNK);
+        forceVisAll = true;
     }
     const sectionVis = container.userData.sectionVis;
+    const visDirtyMask = forceVisAll ? 0xFFFF : (_chunkVisDirtyMasks.get(key) || 0);
+    let needsCullerUpdate = false;
 
     for (let sy = 0; sy < SECTIONS_PER_CHUNK; sy++) {
         if (((mask >> sy) & 1) === 0) continue;
 
-        sectionVis[sy] = computeSectionVisibility(voxelData, sy);
+        if (((visDirtyMask >> sy) & 1) !== 0) {
+            const nextVis = computeSectionVisibility(voxelData, sy);
+            if (nextVis !== sectionVis[sy]) {
+                sectionVis[sy] = nextVis;
+                needsCullerUpdate = true;
+            }
+        }
+
         const oldSec = sections[sy];
         const newSec = buildChunkSectionMesh(cx, cz, sy, voxelData, lightMap, false, false);
         if (newSec) {
@@ -1994,12 +2025,27 @@ function refreshChunkSections(cx, cz, syMask) {
             sections[sy] = null;
         }
 
+        if (oldSec && newSec && oldSec.visible) {
+            newSec.visible = true;
+            if (!OcclusionCuller.replaceVisibleSection(oldSec, newSec)) {
+                needsCullerUpdate = true;
+            }
+        } else if (oldSec || newSec) {
+            needsCullerUpdate = true;
+        }
+
         if (oldSec) {
             container.remove(oldSec);
             disposeMesh(oldSec);
         }
 
         chunkUpdatesInSecond++;
+    }
+
+    if (visDirtyMask !== 0) {
+        const remVisMask = visDirtyMask & ~mask;
+        if (remVisMask === 0) _chunkVisDirtyMasks.delete(key);
+        else _chunkVisDirtyMasks.set(key, remVisMask);
     }
 
     const updateInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
@@ -2024,7 +2070,9 @@ function refreshChunkSections(cx, cz, syMask) {
 
     recomputeChunkBoundingBox(container);
     syncSingleChunkSkyLight(container);
-    OcclusionCuller.notifyChunkMutated(container);
+    if (needsCullerUpdate) {
+        OcclusionCuller.notifyChunkMutated(container);
+    }
 }
 
 function refreshChunkAt(cx, cz) {
@@ -2045,12 +2093,14 @@ function refreshChunkAt(cx, cz) {
         return;
     }
 
+    _chunkVisDirtyMasks.delete(key);
     ChunkSaveManager.clearUpdateFlag(cx, cz);
     newChunk.userData.fadedIn = true;
     syncSingleChunkSkyLight(newChunk);
 
     scene.add(newChunk);
     loadedChunks.set(key, newChunk);
+    FarRegionBatcher.removeChunk(key);
     if (oldChunk) {
         OcclusionCuller.notifyChunkReplaced(oldChunk, newChunk);
     } else {
@@ -2346,6 +2396,12 @@ function replaceLoadedChunkMesh(key, newMesh, oldChunk, needsBorderSync = false)
     syncSingleChunkSkyLight(newMesh);
     scene.add(newMesh);
     loadedChunks.set(key, newMesh);
+    if (newMesh.userData.farRegionPayload) {
+        FarRegionBatcher.setChunk(key, newMesh.userData.cx, newMesh.userData.cz, newMesh, newMesh.userData.farRegionPayload);
+        newMesh.userData.farRegionPayload = null;
+    } else {
+        FarRegionBatcher.removeChunk(key);
+    }
     if (oldChunk) {
         OcclusionCuller.notifyChunkReplaced(oldChunk, newMesh);
     } else {
@@ -2374,6 +2430,12 @@ function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = fal
     const prevMesh = loadedChunks.get(key) || null;
     scene.add(mesh);
     loadedChunks.set(key, mesh);
+    if (mesh.userData.farRegionPayload) {
+        FarRegionBatcher.setChunk(key, cx, cz, mesh, mesh.userData.farRegionPayload);
+        mesh.userData.farRegionPayload = null;
+    } else {
+        FarRegionBatcher.removeChunk(key);
+    }
     if (prevMesh) {
         OcclusionCuller.notifyChunkReplaced(prevMesh, mesh);
     } else {
@@ -2471,7 +2533,7 @@ function processChunkQueue(isInitialBoost = false, isUnderLoad = false) {
             ? !!res.mergeFar
             : ((dcx * dcx + dcz * dcz) > nearWaitR2);
         const applyFade = useFade && !isRebuild && !mergeFar;
-        const assembled = ChunkMesher.assembleChunkFromWorkerResult(cx, cz, vData, lMap, res, applyFade, mergeFar);
+        const assembled = ChunkMesher.assembleChunkFromWorkerResult(cx, cz, vData, lMap, res, applyFade, mergeFar, true);
         if (assembled && assembled.container) {
             assembled.container.userData.fastLeaves = !!res.fastLeaves;
             assembled.container.userData.skipPlants = !!res.skipPlants;
@@ -2856,10 +2918,12 @@ function unloadChunkByKey(hashKey) {
     if (!mesh) return;
 
     loadedChunks.delete(hashKey);
+    FarRegionBatcher.removeChunk(hashKey);
     OcclusionCuller.notifyChunkRemoved(mesh);
     pendingChunkUpdates.delete(hashKey);
     chunkUpdateLookup.delete(hashKey);
     chunkUpdateMasks.delete(hashKey);
+    _chunkVisDirtyMasks.delete(hashKey);
     chunkUnloadLookup.delete(hashKey);
 
     // 進行中のフェードインタスクがあれば即座に解除
@@ -2949,7 +3013,7 @@ function canDehydrateLoadedChunk(key, cx, cz) {
     return true;
 }
 
-function evictDistantChunkCaches(pCx, pCz) {
+function evictDistantChunkCaches(pCx, pCz, budgetMs = 1.5) {
     const totalCacheSize =
         loadedChunks.size +
         LightWorkerPool.pendingCount +
@@ -2970,9 +3034,11 @@ function evictDistantChunkCaches(pCx, pCz) {
         CHUNK_VISIBLE_DISTANCE === _lastEvictRD &&
         totalCacheSize === _lastEvictTotalCacheSize
     ) {
-        return;
+        return false;
     }
 
+    const startTime = performance.now();
+    let hitBudget = false;
     const MAX_EVICT_PER_MAP = CHUNK_VISIBLE_DISTANCE >= 16 ? 64 : 24;
     // Hot層（シミュ範囲＋1チャンク余裕）はフラット高速維持、その外側のロード済み遠景は疎セクション圧縮
     const hotR = Math.max((simulationDistance | 0) + 1, 5);
@@ -2991,7 +3057,12 @@ function evictDistantChunkCaches(pCx, pCz) {
         if (loadedChunks.has(key)) {
             if (d2 > hotR2 && canDehydrateLoadedChunk(key, _evictCoordTmp.cx, _evictCoordTmp.cz)) {
                 LightingEngine.compressLightToSparse(key);
-                if (++evictedLight >= MAX_EVICT_PER_MAP) break;
+                evictedLight++;
+                if ((performance.now() - startTime) >= budgetMs) {
+                    hitBudget = true;
+                    break;
+                }
+                if (evictedLight >= MAX_EVICT_PER_MAP) break;
             }
         } else if (d2 > lightRetainR2) {
             LightingEngine.deleteLight(key);
@@ -3000,7 +3071,7 @@ function evictDistantChunkCaches(pCx, pCz) {
     }
 
     // 1-B. アンロード済みかつ保持範囲外の疎ライトアーカイブを解放
-    if (LightingEngine.sparseLightArchive.size > 0 && evictedLight < MAX_EVICT_PER_MAP) {
+    if (!hitBudget && LightingEngine.sparseLightArchive.size > 0 && evictedLight < MAX_EVICT_PER_MAP) {
         for (const key of LightingEngine.sparseLightArchive.keys()) {
             if (loadedChunks.has(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
             decodeChunkKey(key, _evictCoordTmp);
@@ -3017,44 +3088,59 @@ function evictDistantChunkCaches(pCx, pCz) {
     const archiveR = CHUNK_VISIBLE_DISTANCE + 3.0;
     const archiveR2 = archiveR * archiveR;
     let archivedVoxels = 0;
-    for (const [key, dataArray] of ChunkSaveManager.modifiedChunks.entries()) {
-        if (ChunkSaveManager.playerModifiedKeys.has(key)) continue;
-        if (DecorationWorkerPool.isPending(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
-        decodeChunkKey(key, _evictCoordTmp);
-        const dx = _evictCoordTmp.cx - pCx;
-        const dz = _evictCoordTmp.cz - pCz;
-        const d2 = dx * dx + dz * dz;
+    if (!hitBudget) {
+        for (const [key, dataArray] of ChunkSaveManager.modifiedChunks.entries()) {
+            if (ChunkSaveManager.playerModifiedKeys.has(key)) continue;
+            if (DecorationWorkerPool.isPending(key) || LightWorkerPool.isPending(key) || MeshWorkerPool.isPending(key)) continue;
+            decodeChunkKey(key, _evictCoordTmp);
+            const dx = _evictCoordTmp.cx - pCx;
+            const dz = _evictCoordTmp.cz - pCz;
+            const d2 = dx * dx + dz * dz;
 
-        if (loadedChunks.has(key)) {
-            if (d2 > hotR2 && canDehydrateLoadedChunk(key, _evictCoordTmp.cx, _evictCoordTmp.cz)) {
-                ChunkSaveManager.sparseVoxelArchive.set(key, packSparseVoxels(dataArray));
+            if (loadedChunks.has(key)) {
+                if (d2 > hotR2 && canDehydrateLoadedChunk(key, _evictCoordTmp.cx, _evictCoordTmp.cz)) {
+                    ChunkSaveManager.sparseVoxelArchive.set(key, packSparseVoxels(dataArray));
+                    ChunkSaveManager.modifiedChunks.delete(key);
+                    invalidateVoxelReadCache(key);
+                    archivedVoxels++;
+                    if ((performance.now() - startTime) >= budgetMs) {
+                        hitBudget = true;
+                        break;
+                    }
+                    if (archivedVoxels >= MAX_EVICT_PER_MAP) break;
+                }
+            } else if (d2 > archiveR2) {
+                let didPack = false;
+                if (isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
+                    ChunkSaveManager.sparseVoxelArchive.set(key, packSparseVoxels(dataArray));
+                    didPack = true;
+                } else {
+                    ChunkSaveManager.featuresAppliedChunks.delete(key);
+                    ChunkSaveManager.decoratedChunks.delete(key);
+                    ChunkSaveManager.receivedFeaturesMasks.delete(key);
+                    ChunkSaveManager.overhangMasks.delete(key);
+                    ChunkSaveManager.chunkUpdateInfo.delete(key);
+                    chunkEditVersions.delete(key);
+                    _chunkVisDirtyMasks.delete(key);
+                    FluidEngine.onChunkEvicted(key);
+                    BlockEntityManager.evictNaturalInChunk(_evictCoordTmp.cx, _evictCoordTmp.cz);
+                    DecorationWorkerPool.evictKeys([key]);
+                }
                 ChunkSaveManager.modifiedChunks.delete(key);
                 invalidateVoxelReadCache(key);
-                if (++archivedVoxels >= MAX_EVICT_PER_MAP) break;
+                archivedVoxels++;
+                if (didPack && (performance.now() - startTime) >= budgetMs) {
+                    hitBudget = true;
+                    break;
+                }
+                if (archivedVoxels >= MAX_EVICT_PER_MAP) break;
             }
-        } else if (d2 > archiveR2) {
-            if (isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
-                ChunkSaveManager.sparseVoxelArchive.set(key, packSparseVoxels(dataArray));
-            } else {
-                ChunkSaveManager.featuresAppliedChunks.delete(key);
-                ChunkSaveManager.decoratedChunks.delete(key);
-                ChunkSaveManager.receivedFeaturesMasks.delete(key);
-                ChunkSaveManager.overhangMasks.delete(key);
-                ChunkSaveManager.chunkUpdateInfo.delete(key);
-                chunkEditVersions.delete(key);
-                FluidEngine.onChunkEvicted(key);
-                BlockEntityManager.evictNaturalInChunk(_evictCoordTmp.cx, _evictCoordTmp.cz);
-                DecorationWorkerPool.evictKeys([key]);
-            }
-            ChunkSaveManager.modifiedChunks.delete(key);
-            invalidateVoxelReadCache(key);
-            if (++archivedVoxels >= MAX_EVICT_PER_MAP) break;
         }
     }
 
     // 2-B. 保持範囲外に出たアンロード済み疎アーカイブチャンクを完全回収
     let evictedVoxels = archivedVoxels;
-    if (ChunkSaveManager.sparseVoxelArchive.size > 0) {
+    if (!hitBudget && ChunkSaveManager.sparseVoxelArchive.size > 0) {
         const evictedForDeco = [];
         for (const key of ChunkSaveManager.sparseVoxelArchive.keys()) {
             if (loadedChunks.has(key)) continue;
@@ -3067,6 +3153,7 @@ function evictDistantChunkCaches(pCx, pCz) {
                 ChunkSaveManager.overhangMasks.delete(key);
                 ChunkSaveManager.chunkUpdateInfo.delete(key);
                 chunkEditVersions.delete(key);
+                _chunkVisDirtyMasks.delete(key);
                 FluidEngine.onChunkEvicted(key);
                 BlockEntityManager.evictNaturalInChunk(_evictCoordTmp.cx, _evictCoordTmp.cz);
                 evictedForDeco.push(key);
@@ -3081,37 +3168,45 @@ function evictDistantChunkCaches(pCx, pCz) {
 
     // 4. 遠方の Worker 事前生成ベース地形キャッシュを回収
     let evictedWorkerBase = 0;
-    for (const key of ChunkSaveManager.workerBaseCache.keys()) {
-        decodeChunkKey(key, _evictCoordTmp);
-        if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
-            ChunkSaveManager.workerBaseCache.delete(key);
-            if (++evictedWorkerBase >= MAX_EVICT_PER_MAP) break;
+    if (!hitBudget) {
+        for (const key of ChunkSaveManager.workerBaseCache.keys()) {
+            decodeChunkKey(key, _evictCoordTmp);
+            if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
+                ChunkSaveManager.workerBaseCache.delete(key);
+                if (++evictedWorkerBase >= MAX_EVICT_PER_MAP) break;
+            }
         }
     }
 
     // 4.5. 遠方の未消費 24x24 バイオーム配列キャッシュを回収
     let evictedWorkerBiomes = 0;
-    for (const key of ChunkSaveManager.workerBiomeAreaCache.keys()) {
-        decodeChunkKey(key, _evictCoordTmp);
-        if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
-            ChunkSaveManager.workerBiomeAreaCache.delete(key);
-            if (++evictedWorkerBiomes >= MAX_EVICT_PER_MAP) break;
+    if (!hitBudget) {
+        for (const key of ChunkSaveManager.workerBiomeAreaCache.keys()) {
+            decodeChunkKey(key, _evictCoordTmp);
+            if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
+                ChunkSaveManager.workerBiomeAreaCache.delete(key);
+                if (++evictedWorkerBiomes >= MAX_EVICT_PER_MAP) break;
+            }
         }
     }
 
     // 5. 遠方のバイオーム色ブレンドキャッシュを回収
     let evictedBiomeColors = 0;
-    for (const key of chunkBiomeColorCache.keys()) {
-        if (loadedChunks.has(key)) continue;
-        decodeChunkKey(key, _evictCoordTmp);
-        if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
-            chunkBiomeColorCache.delete(key);
-            if (++evictedBiomeColors >= MAX_EVICT_PER_MAP) break;
+    if (!hitBudget) {
+        for (const key of chunkBiomeColorCache.keys()) {
+            if (loadedChunks.has(key)) continue;
+            decodeChunkKey(key, _evictCoordTmp);
+            if (!isChunkWithinDataRetainDistance(_evictCoordTmp.cx, _evictCoordTmp.cz, pCx, pCz)) {
+                chunkBiomeColorCache.delete(key);
+                if (++evictedBiomeColors >= MAX_EVICT_PER_MAP) break;
+            }
         }
     }
 
     // 6. 遠方の DecorationWorker 内部ベース／装飾キャッシュを回収
-    const evictedDeco = DecorationWorkerPool.evictDistant(pCx, pCz, isChunkWithinDataRetainDistance, MAX_EVICT_PER_MAP);
+    const evictedDeco = hitBudget
+        ? 0
+        : DecorationWorkerPool.evictDistant(pCx, pCz, isChunkWithinDataRetainDistance, MAX_EVICT_PER_MAP);
 
     const evictedAny = (evictedLight | evictedVoxels | evictedWorkerBase | evictedWorkerBiomes | evictedBiomeColors | evictedDeco) !== 0;
     _lastEvictCx = pCx;
@@ -3129,7 +3224,8 @@ function evictDistantChunkCaches(pCx, pCz) {
         ChunkSaveManager.workerBiomeAreaCache.size +
         chunkBiomeColorCache.size +
         DecorationWorkerPool.cachedBaseCount;
-    _evictAllClean = !evictedAny;
+    _evictAllClean = !evictedAny && !hitBudget;
+    return hitBudget;
 }
 
 // 全フェードイン中チャンクを1つの配列で統合管理（チャンクごとの rAF 乱立をゼロ化）
@@ -3478,6 +3574,15 @@ const OcclusionCuller = createOcclusionCuller({
     encodeChunkKey
 });
 
+const FarRegionBatcher = createFarRegionBatcher({
+    scene,
+    BEDROCK_LEVEL,
+    CHUNK_SIZE,
+    CHUNK_HEIGHT,
+    regionShift: 2, // 4x4 チャンク (64x64ブロック) を 1 リージョンへ統合
+    getWorkerMaterialById: (matId) => ChunkMesher.getWorkerMaterialById(matId)
+});
+
 /* ======================================================
    【最適化版】事前計算ロジック
    ====================================================== */
@@ -3651,18 +3756,16 @@ function updateAffectedChunks(blockPos, forceImmediate = false, dirtyLightChunks
         }
     }
 
-    // 3. 光源変化が及んだ他セクションを再構築（近傍4チャンクまでは即時反映で遅延ゼロ）
+    // 3. 光源変化が及んだ他チャンクは次フレーム予算へ分散し、照明設置・切替時のスパイクを防ぐ
     if (dirtyLightChunks && dirtyLightChunks.size > 0) {
         if (dirtyLightChunks instanceof Map) {
-            let immediateBudget = forceImmediate ? 64 : 4;
             for (const [dKey, dMask] of dirtyLightChunks.entries()) {
                 if (!loadedChunks.has(dKey)) continue;
                 const remMask = dMask & ~(_refreshedMaskTmp.get(dKey) || 0);
                 if (remMask === 0) continue;
-                if (immediateBudget > 0) {
+                if (forceImmediate) {
                     decodeChunkKey(dKey, _dirtyLightCoordTmp);
                     refreshChunkSections(_dirtyLightCoordTmp.cx, _dirtyLightCoordTmp.cz, remMask);
-                    immediateBudget--;
                 } else {
                     requestChunkUpdateMaskByKey(dKey, remMask);
                 }
@@ -6766,6 +6869,9 @@ function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP 
     if (oldRaw === packed) return false;
 
     dataArray[idx] = packed;
+    if (_isOpaqueBlock[getRawBlockId(oldRaw)] !== _isOpaqueBlock[getRawBlockId(packed)]) {
+        markChunkSectionVisDirty(key, wy >> 4);
+    }
     // ブロック種自体が変わった時のみ BlockEntity を破棄（書き換え後に中身を安全にドロップ）
     if (getRawBlockId(oldRaw) !== getRawBlockId(packed)) {
         BlockEntityManager.remove(wx, wy, wz);
@@ -7878,8 +7984,8 @@ function animate() {
     }
     chunkCacheEvictTimer += delta;
     if (chunkCacheEvictTimer > 0.25) {
-        evictDistantChunkCaches(curPCx, curPCz);
-        chunkCacheEvictTimer = 0;
+        const hitEvictBudget = evictDistantChunkCaches(curPCx, curPCz, isFrameUnderLoad ? 0.8 : 1.5);
+        chunkCacheEvictTimer = hitEvictBudget ? 0.20 : 0;
     }
 
     if (showChunkBorders) {
@@ -7987,8 +8093,10 @@ function animate() {
     updateCloudOpacity(camera.position, SkySystem.getCloudColor());
     adjustCloudLayerDepth(null, camera);
 
-    // 8. -------- チャンク単位 精密 AABB フラスタムカリング ＆ エンティティ距離/視錐台カリング --------
+    // 8. -------- チャンク単位 精密 AABB フラスタムカリング ＆ 遠景4x4リージョン同期 --------
+    FarRegionBatcher.flushDirtyRegions(isFrameUnderLoad ? 1.5 : 3.5);
     updateChunkFrustumCulling();
+    FarRegionBatcher.syncVisibility();
     EntityManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera, OcclusionCuller.getFrustum());
     XpOrbManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera);
 
@@ -8215,9 +8323,11 @@ async function startGame(
     LightWorkerPool.reset();
     MeshWorkerPool.reset();
     OcclusionCuller.reset();
+    FarRegionBatcher.clear();
     LightingEngine.clear();
     chunkBiomeColorCache.clear();
     chunkEditVersions.clear();
+    _chunkVisDirtyMasks.clear();
     _decoTouchedNeighbors.clear();
     pendingChunkUpdates.clear();
     chunkUpdateQueue.length = 0;

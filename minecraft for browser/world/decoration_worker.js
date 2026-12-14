@@ -485,14 +485,17 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
             if (topYArr[i] > maxDungeonY) maxDungeonY = topYArr[i];
         }
         for (let d = 0; d < 8; d++) {
-            const lx = geoRng.nextInt(16), ly = geoRng.nextInt(128), lz = geoRng.nextInt(16);
+            const lx = geoRng.nextInt(16), ly = geoRng.nextInt(256), lz = geoRng.nextInt(16);
             if (ly <= 6 || ly >= maxDungeonY - 4) continue;
             Features.JAVA_DUNGEON(baseX + lx, ly, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, isOpaqueForLake, dungeonCallbacks);
         }
     }
 
-    // 0-B. 水底ディスクパス
+    // 0-B. 水底ディスクパス（Java 1.10 BiomeDecorator 準拠: 湿地は砂/砂利0・粘土1）
     if (ID_WATER) {
+        const sandDisks = biomeRuleConfig.sandDisksPerChunk ?? 3;
+        const clayDisks = biomeRuleConfig.clayDisksPerChunk ?? 1;
+        const gravelDisks = biomeRuleConfig.gravelDisksPerChunk ?? 1;
         const findWaterBedY = (lx, lz) => {
             const colBase = (lz << 8) | (lx << 12);
             const startY = Math.min(CHUNK_HEIGHT - 2, topYArr[(lz << 4) | lx] - 1);
@@ -503,22 +506,26 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
             }
             return -1;
         };
-        if (ID_SAND) {
-            for (let i = 0; i < 3; i++) {
+        if (ID_SAND && sandDisks > 0) {
+            for (let i = 0; i < sandDisks; i++) {
                 const lx = geoRng.nextInt(16), lz = geoRng.nextInt(16);
                 const bedWaterY = findWaterBedY(lx, lz);
                 if (bedWaterY > 0) Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, ID_SAND, 7, 2, true);
             }
         }
-        if (ID_CLAY) {
-            const lx = geoRng.nextInt(16), lz = geoRng.nextInt(16);
-            const bedWaterY = findWaterBedY(lx, lz);
-            if (bedWaterY > 0) Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, ID_CLAY, 4, 1, false);
+        if (ID_CLAY && clayDisks > 0) {
+            for (let i = 0; i < clayDisks; i++) {
+                const lx = geoRng.nextInt(16), lz = geoRng.nextInt(16);
+                const bedWaterY = findWaterBedY(lx, lz);
+                if (bedWaterY > 0) Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, ID_CLAY, 4, 1, false);
+            }
         }
-        if (ID_GRAVEL) {
-            const lx = geoRng.nextInt(16), lz = geoRng.nextInt(16);
-            const bedWaterY = findWaterBedY(lx, lz);
-            if (bedWaterY > 0) Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, ID_GRAVEL, 7, 2, true);
+        if (ID_GRAVEL && gravelDisks > 0) {
+            for (let i = 0; i < gravelDisks; i++) {
+                const lx = geoRng.nextInt(16), lz = geoRng.nextInt(16);
+                const bedWaterY = findWaterBedY(lx, lz);
+                if (bedWaterY > 0) Features.JAVA_WATER_DISK(baseX + lx, bedWaterY, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, ID_GRAVEL, 7, 2, true);
+            }
         }
     }
 

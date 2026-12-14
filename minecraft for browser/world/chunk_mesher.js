@@ -226,6 +226,8 @@ export function createChunkMesher(deps) {
     const _greedyMaskNeg = new Int32Array(16 * CH_H);
     const _greedyMatToId = new Map();
     const _greedyIdToMat = [null]; // 1-based（0 は「面なし」予約）
+    const _greedyMatUsesBiome = new Uint8Array(4096);
+    const _syncCustomIdx = new Uint16Array(4096);
 
     // カスタム形状テンプレート事前ベイクキャッシュ
     const _bakedCustomTemplateCache = new Map();
@@ -494,6 +496,10 @@ export function createChunkMesher(deps) {
             id = _greedyIdToMat.length;
             _greedyIdToMat.push(mat);
             _greedyMatToId.set(mat, id);
+            if (id < _greedyMatUsesBiome.length) {
+                const su = mat && mat.userData && mat.userData.shaderUniforms;
+                _greedyMatUsesBiome[id] = (su && su.biomeTintMode > 0) ? 1 : 0;
+            }
         }
         return id;
     }
@@ -981,6 +987,7 @@ export function createChunkMesher(deps) {
         if (secMaxY < 0) return null;
 
         const hasPistonAnim = hasActiveBlockAnimations();
+        const H_MAX = CH_H - 1;
 
         function getRawLocal(x, y, z) {
             if (y < 0 || y >= CH_H) return 0;
@@ -1046,8 +1053,8 @@ export function createChunkMesher(deps) {
         }
 
         /**
-         * (x, y, z) の葉ブロックが6方向すべてを葉または不透明ブロックで囲まれているか判定
-         */
+           * (x, y, z) の葉ブロックが6方向すべてを葉または不透明ブロックで囲まれているか判定
+           */
         function isInnerLeafAt(x, y, z) {
             if (!isLeavesBlock) return false;
             const inSec = (((x | z) & ~15) === 0) && y >= yStart && y <= yEnd;
@@ -1059,14 +1066,27 @@ export function createChunkMesher(deps) {
                 if (st === leafOuterStamp) return false;
             }
 
-            const isInner = (
-                isLeafOrOpaque(get(x + 1, y, z)) &&
-                isLeafOrOpaque(get(x - 1, y, z)) &&
-                isLeafOrOpaque(get(x, y + 1, z)) &&
-                isLeafOrOpaque(get(x, y - 1, z)) &&
-                isLeafOrOpaque(get(x, y, z + 1)) &&
-                isLeafOrOpaque(get(x, y, z - 1))
-            );
+            let isInner;
+            if (!hasPistonAnim && x > 0 && x < 15 && z > 0 && z < 15 && y > 0 && y < H_MAX) {
+                const v = y | (z << 8) | (x << 12);
+                isInner = (
+                    isLeafOrOpaque(getRawBlockId(voxelData[v + STRIDE_X])) &&
+                    isLeafOrOpaque(getRawBlockId(voxelData[v - STRIDE_X])) &&
+                    isLeafOrOpaque(getRawBlockId(voxelData[v + 1])) &&
+                    isLeafOrOpaque(getRawBlockId(voxelData[v - 1])) &&
+                    isLeafOrOpaque(getRawBlockId(voxelData[v + STRIDE_Z])) &&
+                    isLeafOrOpaque(getRawBlockId(voxelData[v - STRIDE_Z]))
+                );
+            } else {
+                isInner = (
+                    isLeafOrOpaque(get(x + 1, y, z)) &&
+                    isLeafOrOpaque(get(x - 1, y, z)) &&
+                    isLeafOrOpaque(get(x, y + 1, z)) &&
+                    isLeafOrOpaque(get(x, y - 1, z)) &&
+                    isLeafOrOpaque(get(x, y, z + 1)) &&
+                    isLeafOrOpaque(get(x, y, z - 1))
+                );
+            }
 
             if (inSec) {
                 _secInnerLeafState[sIdx] = isInner ? leafInnerStamp : leafOuterStamp;
@@ -1085,10 +1105,6 @@ export function createChunkMesher(deps) {
             return true;
         }
 
-        function matUsesBiomeTint(mat) {
-            return !!(mat && mat.userData && mat.userData.shaderUniforms && mat.userData.shaderUniforms.biomeTintMode > 0);
-        }
-
         const aoBitsTable = ensureRawAOBits();
 
         function isAOBlocked(ax, ay, az, mask = AO_BIT_BOTTOM | AO_BIT_TOP) {
@@ -1097,10 +1113,98 @@ export function createChunkMesher(deps) {
 
         /**
          * Java Edition Ambient Occlusion (4頂点 × 2bit = 8bitパック) を算出
-         * フルブロックに加え、階段・ハーフブロックの接地側も正確に影を落とす
+         * 内部セルは voxelData 直読み（関数呼び出し・境界判定ゼロ）で高速化
          */
         function computeFaceAOPack(faceIdx, x, y, z) {
             let s0a, s0b, c0, s1a, s1b, c1, s2a, s2b, c2, s3a, s3b, c3;
+
+            if (!hasPistonAnim && x > 0 && x < 15 && z > 0 && z < 15 && y > 0 && y < H_MAX) {
+                const baseIdx = y | (z << 8) | (x << 12);
+
+                if (faceIdx === 2) {
+                    const c = baseIdx + 1;
+                    const xm = (aoBitsTable[voxelData[c - STRIDE_X]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const xp = (aoBitsTable[voxelData[c + STRIDE_X]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const zm = (aoBitsTable[voxelData[c - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const zp = (aoBitsTable[voxelData[c + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : ((aoBitsTable[voxelData[c - STRIDE_X + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                    s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : ((aoBitsTable[voxelData[c + STRIDE_X + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                    s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : ((aoBitsTable[voxelData[c + STRIDE_X - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                    s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : ((aoBitsTable[voxelData[c - STRIDE_X - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                } else if (faceIdx === 3) {
+                    const c = baseIdx - 1;
+                    const xm = (aoBitsTable[voxelData[c - STRIDE_X]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const xp = (aoBitsTable[voxelData[c + STRIDE_X]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const zm = (aoBitsTable[voxelData[c - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const zp = (aoBitsTable[voxelData[c + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : ((aoBitsTable[voxelData[c - STRIDE_X - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : ((aoBitsTable[voxelData[c + STRIDE_X - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : ((aoBitsTable[voxelData[c + STRIDE_X + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : ((aoBitsTable[voxelData[c - STRIDE_X + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                } else if (faceIdx === 0) {
+                    const c = baseIdx + STRIDE_X;
+                    const ym = (aoBitsTable[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const yp = (aoBitsTable[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const zmBits = aoBitsTable[voxelData[c - STRIDE_Z]];
+                    const zpBits = aoBitsTable[voxelData[c + STRIDE_Z]];
+                    const zmB = (zmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const zpB = (zpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const zmT = (zmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const zpT = (zpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    s0a = ym; s0b = zpB; c0 = (ym & zpB) ? 1 : ((aoBitsTable[voxelData[c - 1 + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s1a = ym; s1b = zmB; c1 = (ym & zmB) ? 1 : ((aoBitsTable[voxelData[c - 1 - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s2a = yp; s2b = zmT; c2 = (yp & zmT) ? 1 : ((aoBitsTable[voxelData[c + 1 - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                    s3a = yp; s3b = zpT; c3 = (yp & zpT) ? 1 : ((aoBitsTable[voxelData[c + 1 + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                } else if (faceIdx === 1) {
+                    const c = baseIdx - STRIDE_X;
+                    const ym = (aoBitsTable[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const yp = (aoBitsTable[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const zmBits = aoBitsTable[voxelData[c - STRIDE_Z]];
+                    const zpBits = aoBitsTable[voxelData[c + STRIDE_Z]];
+                    const zmB = (zmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const zpB = (zpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const zmT = (zmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const zpT = (zpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    s0a = ym; s0b = zmB; c0 = (ym & zmB) ? 1 : ((aoBitsTable[voxelData[c - 1 - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s1a = ym; s1b = zpB; c1 = (ym & zpB) ? 1 : ((aoBitsTable[voxelData[c - 1 + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s2a = yp; s2b = zpT; c2 = (yp & zpT) ? 1 : ((aoBitsTable[voxelData[c + 1 + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                    s3a = yp; s3b = zmT; c3 = (yp & zmT) ? 1 : ((aoBitsTable[voxelData[c + 1 - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                } else if (faceIdx === 4) {
+                    const c = baseIdx + STRIDE_Z;
+                    const xmBits = aoBitsTable[voxelData[c - STRIDE_X]];
+                    const xpBits = aoBitsTable[voxelData[c + STRIDE_X]];
+                    const xmB = (xmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const xpB = (xpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const xmT = (xmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const xpT = (xpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const ym = (aoBitsTable[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const yp = (aoBitsTable[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    s0a = xmB; s0b = ym; c0 = (xmB & ym) ? 1 : ((aoBitsTable[voxelData[c - STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s1a = xpB; s1b = ym; c1 = (xpB & ym) ? 1 : ((aoBitsTable[voxelData[c + STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s2a = xpT; s2b = yp; c2 = (xpT & yp) ? 1 : ((aoBitsTable[voxelData[c + STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                    s3a = xmT; s3b = yp; c3 = (xmT & yp) ? 1 : ((aoBitsTable[voxelData[c - STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                } else {
+                    const c = baseIdx - STRIDE_Z;
+                    const xmBits = aoBitsTable[voxelData[c - STRIDE_X]];
+                    const xpBits = aoBitsTable[voxelData[c + STRIDE_X]];
+                    const xmB = (xmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const xpB = (xpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    const xmT = (xmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const xpT = (xpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const ym = (aoBitsTable[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
+                    const yp = (aoBitsTable[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
+                    s0a = xpB; s0b = ym; c0 = (xpB & ym) ? 1 : ((aoBitsTable[voxelData[c + STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s1a = xmB; s1b = ym; c1 = (xmB & ym) ? 1 : ((aoBitsTable[voxelData[c - STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
+                    s2a = xmT; s2b = yp; c2 = (xmT & yp) ? 1 : ((aoBitsTable[voxelData[c - STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                    s3a = xpT; s3b = yp; c3 = (xpT & yp) ? 1 : ((aoBitsTable[voxelData[c + STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
+                }
+
+                const ao0 = (s0a & s0b) ? 0 : (3 - (s0a + s0b + c0));
+                const ao1 = (s1a & s1b) ? 0 : (3 - (s1a + s1b + c1));
+                const ao2 = (s2a & s2b) ? 0 : (3 - (s2a + s2b + c2));
+                const ao3 = (s3a & s3b) ? 0 : (3 - (s3a + s3b + c3));
+                return ao0 | (ao1 << 2) | (ao2 << 4) | (ao3 << 6);
+            }
 
             if (faceIdx === 2) {
                 const ny = y + 1;
@@ -1182,8 +1286,10 @@ export function createChunkMesher(deps) {
         releaseBatchMap(_opaqueBatchMap);
         releaseBatchMap(_waterBatchMap);
         releaseBatchMap(_translucentBatchMap);
-        _greedyMatToId.clear();
-        _greedyIdToMat.length = 1;
+        if (_greedyIdToMat.length >= 3800) {
+            _greedyMatToId.clear();
+            _greedyIdToMat.length = 1;
+        }
         _liquidStyleMap.clear();
         _liquidStyles.length = 1;
         let liquidTopLayerMask = 0;
@@ -1417,11 +1523,15 @@ export function createChunkMesher(deps) {
             }
         }
 
+        let syncCustomCount = 0;
+        let hasAnyGreedy = false;
+        let hasAnySnow = false;
+        let secOpaqueCount = 0;
+        const SNOW_LAYER_ID = BLOCK_TYPES.SNOW_LAYER | 0;
+
         // PASS 1: 3軸 2D Greedy Meshing（このセクション secMinY..secMaxY のみ最大 16 層）
         if (!useInstancing) {
-            const H_MAX = CH_H - 1;
-
-            // 1-A. Y軸スライス（両隣不透明セルを即スキップ）
+            // 1-A. Y軸スライス（同時に雪・カスタム形状・横原木の存在を1パスで分類収集）
             for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
                 let hasPos = false;
                 let hasNeg = false;
@@ -1436,7 +1546,17 @@ export function createChunkMesher(deps) {
 
                         const type = getRawBlockId(raw);
                         const meta = getRawLocalState(raw);
-                        if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) continue;
+                        if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) {
+                            if (SNOW_LAYER_ID > 0 && type === SNOW_LAYER_ID) {
+                                hasAnySnow = true;
+                            } else if (isCustomGeometryBlock[type] === 1 || (isLogBlock[type] === 1 && meta !== 0)) {
+                                _syncCustomIdx[syncCustomCount++] = vIdx;
+                            }
+                            continue;
+                        }
+
+                        hasAnyGreedy = true;
+                        if (isOpaqueBlock[type] === 1) secOpaqueCount++;
 
                         const upType = hasPistonAnim ? get(x, y + 1, z) : ((y < H_MAX) ? getRawBlockId(voxelData[vIdx + 1]) : 0);
                         const dnType = hasPistonAnim ? get(x, y - 1, z) : ((y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0);
@@ -1467,18 +1587,22 @@ export function createChunkMesher(deps) {
                         if (showUp) {
                             const baseMat = mats[2] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
-                            const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
+                            const mId = getGreedyMatId(m);
+                            const bShift = _greedyMatUsesBiome[mId] ? cellBiomeShift : 0;
                             const aoPack = computeFaceAOPack(2, x, y, z);
-                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y + 1, z);
+                            const upLight = (y < H_MAX) ? lightMap[vIdx + 1] : 0xF0;
+                            _greedyMaskPos[cellIdx] = (mId << 20) | bShift | (aoPack << 8) | upLight;
                             hasPos = true;
                         }
 
                         if (showDn) {
                             const baseMat = mats[3] || mats[0];
                             const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
-                            const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
+                            const mId = getGreedyMatId(m);
+                            const bShift = _greedyMatUsesBiome[mId] ? cellBiomeShift : 0;
                             const aoPack = computeFaceAOPack(3, x, y, z);
-                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y - 1, z);
+                            const dnLight = (y > 0) ? lightMap[vIdx - 1] : 0;
+                            _greedyMaskNeg[cellIdx] = (mId << 20) | bShift | (aoPack << 8) | dnLight;
                             hasNeg = true;
                         }
                     }
@@ -1488,146 +1612,157 @@ export function createChunkMesher(deps) {
                 if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, CH_S, 3, y, 0);
             }
 
-            // 1-B. X軸スライス（両隣不透明セルを即スキップ）
-            const vSizeXZ = secMaxY - secMinY + 1;
-            for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                let hasPos = false;
-                let hasNeg = false;
-                const xShift = x << 12;
+            if (hasAnyGreedy) {
+                const vSizeXZ = secMaxY - secMinY + 1;
+                const sliceStep = (secOpaqueCount === 4096) ? 15 : 1;
 
-                for (let ly = 0; ly < vSizeXZ; ly = (ly + 1) | 0) {
-                    const y = secMinY + ly;
-                    const rowOff = ly << 4;
-                    for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                        const vIdx = y | (z << 8) | xShift;
-                        const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
-                        if (raw === 0) continue;
+                // 1-B. X軸スライス（完全不透明塊は x=0, 15 のみ・両隣不透明セルを即スキップ）
+                for (let x = 0; x < CH_S; x = (x + sliceStep) | 0) {
+                    let hasPos = false;
+                    let hasNeg = false;
+                    const xShift = x << 12;
 
-                        const type = getRawBlockId(raw);
-                        const meta = getRawLocalState(raw);
-                        if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) continue;
+                    for (let ly = 0; ly < vSizeXZ; ly = (ly + 1) | 0) {
+                        const y = secMinY + ly;
+                        const rowOff = ly << 4;
+                        for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                            const vIdx = y | (z << 8) | xShift;
+                            const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
+                            if (raw === 0) continue;
 
-                        const pxType = hasPistonAnim ? get(x + 1, y, z) : ((x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z));
-                        const nxType = hasPistonAnim ? get(x - 1, y, z) : ((x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(x - 1, y, z));
-                        const pxBlocked = (pxType !== 0 && isOpaqueBlock[pxType] === 1);
-                        const nxBlocked = (nxType !== 0 && isOpaqueBlock[nxType] === 1);
-                        if (pxBlocked && nxBlocked) continue;
+                            const type = getRawBlockId(raw);
+                            const meta = getRawLocalState(raw);
+                            if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) continue;
 
-                        const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
-                        const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
-                        const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
-                        const myCs = cullSameBlock[type];
+                            const pxType = hasPistonAnim ? get(x + 1, y, z) : ((x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z));
+                            const nxType = hasPistonAnim ? get(x - 1, y, z) : ((x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(x - 1, y, z));
+                            const pxBlocked = (pxType !== 0 && isOpaqueBlock[pxType] === 1);
+                            const nxBlocked = (nxType !== 0 && isOpaqueBlock[nxType] === 1);
+                            if (pxBlocked && nxBlocked) continue;
 
-                        const showPx = !pxBlocked && shouldShowFace(type, myOp, myCs, pxType, x + 1, y, z);
-                        const showNx = !nxBlocked && shouldShowFace(type, myOp, myCs, nxType, x - 1, y, z);
-                        if (!showPx && !showNx) continue;
+                            const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
+                            const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
+                            const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
+                            const myCs = cullSameBlock[type];
 
-                        const mats = getBlockMaterialsFast(type, meta);
-                        if (!mats) continue;
+                            const showPx = !pxBlocked && shouldShowFace(type, myOp, myCs, pxType, x + 1, y, z);
+                            const showNx = !nxBlocked && shouldShowFace(type, myOp, myCs, nxType, x - 1, y, z);
+                            if (!showPx && !showNx) continue;
 
-                        const cellIdx = rowOff | z;
-                        const bCellIdx = (z << 4) | x;
-                        const cellBiomeShift = biomeTintTable
-                            ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
-                                ? (15 << 16)
-                                : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
-                            : 0;
+                            const mats = getBlockMaterialsFast(type, meta);
+                            if (!mats) continue;
 
-                        if (showPx) {
-                            const baseMat = mats[0];
-                            const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
-                            const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            const aoPack = computeFaceAOPack(0, x, y, z);
-                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x + 1, y, z);
-                            hasPos = true;
-                        }
+                            const cellIdx = rowOff | z;
+                            const bCellIdx = (z << 4) | x;
+                            const cellBiomeShift = biomeTintTable
+                                ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
+                                    ? (15 << 16)
+                                    : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
+                                : 0;
 
-                        if (showNx) {
-                            const baseMat = mats[1] || mats[0];
-                            const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
-                            const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            const aoPack = computeFaceAOPack(1, x, y, z);
-                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x - 1, y, z);
-                            hasNeg = true;
-                        }
-                    }
-                }
+                            if (showPx) {
+                                const baseMat = mats[0];
+                                const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
+                                const mId = getGreedyMatId(m);
+                                const bShift = _greedyMatUsesBiome[mId] ? cellBiomeShift : 0;
+                                const aoPack = computeFaceAOPack(0, x, y, z);
+                                const pxLight = (x < 15) ? lightMap[vIdx + STRIDE_X] : getLightLevel(16, y, z);
+                                _greedyMaskPos[cellIdx] = (mId << 20) | bShift | (aoPack << 8) | pxLight;
+                                hasPos = true;
+                            }
 
-                if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 0, x, secMinY);
-                if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 1, x, secMinY);
-            }
-
-            // 1-C. Z軸スライス（両隣不透明セルを即スキップ）
-            for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                let hasPos = false;
-                let hasNeg = false;
-                const zShift = z << 8;
-
-                for (let ly = 0; ly < vSizeXZ; ly = (ly + 1) | 0) {
-                    const y = secMinY + ly;
-                    const rowOff = ly << 4;
-                    for (let x = 0; x < CH_S; x = (x + 1) | 0) {
-                        const vIdx = y | zShift | (x << 12);
-                        const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
-                        if (raw === 0) continue;
-
-                        const type = getRawBlockId(raw);
-                        const meta = getRawLocalState(raw);
-                        if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) continue;
-
-                        const pzType = hasPistonAnim ? get(x, y, z + 1) : ((z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1));
-                        const nzType = hasPistonAnim ? get(x, y, z - 1) : ((z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, z - 1));
-                        const pzBlocked = (pzType !== 0 && isOpaqueBlock[pzType] === 1);
-                        const nzBlocked = (nzType !== 0 && isOpaqueBlock[nzType] === 1);
-                        if (pzBlocked && nzBlocked) continue;
-
-                        const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
-                        const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
-                        const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
-                        const myCs = cullSameBlock[type];
-
-                        const showPz = !pzBlocked && shouldShowFace(type, myOp, myCs, pzType, x, y, z + 1);
-                        const showNz = !nzBlocked && shouldShowFace(type, myOp, myCs, nzType, x, y, z - 1);
-                        if (!showPz && !showNz) continue;
-
-                        const mats = getBlockMaterialsFast(type, meta);
-                        if (!mats) continue;
-
-                        const cellIdx = rowOff | x;
-                        const bCellIdx = (z << 4) | x;
-                        const cellBiomeShift = biomeTintTable
-                            ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
-                                ? (15 << 16)
-                                : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
-                            : 0;
-
-                        if (showPz) {
-                            const baseMat = mats[4] || mats[0];
-                            const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
-                            const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            const aoPack = computeFaceAOPack(4, x, y, z);
-                            _greedyMaskPos[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y, z + 1);
-                            hasPos = true;
-                        }
-
-                        if (showNz) {
-                            const baseMat = mats[5] || mats[0];
-                            const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
-                            const bShift = matUsesBiomeTint(m) ? cellBiomeShift : 0;
-                            const aoPack = computeFaceAOPack(5, x, y, z);
-                            _greedyMaskNeg[cellIdx] = (getGreedyMatId(m) << 20) | bShift | (aoPack << 8) | getLightLevel(x, y, z - 1);
-                            hasNeg = true;
+                            if (showNx) {
+                                const baseMat = mats[1] || mats[0];
+                                const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
+                                const mId = getGreedyMatId(m);
+                                const bShift = _greedyMatUsesBiome[mId] ? cellBiomeShift : 0;
+                                const aoPack = computeFaceAOPack(1, x, y, z);
+                                const nxLight = (x > 0) ? lightMap[vIdx - STRIDE_X] : getLightLevel(-1, y, z);
+                                _greedyMaskNeg[cellIdx] = (mId << 20) | bShift | (aoPack << 8) | nxLight;
+                                hasNeg = true;
+                            }
                         }
                     }
+
+                    if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 0, x, secMinY);
+                    if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 1, x, secMinY);
                 }
 
-                if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 4, z, secMinY);
-                if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 5, z, secMinY);
+                // 1-C. Z軸スライス（完全不透明塊は z=0, 15 のみ・両隣不透明セルを即スキップ）
+                for (let z = 0; z < CH_S; z = (z + sliceStep) | 0) {
+                    let hasPos = false;
+                    let hasNeg = false;
+                    const zShift = z << 8;
+
+                    for (let ly = 0; ly < vSizeXZ; ly = (ly + 1) | 0) {
+                        const y = secMinY + ly;
+                        const rowOff = ly << 4;
+                        for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                            const vIdx = y | zShift | (x << 12);
+                            const raw = (hasPistonAnim && isCoordHiddenByAnimation(baseX + x, BEDROCK_LEVEL + y, baseZ + z)) ? 0 : voxelData[vIdx];
+                            if (raw === 0) continue;
+
+                            const type = getRawBlockId(raw);
+                            const meta = getRawLocalState(raw);
+                            if (isGreedyCubeBlock[type] === 0 || (isLogBlock[type] === 1 && meta !== 0)) continue;
+
+                            const pzType = hasPistonAnim ? get(x, y, z + 1) : ((z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1));
+                            const nzType = hasPistonAnim ? get(x, y, z - 1) : ((z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, z - 1));
+                            const pzBlocked = (pzType !== 0 && isOpaqueBlock[pzType] === 1);
+                            const nzBlocked = (nzType !== 0 && isOpaqueBlock[nzType] === 1);
+                            if (pzBlocked && nzBlocked) continue;
+
+                            const isLeaf = !!(isLeavesBlock && isLeavesBlock[type] === 1);
+                            const isInnerLeaf = isLeaf && isInnerLeafAt(x, y, z);
+                            const myOp = isInnerLeaf ? 1 : isOpaqueBlock[type];
+                            const myCs = cullSameBlock[type];
+
+                            const showPz = !pzBlocked && shouldShowFace(type, myOp, myCs, pzType, x, y, z + 1);
+                            const showNz = !nzBlocked && shouldShowFace(type, myOp, myCs, nzType, x, y, z - 1);
+                            if (!showPz && !showNz) continue;
+
+                            const mats = getBlockMaterialsFast(type, meta);
+                            if (!mats) continue;
+
+                            const cellIdx = rowOff | x;
+                            const bCellIdx = (z << 4) | x;
+                            const cellBiomeShift = biomeTintTable
+                                ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bCellIdx] === 0)
+                                    ? (15 << 16)
+                                    : (((biomeTintTable.ids[bCellIdx] + 1) & 15) << 16))
+                                : 0;
+
+                            if (showPz) {
+                                const baseMat = mats[4] || mats[0];
+                                const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
+                                const mId = getGreedyMatId(m);
+                                const bShift = _greedyMatUsesBiome[mId] ? cellBiomeShift : 0;
+                                const aoPack = computeFaceAOPack(4, x, y, z);
+                                const pzLight = (z < 15) ? lightMap[vIdx + STRIDE_Z] : getLightLevel(x, y, 16);
+                                _greedyMaskPos[cellIdx] = (mId << 20) | bShift | (aoPack << 8) | pzLight;
+                                hasPos = true;
+                            }
+
+                            if (showNz) {
+                                const baseMat = mats[5] || mats[0];
+                                const m = isInnerLeaf ? getOpaqueLeafMaterial(baseMat) : baseMat;
+                                const mId = getGreedyMatId(m);
+                                const bShift = _greedyMatUsesBiome[mId] ? cellBiomeShift : 0;
+                                const aoPack = computeFaceAOPack(5, x, y, z);
+                                const nzLight = (z > 0) ? lightMap[vIdx - STRIDE_Z] : getLightLevel(x, y, -1);
+                                _greedyMaskNeg[cellIdx] = (mId << 20) | bShift | (aoPack << 8) | nzLight;
+                                hasNeg = true;
+                            }
+                        }
+                    }
+
+                    if (hasPos) runGreedySlice(_greedyMaskPos, CH_S, vSizeXZ, 4, z, secMinY);
+                    if (hasNeg) runGreedySlice(_greedyMaskNeg, CH_S, vSizeXZ, 5, z, secMinY);
+                }
             }
 
-            // PASS 1.5: SNOW_LAYER 専用 2D/1D Greedy Meshing（底面不透明カリング・隣接雪側面カリング）
-            const SNOW_LAYER_ID = BLOCK_TYPES.SNOW_LAYER | 0;
-            if (SNOW_LAYER_ID > 0) {
+            // PASS 1.5: SNOW_LAYER 専用 2D/1D Greedy Meshing（雪ブロックが存在するセクションのみ実行）
+            if (hasAnySnow && SNOW_LAYER_ID > 0) {
                 const snowMats = getBlockMaterialsFast(SNOW_LAYER_ID, 0);
                 const snowMat = Array.isArray(snowMats) ? snowMats[0] : snowMats;
                 if (snowMat) {
@@ -2079,370 +2214,383 @@ export function createChunkMesher(deps) {
             batch.iCount = i0 + 6;
         };
 
-        // PASS 2: カスタム形状＆横向き原木（このセクション内のみ）
-        for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+        if (useInstancing) {
+            for (let x = 0; x < CH_S; x = (x + 1) | 0) {
+                const wx = baseX + x;
+                const xOff = x << 12;
+                const xCol = x << 4;
+                for (let z = 0; z < CH_S; z = (z + 1) | 0) {
+                    const colMax = _secColMaxY[xCol | z];
+                    if (colMax < 0) continue;
+                    const colMin = _secColMinY[xCol | z];
+                    const wz = baseZ + z;
+                    const colBase = xOff | (z << 8);
+                    for (let y = colMin; y <= colMax; y = (y + 1) | 0) {
+                        const vIdx = colBase | y;
+                        const raw = (hasPistonAnim && isCoordHiddenByAnimation(wx, BEDROCK_LEVEL + y, wz)) ? 0 : voxelData[vIdx];
+                        if (raw === 0) continue;
+                        if (isCustomGeometryBlock[getRawBlockId(raw)] === 1) {
+                            _syncCustomIdx[syncCustomCount++] = vIdx;
+                        }
+                    }
+                }
+            }
+        }
+
+        // PASS 2: カスタム形状＆横向き原木（PASS 1 で収集した対象セルのみピンポイント処理）
+        for (let ci = 0; ci < syncCustomCount; ci++) {
+            const vIdx = _syncCustomIdx[ci];
+            const raw = voxelData[vIdx];
+            if (raw === 0) continue;
+
+            const y = vIdx & 255;
+            const z = (vIdx >> 8) & 15;
+            const x = vIdx >> 12;
             const wx = baseX + x;
-            const xOff = x << 12;
-            const xCol = x << 4;
+            const wz = baseZ + z;
 
-            for (let z = 0; z < CH_S; z = (z + 1) | 0) {
-                const colMax = _secColMaxY[xCol | z];
-                if (colMax < 0) continue;
-                const colMin = _secColMinY[xCol | z];
+            const type = getRawBlockId(raw);
+            const meta = getRawLocalState(raw);
 
-                const wz = baseZ + z;
-                const colBase = xOff | (z << 8);
+            if (isCustomGeometryBlock[type] === 1) {
+                const cfg = blockConfigFastArray[type];
+                if (!cfg) continue;
 
-                for (let y = colMin; y <= colMax; y = (y + 1) | 0) {
-                    const vIdx = colBase | y;
-                    const raw = (hasPistonAnim && isCoordHiddenByAnimation(wx, BEDROCK_LEVEL + y, wz)) ? 0 : voxelData[vIdx];
-                    if (raw === 0) continue;
+                const gType = cfg.geometryType;
+                const isLiquid = (gType === "water");
+                if (isLiquid) {
+                    const allMats = getBlockMaterialsFast(type, meta);
+                    const targetMat = allMats ? allMats[0] : null;
+                    if (!targetMat) continue;
 
-                    const type = getRawBlockId(raw);
-                    const meta = getRawLocalState(raw);
-                    if (!useInstancing && type === BLOCK_TYPES.SNOW_LAYER) continue;
+                    const isWaterBlock = (type === BLOCK_TYPES.WATER || cfg.isWater === true);
+                    const targetBatchMap = isWaterBlock ? _waterBatchMap : _opaqueBatchMap;
+                    const wy = BEDROCK_LEVEL + y;
+                    const lySec = y - yStart;
+                    const aboveType = (y < CH_H - 1) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
+                    const upSame = (aboveType === type);
+                    const upOccludes = isLiquidOccludedById(aboveType);
+                    const myRank = (upSame || upOccludes) ? 9 : ((((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)));
 
-                    if (isCustomGeometryBlock[type] === 1) {
-                        const cfg = blockConfigFastArray[type];
-                        if (!cfg) continue;
+                    const bLiqIdx = (z << 4) | x;
+                    const bIdxVal = (biomeTintTable && cfg.biomeTint)
+                        ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bLiqIdx] === 0)
+                            ? 15
+                            : ((biomeTintTable.ids[bLiqIdx] + 1) & 15))
+                        : 0;
 
-                        const gType = cfg.geometryType;
-                        const isLiquid = (gType === "water");
-                        if (isLiquid) {
-                            const allMats = getBlockMaterialsFast(type, meta);
-                            const targetMat = allMats ? allMats[0] : null;
-                            if (!targetMat) continue;
+                    let h00, h10, h11, h01;
+                    if (upSame || upOccludes) {
+                        h00 = h10 = h11 = h01 = 1.0;
+                    } else {
+                        h00 = computeLiquidCornerHeightSync(x, y, z, type);
+                        h10 = computeLiquidCornerHeightSync(x + 1, y, z, type);
+                        h11 = computeLiquidCornerHeightSync(x + 1, y, z + 1, type);
+                        h01 = computeLiquidCornerHeightSync(x, y, z + 1, type);
 
-                            const isWaterBlock = (type === BLOCK_TYPES.WATER || cfg.isWater === true);
-                            const targetBatchMap = isWaterBlock ? _waterBatchMap : _opaqueBatchMap;
-                            const wy = BEDROCK_LEVEL + y;
-                            const lySec = y - yStart;
-                            const aboveType = (y < CH_H - 1) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
-                            const upSame = (aboveType === type);
-                            const upOccludes = isLiquidOccludedById(aboveType);
-                            const myRank = (upSame || upOccludes) ? 9 : ((((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)));
-
-                            const bLiqIdx = (z << 4) | x;
-                            const bIdxVal = (biomeTintTable && cfg.biomeTint)
-                                ? ((biomeTintTable.pureFlags && biomeTintTable.pureFlags[bLiqIdx] === 0)
-                                    ? 15
-                                    : ((biomeTintTable.ids[bLiqIdx] + 1) & 15))
-                                : 0;
-
-                            let h00, h10, h11, h01;
-                            if (upSame || upOccludes) {
-                                h00 = h10 = h11 = h01 = 1.0;
-                            } else {
-                                h00 = computeLiquidCornerHeightSync(x, y, z, type);
-                                h10 = computeLiquidCornerHeightSync(x + 1, y, z, type);
-                                h11 = computeLiquidCornerHeightSync(x + 1, y, z + 1, type);
-                                h01 = computeLiquidCornerHeightSync(x, y, z + 1, type);
-
-                                const flatRef = LIQUID_HEIGHTS[myRank] || 0.88;
-                                const isFlatTop = (
-                                    Math.abs(h00 - flatRef) < 1e-4 &&
-                                    Math.abs(h10 - flatRef) < 1e-4 &&
-                                    Math.abs(h11 - flatRef) < 1e-4 &&
-                                    Math.abs(h01 - flatRef) < 1e-4
-                                );
-                                if (isFlatTop) {
-                                    const sid = getLiquidStyleId(targetMat, flatRef, FACE_FW[2] * 255.0, isWaterBlock);
-                                    _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y + 1, z);
-                                    liquidTopLayerMask |= (1 << lySec);
-                                } else {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 2, h00, bIdxVal, getLightLevel(x, y + 1, z), wx, wy, wz, h10, h11, h01);
-                                }
-                            }
-
-                            const belowType = (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0;
-                            if (belowType !== type && !isLiquidOccludedById(belowType)) {
-                                const sid = getLiquidStyleId(targetMat, 0.0, FACE_FW[3] * 255.0, isWaterBlock);
-                                _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y - 1, z);
-                                liquidBotLayerMask |= (1 << lySec);
-                            }
-
-                            const showSide = (nId) => (nId !== type && !isLiquidOccludedById(nId));
-                            if (x < 15) {
-                                if (showSide(getRawBlockId(voxelData[vIdx + STRIDE_X]))) {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(x + 1, y, z), wx, wy, wz, h11);
-                                }
-                            } else if (_boundaryVoxelGrid[7] !== null) {
-                                if (showSide(get(16, y, z))) {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(16, y, z), wx, wy, wz, h11);
-                                }
-                            }
-                            if (x > 0) {
-                                if (showSide(getRawBlockId(voxelData[vIdx - STRIDE_X]))) {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 1, h01, bIdxVal, getLightLevel(x - 1, y, z), wx, wy, wz, h00);
-                                }
-                            } else if (_boundaryVoxelGrid[1] !== null) {
-                                if (showSide(get(-1, y, z))) {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 1, h01, bIdxVal, getLightLevel(-1, y, z), wx, wy, wz, h00);
-                                }
-                            }
-                            if (z < 15) {
-                                if (showSide(getRawBlockId(voxelData[vIdx + STRIDE_Z]))) {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 4, h11, bIdxVal, getLightLevel(x, y, z + 1), wx, wy, wz, h01);
-                                }
-                            } else if (_boundaryVoxelGrid[5] !== null) {
-                                if (showSide(get(x, y, 16))) {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 4, h11, bIdxVal, getLightLevel(x, y, 16), wx, wy, wz, h01);
-                                }
-                            }
-                            if (z > 0) {
-                                if (showSide(getRawBlockId(voxelData[vIdx - STRIDE_Z]))) {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 5, h00, bIdxVal, getLightLevel(x, y, z - 1), wx, wy, wz, h10);
-                                }
-                            } else if (_boundaryVoxelGrid[3] !== null) {
-                                if (showSide(get(x, y, -1))) {
-                                    emitLiquidQuadSync(targetBatchMap, targetMat, 5, h00, bIdxVal, getLightLevel(x, y, -1), wx, wy, wz, h10);
-                                }
-                            }
-                            continue;
-                        }
-                        const cullAdj = cfg.cullAdjacentFaces !== false;
-                        const aboveType = (y < 255) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
-                        let visMask = 63;
-
-                        if (cullAdj) {
-                            const myOp = isOpaqueBlock[type];
-                            const myCs = cullSameBlock[type];
-                            visMask = 0;
-
-                            if (shouldShowFace(type, myOp, myCs, (x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(16, y, z))) visMask |= 1;
-                            if (shouldShowFace(type, myOp, myCs, (x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(-1, y, z))) visMask |= 2;
-                            if (shouldShowFace(type, myOp, myCs, aboveType)) visMask |= 4;
-                            if (shouldShowFace(type, myOp, myCs, (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0)) visMask |= 8;
-                            if (shouldShowFace(type, myOp, myCs, (z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, 16))) visMask |= 16;
-                            if (shouldShowFace(type, myOp, myCs, (z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, -1))) visMask |= 32;
-
-                            if (visMask === 0) continue;
-                        }
-
-                        const shapeMeta = resolveDynamicShapeMeta(type, cfg, meta, x, y, z, aboveType, get, getRawLocal);
-                        const transformMeta = getTransformMeta(type, meta);
-                        const bakedGroups = getBakedCustomTemplate(type, cfg, shapeMeta, transformMeta);
-                        if (!bakedGroups || bakedGroups.length === 0) continue;
-
-                        const allMats = getBlockMaterialsFast(type, meta);
-                        if (!allMats) continue;
-
-                        const wy = BEDROCK_LEVEL + y;
-
-                        let br = 255, bg = 255, bb = 255;
-                        if (biomeTintTable && cfg.biomeTint) {
-                            const ci = ((z << 4) | x) * 3;
-                            const arr = (cfg.biomeTint === "water" && biomeTintTable.waterCell)
-                                ? biomeTintTable.waterCell
-                                : ((cfg.biomeTint === "foliage") ? biomeTintTable.foliageCell : biomeTintTable.grassCell);
-                            br = arr[ci];
-                            bg = arr[ci + 1];
-                            bb = arr[ci + 2];
-                        }
-
-                        for (let g = 0, gLen = bakedGroups.length; g < gLen; g++) {
-                            const grp = bakedGroups[g];
-                            if (cullAdj && !cfg.isLadder && ((visMask >> grp.dir) & 1) === 0) continue;
-
-                            const targetMat = allMats[grp.matIdx] || allMats[0];
-                            if (!targetMat) continue;
-
-                            const customAtlasBind = getRuntimeAtlasBinding(targetMat);
-                            const batch = getOrAcquireBatch(_opaqueBatchMap, customAtlasBind ? customAtlasBind.atlasMat : targetMat);
-                            const vc = grp.vertCount;
-                            const ic = grp.idxCount;
-                            ensureBatchCapacity(batch, vc, ic);
-                            if (customAtlasBind) fillBatchAtlas(batch, batch.vCount, vc, customAtlasBind);
-
-                            let light;
-                            if (grp.useSelfLight) {
-                                light = getLightLevel(x, y, z);
-                            } else {
-                                const lnx = x + grp.wdx;
-                                const lny = y + grp.wdy;
-                                const lnz = z + grp.wdz;
-                                if (isOpaqueBlock[get(lnx, lny, lnz)] === 1) {
-                                    light = grp.cellReceivesLight
-                                        ? getLightLevel(x, y, z)
-                                        : sampleOpenNeighborLight(x, y, z, get, getLightLevel);
-                                } else {
-                                    light = getLightLevel(lnx, lny, lnz);
-                                }
-                            }
-                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
-                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
-                            let fwByte = (grp.fw255 + 0.5) | 0;
-                            if (sByte > 255) sByte = 255;
-                            if (bByte > 255) bByte = 255;
-                            if (fwByte > 255) fwByte = 255;
-
-                            const applyCustomAO = (
-                                !isLiquid &&
-                                cfg.collision !== false &&
-                                gType !== "cross" &&
-                                gType !== "fire" &&
-                                gType !== "vine" &&
-                                !cfg.isLadder
-                            );
-                            const isStairsBlock = (cfg.isStairs === true);
-
-                            const vBase = batch.vCount;
-                            const bPos = batch.pos;
-                            const bCol = batch.col;
-                            const bBCol = batch.bCol;
-                            const bUv = batch.uv;
-                            const bIdx = batch.idx;
-                            const gPos = grp.pos;
-
-                            let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
-                            let p = vBase * 3;
-                            for (let vi = 0, o = 0; vi < vc; vi++, o += 3) {
-                                const gx = gPos[o];
-                                const gy = gPos[o + 1];
-                                const gz = gPos[o + 2];
-                                let shByte = fwByte;
-                                if (applyCustomAO) {
-                                    const vAo = computeCustomVertexAO(x, y, z, gx, gy, gz, grp.wdx, grp.wdy, grp.wdz, isStairsBlock, getRawLocal, aoBitsTable);
-                                    if (vi === 0) ao0 = vAo;
-                                    else if (vi === 1) ao1 = vAo;
-                                    else if (vi === 2) ao2 = vAo;
-                                    else if (vi === 3) ao3 = vAo;
-                                    shByte = (grp.fw255 * AO_CURVE[vAo] + 0.5) | 0;
-                                    if (shByte > 255) shByte = 255;
-                                }
-                                bPos[p] = gx + wx;
-                                bPos[p + 1] = gy + wy;
-                                bPos[p + 2] = gz + wz;
-                                bCol[p] = sByte;
-                                bCol[p + 1] = bByte;
-                                bCol[p + 2] = shByte;
-                                bBCol[p] = br;
-                                bBCol[p + 1] = bg;
-                                bBCol[p + 2] = bb;
-                                p += 3;
-                            }
-
-                            bUv.set(grp.uv, vBase * 2);
-
-                            const gIdx = grp.idx;
-                            let ip = batch.iCount;
-                            if (
-                                applyCustomAO &&
-                                vc === 4 && ic === 6 &&
-                                ao0 + ao2 < ao1 + ao3 &&
-                                gIdx[0] === 0 && gIdx[1] === 1 && gIdx[2] === 2 &&
-                                gIdx[3] === 0 && gIdx[4] === 2 && gIdx[5] === 3
-                            ) {
-                                bIdx[ip++] = vBase + 1;
-                                bIdx[ip++] = vBase + 2;
-                                bIdx[ip++] = vBase + 3;
-                                bIdx[ip++] = vBase + 1;
-                                bIdx[ip++] = vBase + 3;
-                                bIdx[ip++] = vBase;
-                            } else {
-                                for (let k = 0; k < ic; k++) {
-                                    bIdx[ip++] = vBase + gIdx[k];
-                                }
-                            }
-
-                            batch.vCount = vBase + vc;
-                            batch.iCount = ip;
-                        }
-                        continue;
-                    }
-
-                    if (isLogBlock[type] === 1 && meta !== 0 && !useInstancing) {
-                        const myOp = isOpaqueBlock[type];
-                        const myCs = cullSameBlock[type];
-                        let visMask = 0;
-                        if (shouldShowFace(type, myOp, myCs, (x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z), x + 1, y, z)) visMask |= 1;
-                        if (shouldShowFace(type, myOp, myCs, (x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(x - 1, y, z), x - 1, y, z)) visMask |= 2;
-                        if (shouldShowFace(type, myOp, myCs, (y < 255) ? getRawBlockId(voxelData[vIdx + 1]) : 0, x, y + 1, z)) visMask |= 4;
-                        if (shouldShowFace(type, myOp, myCs, (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0, x, y - 1, z)) visMask |= 8;
-                        if (shouldShowFace(type, myOp, myCs, (z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1), x, y, z + 1)) visMask |= 16;
-                        if (shouldShowFace(type, myOp, myCs, (z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, z - 1), x, y, z - 1)) visMask |= 32;
-                        if (visMask === 0) continue;
-
-                        const logMat = getLogRotationMatrixReadOnly(meta);
-                        _r1.extractRotation(logMat);
-                        const baseMats = getBlockMaterialsFast(type);
-                        if (!baseMats) continue;
-                        const wy = BEDROCK_LEVEL + y;
-
-                        for (let faceIdx = 0; faceIdx < 6; faceIdx++) {
-                            const offset = faceIdx * 12;
-                            _n1.set(CUBE_NORMALS[offset], CUBE_NORMALS[offset + 1], CUBE_NORMALS[offset + 2]).applyMatrix4(_r1);
-                            const wNX = Math.round(_n1.x), wNY = Math.round(_n1.y), wNZ = Math.round(_n1.z);
-                            const wBit = (wNX > 0) ? 0 : (wNX < 0) ? 1 : (wNY > 0) ? 2 : (wNY < 0) ? 3 : (wNZ > 0) ? 4 : 5;
-                            if (((visMask >> wBit) & 1) === 0) continue;
-
-                            const targetMat = baseMats[faceIdx] || baseMats[0];
-                            if (!targetMat) continue;
-
-                            const logAtlasBind = getRuntimeAtlasBinding(targetMat);
-                            const batch = getOrAcquireBatch(_opaqueBatchMap, logAtlasBind ? logAtlasBind.atlasMat : targetMat);
-                            ensureBatchCapacity(batch, 4, 6);
-                            if (logAtlasBind) fillBatchAtlas(batch, batch.vCount, 4, logAtlasBind);
-
-                            const fw255 = ((wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65) * 255.0;
-                            const light = getLightLevel(x + wNX, y + wNY, z + wNZ);
-                            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
-                            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
-                            if (sByte > 255) sByte = 255;
-                            if (bByte > 255) bByte = 255;
-
-                            const vBase = batch.vCount;
-                            let p = vBase * 3;
-                            const bPos = batch.pos;
-                            const bCol = batch.col;
-                            const bBCol = batch.bCol;
-
-                            let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
-                            for (let vi = 0, j = 0; vi < 4; vi++, j += 3) {
-                                const oj = offset + j;
-                                _v1.set(CUBE_VERTICES[oj], CUBE_VERTICES[oj + 1], CUBE_VERTICES[oj + 2]).applyMatrix4(logMat);
-                                const vAo = computeCustomVertexAO(x, y, z, _v1.x, _v1.y, _v1.z, wNX, wNY, wNZ, false, getRawLocal, aoBitsTable);
-                                if (vi === 0) ao0 = vAo;
-                                else if (vi === 1) ao1 = vAo;
-                                else if (vi === 2) ao2 = vAo;
-                                else ao3 = vAo;
-                                let shByte = (fw255 * AO_CURVE[vAo] + 0.5) | 0;
-                                if (shByte > 255) shByte = 255;
-
-                                bPos[p] = _v1.x + wx;
-                                bPos[p + 1] = _v1.y + wy;
-                                bPos[p + 2] = _v1.z + wz;
-                                bCol[p] = sByte;
-                                bCol[p + 1] = bByte;
-                                bCol[p + 2] = shByte;
-                                bBCol[p] = 255;
-                                bBCol[p + 1] = 255;
-                                bBCol[p + 2] = 255;
-                                p += 3;
-                            }
-
-                            batch.uv.set(CUBE_UVS, vBase * 2);
-                            const i0 = batch.iCount;
-                            if (ao0 + ao2 < ao1 + ao3) {
-                                batch.idx[i0] = vBase + 1;
-                                batch.idx[i0 + 1] = vBase + 2;
-                                batch.idx[i0 + 2] = vBase + 3;
-                                batch.idx[i0 + 3] = vBase + 1;
-                                batch.idx[i0 + 4] = vBase + 3;
-                                batch.idx[i0 + 5] = vBase;
-                            } else {
-                                batch.idx[i0] = vBase;
-                                batch.idx[i0 + 1] = vBase + 1;
-                                batch.idx[i0 + 2] = vBase + 2;
-                                batch.idx[i0 + 3] = vBase;
-                                batch.idx[i0 + 4] = vBase + 2;
-                                batch.idx[i0 + 5] = vBase + 3;
-                            }
-
-                            batch.vCount = vBase + 4;
-                            batch.iCount = i0 + 6;
+                        const flatRef = LIQUID_HEIGHTS[myRank] || 0.88;
+                        const isFlatTop = (
+                            Math.abs(h00 - flatRef) < 1e-4 &&
+                            Math.abs(h10 - flatRef) < 1e-4 &&
+                            Math.abs(h11 - flatRef) < 1e-4 &&
+                            Math.abs(h01 - flatRef) < 1e-4
+                        );
+                        if (isFlatTop) {
+                            const sid = getLiquidStyleId(targetMat, flatRef, FACE_FW[2] * 255.0, isWaterBlock);
+                            _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y + 1, z);
+                            liquidTopLayerMask |= (1 << lySec);
+                        } else {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 2, h00, bIdxVal, getLightLevel(x, y + 1, z), wx, wy, wz, h10, h11, h01);
                         }
                     }
+
+                    const belowType = (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0;
+                    if (belowType !== type && !isLiquidOccludedById(belowType)) {
+                        const sid = getLiquidStyleId(targetMat, 0.0, FACE_FW[3] * 255.0, isWaterBlock);
+                        _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y - 1, z);
+                        liquidBotLayerMask |= (1 << lySec);
+                    }
+
+                    const showSide = (nId) => (nId !== type && !isLiquidOccludedById(nId));
+                    if (x < 15) {
+                        if (showSide(getRawBlockId(voxelData[vIdx + STRIDE_X]))) {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(x + 1, y, z), wx, wy, wz, h11);
+                        }
+                    } else if (_boundaryVoxelGrid[7] !== null) {
+                        if (showSide(get(16, y, z))) {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(16, y, z), wx, wy, wz, h11);
+                        }
+                    }
+                    if (x > 0) {
+                        if (showSide(getRawBlockId(voxelData[vIdx - STRIDE_X]))) {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 1, h01, bIdxVal, getLightLevel(x - 1, y, z), wx, wy, wz, h00);
+                        }
+                    } else if (_boundaryVoxelGrid[1] !== null) {
+                        if (showSide(get(-1, y, z))) {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 1, h01, bIdxVal, getLightLevel(-1, y, z), wx, wy, wz, h00);
+                        }
+                    }
+                    if (z < 15) {
+                        if (showSide(getRawBlockId(voxelData[vIdx + STRIDE_Z]))) {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 4, h11, bIdxVal, getLightLevel(x, y, z + 1), wx, wy, wz, h01);
+                        }
+                    } else if (_boundaryVoxelGrid[5] !== null) {
+                        if (showSide(get(x, y, 16))) {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 4, h11, bIdxVal, getLightLevel(x, y, 16), wx, wy, wz, h01);
+                        }
+                    }
+                    if (z > 0) {
+                        if (showSide(getRawBlockId(voxelData[vIdx - STRIDE_Z]))) {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 5, h00, bIdxVal, getLightLevel(x, y, z - 1), wx, wy, wz, h10);
+                        }
+                    } else if (_boundaryVoxelGrid[3] !== null) {
+                        if (showSide(get(x, y, -1))) {
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 5, h00, bIdxVal, getLightLevel(x, y, -1), wx, wy, wz, h10);
+                        }
+                    }
+                    continue;
+                }
+                const cullAdj = cfg.cullAdjacentFaces !== false;
+                const aboveType = (y < 255) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
+                let visMask = 63;
+
+                if (cullAdj) {
+                    const myOp = isOpaqueBlock[type];
+                    const myCs = cullSameBlock[type];
+                    visMask = 0;
+
+                    if (shouldShowFace(type, myOp, myCs, (x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(16, y, z))) visMask |= 1;
+                    if (shouldShowFace(type, myOp, myCs, (x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(-1, y, z))) visMask |= 2;
+                    if (shouldShowFace(type, myOp, myCs, aboveType)) visMask |= 4;
+                    if (shouldShowFace(type, myOp, myCs, (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0)) visMask |= 8;
+                    if (shouldShowFace(type, myOp, myCs, (z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, 16))) visMask |= 16;
+                    if (shouldShowFace(type, myOp, myCs, (z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, -1))) visMask |= 32;
+
+                    if (visMask === 0) continue;
+                }
+
+                const shapeMeta = resolveDynamicShapeMeta(type, cfg, meta, x, y, z, aboveType, get, getRawLocal);
+                const transformMeta = getTransformMeta(type, meta);
+                const bakedGroups = getBakedCustomTemplate(type, cfg, shapeMeta, transformMeta);
+                if (!bakedGroups || bakedGroups.length === 0) continue;
+
+                const allMats = getBlockMaterialsFast(type, meta);
+                if (!allMats) continue;
+
+                const wy = BEDROCK_LEVEL + y;
+
+                let br = 255, bg = 255, bb = 255;
+                if (biomeTintTable && cfg.biomeTint) {
+                    const ci = ((z << 4) | x) * 3;
+                    const arr = (cfg.biomeTint === "water" && biomeTintTable.waterCell)
+                        ? biomeTintTable.waterCell
+                        : ((cfg.biomeTint === "foliage") ? biomeTintTable.foliageCell : biomeTintTable.grassCell);
+                    br = arr[ci];
+                    bg = arr[ci + 1];
+                    bb = arr[ci + 2];
+                }
+
+                for (let g = 0, gLen = bakedGroups.length; g < gLen; g++) {
+                    const grp = bakedGroups[g];
+                    if (cullAdj && !cfg.isLadder && ((visMask >> grp.dir) & 1) === 0) continue;
+
+                    const targetMat = allMats[grp.matIdx] || allMats[0];
+                    if (!targetMat) continue;
+
+                    const customAtlasBind = getRuntimeAtlasBinding(targetMat);
+                    const batch = getOrAcquireBatch(_opaqueBatchMap, customAtlasBind ? customAtlasBind.atlasMat : targetMat);
+                    const vc = grp.vertCount;
+                    const ic = grp.idxCount;
+                    ensureBatchCapacity(batch, vc, ic);
+                    if (customAtlasBind) fillBatchAtlas(batch, batch.vCount, vc, customAtlasBind);
+
+                    let light;
+                    if (grp.useSelfLight) {
+                        light = getLightLevel(x, y, z);
+                    } else {
+                        const lnx = x + grp.wdx;
+                        const lny = y + grp.wdy;
+                        const lnz = z + grp.wdz;
+                        if (isOpaqueBlock[get(lnx, lny, lnz)] === 1) {
+                            light = grp.cellReceivesLight
+                                ? getLightLevel(x, y, z)
+                                : sampleOpenNeighborLight(x, y, z, get, getLightLevel);
+                        } else {
+                            light = getLightLevel(lnx, lny, lnz);
+                        }
+                    }
+                    let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                    let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                    let fwByte = (grp.fw255 + 0.5) | 0;
+                    if (sByte > 255) sByte = 255;
+                    if (bByte > 255) bByte = 255;
+                    if (fwByte > 255) fwByte = 255;
+
+                    const applyCustomAO = (
+                        !isLiquid &&
+                        cfg.collision !== false &&
+                        gType !== "cross" &&
+                        gType !== "fire" &&
+                        gType !== "vine" &&
+                        !cfg.isLadder
+                    );
+                    const isStairsBlock = (cfg.isStairs === true);
+
+                    const vBase = batch.vCount;
+                    const bPos = batch.pos;
+                    const bCol = batch.col;
+                    const bBCol = batch.bCol;
+                    const bUv = batch.uv;
+                    const bIdx = batch.idx;
+                    const gPos = grp.pos;
+
+                    let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
+                    let p = vBase * 3;
+                    for (let vi = 0, o = 0; vi < vc; vi++, o += 3) {
+                        const gx = gPos[o];
+                        const gy = gPos[o + 1];
+                        const gz = gPos[o + 2];
+                        let shByte = fwByte;
+                        if (applyCustomAO) {
+                            const vAo = computeCustomVertexAO(x, y, z, gx, gy, gz, grp.wdx, grp.wdy, grp.wdz, isStairsBlock, getRawLocal, aoBitsTable);
+                            if (vi === 0) ao0 = vAo;
+                            else if (vi === 1) ao1 = vAo;
+                            else if (vi === 2) ao2 = vAo;
+                            else if (vi === 3) ao3 = vAo;
+                            shByte = (grp.fw255 * AO_CURVE[vAo] + 0.5) | 0;
+                            if (shByte > 255) shByte = 255;
+                        }
+                        bPos[p] = gx + wx;
+                        bPos[p + 1] = gy + wy;
+                        bPos[p + 2] = gz + wz;
+                        bCol[p] = sByte;
+                        bCol[p + 1] = bByte;
+                        bCol[p + 2] = shByte;
+                        bBCol[p] = br;
+                        bBCol[p + 1] = bg;
+                        bBCol[p + 2] = bb;
+                        p += 3;
+                    }
+
+                    bUv.set(grp.uv, vBase * 2);
+
+                    const gIdx = grp.idx;
+                    let ip = batch.iCount;
+                    if (
+                        applyCustomAO &&
+                        vc === 4 && ic === 6 &&
+                        ao0 + ao2 < ao1 + ao3 &&
+                        gIdx[0] === 0 && gIdx[1] === 1 && gIdx[2] === 2 &&
+                        gIdx[3] === 0 && gIdx[4] === 2 && gIdx[5] === 3
+                    ) {
+                        bIdx[ip++] = vBase + 1;
+                        bIdx[ip++] = vBase + 2;
+                        bIdx[ip++] = vBase + 3;
+                        bIdx[ip++] = vBase + 1;
+                        bIdx[ip++] = vBase + 3;
+                        bIdx[ip++] = vBase;
+                    } else {
+                        for (let k = 0; k < ic; k++) {
+                            bIdx[ip++] = vBase + gIdx[k];
+                        }
+                    }
+
+                    batch.vCount = vBase + vc;
+                    batch.iCount = ip;
+                }
+                continue;
+            }
+
+            if (isLogBlock[type] === 1 && meta !== 0 && !useInstancing) {
+                const myOp = isOpaqueBlock[type];
+                const myCs = cullSameBlock[type];
+                let visMask = 0;
+                if (shouldShowFace(type, myOp, myCs, (x < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_X]) : get(x + 1, y, z), x + 1, y, z)) visMask |= 1;
+                if (shouldShowFace(type, myOp, myCs, (x > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_X]) : get(x - 1, y, z), x - 1, y, z)) visMask |= 2;
+                if (shouldShowFace(type, myOp, myCs, (y < 255) ? getRawBlockId(voxelData[vIdx + 1]) : 0, x, y + 1, z)) visMask |= 4;
+                if (shouldShowFace(type, myOp, myCs, (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0, x, y - 1, z)) visMask |= 8;
+                if (shouldShowFace(type, myOp, myCs, (z < 15) ? getRawBlockId(voxelData[vIdx + STRIDE_Z]) : get(x, y, z + 1), x, y, z + 1)) visMask |= 16;
+                if (shouldShowFace(type, myOp, myCs, (z > 0) ? getRawBlockId(voxelData[vIdx - STRIDE_Z]) : get(x, y, z - 1), x, y, z - 1)) visMask |= 32;
+                if (visMask === 0) continue;
+
+                const logMat = getLogRotationMatrixReadOnly(meta);
+                _r1.extractRotation(logMat);
+                const baseMats = getBlockMaterialsFast(type);
+                if (!baseMats) continue;
+                const wy = BEDROCK_LEVEL + y;
+
+                for (let faceIdx = 0; faceIdx < 6; faceIdx++) {
+                    const offset = faceIdx * 12;
+                    _n1.set(CUBE_NORMALS[offset], CUBE_NORMALS[offset + 1], CUBE_NORMALS[offset + 2]).applyMatrix4(_r1);
+                    const wNX = Math.round(_n1.x), wNY = Math.round(_n1.y), wNZ = Math.round(_n1.z);
+                    const wBit = (wNX > 0) ? 0 : (wNX < 0) ? 1 : (wNY > 0) ? 2 : (wNY < 0) ? 3 : (wNZ > 0) ? 4 : 5;
+                    if (((visMask >> wBit) & 1) === 0) continue;
+
+                    const targetMat = baseMats[faceIdx] || baseMats[0];
+                    if (!targetMat) continue;
+
+                    const logAtlasBind = getRuntimeAtlasBinding(targetMat);
+                    const batch = getOrAcquireBatch(_opaqueBatchMap, logAtlasBind ? logAtlasBind.atlasMat : targetMat);
+                    ensureBatchCapacity(batch, 4, 6);
+                    if (logAtlasBind) fillBatchAtlas(batch, batch.vCount, 4, logAtlasBind);
+
+                    const fw255 = ((wNY > 0) ? 1.0 : (wNY < 0) ? 0.5 : (Math.abs(wNX) > 0) ? 0.8 : 0.65) * 255.0;
+                    const light = getLightLevel(x + wNX, y + wNY, z + wNZ);
+                    let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                    let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
+                    if (sByte > 255) sByte = 255;
+                    if (bByte > 255) bByte = 255;
+
+                    const vBase = batch.vCount;
+                    let p = vBase * 3;
+                    const bPos = batch.pos;
+                    const bCol = batch.col;
+                    const bBCol = batch.bCol;
+
+                    let ao0 = 3, ao1 = 3, ao2 = 3, ao3 = 3;
+                    for (let vi = 0, j = 0; vi < 4; vi++, j += 3) {
+                        const oj = offset + j;
+                        _v1.set(CUBE_VERTICES[oj], CUBE_VERTICES[oj + 1], CUBE_VERTICES[oj + 2]).applyMatrix4(logMat);
+                        const vAo = computeCustomVertexAO(x, y, z, _v1.x, _v1.y, _v1.z, wNX, wNY, wNZ, false, getRawLocal, aoBitsTable);
+                        if (vi === 0) ao0 = vAo;
+                        else if (vi === 1) ao1 = vAo;
+                        else if (vi === 2) ao2 = vAo;
+                        else ao3 = vAo;
+                        let shByte = (fw255 * AO_CURVE[vAo] + 0.5) | 0;
+                        if (shByte > 255) shByte = 255;
+
+                        bPos[p] = _v1.x + wx;
+                        bPos[p + 1] = _v1.y + wy;
+                        bPos[p + 2] = _v1.z + wz;
+                        bCol[p] = sByte;
+                        bCol[p + 1] = bByte;
+                        bCol[p + 2] = shByte;
+                        bBCol[p] = 255;
+                        bBCol[p + 1] = 255;
+                        bBCol[p + 2] = 255;
+                        p += 3;
+                    }
+
+                    batch.uv.set(CUBE_UVS, vBase * 2);
+                    const i0 = batch.iCount;
+                    if (ao0 + ao2 < ao1 + ao3) {
+                        batch.idx[i0] = vBase + 1;
+                        batch.idx[i0 + 1] = vBase + 2;
+                        batch.idx[i0 + 2] = vBase + 3;
+                        batch.idx[i0 + 3] = vBase + 1;
+                        batch.idx[i0 + 4] = vBase + 3;
+                        batch.idx[i0 + 5] = vBase;
+                    } else {
+                        batch.idx[i0] = vBase;
+                        batch.idx[i0 + 1] = vBase + 1;
+                        batch.idx[i0 + 2] = vBase + 2;
+                        batch.idx[i0 + 3] = vBase;
+                        batch.idx[i0 + 4] = vBase + 2;
+                        batch.idx[i0 + 5] = vBase + 3;
+                    }
+
+                    batch.vCount = vBase + 4;
+                    batch.iCount = i0 + 6;
                 }
             }
         }
@@ -3434,8 +3582,10 @@ export function createChunkMesher(deps) {
 
         releaseBatchMap(_opaqueBatchMap);
         releaseBatchMap(_waterBatchMap);
-        _greedyMatToId.clear();
-        _greedyIdToMat.length = 1;
+        if (_greedyIdToMat.length >= 3800) {
+            _greedyMatToId.clear();
+            _greedyIdToMat.length = 1;
+        }
         _liquidStyleMap.clear();
         _liquidStyles.length = 1;
         let liquidTopLayerMask = 0;
@@ -3839,7 +3989,7 @@ export function createChunkMesher(deps) {
        * mesh_worker.js の出力からチャンク Object3D を組み立てる（メインスレッド負荷を最小化）
        * @param {boolean} mergeFarSections - true の場合、16セクションを統合しつつ遠方カスタム詳細を分離管理
        */
-    function assembleChunkFromWorkerResult(cx, cz, voxelData, lightMap, workerResult, useFadeIn = false, mergeFarSections = false) {
+    function assembleChunkFromWorkerResult(cx, cz, voxelData, lightMap, workerResult, useFadeIn = false, mergeFarSections = false, useFarRegionBatching = false) {
         const baseX = cx * CH_S;
         const baseZ = cz * CH_S;
         const container = new THREE.Object3D();
@@ -3952,28 +4102,35 @@ export function createChunkMesher(deps) {
 
             const ms = workerResult.mergedSurface;
             if (ms) {
-                if (ms.cube) {
-                    const m = buildCubeMeshFromWorkerPayload(ms.cube, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 0);
-                    if (m) {
-                        ensureMergedGroup().add(m);
-                        if (ms.minY < mergedMinY) mergedMinY = ms.minY;
-                        if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                if (useFarRegionBatching && !useFadeIn && (ms.cube || ms.water || ms.translucent)) {
+                    ensureMergedGroup();
+                    if (ms.minY < mergedMinY) mergedMinY = ms.minY;
+                    if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                    container.userData.farRegionPayload = ms;
+                } else {
+                    if (ms.cube) {
+                        const m = buildCubeMeshFromWorkerPayload(ms.cube, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 0);
+                        if (m) {
+                            ensureMergedGroup().add(m);
+                            if (ms.minY < mergedMinY) mergedMinY = ms.minY;
+                            if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                        }
                     }
-                }
-                if (ms.water) {
-                    const m = buildCubeMeshFromWorkerPayload(ms.water, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 10);
-                    if (m) {
-                        ensureMergedGroup().add(m);
-                        if (ms.minY < mergedMinY) mergedMinY = ms.minY;
-                        if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                    if (ms.water) {
+                        const m = buildCubeMeshFromWorkerPayload(ms.water, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 10);
+                        if (m) {
+                            ensureMergedGroup().add(m);
+                            if (ms.minY < mergedMinY) mergedMinY = ms.minY;
+                            if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                        }
                     }
-                }
-                if (ms.translucent) {
-                    const m = buildCubeMeshFromWorkerPayload(ms.translucent, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 11);
-                    if (m) {
-                        ensureMergedGroup().add(m);
-                        if (ms.minY < mergedMinY) mergedMinY = ms.minY;
-                        if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                    if (ms.translucent) {
+                        const m = buildCubeMeshFromWorkerPayload(ms.translucent, useFadeIn, baseX, baseZ, ms.minY, ms.maxY, 11);
+                        if (m) {
+                            ensureMergedGroup().add(m);
+                            if (ms.minY < mergedMinY) mergedMinY = ms.minY;
+                            if (ms.maxY > mergedMaxY) mergedMaxY = ms.maxY;
+                        }
                     }
                 }
             }
@@ -4038,9 +4195,14 @@ export function createChunkMesher(deps) {
         buildWorkerInitData,
         packWorkerChunkJob,
         assembleChunkFromWorkerResult,
+        getWorkerMaterialById(matId) {
+            return _workerMatRegistry[matId] || null;
+        },
         clearTemplateCache() {
             _bakedCustomTemplateCache.clear();
             _liquidFlatInfoCache.clear();
+            _greedyMatToId.clear();
+            _greedyIdToMat.length = 1;
             _rawAOBitsReady = false;
         }
     };
