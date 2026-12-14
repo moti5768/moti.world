@@ -2469,14 +2469,15 @@ function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = fal
     }
 }
 
-function processChunkQueue(isInitialBoost = false, isUnderLoad = false) {
+function processChunkQueue(isInitialBoost = false, isUnderLoad = false, isHighRefresh = false) {
     if (chunkQueue.length === 0 && priorityBuildQueue.length === 0 && MeshWorkerPool.readyCount === 0) return 0;
 
     const underLoad = !isInitialBoost && !!isUnderLoad;
-    const MAX_COMMITS_PER_FRAME = isInitialBoost ? 8 : (underLoad ? 1 : (CHUNK_VISIBLE_DISTANCE >= 12 ? 6 : 4));
-    const COMMIT_TIME_BUDGET = isInitialBoost ? 12.0 : (underLoad ? 1.5 : 4.5);
-    const TOTAL_TIME_BUDGET = isInitialBoost ? 14.0 : (underLoad ? 2.2 : 6.0);
-    const MAX_DISPATCH_LOOPS = isInitialBoost ? 12 : (underLoad ? 16 : 64);
+    const highHz = !isInitialBoost && !!isHighRefresh;
+    const MAX_COMMITS_PER_FRAME = isInitialBoost ? 8 : (underLoad ? 1 : (highHz ? 2 : (CHUNK_VISIBLE_DISTANCE >= 12 ? 6 : 4)));
+    const COMMIT_TIME_BUDGET = isInitialBoost ? 12.0 : (highHz ? (underLoad ? 0.8 : 1.8) : (underLoad ? 1.5 : 4.5));
+    const TOTAL_TIME_BUDGET = isInitialBoost ? 14.0 : (highHz ? (underLoad ? 1.2 : 2.6) : (underLoad ? 2.2 : 6.0));
+    const MAX_DISPATCH_LOOPS = isInitialBoost ? 12 : (highHz ? (underLoad ? 8 : 28) : (underLoad ? 16 : 64));
     const startTime = performance.now();
     let commitsProcessed = 0;
     let dispatchLoops = 0;
@@ -2485,10 +2486,10 @@ function processChunkQueue(isInitialBoost = false, isUnderLoad = false) {
     let decoDispatches = 0;
     let lightDispatches = 0;
     let meshDispatches = 0;
-    const MAX_WORKER_DISPATCH_PER_FRAME = underLoad ? 6 : 24;
-    const MAX_DECO_DISPATCH_PER_FRAME = underLoad ? 3 : 12;
-    const MAX_LIGHT_DISPATCH_PER_FRAME = underLoad ? 3 : 16;
-    const MAX_MESH_DISPATCH_PER_FRAME = underLoad ? 3 : 16;
+    const MAX_WORKER_DISPATCH_PER_FRAME = underLoad ? (highHz ? 4 : 6) : (highHz ? 12 : 24);
+    const MAX_DECO_DISPATCH_PER_FRAME = underLoad ? (highHz ? 2 : 3) : (highHz ? 6 : 12);
+    const MAX_LIGHT_DISPATCH_PER_FRAME = underLoad ? (highHz ? 2 : 3) : (highHz ? 8 : 16);
+    const MAX_MESH_DISPATCH_PER_FRAME = underLoad ? (highHz ? 2 : 3) : (highHz ? 8 : 16);
 
     const pCx = getChunkCoord(player.position.x);
     const pCz = getChunkCoord(player.position.z);
@@ -2949,11 +2950,11 @@ function unloadChunkByKey(hashKey) {
 /**
  * フレーム時間予算内で範囲外チャンクを滑らかにアンロードする（描画距離縮小・高速飛行スパイク防止）
  */
-function processChunkUnloadQueue() {
+function processChunkUnloadQueue(budgetMs = 2.0) {
     if (chunkUnloadQueue.length === 0) return;
 
     const MAX_UNLOADS_PER_FRAME = chunkUnloadQueue.length > 64 ? 24 : 6;
-    const UNLOAD_TIME_BUDGET = 2.0;
+    const UNLOAD_TIME_BUDGET = budgetMs;
     const startTime = performance.now();
     const pCx = getChunkCoord(player.position.x);
     const pCz = getChunkCoord(player.position.z);
@@ -7789,6 +7790,7 @@ function updateChunkFrustumCulling() {
 }
 
 let lastCpuFrameMs = 4.0;
+let emaFrameMs = 16.67;
 let maxFpsCap = 0;
 let lastRenderedFrameMs = 0;
 
@@ -7796,7 +7798,8 @@ function animate() {
     requestAnimationFrame(animate);
     const frameCpuStart = performance.now();
     if (maxFpsCap > 0) {
-        const minInterval = (1000.0 / maxFpsCap) - 1.5;
+        const targetMs = 1000.0 / maxFpsCap;
+        const minInterval = targetMs - Math.min(1.5, targetMs * 0.12);
         if ((frameCpuStart - lastRenderedFrameMs) < minInterval) {
             return;
         }
@@ -7805,8 +7808,12 @@ function animate() {
 
     let delta = clock.getDelta();
     const rawFrameMs = delta * 1000.0;
+    if (rawFrameMs >= 3.0 && rawFrameMs <= 50.0) {
+        emaFrameMs = emaFrameMs * 0.9 + rawFrameMs * 0.1;
+    }
     if (delta > 0.1) delta = 0.1; // タブ復帰・スパイク対策
     const now = frameCpuStart;
+    const isHighRefresh = (emaFrameMs < 11.5) && (maxFpsCap === 0 || maxFpsCap >= 90);
 
     const pCx = getChunkCoord(player.position.x);
     const pCz = getChunkCoord(player.position.z);
@@ -7961,30 +7968,36 @@ function animate() {
         lastFpsTime = now;
     }
 
-    // 4. -------- チャンク生成・アンロード & メッシュ再構築（1フレーム統合時間予算管理） --------
+    // 4. -------- チャンク生成・アンロード & メッシュ再構築（60Hz/120Hz 自動時間予算管理） --------
     updateChunks();
     const chunkPhaseStart = performance.now();
-    // VSync間隔(60Hz=16.7ms)を誤検知せず、実CPU処理時間(>10ms)または実フレーム落ち(>22ms)のみで負荷ブレーキ
-    const isFrameUnderLoad = (lastCpuFrameMs > 10.0) || (rawFrameMs > 22.0);
+    const isFrameUnderLoad = isHighRefresh
+        ? ((lastCpuFrameMs > 4.8) || (rawFrameMs > 11.5))
+        : ((lastCpuFrameMs > 10.0) || (rawFrameMs > 22.0));
     // 回路・ピストン・流体など視界内の動的変化を最優先で反映
-    processChunkUpdateQueue(isFrameUnderLoad ? 1.5 : 3.5);
-    processChunkUnloadQueue();
+    const updateBudget = isHighRefresh ? (isFrameUnderLoad ? 0.7 : 1.6) : (isFrameUnderLoad ? 1.5 : 3.5);
+    processChunkUpdateQueue(updateBudget);
+    processChunkUnloadQueue(isHighRefresh ? 0.8 : 2.0);
     let builtChunksThisFrame = 0;
-    if ((performance.now() - chunkPhaseStart) < (isFrameUnderLoad ? 2.5 : 6.5)) {
-        builtChunksThisFrame = processChunkQueue(false, isFrameUnderLoad);
+    const queueGateBudget = isHighRefresh ? (isFrameUnderLoad ? 1.2 : 2.8) : (isFrameUnderLoad ? 2.5 : 6.5);
+    if ((performance.now() - chunkPhaseStart) < queueGateBudget) {
+        builtChunksThisFrame = processChunkQueue(false, isFrameUnderLoad, isHighRefresh);
     }
     updateChunkFadeIns(now);
     chunkUpdateFrameTimer += delta;
     if (chunkUpdateFrameTimer > 0.016) {
-        const remPending = (isFrameUnderLoad ? 3.0 : 7.5) - (performance.now() - chunkPhaseStart);
-        if (pendingChunkUpdates.size > 0 && remPending > 0.8) {
-            processPendingChunkUpdates(Math.min(isFrameUnderLoad ? 1.0 : 3.0, remPending));
+        const pendingTotalBudget = isHighRefresh ? (isFrameUnderLoad ? 1.5 : 3.2) : (isFrameUnderLoad ? 3.0 : 7.5);
+        const pendingCap = isHighRefresh ? (isFrameUnderLoad ? 0.5 : 1.2) : (isFrameUnderLoad ? 1.0 : 3.0);
+        const remPending = pendingTotalBudget - (performance.now() - chunkPhaseStart);
+        if (pendingChunkUpdates.size > 0 && remPending > 0.4) {
+            processPendingChunkUpdates(Math.min(pendingCap, remPending));
         }
         chunkUpdateFrameTimer = 0;
     }
     chunkCacheEvictTimer += delta;
     if (chunkCacheEvictTimer > 0.25) {
-        const hitEvictBudget = evictDistantChunkCaches(curPCx, curPCz, isFrameUnderLoad ? 0.8 : 1.5);
+        const evictBudget = isHighRefresh ? (isFrameUnderLoad ? 0.4 : 0.7) : (isFrameUnderLoad ? 0.8 : 1.5);
+        const hitEvictBudget = evictDistantChunkCaches(curPCx, curPCz, evictBudget);
         chunkCacheEvictTimer = hitEvictBudget ? 0.20 : 0;
     }
 
@@ -8094,7 +8107,8 @@ function animate() {
     adjustCloudLayerDepth(null, camera);
 
     // 8. -------- チャンク単位 精密 AABB フラスタムカリング ＆ 遠景4x4リージョン同期 --------
-    FarRegionBatcher.flushDirtyRegions(isFrameUnderLoad ? 1.5 : 3.5);
+    const farRegionBudget = isHighRefresh ? (isFrameUnderLoad ? 0.6 : 1.3) : (isFrameUnderLoad ? 1.5 : 3.5);
+    FarRegionBatcher.flushDirtyRegions(farRegionBudget);
     updateChunkFrustumCulling();
     FarRegionBatcher.syncVisibility();
     EntityManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera, OcclusionCuller.getFrustum());
@@ -8755,7 +8769,7 @@ function applyHudScaleSetting(val) {
 }
 
 function applyFpsCapSetting(cap) {
-    maxFpsCap = (cap === 30 || cap === 60) ? cap : 0;
+    maxFpsCap = (cap === 30 || cap === 60 || cap === 120) ? cap : 0;
     lastRenderedFrameMs = 0;
 }
 

@@ -12,7 +12,7 @@ const LEGACY_STORAGE_KEY = "minecraft_js_settings_v1";
 const STORAGE_KEY = "minecraft_js_settings_v2";
 
 const CLOUD_MODES = Object.freeze(["fancy", "fast", "off"]);
-const FPS_CAPS = Object.freeze([0, 60, 30]);
+const FPS_CAPS = Object.freeze([0, 120, 60, 30]);
 const TOUCH_MODES = Object.freeze(["joystick_crosshair", "joystick_touch", "dpad_touch"]);
 const TOUCH_VIS_MODES = Object.freeze(["auto", "always", "hidden"]);
 
@@ -217,6 +217,7 @@ function formatCloudModeLabel(mode) {
 }
 
 function formatFpsCapLabel(cap) {
+    if (cap === 120) return "120 fps";
     if (cap === 60) return "60 fps";
     if (cap === 30) return "30 fps (省電力)";
     return "無制限";
