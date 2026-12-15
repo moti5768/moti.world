@@ -23,6 +23,19 @@ function getChestSideOffsets(facing) {
     return { ldx: -rdx, ldz: -rdz, rdx, rdz };
 }
 
+function getMatchingChestMeta(px, y, pz, blockId, facing, expectedType, getRaw) {
+    const raw = getRaw(px, y, pz);
+    if (raw <= 0 || getRawBlockId(raw) !== blockId) return -1;
+    const meta = getRawLocalState(raw);
+    if (
+        getBlockStateProp(blockId, meta, "facing") !== facing ||
+        getBlockStateProp(blockId, meta, "type") !== expectedType
+    ) {
+        return -1;
+    }
+    return meta;
+}
+
 function findChestPartner(x, y, z, blockId, state, expectedPartnerType, getRaw) {
     const type = getBlockStateProp(blockId, state, "type");
     if (type === "single") return null;
@@ -32,16 +45,8 @@ function findChestPartner(x, y, z, blockId, state, expectedPartnerType, getRaw) 
 
     const px = (type === "left") ? (x + off.rdx) : (x + off.ldx);
     const pz = (type === "left") ? (z + off.rdz) : (z + off.ldz);
-    const pRaw = getRaw(px, y, pz);
-    if (pRaw <= 0 || getRawBlockId(pRaw) !== blockId) return null;
-
-    const pMeta = getRawLocalState(pRaw);
-    if (
-        getBlockStateProp(blockId, pMeta, "facing") !== facing ||
-        getBlockStateProp(blockId, pMeta, "type") !== expectedPartnerType
-    ) {
-        return null;
-    }
+    const pMeta = getMatchingChestMeta(px, y, pz, blockId, facing, expectedPartnerType, getRaw);
+    if (pMeta < 0) return null;
     return { x: px, y, z: pz, meta: pMeta, selfType: type };
 }
 
@@ -97,18 +102,12 @@ defineBlocks({
             const off = getChestSideOffsets(facing);
             if (!off) return setBlockStateProp(blockId, state, "type", "single");
 
-            const isSinglePartner = (px, pz) => {
-                const raw = getRaw(px, y, pz);
-                if (raw <= 0 || getRawBlockId(raw) !== blockId) return false;
-                const meta = getRawLocalState(raw);
-                return (
-                    getBlockStateProp(blockId, meta, "facing") === facing &&
-                    getBlockStateProp(blockId, meta, "type") === "single"
-                );
-            };
-
-            if (isSinglePartner(x + off.ldx, z + off.ldz)) return setBlockStateProp(blockId, state, "type", "right");
-            if (isSinglePartner(x + off.rdx, z + off.rdz)) return setBlockStateProp(blockId, state, "type", "left");
+            if (getMatchingChestMeta(x + off.ldx, y, z + off.ldz, blockId, facing, "single", getRaw) >= 0) {
+                return setBlockStateProp(blockId, state, "type", "right");
+            }
+            if (getMatchingChestMeta(x + off.rdx, y, z + off.rdz, blockId, facing, "single", getRaw) >= 0) {
+                return setBlockStateProp(blockId, state, "type", "left");
+            }
             return setBlockStateProp(blockId, state, "type", "single");
         },
 

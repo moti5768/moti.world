@@ -20,6 +20,8 @@ let cloudTexture = null;
 let cloudGrid = null;
 let cloudTexW = 256;
 let cloudTexH = 256;
+let cloudTexWMask = 255;
+let cloudTexHMask = 255;
 let cloudCellSize = 1.0 / (CLOUD_UV_PER_BLOCK * 256);
 let cloudThickness3D = cloudCellSize * 0.45;
 
@@ -32,7 +34,6 @@ let cloudGroup3D = null;
 let cloudMesh3DDepth = null;
 let cloudMesh3DColor = null;
 let cloudGeo3D = null;
-let cloudMaterial3DDepth = null;
 let cloudMaterial3DColor = null;
 let cloud3DPosBuf = new Float32Array(0);
 let cloud3DColBuf = new Uint8Array(0);
@@ -96,8 +97,8 @@ function wrapUnit(v) {
 
 function sampleCloudGrid(gx, gz) {
     if (!cloudGrid) return 0;
-    const wx = ((gx % cloudTexW) + cloudTexW) % cloudTexW;
-    const wz = ((gz % cloudTexH) + cloudTexH) % cloudTexH;
+    const wx = cloudTexWMask >= 0 ? (gx & cloudTexWMask) : (((gx % cloudTexW) + cloudTexW) % cloudTexW);
+    const wz = cloudTexHMask >= 0 ? (gz & cloudTexHMask) : (((gz % cloudTexH) + cloudTexH) % cloudTexH);
     return cloudGrid[wz * cloudTexW + wx];
 }
 
@@ -116,6 +117,7 @@ export function loadCloudTexture(callback) {
             const ctx = canvas.getContext('2d');
             ctx.imageSmoothingEnabled = false;
             ctx.drawImage(img, 0, 0);
+            texture.dispose();
 
             const imageData = ctx.getImageData(0, 0, w, h);
             const data = imageData.data;
@@ -134,6 +136,8 @@ export function loadCloudTexture(callback) {
             cloudGrid = grid;
             cloudTexW = w;
             cloudTexH = h;
+            cloudTexWMask = (w > 0 && (w & (w - 1)) === 0) ? (w - 1) : -1;
+            cloudTexHMask = (h > 0 && (h & (h - 1)) === 0) ? (h - 1) : -1;
             cloudCellSize = 1.0 / (CLOUD_UV_PER_BLOCK * w);
             cloudThickness3D = cloudCellSize * 0.45;
             lastCenterCellX = 0x7FFFFFFF;
@@ -233,6 +237,19 @@ function ensureCloudMesh3D(scene) {
     const geo = new THREE.BufferGeometry();
     cloudGeo3D = geo;
 
+    const injectCloud3DVertexFade = (shader) => {
+        shader.uniforms.uCloudFadeOffset = _uCloudFadeOffset;
+        shader.vertexShader = `
+            uniform vec2 uCloudFadeOffset;
+            varying vec2 vCloudRelXZ;
+            ${shader.vertexShader}
+        `.replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            vCloudRelXZ = position.xz + uCloudFadeOffset;`
+        );
+    };
+
     // Pass 1: 深度プリパス（半透明キュー内でカラーパス直前に実行し、二重透けを防止・頂点カラー不要）
     const depthMat = new THREE.MeshBasicMaterial({
         vertexColors: false,
@@ -245,16 +262,7 @@ function ensureCloudMesh3D(scene) {
     });
     depthMat.customProgramCacheKey = () => 'mc_cloud_3d_depth_v2';
     depthMat.onBeforeCompile = (shader) => {
-        shader.uniforms.uCloudFadeOffset = _uCloudFadeOffset;
-        shader.vertexShader = `
-            uniform vec2 uCloudFadeOffset;
-            varying vec2 vCloudRelXZ;
-            ${shader.vertexShader}
-        `.replace(
-            '#include <begin_vertex>',
-            `#include <begin_vertex>
-            vCloudRelXZ = position.xz + uCloudFadeOffset;`
-        );
+        injectCloud3DVertexFade(shader);
         shader.fragmentShader = `
             varying vec2 vCloudRelXZ;
             ${shader.fragmentShader}
@@ -278,16 +286,7 @@ function ensureCloudMesh3D(scene) {
     });
     colorMat.customProgramCacheKey = () => 'mc_cloud_3d_color_v1';
     colorMat.onBeforeCompile = (shader) => {
-        shader.uniforms.uCloudFadeOffset = _uCloudFadeOffset;
-        shader.vertexShader = `
-            uniform vec2 uCloudFadeOffset;
-            varying vec2 vCloudRelXZ;
-            ${shader.vertexShader}
-        `.replace(
-            '#include <begin_vertex>',
-            `#include <begin_vertex>
-            vCloudRelXZ = position.xz + uCloudFadeOffset;`
-        );
+        injectCloud3DVertexFade(shader);
         shader.fragmentShader = `
             varying vec2 vCloudRelXZ;
             ${shader.fragmentShader}
@@ -321,7 +320,6 @@ function ensureCloudMesh3D(scene) {
     cloudGroup3D = group;
     cloudMesh3DDepth = depthMesh;
     cloudMesh3DColor = colorMesh;
-    cloudMaterial3DDepth = depthMat;
     cloudMaterial3DColor = colorMat;
     return group;
 }
@@ -456,88 +454,62 @@ function rebuildCloud3DGeometry(centerCellX, centerCellZ) {
     }
 
     // 3. +X / -X 側面を Z 方向の連続スパンで 1D 結合
+    const emitXSideSpans = (ix, neighborGx, xPlane, isPos) => {
+        for (let iz = 0; iz < SPAN;) {
+            if (_cloud3DMask[iz * SPAN + ix] === 0 || sampleCloudGrid(neighborGx, centerCellZ + iz - R)) {
+                iz++;
+                continue;
+            }
+            let h = 1;
+            while (
+                iz + h < SPAN &&
+                _cloud3DMask[(iz + h) * SPAN + ix] === 1 &&
+                !sampleCloudGrid(neighborGx, centerCellZ + iz + h - R)
+            ) h++;
+            const z0 = (iz - R) * cs;
+            const z1 = (iz + h - R) * cs;
+            if (isPos) pushQuad(xPlane, y0, z1, xPlane, y0, z0, xPlane, y1, z0, xPlane, y1, z1, 0.9);
+            else pushQuad(xPlane, y0, z0, xPlane, y0, z1, xPlane, y1, z1, xPlane, y1, z0, 0.9);
+            iz += h;
+        }
+    };
+
     for (let ix = 0; ix < SPAN; ix++) {
         const dx = ix - R;
         const gx = centerCellX + dx;
         const x0 = dx * cs;
-        const x1 = x0 + cs;
-
-        for (let iz = 0; iz < SPAN;) {
-            if (_cloud3DMask[iz * SPAN + ix] === 0 || sampleCloudGrid(gx + 1, centerCellZ + iz - R)) {
-                iz++;
-                continue;
-            }
-            let h = 1;
-            while (
-                iz + h < SPAN &&
-                _cloud3DMask[(iz + h) * SPAN + ix] === 1 &&
-                !sampleCloudGrid(gx + 1, centerCellZ + iz + h - R)
-            ) h++;
-            const z0 = (iz - R) * cs;
-            const z1 = (iz + h - R) * cs;
-            pushQuad(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 0.9);
-            iz += h;
-        }
-
-        for (let iz = 0; iz < SPAN;) {
-            if (_cloud3DMask[iz * SPAN + ix] === 0 || sampleCloudGrid(gx - 1, centerCellZ + iz - R)) {
-                iz++;
-                continue;
-            }
-            let h = 1;
-            while (
-                iz + h < SPAN &&
-                _cloud3DMask[(iz + h) * SPAN + ix] === 1 &&
-                !sampleCloudGrid(gx - 1, centerCellZ + iz + h - R)
-            ) h++;
-            const z0 = (iz - R) * cs;
-            const z1 = (iz + h - R) * cs;
-            pushQuad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, 0.9);
-            iz += h;
-        }
+        emitXSideSpans(ix, gx + 1, x0 + cs, true);
+        emitXSideSpans(ix, gx - 1, x0, false);
     }
 
     // 4. +Z / -Z 側面を X 方向の連続スパンで 1D 結合
+    const emitZSideSpans = (row, neighborGz, zPlane, isPos) => {
+        for (let ix = 0; ix < SPAN;) {
+            if (_cloud3DMask[row + ix] === 0 || sampleCloudGrid(centerCellX + ix - R, neighborGz)) {
+                ix++;
+                continue;
+            }
+            let w = 1;
+            while (
+                ix + w < SPAN &&
+                _cloud3DMask[row + ix + w] === 1 &&
+                !sampleCloudGrid(centerCellX + ix + w - R, neighborGz)
+            ) w++;
+            const x0 = (ix - R) * cs;
+            const x1 = (ix + w - R) * cs;
+            if (isPos) pushQuad(x0, y0, zPlane, x1, y0, zPlane, x1, y1, zPlane, x0, y1, zPlane, 0.8);
+            else pushQuad(x1, y0, zPlane, x0, y0, zPlane, x0, y1, zPlane, x1, y1, zPlane, 0.8);
+            ix += w;
+        }
+    };
+
     for (let iz = 0; iz < SPAN; iz++) {
         const dz = iz - R;
         const gz = centerCellZ + dz;
         const row = iz * SPAN;
         const z0 = dz * cs;
-        const z1 = z0 + cs;
-
-        for (let ix = 0; ix < SPAN;) {
-            if (_cloud3DMask[row + ix] === 0 || sampleCloudGrid(centerCellX + ix - R, gz + 1)) {
-                ix++;
-                continue;
-            }
-            let w = 1;
-            while (
-                ix + w < SPAN &&
-                _cloud3DMask[row + ix + w] === 1 &&
-                !sampleCloudGrid(centerCellX + ix + w - R, gz + 1)
-            ) w++;
-            const x0 = (ix - R) * cs;
-            const x1 = (ix + w - R) * cs;
-            pushQuad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0.8);
-            ix += w;
-        }
-
-        for (let ix = 0; ix < SPAN;) {
-            if (_cloud3DMask[row + ix] === 0 || sampleCloudGrid(centerCellX + ix - R, gz - 1)) {
-                ix++;
-                continue;
-            }
-            let w = 1;
-            while (
-                ix + w < SPAN &&
-                _cloud3DMask[row + ix + w] === 1 &&
-                !sampleCloudGrid(centerCellX + ix + w - R, gz - 1)
-            ) w++;
-            const x0 = (ix - R) * cs;
-            const x1 = (ix + w - R) * cs;
-            pushQuad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0.8);
-            ix += w;
-        }
+        emitZSideSpans(row, gz + 1, z0 + cs, true);
+        emitZSideSpans(row, gz - 1, z0, false);
     }
 
     if (iPtr === 0) {

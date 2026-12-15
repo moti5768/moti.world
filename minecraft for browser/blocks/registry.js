@@ -85,19 +85,27 @@ function isTransparentFullCube(cfg) {
     return true;
 }
 
+const _readBlockOut = { id: 0, meta: 0, hasMeta: false };
+
 function readBlockIdAndMeta(wx, wy, wz, getBlockIdFn, getRawFn) {
-    if (wy < 0 || wy >= WORLD_HEIGHT) return null;
+    if (wy < 0 || wy >= WORLD_HEIGHT) return false;
     if (typeof getRawFn === "function") {
         const raw = getRawFn(wx, wy, wz);
-        if (raw <= 0) return null;
-        return { id: getRawBlockId(raw), meta: getRawLocalState(raw), hasMeta: true };
+        if (raw <= 0) return false;
+        _readBlockOut.id = getRawBlockId(raw);
+        _readBlockOut.meta = getRawLocalState(raw);
+        _readBlockOut.hasMeta = true;
+        return true;
     }
     if (typeof getBlockIdFn === "function") {
         const id = getBlockIdFn(wx, wy, wz) & 0xFFF;
-        if (id <= 0) return null;
-        return { id, meta: 0, hasMeta: false };
+        if (id <= 0) return false;
+        _readBlockOut.id = id;
+        _readBlockOut.meta = 0;
+        _readBlockOut.hasMeta = false;
+        return true;
     }
-    return null;
+    return false;
 }
 
 /**
@@ -216,6 +224,16 @@ function evaluateBlockFaceSturdy(cfg, meta, hasMeta, face, supportType, allowTra
  * @param {Function|null} [getRawFn=null]
  * @param {{ allowTransparentCube?: boolean }} [options=null]
  */
+function _isFaceSturdyDirect(wx, wy, wz, face, supportType, getBlockIdFn, getRawFn, allowTransparent = true) {
+    if (!readBlockIdAndMeta(wx, wy, wz, getBlockIdFn, getRawFn)) return false;
+    const id = _readBlockOut.id;
+    const meta = _readBlockOut.meta;
+    const hasMeta = _readBlockOut.hasMeta;
+    const cfg = blockConfigLookup[id];
+    if (!cfg) return false;
+    return evaluateBlockFaceSturdy(cfg, meta, hasMeta, face, supportType, allowTransparent);
+}
+
 export function isFaceSturdy(
     wx,
     wy,
@@ -226,14 +244,10 @@ export function isFaceSturdy(
     getRawFn = null,
     options = null
 ) {
-    const info = readBlockIdAndMeta(wx, wy, wz, getBlockIdFn, getRawFn);
-    if (!info) return false;
-    const cfg = blockConfigLookup[info.id];
-    if (!cfg) return false;
     const allowTransparent = (options && typeof options.allowTransparentCube === "boolean")
         ? options.allowTransparentCube
         : true;
-    return evaluateBlockFaceSturdy(cfg, info.meta, info.hasMeta, face, supportType, allowTransparent);
+    return _isFaceSturdyDirect(wx, wy, wz, face, supportType, getBlockIdFn, getRawFn, allowTransparent);
 }
 
 // 他モジュール（redstone_mechanisms.js / natural.js / doors.js / redstone_engine.js 等）向けショートカット API
@@ -249,25 +263,25 @@ export function canSupportSide(wx, wy, wz, face, supportType = SUPPORT_TYPES.FUL
     return isFaceSturdy(wx, wy, wz, face, supportType, getBlockIdFn, getRawFn, options);
 }
 
-// 既存互換ヘルパー（すべて isFaceSturdy へ委譲）
+// 既存互換ヘルパー（オプションオブジェクト生成なしで直渡し）
 export function hasFullTopSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTransparentCube = true) {
-    return isFaceSturdy(wx, wy, wz, "up", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube });
+    return _isFaceSturdyDirect(wx, wy, wz, "up", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, allowTransparentCube);
 }
 
 export function hasRigidTopSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTransparentCube = true) {
-    return isFaceSturdy(wx, wy, wz, "up", SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, { allowTransparentCube });
+    return _isFaceSturdyDirect(wx, wy, wz, "up", SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, allowTransparentCube);
 }
 
 export function hasCenterTopSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTransparentCube = true) {
-    return isFaceSturdy(wx, wy, wz, "up", SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn, { allowTransparentCube });
+    return _isFaceSturdyDirect(wx, wy, wz, "up", SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn, allowTransparentCube);
 }
 
 export function hasFullSideSupport(wx, wy, wz, getBlockIdFn, getRawFn, sideDir = null, allowTransparentCube = true) {
-    return isFaceSturdy(wx, wy, wz, sideDir || "north", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube });
+    return _isFaceSturdyDirect(wx, wy, wz, sideDir || "north", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, allowTransparentCube);
 }
 
 export function hasFullBottomSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTransparentCube = true) {
-    return isFaceSturdy(wx, wy, wz, "down", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube });
+    return _isFaceSturdyDirect(wx, wy, wz, "down", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, allowTransparentCube);
 }
 
 // ======================================================
@@ -275,13 +289,14 @@ export function hasFullBottomSupport(wx, wy, wz, getBlockIdFn, getRawFn, allowTr
 // ======================================================
 
 function hasVineFaceSupport(wx, wy, wz, face, getBlockIdFn, getRawFn) {
-    if (isFaceSturdy(wx, wy, wz, face, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: false })) {
-        return true;
-    }
-    const info = readBlockIdAndMeta(wx, wy, wz, getBlockIdFn, getRawFn);
-    if (!info) return false;
-    const cfg = blockConfigLookup[info.id];
-    return !!(cfg && cfg.geometryType === "leaves");
+    if (!readBlockIdAndMeta(wx, wy, wz, getBlockIdFn, getRawFn)) return false;
+    const id = _readBlockOut.id;
+    const meta = _readBlockOut.meta;
+    const hasMeta = _readBlockOut.hasMeta;
+    const cfg = blockConfigLookup[id];
+    if (!cfg) return false;
+    if (cfg.geometryType === "leaves") return true;
+    return evaluateBlockFaceSturdy(cfg, meta, hasMeta, face, SUPPORT_TYPES.FULL, false);
 }
 
 export function getValidVineFaceMask(wx, wy, wz, meta, getBlockIdFn, getRawFn) {
@@ -514,13 +529,13 @@ const SUPPORT_VALIDATORS = {
     wall_opaque: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         const dir = meta & 3;
         if (meta < 0 || dir > 3) return false;
-        return canSupportSide(
+        return _isFaceSturdyDirect(
             wx + LADDER_SUPPORT_DX[dir], wy, wz + LADDER_SUPPORT_DZ[dir],
             LADDER_SUPPORT_FACE[dir],
             SUPPORT_TYPES.FULL,
             getBlockIdFn,
             getRawFn,
-            { allowTransparentCube: false }
+            false
         );
     },
 
@@ -540,55 +555,47 @@ const SUPPORT_VALIDATORS = {
                 ((cfg.geometryType === "torch" || cfg.geometryType === "redstone_torch")
                     ? SUPPORT_TYPES.CENTER
                     : SUPPORT_TYPES.FULL);
-            return canSupportTop(sx, sy, sz, topType, getBlockIdFn, getRawFn, { allowTransparentCube: allowTrans });
+            return _isFaceSturdyDirect(sx, sy, sz, "up", topType, getBlockIdFn, getRawFn, allowTrans);
         }
         if (mount === 5) {
-            return canSupportBottom(sx, sy, sz, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: allowTrans });
+            return _isFaceSturdyDirect(sx, sy, sz, "down", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, allowTrans);
         }
-        return canSupportSide(sx, sy, sz, MOUNT_SUPPORT_FACE[mount], SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: allowTrans });
+        return _isFaceSturdyDirect(sx, sy, sz, MOUNT_SUPPORT_FACE[mount], SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, allowTrans);
     },
 
     floor_full: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         if (wy <= 0) return false;
-        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, {
-            allowTransparentCube: cfg.floorAllowTransparent !== false
-        });
+        return _isFaceSturdyDirect(wx, wy - 1, wz, "up", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, cfg.floorAllowTransparent !== false);
     },
 
     floor_rigid: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         if (wy <= 0) return false;
-        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, {
-            allowTransparentCube: cfg.floorAllowTransparent !== false
-        });
+        return _isFaceSturdyDirect(wx, wy - 1, wz, "up", SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, cfg.floorAllowTransparent !== false);
     },
 
     floor_center: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         if (wy <= 0) return false;
-        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn, {
-            allowTransparentCube: cfg.floorAllowTransparent !== false
-        });
+        return _isFaceSturdyDirect(wx, wy - 1, wz, "up", SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn, cfg.floorAllowTransparent !== false);
     },
 
     floor_opaque: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         if (wy <= 0) return false;
         if (cfg.floorSupportType) {
-            return canSupportTop(wx, wy - 1, wz, cfg.floorSupportType, getBlockIdFn, getRawFn, {
-                allowTransparentCube: cfg.floorAllowTransparent !== false
-            });
+            return _isFaceSturdyDirect(wx, wy - 1, wz, "up", cfg.floorSupportType, getBlockIdFn, getRawFn, cfg.floorAllowTransparent !== false);
         }
         if (cfg.geometryType === "cross") {
-            return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, { allowTransparentCube: false });
+            return _isFaceSturdyDirect(wx, wy - 1, wz, "up", SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn, false);
         }
         if (cfg.redstoneRole === "pressure_plate") {
-            return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn) ||
-                canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn);
+            return _isFaceSturdyDirect(wx, wy - 1, wz, "up", SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, true) ||
+                _isFaceSturdyDirect(wx, wy - 1, wz, "up", SUPPORT_TYPES.CENTER, getBlockIdFn, getRawFn, true);
         }
-        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn);
+        return _isFaceSturdyDirect(wx, wy - 1, wz, "up", SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, true);
     },
 
     floor_redstone_wire: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
         if (wy <= 0) return false;
-        return canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn);
+        return _isFaceSturdyDirect(wx, wy - 1, wz, "up", SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn, true);
     },
 
     floor_non_liquid: (cfg, meta, wx, wy, wz, getBlockIdFn) => {

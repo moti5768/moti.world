@@ -15,6 +15,8 @@ const cube = (name, texture, extra = null) => ({
     ...extra
 });
 
+const oreBlock = (name, texture) => cube(name, texture, { hardness: 3.0 });
+
 const mineralBlock = (name, texture, fallbackTexture, hardness, minToolTier) =>
     cube(name, texture, {
         hardness,
@@ -157,17 +159,16 @@ defineBlocks({
     STONE: cube("stone", "textures/blocks/stone.png", { hardness: 1.5 }),
     COBBLE_STONE: cube("cobblestone", "textures/blocks/cobblestone.png", { hardness: 2.0 }),
     COBBLE_STONE_MOSSY: cube("cobblestone_mossy", "textures/blocks/cobblestone_mossy.png", { hardness: 2.0 }),
-    COAL_ORE: cube("coal_ore", "textures/blocks/coal_ore.png", { hardness: 3.0 }),
-    IRON_ORE: cube("iron_ore", "textures/blocks/iron_ore.png", { hardness: 3.0 }),
-    GOLD_ORE: cube("gold_ore", "textures/blocks/gold_ore.png", { hardness: 3.0 }),
-    REDSTONE_ORE: cube("redstone_ore", "textures/blocks/redstone_ore.png", { hardness: 3.0 }),
-    LAPIS_ORE: cube("lapis_ore", "textures/blocks/lapis_ore.png", { hardness: 3.0 }),
-    EMERALD_ORE: cube("emerald_ore", "textures/blocks/emerald_ore.png", { hardness: 3.0 }),
+    COAL_ORE: oreBlock("coal_ore", "textures/blocks/coal_ore.png"),
+    IRON_ORE: oreBlock("iron_ore", "textures/blocks/iron_ore.png"),
+    GOLD_ORE: oreBlock("gold_ore", "textures/blocks/gold_ore.png"),
+    REDSTONE_ORE: oreBlock("redstone_ore", "textures/blocks/redstone_ore.png"),
+    LAPIS_ORE: oreBlock("lapis_ore", "textures/blocks/lapis_ore.png"),
+    EMERALD_ORE: oreBlock("emerald_ore", "textures/blocks/emerald_ore.png"),
     PLANKS_OAK: cube("planks_oak", "textures/blocks/planks_oak.png", { hardness: 2.0 }),
     PLANKS_BIRCH: cube("planks_birch", "textures/blocks/planks_birch.png", { hardness: 2.0 }),
     BRICK: cube("brick", "textures/blocks/brick.png", { hardness: 2.0 }),
     BEDROCK: cube("bedrock", "textures/blocks/bedrock.png", { hardness: -1, pistonPushReaction: "block" }),
-    WHITE_WOOL: cube("white_wool", "textures/blocks/wool_colored_white.png", { hardness: 0.8 }),
     GLOWSTONE: cube("glowstone", "textures/blocks/glowstone.png", {
         lightLevel: 15,
         hardness: 0.3,
@@ -198,8 +199,6 @@ defineBlocks({
     BRICK_SLAB: slab("brick_slab", "textures/blocks/brick.png"),
     PLANKS_OAK_SLAB: slab("planks_oak_slab", "textures/blocks/planks_oak.png"),
     PLANKS_BIRCH_SLAB: slab("planks_birch_slab", "textures/blocks/planks_birch.png"),
-
-    WHITE_WOOL_CARPET: carpetBlock("white_wool_carpet", "textures/blocks/wool_colored_white.png"),
 
     LADDER: {
         name: "ladder",
@@ -256,14 +255,13 @@ defineBlocks({
         cullAdjacentFaces: false,
         screenFill: false,
         previewType: "2D",
-        hardness: 0.0,
-        selectionSize: { x: 0.25, y: 0.625, z: 0.25 },
-        selectionOffset: { x: 0.5, y: 0.3125, z: 0.5 }
+        hardness: 0.0
     }
 });
 
-// 15色羊毛＆カーペット量産
-const EXTRA_WOOL_SPECS = [
+// 16色羊毛＆カーペット一括量産
+const WOOL_SPECS = [
+    ["WHITE_WOOL", "white_wool", "wool_colored_white.png"],
     ["ORANGE_WOOL", "orange_wool", "wool_colored_orange.png"],
     ["MAGENTA_WOOL", "magenta_wool", "wool_colored_magenta.png"],
     ["LIGHT_BLUE_WOOL", "light_blue_wool", "wool_colored_light_blue.png"],
@@ -281,16 +279,14 @@ const EXTRA_WOOL_SPECS = [
     ["BLACK_WOOL", "black_wool", "wool_colored_black.png"]
 ];
 
-const EXTRA_WOOL_DEFS = {};
-const EXTRA_CARPET_DEFS = {};
-for (let i = 0; i < EXTRA_WOOL_SPECS.length; i++) {
-    const [key, name, texFile] = EXTRA_WOOL_SPECS[i];
+const WOOL_AND_CARPET_DEFS = {};
+for (let i = 0; i < WOOL_SPECS.length; i++) {
+    const [key, name, texFile] = WOOL_SPECS[i];
     const texPath = `textures/blocks/${texFile}`;
-    EXTRA_WOOL_DEFS[key] = cube(name, texPath, { hardness: 0.8 });
-    EXTRA_CARPET_DEFS[`${key}_CARPET`] = carpetBlock(`${name}_carpet`, texPath);
+    WOOL_AND_CARPET_DEFS[key] = cube(name, texPath, { hardness: 0.8 });
+    WOOL_AND_CARPET_DEFS[`${key}_CARPET`] = carpetBlock(`${name}_carpet`, texPath);
 }
-defineBlocks(EXTRA_WOOL_DEFS);
-defineBlocks(EXTRA_CARPET_DEFS);
+defineBlocks(WOOL_AND_CARPET_DEFS);
 
 defineBlocks({
     TNT: {

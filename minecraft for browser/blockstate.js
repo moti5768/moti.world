@@ -45,17 +45,18 @@ export const DIRECTION_CCW = Object.freeze({
     east: 'north'
 });
 
+const _HORIZONTAL_FACING_AXES = Object.freeze({
+    north: Object.freeze({ front: 'north', back: 'south', left: 'west', right: 'east' }),
+    south: Object.freeze({ front: 'south', back: 'north', left: 'east', right: 'west' }),
+    east: Object.freeze({ front: 'east', back: 'west', left: 'north', right: 'south' }),
+    west: Object.freeze({ front: 'west', back: 'east', left: 'south', right: 'north' })
+});
+
 /**
  * 水平 facing ('north'|'south'|'east'|'west') 基準で front / back / left / right を一意に返す
  */
 export function getHorizontalFacingAxes(facing) {
-    const front = DIRECTION_VECTORS[facing] ? facing : 'north';
-    return {
-        front,
-        back: DIRECTION_OPPOSITE[front],
-        left: DIRECTION_CCW[front],
-        right: DIRECTION_CW[front]
-    };
+    return _HORIZONTAL_FACING_AXES[facing] || _HORIZONTAL_FACING_AXES.north;
 }
 
 // 標準 BlockState スキーマ定義（registerStateSchema で後から自由に拡張可能）
@@ -314,9 +315,7 @@ export function computeSchemaStateSpace(schema) {
     for (let i = 0; i < keys.length; i++) {
         const def = schema[keys[i]];
         if (!def || !def.mask) continue;
-        let bits = 0;
-        let m = def.mask >>> 0;
-        while (m > 0) { bits++; m >>>= 1; }
+        const bits = 32 - Math.clz32(def.mask >>> 0);
         const end = (def.shift | 0) + bits;
         if (end > maxBitEnd) maxBitEnd = end;
     }
@@ -420,26 +419,33 @@ export function normalizeStateValue(schema, stateValue, fallback = 0) {
 }
 
 /**
- * バリアント条件文字列（例: "lit=true" や "powered=true,delay=4"）が指定 state(0..15) に一致するか判定
+ * バリアント条件文字列（例: "lit=true" や "powered=true,delay=4"）を状態ループ前に 1 回だけ事前パースする
  */
-function _matchesVariantCondition(schema, meta, condStr) {
-    if (!schema || !condStr) return false;
+function _parseVariantCondition(schema, condStr) {
+    if (!schema || !condStr) return null;
     const clauses = condStr.split(",");
+    const checks = new Array(clauses.length);
     for (let i = 0; i < clauses.length; i++) {
         const eqIdx = clauses[i].indexOf("=");
-        if (eqIdx < 0) return false;
+        if (eqIdx < 0) return null;
         const propName = clauses[i].slice(0, eqIdx).trim();
         const expected = clauses[i].slice(eqIdx + 1).trim();
         const def = schema[propName];
-        if (!def) return false;
+        if (!def) return null;
+        checks[i] = { def, expected };
+    }
+    return checks;
+}
 
+function _matchesParsedCondition(checks, meta) {
+    for (let i = 0; i < checks.length; i++) {
+        const check = checks[i];
+        const def = check.def;
         const raw = (meta >> def.shift) & def.mask;
-        let actualStr;
-        if (def.bool) actualStr = raw !== 0 ? "true" : "false";
-        else if (def.values) actualStr = String(def.values[raw]);
-        else actualStr = String(raw);
-
-        if (actualStr !== expected) return false;
+        const actualStr = def.bool
+            ? (raw !== 0 ? "true" : "false")
+            : String(def.values ? def.values[raw] : raw);
+        if (actualStr !== check.expected) return false;
     }
     return true;
 }
@@ -482,15 +488,26 @@ export function compileAndRegisterBlockState(cfg) {
     const stateLightLevels = new Uint8Array(stateCount);
     const compiledVariants = new Array(stateCount).fill(null);
     const stateStrings = new Array(stateCount);
-    const variantEntries = cfg.stateVariants ? Object.entries(cfg.stateVariants) : null;
+    let parsedVariants = null;
+    if (cfg.stateVariants) {
+        const entries = Object.entries(cfg.stateVariants);
+        parsedVariants = [];
+        for (let v = 0; v < entries.length; v++) {
+            const checks = _parseVariantCondition(schema, entries[v][0]);
+            if (checks) {
+                parsedVariants.push({ checks, variant: entries[v][1] });
+            }
+        }
+        if (parsedVariants.length === 0) parsedVariants = null;
+    }
 
     for (let m = 0; m < stateCount; m++) {
         // 2. 静的 stateVariants ＋ 動的 resolveStateVisual のマージ
         let merged = null;
-        if (variantEntries) {
-            for (let v = 0; v < variantEntries.length; v++) {
-                if (_matchesVariantCondition(schema, m, variantEntries[v][0])) {
-                    merged = merged ? { ...merged, ...variantEntries[v][1] } : { ...variantEntries[v][1] };
+        if (parsedVariants) {
+            for (let v = 0; v < parsedVariants.length; v++) {
+                if (_matchesParsedCondition(parsedVariants[v].checks, m)) {
+                    merged = merged ? { ...merged, ...parsedVariants[v].variant } : { ...parsedVariants[v].variant };
                 }
             }
         }

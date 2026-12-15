@@ -10,7 +10,6 @@ import {
 } from './blockstate.js';
 import {
     createBox, registerCollisionPreset, registerSelectionPreset,
-    getCustomCollision, getFenceCollisionBoxes, getPaneCollisionBoxes,
     getCollisionBoxesReadOnly, getCollisionBoxes,
     applyRotationToCollisionBox, getCustomGeometryMatrix,
     getLogRotationMatrixReadOnly, getLogRotationMatrix,
@@ -104,12 +103,10 @@ export function createBlockMesh(rawBlockType, pos, metadata = 0) {
     applyMetadataTransform(mesh, finalMetadata, blockId);
 
     let boxes = null;
-    if (config.geometryType === "fence") {
-        boxes = getFenceCollisionBoxes(finalMetadata);
-    } else if (typeof config.customCollision === "function") {
+    if (typeof config.customCollision === "function") {
         boxes = config.customCollision();
     } else if (config.collision) {
-        boxes = getCustomCollision(config.geometryType || "cube");
+        boxes = getCollisionBoxes(config.geometryType || "cube", finalMetadata);
     }
 
     if (boxes && boxes.length > 0) {

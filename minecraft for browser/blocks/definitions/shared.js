@@ -131,3 +131,52 @@ export function destroyVerticalPair({ x, y, z, blockId, state, getRaw, setBlock 
         }
     }
 }
+
+/**
+ * 2D アイテム専用定義共通ヘルパー（tools.js / agriculture.js 共通）
+ */
+export function simpleItem(name, creativeTab, itemIcon, extra = null) {
+    return {
+        name,
+        creativeTab,
+        isItemOnly: true,
+        maxStackSize: 64,
+        geometryType: "none",
+        collision: false,
+        transparent: true,
+        previewType: "2D",
+        itemIcon,
+        textures: {},
+        ...extra
+    };
+}
+
+/**
+ * ドア・2段植物共通: 上下2マス構造の生存・設置可能判定
+ */
+export function canSurviveVerticalPair(cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn, checkGroundFn) {
+    if (getBlockStateProp(cfg.id, meta, "half") === "upper") {
+        return wy > 0 && matchesPartnerState(wx, wy - 1, wz, cfg.id, "half", "lower", getBlockIdFn, getRawFn);
+    }
+    if (wy <= 0 || wy >= WORLD_HEIGHT - 1 || !checkGroundFn(wx, wy - 1, wz, getBlockIdFn, getRawFn)) {
+        return false;
+    }
+    if (getBlockIdFn(wx, wy, wz) === cfg.id) {
+        return matchesPartnerState(wx, wy + 1, wz, cfg.id, "half", "upper", getBlockIdFn, getRawFn);
+    }
+    const aboveId = getBlockIdFn(wx, wy + 1, wz);
+    return aboveId === cfg.id || isReplaceableBlock(aboveId);
+}
+
+/**
+ * サボテン・サトウキビ共通: 最大高さ3マスの垂直自然成長ランダムTick処理
+ */
+export function tryGrowVerticalPlant(x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight, canGrowAtFn = null) {
+    const ny = y + 1;
+    if (ny >= chunkHeight || getBlockId(x, ny, z) !== BLOCK_TYPES.SKY) return;
+    let height = 1;
+    while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === blockId) height++;
+    if (height >= 3 || (nextRng() & 15) !== 0) return;
+    if (typeof canGrowAtFn === "function" && !canGrowAtFn(x, ny, z, getBlockId)) return;
+    setBlock(x, ny, z, blockId);
+}

@@ -3,7 +3,7 @@ import { BLOCK_TYPES } from '../blocks.js';
 import { BETA18_IDS } from './beta18_genlayer.js';
 
 /**
- * バイオームID定義（Minecraft Beta 1.8 全8バイオーム ＋ 既存エイリアス互換）
+ * バイオームID定義（Minecraft Beta 1.8 全9バイオーム ＋ 既存エイリアス互換）
  */
 export const BIOME_TYPES = {
     PLAINS: BETA18_IDS.PLAINS,               // 0
@@ -171,19 +171,14 @@ export const BIOME_CONFIG = {
     }
 };
 
-export const BIOME_ID_TO_NAME = {
-    0: 'Plains',
-    1: 'Taiga',
-    2: 'Forest',
-    3: 'Desert',
-    4: 'Extreme Hills',
-    5: 'River',
-    6: 'Ocean',
-    7: 'Swampland',
-    8: 'Flower Forest'
-};
+export const BIOME_ID_TO_NAME = Object.freeze(
+    Object.values(BIOME_CONFIG).reduce((acc, cfg) => {
+        acc[cfg.id] = cfg.name;
+        return acc;
+    }, {})
+);
 
-export const BIOME_COUNT = 9;
+export const BIOME_COUNT = Object.keys(BIOME_CONFIG).length;
 
 export {
     SNOW_TEMPERATURE_THRESHOLD,
@@ -192,7 +187,3 @@ export {
     isSnowyAt,
     getPrecipitationAt
 } from './biome_climate.js';
-
-export function determineBiome() {
-    return BIOME_CONFIG[BIOME_TYPES.PLAINS];
-}

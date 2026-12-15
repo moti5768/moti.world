@@ -63,7 +63,7 @@ export function createFarRegionBatcher(deps) {
 
     const regions = new Map();       // Map<regionKey, RegionEntry>
     const chunkToRegion = new Map(); // Map<chunkKey, regionKey>
-    const dirtyRegions = new Set();  // Set<regionKey>
+    const dirtyRegions = new Map();  // Map<regionKey, dirtySinceMs>
 
     const _matCountsTmp = new Map();
     const _matWriteOffTmp = new Map();
@@ -264,11 +264,12 @@ export function createFarRegionBatcher(deps) {
             }
             regions.delete(rKey);
         } else {
-            dirtyRegions.add(rKey);
+            // 近景昇格や再構築後の二重描画(Z-fighting・水面二重合成)を防ぐため今フレーム即反映
+            dirtyRegions.set(rKey, 0);
         }
     }
 
-    function setChunk(chunkKey, cx, cz, container, payload) {
+    function setChunk(chunkKey, cx, cz, container, payload, urgent = false) {
         if (!payload || (!payload.cube && !payload.water && !payload.translucent)) {
             removeChunk(chunkKey);
             return;
@@ -311,22 +312,43 @@ export function createFarRegionBatcher(deps) {
 
         region.chunks.set(chunkKey, entry);
         chunkToRegion.set(chunkKey, rKey);
-        dirtyRegions.add(rKey);
+        if (urgent) {
+            dirtyRegions.set(rKey, 0);
+        } else if (!dirtyRegions.has(rKey)) {
+            dirtyRegions.set(rKey, performance.now());
+        }
     }
 
-    function flushDirtyRegions(budgetMs = 3.5) {
+    function flushDirtyRegions(budgetMs = 3.5, debounceMs = 60) {
         if (dirtyRegions.size === 0) return 0;
         const start = performance.now();
         let rebuilt = 0;
 
-        for (const rKey of dirtyRegions) {
+        // Pass 1: 削除・近景⇔遠景切替の緊急リージョンを今フレーム内に必ず反映（二重描画・瞬間消滅をゼロ化）
+        for (const [rKey, dirtySince] of dirtyRegions.entries()) {
+            if (dirtySince !== 0) continue;
             dirtyRegions.delete(rKey);
             const region = regions.get(rKey);
             if (region) {
                 rebuildRegion(region);
                 rebuilt++;
             }
+        }
+
+        // Pass 2: 新規到着チャンクの通常更新は 60ms デバウンス＋時間予算内で一括再結合
+        for (const [rKey, dirtySince] of dirtyRegions.entries()) {
+            const region = regions.get(rKey);
+            if (!region) {
+                dirtyRegions.delete(rKey);
+                continue;
+            }
+            if (region.group !== null && region.chunks.size < (REGION_CHUNKS * REGION_CHUNKS) && (start - dirtySince) < debounceMs) {
+                continue;
+            }
             if (rebuilt >= 2 && (performance.now() - start) >= budgetMs) break;
+            dirtyRegions.delete(rKey);
+            rebuildRegion(region);
+            rebuilt++;
         }
         return rebuilt;
     }

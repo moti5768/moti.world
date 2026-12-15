@@ -25,6 +25,7 @@ import {
     isReplaceableBlock,
     matchesPartnerState,
     syncRedstoneOpenable,
+    canSurviveVerticalPair,
     placeVerticalPairUpper,
     destroyVerticalPair
 } from './shared.js';
@@ -152,20 +153,11 @@ export function doorBlock(name, fallbackTexture, { hardness = 3.0, canHandOpen =
             return setBlockStateProp(blockId, state, "hinge", hinge);
         },
 
-        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
-            if (getBlockStateProp(cfg.id, meta, "half") === "upper") {
-                return wy > 0 && matchesPartnerState(wx, wy - 1, wz, cfg.id, "half", "lower", getBlockIdFn, getRawFn);
-            }
-            if (wy <= 0 || wy >= WORLD_HEIGHT - 1) return false;
-            // Java Edition DoorBlock#canSurvive 準拠: 統一支持 API (RIGID 上面) を参照
-            if (!canSupportTop(wx, wy - 1, wz, SUPPORT_TYPES.RIGID, getBlockIdFn, getRawFn)) return false;
-
-            if (getBlockIdFn(wx, wy, wz) === cfg.id) {
-                return matchesPartnerState(wx, wy + 1, wz, cfg.id, "half", "upper", getBlockIdFn, getRawFn);
-            }
-            const aboveId = getBlockIdFn(wx, wy + 1, wz);
-            return aboveId === cfg.id || isReplaceableBlock(aboveId);
-        },
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) =>
+            canSurviveVerticalPair(
+                cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn,
+                (gx, gy, gz, gId, gRaw) => canSupportTop(gx, gy, gz, SUPPORT_TYPES.RIGID, gId, gRaw)
+            ),
 
         onAfterPlace: placeVerticalPairUpper,
         onDestroy: destroyVerticalPair,

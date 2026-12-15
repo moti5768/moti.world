@@ -32,7 +32,7 @@ const AO_BIT_TOP = 2;
 
 const FACE_FW = new Float32Array([0.8, 0.8, 1.0, 0.5, 0.65, 0.65]);
 const LIQUID_HEIGHTS = new Float32Array([0.0, 0.12, 0.22, 0.33, 0.44, 0.55, 0.66, 0.77, 0.88, 1.0]);
-const AO_CURVE = new Float32Array([0.52, 0.70, 0.85, 1.0]);
+const AO_CURVE = new Float32Array([0.58, 0.72, 0.86, 1.0]);
 
 // init でメインスレッドから受領する不変テーブル群
 let initialized = false;
@@ -84,8 +84,6 @@ const _wBiomeOut = {
     foliageVerts: _wFoliageVerts,
     waterVerts: _wWaterVerts
 };
-const _secColMinY = new Int16Array(256);
-const _secColMaxY = new Int16Array(256);
 const _greedyMaskPos = new Uint32Array(16 * SECTION_HEIGHT);
 const _greedyMaskNeg = new Uint32Array(16 * SECTION_HEIGHT);
 const _secInnerLeafState = new Uint32Array(4096);
@@ -95,6 +93,11 @@ const _rotLogIdxScratch = new Uint16Array(4096);
 const _bakedIdxScratch = new Uint16Array(4096);
 const _liqCornerH = new Float32Array(289);
 const _liqCornerKey = new Int32Array(289);
+const _wSmoothS = new Uint8Array(4);
+const _wSmoothB = new Uint8Array(4);
+const _OPEN_DX = [1, -1, 0, 0, 0, 0];
+const _OPEN_DY = [0, 0, 1, -1, 0, 0];
+const _OPEN_DZ = [0, 0, 0, 0, 1, -1];
 let _innerLeafStamp = 2;
 
 // Java Edition VisGraph 準拠 6面間通り抜け可視マスク判定（world/vis_graph.js と完全共有）
@@ -202,8 +205,26 @@ function buildChunkInWorker(msg) {
     const mergeFar = !!msg.mergeFar;
     const fastLeaves = !!msg.fastLeaves;
     const skipPlants = !!msg.skipPlants;
+    const smoothLighting = (msg.smoothLighting !== false);
+    const skipFarAO = !smoothLighting || !!msg.skipFarAO;
+    const plantLod = msg.plantLod | 0;
     const baseX = cx * CH_S;
     const baseZ = cz * CH_S;
+
+    // 座標(wx, wz)のみでハッシュ判定し、2マス草花や垂れ下がりツタが途中で千切れないよう一括間引き
+    const shouldSkipPlantAt = (wx, wz, isLowPlant) => {
+        if (skipPlants) return true;
+        if (plantLod <= 0) return false;
+        if (plantLod >= 3 && isLowPlant) return true;
+        let h = (Math.imul(wx, 374761393) ^ Math.imul(wz, 668265263)) | 0;
+        h = Math.imul(h ^ (h >>> 13), 1274126177);
+        const bucket = (h >>> 24) & 3;
+        if (isLowPlant) {
+            return (plantLod === 1) ? ((bucket & 1) !== 0) : (bucket !== 0);
+        }
+        if (plantLod === 1) return false;
+        return (plantLod === 2) ? ((bucket & 1) !== 0) : (bucket !== 0);
+    };
 
     const rawVoxIn = new Uint16Array(msg.voxelBuf);
     const rawLightIn = new Uint8Array(msg.lightBuf);
@@ -223,8 +244,7 @@ function buildChunkInWorker(msg) {
             grassPalette,
             foliagePalette,
             waterPalette,
-            _wBiomeOut,
-            false
+            _wBiomeOut
         );
         biomeIds = _wBiomeIds;
         if (!isUniform) {
@@ -485,10 +505,6 @@ function buildChunkInWorker(msg) {
         return ao0 | (ao1 << 2) | (ao2 << 4) | (ao3 << 6);
     }
 
-    const _OPEN_DX = [1, -1, 0, 0, 0, 0];
-    const _OPEN_DY = [0, 0, 1, -1, 0, 0];
-    const _OPEN_DZ = [0, 0, 0, 0, 1, -1];
-
     function sampleOpenNeighborLight(x, y, z) {
         let maxSky = 0;
         let maxBlk = 0;
@@ -729,23 +745,13 @@ function buildChunkInWorker(msg) {
             const xCol = x << 4;
             for (let z = 0; z < CH_S; z = (z + 1) | 0) {
                 const colTop = _chunkColTopY[xCol | z];
-                if (colTop < yStart) {
-                    _secColMinY[xCol | z] = CH_H;
-                    _secColMaxY[xCol | z] = -1;
-                    continue;
-                }
+                if (colTop < yStart) continue;
                 const colBase = xOff | (z << 8);
                 let yMax = colTop < yEnd ? colTop : yEnd;
                 while (yMax >= yStart && voxelData[colBase | yMax] === 0) yMax--;
-                if (yMax < yStart) {
-                    _secColMinY[xCol | z] = CH_H;
-                    _secColMaxY[xCol | z] = -1;
-                    continue;
-                }
+                if (yMax < yStart) continue;
                 let yMin = yStart;
                 while (yMin < yMax && voxelData[colBase | yMin] === 0) yMin++;
-                _secColMinY[xCol | z] = yMin;
-                _secColMaxY[xCol | z] = yMax;
                 if (yMin < secMinY) secMinY = yMin;
                 if (yMax > secMaxY) secMaxY = yMax;
 
@@ -850,12 +856,79 @@ function buildChunkInWorker(msg) {
                     return true;
                 };
 
-                const emitGreedyQuad = (faceIdx, key, x0, y0, z0, w, h) => {
+                const isOpaquePadded = (ax, ay, az) => {
+                    const r = getRawPadded(ax, ay, az);
+                    return r !== 0 && (rawFlags[r] & FLAG_OPAQUE) !== 0;
+                };
+
+                const computeFaceSmoothLights = (faceIdx, x, y, z, centerLight) => {
+                    let nx = x, ny = y, nz = z;
+                    let ux = 0, uy = 0, uz = 0;
+                    let vx = 0, vy = 0, vz = 0;
+                    if (faceIdx === 2) {
+                        ny = y + 1; ux = 1; vz = -1;
+                    } else if (faceIdx === 3) {
+                        ny = y - 1; ux = 1; vz = 1;
+                    } else if (faceIdx === 0) {
+                        nx = x + 1; uz = -1; vy = 1;
+                    } else if (faceIdx === 1) {
+                        nx = x - 1; uz = 1; vy = 1;
+                    } else if (faceIdx === 4) {
+                        nz = z + 1; ux = 1; vy = 1;
+                    } else {
+                        nz = z - 1; ux = -1; vy = 1;
+                    }
+
+                    const opUm = isOpaquePadded(nx - ux, ny - uy, nz - uz);
+                    const opUp = isOpaquePadded(nx + ux, ny + uy, nz + uz);
+                    const opVm = isOpaquePadded(nx - vx, ny - vy, nz - vz);
+                    const opVp = isOpaquePadded(nx + vx, ny + vy, nz + vz);
+
+                    const lUm = opUm ? centerLight : getLightPadded(nx - ux, ny - uy, nz - uz);
+                    const lUp = opUp ? centerLight : getLightPadded(nx + ux, ny + uy, nz + uz);
+                    const lVm = opVm ? centerLight : getLightPadded(nx - vx, ny - vy, nz - vz);
+                    const lVp = opVp ? centerLight : getLightPadded(nx + vx, ny + vy, nz + vz);
+
+                    const lC0 = ((opUm && opVm) || isOpaquePadded(nx - ux - vx, ny - uy - vy, nz - uz - vz))
+                        ? centerLight : getLightPadded(nx - ux - vx, ny - uy - vy, nz - uz - vz);
+                    const lC1 = ((opUp && opVm) || isOpaquePadded(nx + ux - vx, ny + uy - vy, nz + uz - vz))
+                        ? centerLight : getLightPadded(nx + ux - vx, ny + uy - vy, nz + uz - vz);
+                    const lC2 = ((opUp && opVp) || isOpaquePadded(nx + ux + vx, ny + uy + vy, nz + uz + vz))
+                        ? centerLight : getLightPadded(nx + ux + vx, ny + uy + vy, nz + uz + vz);
+                    const lC3 = ((opUm && opVp) || isOpaquePadded(nx - ux + vx, ny - uy + vy, nz - uz + vz))
+                        ? centerLight : getLightPadded(nx - ux + vx, ny - uy + vy, nz - uz + vz);
+
+                    if (
+                        lUm === centerLight && lUp === centerLight && lVm === centerLight && lVp === centerLight &&
+                        lC0 === centerLight && lC1 === centerLight && lC2 === centerLight && lC3 === centerLight
+                    ) {
+                        return false;
+                    }
+
+                    const cS = lightLevelFactors[(centerLight >> 4) & 15];
+                    const cB = lightLevelFactors[centerLight & 15];
+                    const sUm = lightLevelFactors[(lUm >> 4) & 15], bUm = lightLevelFactors[lUm & 15];
+                    const sUp = lightLevelFactors[(lUp >> 4) & 15], bUp = lightLevelFactors[lUp & 15];
+                    const sVm = lightLevelFactors[(lVm >> 4) & 15], bVm = lightLevelFactors[lVm & 15];
+                    const sVp = lightLevelFactors[(lVp >> 4) & 15], bVp = lightLevelFactors[lVp & 15];
+
+                    let v;
+                    v = ((cS + sUm + sVm + lightLevelFactors[(lC0 >> 4) & 15]) * 63.75 + 0.5) | 0; _wSmoothS[0] = v > 255 ? 255 : v;
+                    v = ((cB + bUm + bVm + lightLevelFactors[lC0 & 15]) * 63.75 + 0.5) | 0; _wSmoothB[0] = v > 255 ? 255 : v;
+                    v = ((cS + sUp + sVm + lightLevelFactors[(lC1 >> 4) & 15]) * 63.75 + 0.5) | 0; _wSmoothS[1] = v > 255 ? 255 : v;
+                    v = ((cB + bUp + bVm + lightLevelFactors[lC1 & 15]) * 63.75 + 0.5) | 0; _wSmoothB[1] = v > 255 ? 255 : v;
+                    v = ((cS + sUp + sVp + lightLevelFactors[(lC2 >> 4) & 15]) * 63.75 + 0.5) | 0; _wSmoothS[2] = v > 255 ? 255 : v;
+                    v = ((cB + bUp + bVp + lightLevelFactors[lC2 & 15]) * 63.75 + 0.5) | 0; _wSmoothB[2] = v > 255 ? 255 : v;
+                    v = ((cS + sUm + sVp + lightLevelFactors[(lC3 >> 4) & 15]) * 63.75 + 0.5) | 0; _wSmoothS[3] = v > 255 ? 255 : v;
+                    v = ((cB + bUm + bVp + lightLevelFactors[lC3 & 15]) * 63.75 + 0.5) | 0; _wSmoothB[3] = v > 255 ? 255 : v;
+                    return true;
+                };
+
+                const emitGreedyQuad = (faceIdx, key, x0, y0, z0, w, h, smoothS = null, smoothB = null) => {
                     const matId = key >>> 20;
                     if (matId <= 0) return;
                     const biomeIdx = (key >>> 16) & 15;
                     const aoPack = (key >>> 8) & 0xFF;
-                    const light = key & 0xFF;
 
                     const groupMatId = (matGroupMatId && matGroupMatId[matId] > 0) ? matGroupMatId[matId] : matId;
                     const batch = getOrAcquireMatBatch(groupMatId);
@@ -871,12 +944,23 @@ function buildChunkInWorker(msg) {
                         bAtlas[a0 + 12] = ax; bAtlas[a0 + 13] = ay; bAtlas[a0 + 14] = az; bAtlas[a0 + 15] = aw;
                     }
 
-                    const fw255 = FACE_FW[faceIdx] * 255.0;
-                    let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
-                    let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
-                    if (sByte > 255) sByte = 255;
-                    if (bByte > 255) bByte = 255;
+                    let s0, b0, s1, b1, s2, b2, s3, b3;
+                    if (smoothS) {
+                        s0 = smoothS[0]; b0 = smoothB[0];
+                        s1 = smoothS[1]; b1 = smoothB[1];
+                        s2 = smoothS[2]; b2 = smoothB[2];
+                        s3 = smoothS[3]; b3 = smoothB[3];
+                    } else {
+                        const light = key & 0xFF;
+                        let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+                        let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
+                        if (sByte > 255) sByte = 255;
+                        if (bByte > 255) bByte = 255;
+                        s0 = s1 = s2 = s3 = sByte;
+                        b0 = b1 = b2 = b3 = bByte;
+                    }
 
+                    const fw255 = FACE_FW[faceIdx] * 255.0;
                     const ao0 = aoPack & 3;
                     const ao1 = (aoPack >>> 2) & 3;
                     const ao2 = (aoPack >>> 4) & 3;
@@ -931,10 +1015,10 @@ function buildChunkInWorker(msg) {
                         pos[p0 + 9] = x0 + w; pos[p0 + 10] = y0 + h; pos[p0 + 11] = z0;
                     }
 
-                    col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = sh0;
-                    col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = sh1;
-                    col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = sh2;
-                    col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = sh3;
+                    col[p0] = s0; col[p0 + 1] = b0; col[p0 + 2] = sh0;
+                    col[p0 + 3] = s1; col[p0 + 4] = b1; col[p0 + 5] = sh1;
+                    col[p0 + 6] = s2; col[p0 + 7] = b2; col[p0 + 8] = sh2;
+                    col[p0 + 9] = s3; col[p0 + 10] = b3; col[p0 + 11] = sh3;
 
                     if (biomeIdx === 15) {
                         const bm = matBiomeMode[matId];
@@ -1004,7 +1088,17 @@ function buildChunkInWorker(msg) {
                     uv[u0 + 4] = w; uv[u0 + 5] = h;
                     uv[u0 + 6] = 0; uv[u0 + 7] = h;
 
-                    if (ao0 + ao2 < ao1 + ao3) {
+                    let flipDiag;
+                    if (smoothS) {
+                        const l0 = ((s0 > b0 ? s0 : b0) + 32) * sh0;
+                        const l1 = ((s1 > b1 ? s1 : b1) + 32) * sh1;
+                        const l2 = ((s2 > b2 ? s2 : b2) + 32) * sh2;
+                        const l3 = ((s3 > b3 ? s3 : b3) + 32) * sh3;
+                        flipDiag = (l0 + l2) < (l1 + l3);
+                    } else {
+                        flipDiag = (ao0 + ao2) < (ao1 + ao3);
+                    }
+                    if (flipDiag) {
                         idx[i0] = vBase + 1;
                         idx[i0 + 1] = vBase + 2;
                         idx[i0 + 2] = vBase + 3;
@@ -1110,7 +1204,7 @@ function buildChunkInWorker(msg) {
                             const myCs = (fl & FLAG_CULL_SAME);
 
                             const showUp = !upBlocked && shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z);
-                            const showDn = !dnBlocked && shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z);
+                            const showDn = (!accumulateMerged || y > 62) && !dnBlocked && shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z);
                             if (!showUp && !showDn) continue;
 
                             const cellIdx = rowOff | x;
@@ -1124,13 +1218,20 @@ function buildChunkInWorker(msg) {
                                 : 0;
 
                             if (showUp) {
-                                const mId = matTable[matBase + 2];
-                                if (mId > 0) {
-                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                    const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(2, x, y, z);
-                                    const upLight = (y < H_MAX) ? lightMap[vIdx + 1] : 0xF0;
-                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | upLight) >>> 0;
-                                    hasPos = true;
+                                const upLight = (y < H_MAX) ? lightMap[vIdx + 1] : 0xF0;
+                                if (!accumulateMerged || y >= 62 || upLight !== 0 || (rawFlags[upRaw] & FLAG_LIQUID) !== 0) {
+                                    const mId = matTable[matBase + 2];
+                                    if (mId > 0) {
+                                        const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                        const aoPack = (skipFarAO || (isLeaf && fastLeaves)) ? 0xFF : computeFaceAOPack(2, x, y, z);
+                                        const fKey = ((mId << 20) | bShift | (aoPack << 8) | upLight) >>> 0;
+                                        if (smoothLighting && !mergeFar && computeFaceSmoothLights(2, x, y, z, upLight)) {
+                                            emitGreedyQuad(2, fKey, baseX + x, bedrockLevel + y, baseZ + z, 1, 1, _wSmoothS, _wSmoothB);
+                                        } else {
+                                            _greedyMaskPos[cellIdx] = fKey;
+                                            hasPos = true;
+                                        }
+                                    }
                                 }
                             }
 
@@ -1138,10 +1239,15 @@ function buildChunkInWorker(msg) {
                                 const mId = matTable[matBase + 3];
                                 if (mId > 0) {
                                     const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                    const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(3, x, y, z);
+                                    const aoPack = (skipFarAO || (isLeaf && fastLeaves)) ? 0xFF : computeFaceAOPack(3, x, y, z);
                                     const dnLight = (y > 0) ? lightMap[vIdx - 1] : 0;
-                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | dnLight) >>> 0;
-                                    hasNeg = true;
+                                    const fKey = ((mId << 20) | bShift | (aoPack << 8) | dnLight) >>> 0;
+                                    if (smoothLighting && !mergeFar && computeFaceSmoothLights(3, x, y, z, dnLight)) {
+                                        emitGreedyQuad(3, fKey, baseX + x, bedrockLevel + y, baseZ + z, 1, 1, _wSmoothS, _wSmoothB);
+                                    } else {
+                                        _greedyMaskNeg[cellIdx] = fKey;
+                                        hasNeg = true;
+                                    }
                                 }
                             }
                         }
@@ -1198,24 +1304,38 @@ function buildChunkInWorker(msg) {
                                 : 0;
 
                             if (showPx) {
-                                const mId = matTable[matBase + 0];
-                                if (mId > 0) {
-                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                    const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(0, x, y, z);
-                                    const pxLight = (x < 15) ? lightMap[vIdx + STRIDE_X] : getLightPadded(16, y, z);
-                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | pxLight) >>> 0;
-                                    hasPos = true;
+                                const pxLight = (x < 15) ? lightMap[vIdx + STRIDE_X] : getLightPadded(16, y, z);
+                                if (!accumulateMerged || y >= 62 || pxLight !== 0 || (rawFlags[pxRaw] & FLAG_LIQUID) !== 0) {
+                                    const mId = matTable[matBase + 0];
+                                    if (mId > 0) {
+                                        const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                        const aoPack = (skipFarAO || (isLeaf && fastLeaves)) ? 0xFF : computeFaceAOPack(0, x, y, z);
+                                        const fKey = ((mId << 20) | bShift | (aoPack << 8) | pxLight) >>> 0;
+                                        if (smoothLighting && !mergeFar && computeFaceSmoothLights(0, x, y, z, pxLight)) {
+                                            emitGreedyQuad(0, fKey, baseX + x, bedrockLevel + y, baseZ + z, 1, 1, _wSmoothS, _wSmoothB);
+                                        } else {
+                                            _greedyMaskPos[cellIdx] = fKey;
+                                            hasPos = true;
+                                        }
+                                    }
                                 }
                             }
 
                             if (showNx) {
-                                const mId = matTable[matBase + 1];
-                                if (mId > 0) {
-                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                    const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(1, x, y, z);
-                                    const nxLight = (x > 0) ? lightMap[vIdx - STRIDE_X] : getLightPadded(-1, y, z);
-                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | nxLight) >>> 0;
-                                    hasNeg = true;
+                                const nxLight = (x > 0) ? lightMap[vIdx - STRIDE_X] : getLightPadded(-1, y, z);
+                                if (!accumulateMerged || y >= 62 || nxLight !== 0 || (rawFlags[nxRaw] & FLAG_LIQUID) !== 0) {
+                                    const mId = matTable[matBase + 1];
+                                    if (mId > 0) {
+                                        const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                        const aoPack = (skipFarAO || (isLeaf && fastLeaves)) ? 0xFF : computeFaceAOPack(1, x, y, z);
+                                        const fKey = ((mId << 20) | bShift | (aoPack << 8) | nxLight) >>> 0;
+                                        if (smoothLighting && !mergeFar && computeFaceSmoothLights(1, x, y, z, nxLight)) {
+                                            emitGreedyQuad(1, fKey, baseX + x, bedrockLevel + y, baseZ + z, 1, 1, _wSmoothS, _wSmoothB);
+                                        } else {
+                                            _greedyMaskNeg[cellIdx] = fKey;
+                                            hasNeg = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1271,24 +1391,38 @@ function buildChunkInWorker(msg) {
                                 : 0;
 
                             if (showPz) {
-                                const mId = matTable[matBase + 4];
-                                if (mId > 0) {
-                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                    const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(4, x, y, z);
-                                    const pzLight = (z < 15) ? lightMap[vIdx + STRIDE_Z] : getLightPadded(x, y, 16);
-                                    _greedyMaskPos[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | pzLight) >>> 0;
-                                    hasPos = true;
+                                const pzLight = (z < 15) ? lightMap[vIdx + STRIDE_Z] : getLightPadded(x, y, 16);
+                                if (!accumulateMerged || y >= 62 || pzLight !== 0 || (rawFlags[pzRaw] & FLAG_LIQUID) !== 0) {
+                                    const mId = matTable[matBase + 4];
+                                    if (mId > 0) {
+                                        const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                        const aoPack = (skipFarAO || (isLeaf && fastLeaves)) ? 0xFF : computeFaceAOPack(4, x, y, z);
+                                        const fKey = ((mId << 20) | bShift | (aoPack << 8) | pzLight) >>> 0;
+                                        if (smoothLighting && !mergeFar && computeFaceSmoothLights(4, x, y, z, pzLight)) {
+                                            emitGreedyQuad(4, fKey, baseX + x, bedrockLevel + y, baseZ + z, 1, 1, _wSmoothS, _wSmoothB);
+                                        } else {
+                                            _greedyMaskPos[cellIdx] = fKey;
+                                            hasPos = true;
+                                        }
+                                    }
                                 }
                             }
 
                             if (showNz) {
-                                const mId = matTable[matBase + 5];
-                                if (mId > 0) {
-                                    const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
-                                    const aoPack = (isLeaf && fastLeaves) ? 0xFF : computeFaceAOPack(5, x, y, z);
-                                    const nzLight = (z > 0) ? lightMap[vIdx - STRIDE_Z] : getLightPadded(x, y, -1);
-                                    _greedyMaskNeg[cellIdx] = ((mId << 20) | bShift | (aoPack << 8) | nzLight) >>> 0;
-                                    hasNeg = true;
+                                const nzLight = (z > 0) ? lightMap[vIdx - STRIDE_Z] : getLightPadded(x, y, -1);
+                                if (!accumulateMerged || y >= 62 || nzLight !== 0 || (rawFlags[nzRaw] & FLAG_LIQUID) !== 0) {
+                                    const mId = matTable[matBase + 5];
+                                    if (mId > 0) {
+                                        const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
+                                        const aoPack = (skipFarAO || (isLeaf && fastLeaves)) ? 0xFF : computeFaceAOPack(5, x, y, z);
+                                        const fKey = ((mId << 20) | bShift | (aoPack << 8) | nzLight) >>> 0;
+                                        if (smoothLighting && !mergeFar && computeFaceSmoothLights(5, x, y, z, nzLight)) {
+                                            emitGreedyQuad(5, fKey, baseX + x, bedrockLevel + y, baseZ + z, 1, 1, _wSmoothS, _wSmoothB);
+                                        } else {
+                                            _greedyMaskNeg[cellIdx] = fKey;
+                                            hasNeg = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1485,7 +1619,7 @@ function buildChunkInWorker(msg) {
 
                             const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
                             if (layers < 8 || (rawFlags[upRaw] & FLAG_OPAQUE) === 0) {
-                                const aoPack = (layers === 8) ? computeFaceAOPack(2, x, y, z) : computeFaceAOPack(2, x, y - 1, z);
+                                const aoPack = skipFarAO ? 0xFF : ((layers === 8) ? computeFaceAOPack(2, x, y, z) : computeFaceAOPack(2, x, y - 1, z));
                                 const lv = (layers === 8) ? getLightPadded(x, y + 1, z) : getLightPadded(x, y, z);
                                 _greedyMaskPos[cellIdx] = ((layers << 16) | (aoPack << 8) | lv) >>> 0;
                                 hasTop = true;
@@ -1494,8 +1628,8 @@ function buildChunkInWorker(msg) {
                             }
 
                             const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
-                            if ((rawFlags[dnRaw] & FLAG_OPAQUE) === 0 && getSnowLayers(dnRaw) < 8) {
-                                const aoPack = computeFaceAOPack(3, x, y, z);
+                            if (!accumulateMerged && (rawFlags[dnRaw] & FLAG_OPAQUE) === 0 && getSnowLayers(dnRaw) < 8) {
+                                const aoPack = skipFarAO ? 0xFF : computeFaceAOPack(3, x, y, z);
                                 _greedyMaskNeg[cellIdx] = ((layers << 16) | (aoPack << 8) | getLightPadded(x, y - 1, z)) >>> 0;
                                 hasBot = true;
                             } else {
@@ -1885,7 +2019,7 @@ function buildChunkInWorker(msg) {
 
                             // 底面 (-Y)
                             const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
-                            if (dnRaw === 0 || (!isFullCubeLiquidOccluding(dnRaw) && rawToBlockId[dnRaw] !== myType)) {
+                            if (!accumulateMerged && (dnRaw === 0 || (!isFullCubeLiquidOccluding(dnRaw) && rawToBlockId[dnRaw] !== myType))) {
                                 _greedyMaskNeg[cellIdx] = ((matId << 16) | (myRank << 12) | (bIdxVal << 8) | getLightPadded(x, y - 1, z)) >>> 0;
                                 hasBot = true;
                             } else {
@@ -1961,6 +2095,9 @@ function buildChunkInWorker(msg) {
                     const wx = baseX + x;
                     const wy = bedrockLevel + y;
                     const wz = baseZ + z;
+
+                    const isLowPlant = !!(rawToSnowLayers && rawToSnowLayers[raw] === 1);
+                    if (shouldSkipPlantAt(wx, wz, isLowPlant)) continue;
 
                     const light = lightMap[vIdx];
                     let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
@@ -2041,10 +2178,6 @@ function buildChunkInWorker(msg) {
 
             // 1-G. 横向き原木（巨木の枝等）を回転 UV＋AO 付きで不透明アトラス cube バッチへ直接統合
             if (rotLogCount > 0) {
-                const RL_DX = [1, -1, 0, 0, 0, 0];
-                const RL_DY = [0, 0, 1, -1, 0, 0];
-                const RL_DZ = [0, 0, 0, 0, 1, -1];
-
                 for (let ri = 0; ri < rotLogCount; ri++) {
                     const vIdx = _rotLogIdxScratch[ri];
                     const raw = voxelData[vIdx];
@@ -2061,9 +2194,9 @@ function buildChunkInWorker(msg) {
                     const z0 = baseZ + z;
 
                     for (let faceIdx = 0; faceIdx < 6; faceIdx++) {
-                        const nx = x + RL_DX[faceIdx];
-                        const ny = y + RL_DY[faceIdx];
-                        const nz = z + RL_DZ[faceIdx];
+                        const nx = x + _OPEN_DX[faceIdx];
+                        const ny = y + _OPEN_DY[faceIdx];
+                        const nz = z + _OPEN_DZ[faceIdx];
                         const nRaw = getRawPadded(nx, ny, nz);
                         if (nRaw !== 0 && (rawFlags[nRaw] & FLAG_OPAQUE) !== 0) continue;
 
@@ -2087,7 +2220,7 @@ function buildChunkInWorker(msg) {
                         }
 
                         const light = getLightPadded(nx, ny, nz);
-                        const aoPack = fastLeaves ? 0xFF : computeFaceAOPack(faceIdx, x, y, z);
+                        const aoPack = (!smoothLighting || fastLeaves) ? 0xFF : computeFaceAOPack(faceIdx, x, y, z);
                         const fw255 = FACE_FW[faceIdx] * 255.0;
                         let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
                         let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
@@ -2217,7 +2350,7 @@ function buildChunkInWorker(msg) {
                     const modelFlags = bakedModelMeta[mOff + 2];
                     const modelBiomeTint = bakedModelMeta[mOff + 3];
                     if (groupCount <= 0) continue;
-                    if (skipPlants && (modelFlags & 8) !== 0) continue;
+                    if ((modelFlags & 8) !== 0 && shouldSkipPlantAt(baseX + x, baseZ + z, (modelFlags & 16) !== 0)) continue;
                     const cullAdj = (modelFlags & 1) !== 0;
                     let visMask = 63;
 
@@ -2263,7 +2396,7 @@ function buildChunkInWorker(msg) {
                         }
                     }
 
-                    const applyAO = ((modelFlags & 2) !== 0) && !fastLeaves;
+                    const applyAO = smoothLighting && ((modelFlags & 2) !== 0) && !fastLeaves;
                     const isStairs = (modelFlags & 4) !== 0;
 
                     for (let g = groupStart, gEnd = groupStart + groupCount; g < gEnd; g++) {
@@ -2401,8 +2534,6 @@ function buildChunkInWorker(msg) {
             }
         }
 
-        const detailPayload = null;
-
         let customBuf = null;
         if (customCount > 0) {
             const customArr = _customIdxScratch.slice(0, customCount);
@@ -2410,7 +2541,7 @@ function buildChunkInWorker(msg) {
             customBuf = customArr.buffer;
         }
 
-        if (cubePayload || waterPayload || translucentPayload || detailPayload || customBuf) {
+        if (cubePayload || waterPayload || translucentPayload || customBuf) {
             sectionsOut[sy] = {
                 sy,
                 minY: secMinY,
@@ -2418,7 +2549,6 @@ function buildChunkInWorker(msg) {
                 cube: cubePayload,
                 water: waterPayload,
                 translucent: translucentPayload,
-                detail: detailPayload,
                 customBuf
             };
         }
@@ -2455,6 +2585,9 @@ function buildChunkInWorker(msg) {
             mergeFar,
             fastLeaves,
             skipPlants,
+            smoothLighting,
+            skipFarAO,
+            plantLod,
             missingNeighborMask: msg.missingNeighborMask | 0,
             sections: sectionsOut,
             mergedSurface,

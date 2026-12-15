@@ -1,5 +1,6 @@
 "use strict";
 import { defineBlocks } from '../registry.js';
+import { simpleItem } from './shared.js';
 
 /* ======================================================
    【サバイバル用素材・ツール定義】(blocks/definitions/tools.js)
@@ -55,64 +56,35 @@ const TIER_SPECS = {
     }
 };
 
-function makeMaterialItem(name, texturePath, extra = null) {
-    return {
-        name,
-        creativeTab: "tools",
-        isItemOnly: true,
-        maxStackSize: 64,
-        geometryType: "none",
-        collision: false,
-        transparent: true,
-        previewType: "2D",
-        itemIcon: texturePath,
-        textures: {},
-        ...extra
-    };
-}
+const makeMaterialItem = (name, texturePath, extra = null) =>
+    simpleItem(name, "tools", texturePath, extra);
 
 function makeFoodItem(name, texturePath, nutrition, saturationMod, extra = null) {
-    return {
-        name,
-        creativeTab: "tools",
-        isItemOnly: true,
+    return makeMaterialItem(name, texturePath, {
         isFood: true,
         foodNutrition: nutrition,
         foodSaturation: nutrition * saturationMod * 2.0, // Java Edition FoodData#eat 準拠
         eatDuration: 1.6,                                // 32 ticks @ 20TPS
-        maxStackSize: 64,
-        geometryType: "none",
-        collision: false,
-        transparent: true,
-        previewType: "2D",
-        itemIcon: texturePath,
-        textures: {},
         ...extra
-    };
+    });
 }
 
 function makeToolItem(tierKey, toolType) {
     const spec = TIER_SPECS[tierKey];
-    const name = `${spec.prefix.toLowerCase()}_${toolType}`;
-    return {
-        name,
-        creativeTab: "tools",
-        isItemOnly: true,
-        isTool: true,
-        isHandheld: true,
-        toolType,
-        toolTier: spec.toolTier,
-        maxDurability: spec.durability,
-        miningSpeed: toolType === "sword" ? 1.5 : spec.speed,
-        attackDamage: spec.damage[toolType] ?? 1,
-        maxStackSize: 1,
-        geometryType: "none",
-        collision: false,
-        transparent: true,
-        previewType: "2D",
-        itemIcon: `textures/items/${spec.filePrefix}_${toolType}.png`,
-        textures: {}
-    };
+    return makeMaterialItem(
+        `${spec.prefix.toLowerCase()}_${toolType}`,
+        `textures/items/${spec.filePrefix}_${toolType}.png`,
+        {
+            isTool: true,
+            isHandheld: true,
+            toolType,
+            toolTier: spec.toolTier,
+            maxDurability: spec.durability,
+            miningSpeed: toolType === "sword" ? 1.5 : spec.speed,
+            attackDamage: spec.damage[toolType] ?? 1,
+            maxStackSize: 1
+        }
+    );
 }
 
 const TOOL_AND_MATERIAL_DEFS = {
@@ -123,28 +95,19 @@ const TOOL_AND_MATERIAL_DEFS = {
     GOLD_INGOT: makeMaterialItem("gold_ingot", "textures/items/gold_ingot.png"),
     DIAMOND: makeMaterialItem("diamond", "textures/items/diamond.png"),
     ARROW: makeMaterialItem("arrow", "textures/items/arrow.png"),
-    BOW: {
-        name: "bow",
-        creativeTab: "tools",
-        isItemOnly: true,
+    BOW: makeMaterialItem("bow", "textures/items/bow_standby.png", {
         isTool: true,
         isHandheld: true,
         isBow: true,
         toolType: "bow",
         maxDurability: 384,
         maxStackSize: 1,
-        geometryType: "none",
-        collision: false,
-        transparent: true,
-        previewType: "2D",
-        itemIcon: "textures/items/bow_standby.png",
         pullTextures: [
             "textures/items/bow_pulling_0.png",
             "textures/items/bow_pulling_1.png",
             "textures/items/bow_pulling_2.png"
-        ],
-        textures: {}
-    },
+        ]
+    }),
     // --- モブ・採掘ドロップ素材 ---
     STRING: makeMaterialItem("string", "textures/items/string.png"),
     FEATHER: makeMaterialItem("feather", "textures/items/feather.png"),
@@ -174,10 +137,7 @@ const TOOL_AND_MATERIAL_DEFS = {
     RAW_CHICKEN: makeFoodItem("chicken", "textures/items/chicken_raw.png", 2, 0.3, { hungerEffectChance: 0.3 }),
     COOKED_CHICKEN: makeFoodItem("cooked_chicken", "textures/items/chicken_cooked.png", 6, 0.6),
     ROTTEN_FLESH: makeFoodItem("rotten_flesh", "textures/items/rotten_flesh.png", 4, 0.1, { hungerEffectChance: 0.8 }),
-    SHEARS: {
-        name: "shears",
-        creativeTab: "tools",
-        isItemOnly: true,
+    SHEARS: makeMaterialItem("shears", "textures/items/shears.png", {
         isTool: true,
         isHandheld: true,
         isShears: true,
@@ -186,17 +146,11 @@ const TOOL_AND_MATERIAL_DEFS = {
         maxDurability: 238,
         miningSpeed: 5.0,
         attackDamage: 1,
-        maxStackSize: 1,
-        geometryType: "none",
-        collision: false,
-        transparent: true,
-        previewType: "2D",
-        itemIcon: "textures/items/shears.png",
-        textures: {}
-    }
+        maxStackSize: 1
+    })
 };
 
-for (const tierKey of ["wood", "stone", "iron", "gold", "diamond"]) {
+for (const tierKey of Object.keys(TIER_SPECS)) {
     const prefix = TIER_SPECS[tierKey].prefix;
     for (const toolType of ["pickaxe", "axe", "shovel", "sword", "hoe"]) {
         TOOL_AND_MATERIAL_DEFS[`${prefix}_${toolType.toUpperCase()}`] = makeToolItem(tierKey, toolType);
@@ -231,22 +185,13 @@ for (let i = 0; i < DYE_SPECS.length; i++) {
     });
 }
 
-TOOL_AND_MATERIAL_DEFS.FLINT_AND_STEEL = {
-    name: "flint_and_steel",
-    creativeTab: "tools",
-    isItemOnly: true,
+TOOL_AND_MATERIAL_DEFS.FLINT_AND_STEEL = makeMaterialItem("flint_and_steel", "textures/items/flint_and_steel.png", {
     isTool: true,
     isHandheld: true,
     isFlintAndSteel: true,
     maxDurability: 64,
-    maxStackSize: 1,
-    geometryType: "none",
-    collision: false,
-    transparent: true,
-    previewType: "2D",
-    itemIcon: "textures/items/flint_and_steel.png",
-    textures: {}
-};
+    maxStackSize: 1
+});
 
 TOOL_AND_MATERIAL_DEFS.BUCKET = makeMaterialItem("bucket", "textures/items/bucket_empty.png", {
     isBucket: true,
@@ -321,23 +266,14 @@ for (let t = 0; t < ARMOR_TIER_SPECS.length; t++) {
             ? { texture: texPath, color: tier.iconColor }
             : texPath;
 
-        TOOL_AND_MATERIAL_DEFS[key] = {
-            name,
-            creativeTab: "tools",
-            isItemOnly: true,
+        TOOL_AND_MATERIAL_DEFS[key] = makeMaterialItem(name, itemIcon, {
             isArmor: true,
             armorSlot: s,
             armorDefense: tier.defense[s],
             armorToughness: tier.toughness,
             maxDurability: tier.durability[s],
-            maxStackSize: 1,
-            geometryType: "none",
-            collision: false,
-            transparent: true,
-            previewType: "2D",
-            itemIcon,
-            textures: {}
-        };
+            maxStackSize: 1
+        });
     }
 }
 

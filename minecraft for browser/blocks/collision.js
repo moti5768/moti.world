@@ -126,13 +126,7 @@ const FENCE_BOXES_PRECOMPUTED = Array.from({ length: 16 }, (_, meta) => {
 });
 
 export function getFenceCollisionBoxes(meta) {
-    const baseBoxes = FENCE_BOXES_PRECOMPUTED[meta & 15];
-    const len = baseBoxes.length;
-    const result = new Array(len);
-    for (let i = 0; i < len; i++) {
-        result[i] = new THREE.Box3().copy(baseBoxes[i]);
-    }
-    return result;
+    return cloneCollisionArray(FENCE_BOXES_PRECOMPUTED[meta & 15]);
 }
 
 const PANE_BOXES_PRECOMPUTED = Array.from({ length: 16 }, (_, meta) => {
@@ -157,13 +151,7 @@ const PANE_BOXES_PRECOMPUTED = Array.from({ length: 16 }, (_, meta) => {
 });
 
 export function getPaneCollisionBoxes(meta) {
-    const baseBoxes = PANE_BOXES_PRECOMPUTED[meta & 15];
-    const len = baseBoxes.length;
-    const result = new Array(len);
-    for (let i = 0; i < len; i++) {
-        result[i] = new THREE.Box3().copy(baseBoxes[i]);
-    }
-    return result;
+    return cloneCollisionArray(PANE_BOXES_PRECOMPUTED[meta & 15]);
 }
 
 // フェンスの選択・視線判定用ボックス（物理衝突用の高さ1.5と分離し、見た目の高さ1.0に一致させる）
@@ -275,7 +263,7 @@ export function getCollisionBoxesReadOnly(type, meta = 0) {
     const byMeta = CUSTOM_COLLISION_BY_META[type];
     if (byMeta) {
         const idx = (meta >= 0 && meta < byMeta.length) ? meta : 0;
-        return byMeta[idx] || DEFAULT_BOX_ARRAY;
+        if (byMeta[idx]) return byMeta[idx];
     }
     return CUSTOM_COLLISION_CACHE[type] || DEFAULT_BOX_ARRAY;
 }
@@ -322,69 +310,36 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
 }
 
 export function getCollisionBoxes(type, meta = 0) {
-    if (type === "fence") return getFenceCollisionBoxes(meta);
-    if (type === "fence_gate") return cloneCollisionArray(FENCE_GATE_COLLISION_BOXES[meta & 7]);
-    if (type === "hopper") return cloneCollisionArray(HOPPER_COLLISION_BOXES);
-    if (type === "pane") return getPaneCollisionBoxes(meta);
-    if (type === "chest") return cloneCollisionArray(CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0]);
-    if (type === "snow_layer") return cloneCollisionArray(SNOW_LAYER_COLLISION_BOXES[meta & 7]);
-
-    const byMeta = CUSTOM_COLLISION_BY_META[type];
-    const byMetaBoxes = byMeta
-        ? (byMeta[(meta >= 0 && meta < byMeta.length) ? meta : 0] || null)
-        : null;
-    const baseBoxes = byMetaBoxes || CUSTOM_COLLISION_CACHE[type] || DEFAULT_BOX_ARRAY;
-    const len = baseBoxes.length;
-    const result = new Array(len);
-    for (let i = 0; i < len; i++) {
-        result[i] = new THREE.Box3().copy(baseBoxes[i]);
-    }
-    return result;
+    return cloneCollisionArray(getCollisionBoxesReadOnly(type, meta));
 }
 
-// --- 回転・反転変換（オブジェクトプールでゼロGC） ---
-const _v = Array.from({ length: 8 }, () => new THREE.Vector3());
-const _SIN = [0, 1, 0, -1];
-const _COS = [1, 0, -1, 0];
-
+// --- 回転・反転変換（90度単位の解析的スワップでゼロGC・ループレス高速化） ---
 export function applyRotationToCollisionBox(relBox, metaData, targetBox) {
     const rotation = metaData & 3;
     const isUpsideDown = (metaData & 4) !== 0;
 
-    targetBox.copy(relBox);
+    const minX = relBox.min.x;
+    const minY = relBox.min.y;
+    const minZ = relBox.min.z;
+    const maxX = relBox.max.x;
+    const maxY = relBox.max.y;
+    const maxZ = relBox.max.z;
 
-    if (isUpsideDown) {
-        const minY = targetBox.min.y;
-        const maxY = targetBox.max.y;
-        targetBox.min.y = 1.0 - maxY;
-        targetBox.max.y = 1.0 - minY;
-    }
+    const outMinY = isUpsideDown ? (1.0 - maxY) : minY;
+    const outMaxY = isUpsideDown ? (1.0 - minY) : maxY;
 
-    if (rotation === 0) return;
-
-    const min = targetBox.min, max = targetBox.max;
-    _v[0].set(min.x, min.y, min.z);
-    _v[1].set(min.x, min.y, max.z);
-    _v[2].set(min.x, max.y, min.z);
-    _v[3].set(min.x, max.y, max.z);
-    _v[4].set(max.x, min.y, min.z);
-    _v[5].set(max.x, min.y, max.z);
-    _v[6].set(max.x, max.y, min.z);
-    _v[7].set(max.x, max.y, max.z);
-
-    const s = _SIN[rotation];
-    const c = _COS[rotation];
-
-    targetBox.makeEmpty();
-    for (let i = 0; i < 8; i++) {
-        const p = _v[i];
-        const px = p.x - 0.5;
-        const pz = p.z - 0.5;
-
-        p.x = (px * c + pz * s) + 0.5;
-        p.z = (-px * s + pz * c) + 0.5;
-
-        targetBox.expandByPoint(p);
+    if (rotation === 0) {
+        targetBox.min.set(minX, outMinY, minZ);
+        targetBox.max.set(maxX, outMaxY, maxZ);
+    } else if (rotation === 1) {
+        targetBox.min.set(minZ, outMinY, 1.0 - maxX);
+        targetBox.max.set(maxZ, outMaxY, 1.0 - minX);
+    } else if (rotation === 2) {
+        targetBox.min.set(1.0 - maxX, outMinY, 1.0 - maxZ);
+        targetBox.max.set(1.0 - minX, outMaxY, 1.0 - minZ);
+    } else {
+        targetBox.min.set(1.0 - maxZ, outMinY, minX);
+        targetBox.max.set(1.0 - minZ, outMaxY, maxX);
     }
 }
 
@@ -417,9 +372,8 @@ const LOG_MATRICES = [
 ];
 
 export function getLogRotationMatrixReadOnly(metadata) {
-    let axis = (metadata & 3) % 3;
-    if (axis < 0 || axis > 2) axis = 0;
-    return LOG_MATRICES[axis] || LOG_MATRICES[0];
+    const axis = metadata & 3;
+    return LOG_MATRICES[axis === 3 ? 0 : axis];
 }
 
 export function getLogRotationMatrix(metadata) {
@@ -443,8 +397,7 @@ export function applyMetadataTransformForConfig(target, metadata, cfg, transform
     _rotMat.identity();
 
     if (cfg.isLog) {
-        const logMat = getLogRotationMatrix(transformMeta);
-        _tmpMat.copy(logMat);
+        _tmpMat.copy(getLogRotationMatrixReadOnly(transformMeta));
         _rotMat.extractRotation(_tmpMat);
     } else {
         const rotation = transformMeta & 3;

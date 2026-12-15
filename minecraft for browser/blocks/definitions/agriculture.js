@@ -8,7 +8,7 @@ import {
 } from '../../blockstate.js';
 import { getCustomCollision } from '../collision.js';
 import { BLOCK_TYPES, defineBlocks, getBlockConfiguration } from '../registry.js';
-import { WORLD_HEIGHT, getMaxLight } from './shared.js';
+import { WORLD_HEIGHT, getMaxLight, simpleItem } from './shared.js';
 
 function isNearWaterForFarmland(x, y, z, getBlockId) {
     for (let dy = 0; dy <= 1; dy++) {
@@ -83,20 +83,6 @@ const WHEAT_STAGE_VARIANTS = {};
 for (let age = 0; age <= 7; age++) {
     WHEAT_STAGE_VARIANTS[`age=${age}`] = { textures: { all: `textures/blocks/wheat_stage_${age}.png` } };
 }
-
-const simpleItem = (name, creativeTab, itemIcon, extra = null) => ({
-    name,
-    creativeTab,
-    isItemOnly: true,
-    maxStackSize: 64,
-    geometryType: "none",
-    collision: false,
-    transparent: true,
-    previewType: "2D",
-    itemIcon,
-    textures: {},
-    ...extra
-});
 
 defineBlocks({
     FARMLAND: {

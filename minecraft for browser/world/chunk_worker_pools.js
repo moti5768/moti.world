@@ -61,7 +61,8 @@ export function createChunkWorkerPools(deps) {
         onLightReady = null,
         farMergeChunkRadius = 3,
         fastLeafChunkRadius = 3,
-        farPlantChunkRadius = 6
+        farPlantChunkRadius = 6,
+        isSmoothLightingEnabled = () => true
     } = deps;
 
     // DecorationWorker / LightWorker から届いた疎パック配列を MeshWorker へそのままゼロコピー中継する短命キャッシュ
@@ -87,6 +88,18 @@ export function createChunkWorkerPools(deps) {
         sparseLightRelay.clear();
     }
 
+    function pickLeastBusyWorker(workerLoads) {
+        let best = 0;
+        let minLoad = workerLoads[0] || 0;
+        for (let i = 1; i < workerLoads.length; i++) {
+            if (workerLoads[i] < minLoad) {
+                minLoad = workerLoads[i];
+                best = i;
+            }
+        }
+        return best;
+    }
+
     // ------------------------------------------------------
     // 1. 基本地形生成 Web Worker プール（ゼロコピー転送・自動フォールバック）
     // ------------------------------------------------------
@@ -109,18 +122,6 @@ export function createChunkWorkerPools(deps) {
         let prewarmDone = 0;
         let prewarmOnProgress = null;
         let prewarmResolve = null;
-
-        function pickLeastBusyIdx() {
-            let best = 0;
-            let minLoad = workerLoads[0] || 0;
-            for (let i = 1; i < workers.length; i++) {
-                if (workerLoads[i] < minLoad) {
-                    minLoad = workerLoads[i];
-                    best = i;
-                }
-            }
-            return best;
-        }
 
         function buildInitPayload(seed) {
             const biomes = [];
@@ -226,7 +227,7 @@ export function createChunkWorkerPools(deps) {
                 if (bestItem === null) break;
                 pendingMap.delete(bestKey);
                 inFlight.add(bestKey);
-                const wIdx = pickLeastBusyIdx();
+                const wIdx = pickLeastBusyWorker(workerLoads);
                 workerLoads[wIdx]++;
                 workers[wIdx].postMessage({
                     type: "generate",
@@ -422,7 +423,7 @@ export function createChunkWorkerPools(deps) {
                         const t = targets[i];
                         prewarmWaitSet.add(t.key);
                         inFlight.add(t.key);
-                        const wIdx = pickLeastBusyIdx();
+                        const wIdx = pickLeastBusyWorker(workerLoads);
                         workerLoads[wIdx]++;
                         workers[wIdx].postMessage({
                             type: "generate",
@@ -498,18 +499,6 @@ export function createChunkWorkerPools(deps) {
         let reqSeq = 0;
         let initialized = false;
         let available = false;
-
-        function pickLeastBusyIdx() {
-            let best = 0;
-            let minLoad = workerLoads[0] || 0;
-            for (let i = 1; i < workers.length; i++) {
-                if (workerLoads[i] < minLoad) {
-                    minLoad = workerLoads[i];
-                    best = i;
-                }
-            }
-            return best;
-        }
 
         function buildOpticalTables() {
             if (typeof getOpticalTables === "function") {
@@ -752,7 +741,7 @@ export function createChunkWorkerPools(deps) {
                     editVer: chunkEditVersions.get(key) || 0
                 });
                 const packedVox = prepackedSparse ? new Uint16Array(prepackedSparse) : packSparseVoxels(voxelData);
-                const wIdx = pickLeastBusyIdx();
+                const wIdx = pickLeastBusyWorker(workerLoads);
                 workerLoads[wIdx]++;
                 workers[wIdx].postMessage(
                     { type: "compute", gen: generation, reqId: ++reqSeq, key, cx, cz, isSparse: true, voxelBuffer: packedVox.buffer },
@@ -775,18 +764,6 @@ export function createChunkWorkerPools(deps) {
         let generation = 0;
         let initialized = false;
         let available = false;
-
-        function pickLeastBusyIdx() {
-            let best = 0;
-            let minLoad = workerLoads[0] || 0;
-            for (let i = 1; i < workers.length; i++) {
-                if (workerLoads[i] < minLoad) {
-                    minLoad = workerLoads[i];
-                    best = i;
-                }
-            }
-            return best;
-        }
 
         function onWorkerMessage(e, wIdx) {
             const msg = e.data;
@@ -1051,6 +1028,10 @@ export function createChunkWorkerPools(deps) {
                             const dot = (dx * lookX + dz * lookZ) / Math.sqrt(d2);
                             score = d2 * (dot >= 0 ? (1.0 - 0.55 * dot) : (1.0 - 1.2 * dot));
                         }
+                        // 表示中チャンクのライト同期・境界再構築を新規チャンクより最優先で反映
+                        if (m.isRebuild) {
+                            score *= 0.25;
+                        }
                         if (score < bestScore) {
                             bestScore = score;
                             bestIdx = i;
@@ -1094,9 +1075,12 @@ export function createChunkWorkerPools(deps) {
                     cx, cz, voxelData, lightMap, biomeInput, prepackedVox, prepackedLight
                 );
 
+                const smoothLighting = (typeof isSmoothLightingEnabled === "function") ? !!isSmoothLightingEnabled() : true;
                 let mergeFar = false;
                 let fastLeaves = false;
                 let skipPlants = false;
+                let skipFarAO = !smoothLighting;
+                let plantLod = 0;
                 const pPos = getPlayerPosition();
                 if (pPos) {
                     const dcx = cx - getChunkCoord(pPos.x);
@@ -1105,16 +1089,20 @@ export function createChunkWorkerPools(deps) {
                     mergeFar = d2 > (farMergeChunkRadius * farMergeChunkRadius);
                     fastLeaves = d2 > (fastLeafChunkRadius * fastLeafChunkRadius);
                     skipPlants = d2 > (farPlantChunkRadius * farPlantChunkRadius);
+                    skipFarAO = !smoothLighting || (d2 > 36); // d > 6 のみAO省略、中景は角の影を維持
+                    if (d2 > 100) plantLod = 3;       // d > 10: 低草・ツタ 0% / 花 25%
+                    else if (d2 > 49) plantLod = 2;   // 7 < d <= 10: 低草・ツタ 25% / 花 50%
+                    else if (d2 > 16) plantLod = 1;   // 4 < d <= 7: 低草・ツタ 50% / 花 100%
                 }
 
                 inFlight.set(key, {
                     isRebuild: !!isRebuild,
                     editVer: chunkEditVersions.get(key) || 0
                 });
-                const wIdx = pickLeastBusyIdx();
+                const wIdx = pickLeastBusyWorker(workerLoads);
                 workerLoads[wIdx]++;
                 workers[wIdx].postMessage(
-                    { type: "mesh", gen: generation, key, cx, cz, mergeFar, fastLeaves, skipPlants, ...payload },
+                    { type: "mesh", gen: generation, key, cx, cz, mergeFar, fastLeaves, skipPlants, smoothLighting, skipFarAO, plantLod, ...payload },
                     transferables
                 );
                 return true;

@@ -101,6 +101,7 @@ export function createBlockInteraction(deps) {
     const _placeRotatedBox = new THREE.Box3();
     const _interactBaseVec = new THREE.Vector3();
     const _interactTargetVec = new THREE.Vector3();
+    const _editPosTmp = { x: 0, y: 0, z: 0 };
     const _replaceUpNormal = new THREE.Vector3(0, 1, 0);
     const _placementResult = {
         bx: 0,
@@ -109,6 +110,53 @@ export function createBlockInteraction(deps) {
         replacingBase: false,
         effectiveNormal: null
     };
+
+    function stopPlaceInteractions() {
+        stopInteraction("right");
+        stopInteraction("touch");
+    }
+
+    function applySelectedToolWear(cost, itemName) {
+        if (cost <= 0 || getPlayerData().data.gameMode !== GAME_MODES.SURVIVAL) return;
+        const wearRes = getInventoryUI().damageSelectedTool(cost);
+        if (wearRes && wearRes.broken) {
+            addChatMessage(`${itemName} が壊れました`, "#ffaa55");
+        }
+    }
+
+    function finalizeBlockEditAndNotify(bx, by, bz, oldRaw, newRaw) {
+        const tickSched = getTickScheduler();
+        const redstone = getRedstoneEngine();
+        const fluid = getFluidEngine();
+        const flame = getFlameEngine();
+
+        tickSched.cancelAt(bx, by, bz);
+        const extraCoords = updateNeighborBlockStates(bx, by, bz);
+        notifyNeighborsPP(bx, by, bz, oldRaw, newRaw);
+        notifyNeighborsNC(bx, by, bz);
+        redstone.onBlockChanged(bx, by, bz, oldRaw);
+        fluid.onBlockChanged(bx, by, bz);
+        flame.onBlockChanged(bx, by, bz);
+        checkFallingBlocksNear(bx, by, bz);
+
+        _editPosTmp.x = bx;
+        _editPosTmp.y = by;
+        _editPosTmp.z = bz;
+        updateAffectedChunks(_editPosTmp, false, lightDirtySet);
+
+        for (let i = 0; i < extraCoords.length; i++) {
+            const pos = extraCoords[i];
+            tickSched.cancelAt(pos.x, pos.y, pos.z);
+            notifyNeighborsNC(pos.x, pos.y, pos.z);
+            redstone.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
+            fluid.onBlockChanged(pos.x, pos.y, pos.z);
+            flame.onBlockChanged(pos.x, pos.y, pos.z);
+            checkFallingBlocksNear(pos.x, pos.y, pos.z);
+            updateAffectedChunks(pos, false, null);
+        }
+
+        updateTargetBlockDisplay(true);
+    }
 
     const _getBlockIdForPlacement = (wx, wy, wz) => getVoxelAtWorld(wx, wy, wz, false);
     const _getRawForPlacement = (wx, wy, wz) => getVoxelAtWorld(wx, wy, wz, true);
@@ -404,12 +452,7 @@ export function createBlockInteraction(deps) {
                 if (xp > 0) onSpawnXpOrbs(bx + 0.5, by + 0.5, bz + 0.5, xp);
             }
             const wearCost = getBlockBreakWearCost(heldCfg, cfg);
-            if (wearCost > 0) {
-                const wearRes = getInventoryUI().damageSelectedTool(wearCost);
-                if (wearRes && wearRes.broken) {
-                    addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
-                }
-            }
+            if (wearCost > 0) applySelectedToolWear(wearCost, heldCfg.name);
         }
 
         lightDirtySet.clear();
@@ -433,34 +476,7 @@ export function createBlockInteraction(deps) {
         const candidateHash = getVoxelHash(bx, by, bz);
         if (lastPlacedKey === candidateHash) lastPlacedKey = null;
 
-        const tickSched = getTickScheduler();
-        const redstone = getRedstoneEngine();
-        const fluid = getFluidEngine();
-        const flame = getFlameEngine();
-
-        tickSched.cancelAt(bx, by, bz);
-        const extraCoords = updateNeighborBlockStates(bx, by, bz);
-        notifyNeighborsPP(bx, by, bz, voxel, blockTypes.SKY);
-        notifyNeighborsNC(bx, by, bz);
-        redstone.onBlockChanged(bx, by, bz, voxel);
-        fluid.onBlockChanged(bx, by, bz);
-        flame.onBlockChanged(bx, by, bz);
-        checkFallingBlocksNear(bx, by, bz);
-
-        updateAffectedChunks({ x: bx, y: by, z: bz }, false, lightDirtySet);
-
-        for (let i = 0; i < extraCoords.length; i++) {
-            const pos = extraCoords[i];
-            tickSched.cancelAt(pos.x, pos.y, pos.z);
-            notifyNeighborsNC(pos.x, pos.y, pos.z);
-            redstone.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
-            fluid.onBlockChanged(pos.x, pos.y, pos.z);
-            flame.onBlockChanged(pos.x, pos.y, pos.z);
-            checkFallingBlocksNear(pos.x, pos.y, pos.z);
-            updateAffectedChunks(pos, false, null);
-        }
-
-        updateTargetBlockDisplay(true);
+        finalizeBlockEditAndNotify(bx, by, bz, voxel, blockTypes.SKY);
         return true;
     }
 
@@ -661,12 +677,7 @@ export function createBlockInteraction(deps) {
             addPlayerExhaustion(0.1);
             const heldCfg = blockConfigFastArray[getActiveBlockType()];
             const wearCost = getEntityHitWearCost(heldCfg);
-            if (wearCost > 0) {
-                const wearRes = getInventoryUI().damageSelectedTool(wearCost);
-                if (wearRes && wearRes.broken) {
-                    addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
-                }
-            }
+            if (wearCost > 0) applySelectedToolWear(wearCost, heldCfg.name);
         }
 
         return true;
@@ -675,7 +686,7 @@ export function createBlockInteraction(deps) {
     /**
      * モブへの専用右クリック操作（ハサミ毛刈り / 染料染色 / 火打石クリーパー着火）
      */
-    function tryInteractHeldItemWithMob(heldCfg) {
+    function tryInteractHeldItemWithMob(heldCfg, precomputedMaxDist = -1) {
         if (!heldCfg) return false;
         const isMobActionItem = (
             heldCfg.isShears === true ||
@@ -686,19 +697,18 @@ export function createBlockInteraction(deps) {
         );
         if (!isMobActionItem) return false;
         camera.getWorldDirection(_camDir);
-        const blockHit = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
-        const maxDist = blockHit ? blockHit.distance : ENTITY_ATTACK_RANGE;
+        let maxDist = precomputedMaxDist;
+        if (maxDist < 0) {
+            const blockHit = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
+            maxDist = blockHit ? blockHit.distance : ENTITY_ATTACK_RANGE;
+        }
         const res = getEntityManager().interactWithEntity(camera.position, _camDir, maxDist, heldCfg);
         if (!res || !res.handled) return false;
 
         getFirstPersonHand().triggerSwing();
         if (getPlayerData().data.gameMode === GAME_MODES.SURVIVAL) {
-            const invUI = getInventoryUI();
-            if (res.toolWear > 0) {
-                const wearRes = invUI.damageSelectedTool(res.toolWear);
-                if (wearRes && wearRes.broken) addChatMessage(`${heldCfg.name} が壊れました`, "#ffaa55");
-            }
-            if (res.consumeItem) invUI.consumeSelectedSlot(1);
+            if (res.toolWear > 0) applySelectedToolWear(res.toolWear, heldCfg.name);
+            if (res.consumeItem) getInventoryUI().consumeSelectedSlot(1);
         }
         return true;
     }
@@ -708,11 +718,12 @@ export function createBlockInteraction(deps) {
      */
     function handleTapAttackEntity() {
         if (getPlayerData().data.gameMode === GAME_MODES.SPECTATOR) return false;
+        camera.getWorldDirection(_camDir);
+        const blkHit = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
+        const maxDist = blkHit ? blkHit.distance : ENTITY_ATTACK_RANGE;
+
         const mcMgr = (typeof getMinecartManager === "function") ? getMinecartManager() : null;
         if (mcMgr) {
-            camera.getWorldDirection(_camDir);
-            const blkHit = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
-            const maxDist = blkHit ? blkHit.distance : ENTITY_ATTACK_RANGE;
             const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxDist);
             if (cartHit && cartHit.cart) {
                 mcMgr.interactMinecart(cartHit.cart);
@@ -721,7 +732,7 @@ export function createBlockInteraction(deps) {
             }
         }
         const heldCfg = blockConfigFastArray[getActiveBlockType()];
-        if (tryInteractHeldItemWithMob(heldCfg)) return true;
+        if (tryInteractHeldItemWithMob(heldCfg, maxDist)) return true;
         return tryAttackEntity();
     }
 
@@ -807,48 +818,45 @@ export function createBlockInteraction(deps) {
         }
 
         const activeBlockType = getActiveBlockType();
+        const heldCfgForPlace = (action === "place") ? blockConfigFastArray[activeBlockType] : null;
+        if (heldCfgForPlace && heldCfgForPlace.isArmor === true) {
+            const slotIdx = getSelectedHotbarIndex();
+            const fallbackKey = heldCfgForPlace.name ? String(heldCfgForPlace.name).toUpperCase() : null;
+            const equipped = PlayerData.equipArmorFromSlot(slotIdx, fallbackKey);
+            if (equipped) {
+                getInventoryUI().syncFromPlayerData();
+                getFirstPersonHand().triggerSwing();
+                addChatMessage(
+                    `${heldCfgForPlace.name} を装備しました (防御力: ${equipped.summary.defense}/20)`,
+                    "#55ff88"
+                );
+            }
+            stopPlaceInteractions();
+            return;
+        }
+
+        camera.getWorldDirection(_camDir);
+        const hit = raycastVoxel(camera.position, _camDir, blockInteractRange, false);
+
         if (action === "place") {
+            const maxEntityDist = hit ? Math.min(hit.distance, ENTITY_ATTACK_RANGE) : ENTITY_ATTACK_RANGE;
             const mcMgr = (typeof getMinecartManager === "function") ? getMinecartManager() : null;
             if (mcMgr) {
-                camera.getWorldDirection(_camDir);
-                const blkHitForCart = raycastVoxel(camera.position, _camDir, ENTITY_ATTACK_RANGE, false);
-                const maxCartDist = blkHitForCart ? blkHitForCart.distance : ENTITY_ATTACK_RANGE;
-                const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxCartDist);
+                const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxEntityDist);
                 if (cartHit && cartHit.cart) {
                     mcMgr.interactMinecart(cartHit.cart);
                     getFirstPersonHand().triggerSwing();
-                    stopInteraction("right");
-                    stopInteraction("touch");
+                    stopPlaceInteractions();
                     return;
                 }
             }
-
-            const heldCfg = blockConfigFastArray[activeBlockType];
-            if (heldCfg && heldCfg.isArmor === true) {
-                const slotIdx = getSelectedHotbarIndex();
-                const fallbackKey = heldCfg.name ? String(heldCfg.name).toUpperCase() : null;
-                const equipped = PlayerData.equipArmorFromSlot(slotIdx, fallbackKey);
-                if (equipped) {
-                    getInventoryUI().syncFromPlayerData();
-                    getFirstPersonHand().triggerSwing();
-                    addChatMessage(
-                        `${heldCfg.name} を装備しました (防御力: ${equipped.summary.defense}/20)`,
-                        "#55ff88"
-                    );
-                }
-                stopInteraction("right");
-                stopInteraction("touch");
+            if (tryInteractHeldItemWithMob(heldCfgForPlace, maxEntityDist)) {
+                stopPlaceInteractions();
                 return;
             }
-            if (tryInteractHeldItemWithMob(heldCfg)) {
-                stopInteraction("right");
-                stopInteraction("touch");
-                return;
-            }
-            if (heldCfg && heldCfg.isBucket === true && heldCfg.bucketFluid === null) {
+            if (heldCfgForPlace && heldCfgForPlace.isBucket === true && heldCfgForPlace.bucketFluid === null) {
                 if (tryUseEmptyBucket()) {
-                    stopInteraction("right");
-                    stopInteraction("touch");
+                    stopPlaceInteractions();
                     return;
                 }
             }
@@ -856,9 +864,6 @@ export function createBlockInteraction(deps) {
 
         const EPS = 1e-6;
         const TOP_FACE_THRESHOLD = 0.9;
-
-        camera.getWorldDirection(_camDir);
-        const hit = raycastVoxel(camera.position, _camDir, blockInteractRange, false);
         if (!hit) return;
 
         const rawNormal = hit.normal;
@@ -971,7 +976,6 @@ export function createBlockInteraction(deps) {
         const beMgr = getBlockEntityManager();
         const tickSched = getTickScheduler();
         const redstone = getRedstoneEngine();
-        const fluid = getFluidEngine();
         const flame = getFlameEngine();
 
         if (!sneakActive && hitCfg && typeof hitCfg.onInteract === "function") {
@@ -1022,8 +1026,7 @@ export function createBlockInteraction(deps) {
 
             if (nextState === "consumed") {
                 hand.triggerSwing();
-                stopInteraction("right");
-                stopInteraction("touch");
+                stopPlaceInteractions();
                 return;
             }
 
@@ -1037,11 +1040,11 @@ export function createBlockInteraction(deps) {
                 notifyNeighborsNC(hit.x, hit.y, hit.z);
                 redstone.onBlockChanged(hit.x, hit.y, hit.z);
                 checkFallingBlocksNear(hit.x, hit.y, hit.z);
-                updateAffectedChunks({ x: hit.x, y: hit.y, z: hit.z }, false, lightDirtySet);
+                _editPosTmp.x = hit.x; _editPosTmp.y = hit.y; _editPosTmp.z = hit.z;
+                updateAffectedChunks(_editPosTmp, false, lightDirtySet);
                 updateTargetBlockDisplay(true);
                 hand.triggerSwing();
-                stopInteraction("right");
-                stopInteraction("touch");
+                stopPlaceInteractions();
                 return;
             }
         }
@@ -1073,8 +1076,7 @@ export function createBlockInteraction(deps) {
                 }
                 hand.triggerSwing();
             }
-            stopInteraction("right");
-            stopInteraction("touch");
+            stopPlaceInteractions();
             return;
         }
 
@@ -1118,8 +1120,7 @@ export function createBlockInteraction(deps) {
             } else {
                 console.warn("[SpawnEgg] 召喚失敗:", newBlockCfg.name, "mobType=", newBlockCfg.spawnMobType, "def=", mobDef);
             }
-            stopInteraction("right");
-            stopInteraction("touch");
+            stopPlaceInteractions();
             return;
         }
 
@@ -1128,13 +1129,9 @@ export function createBlockInteraction(deps) {
             if (blockTypes.TNT && hit.blockId === blockTypes.TNT) {
                 if (igniteTntBlock(hit.x, hit.y, hit.z, 80)) {
                     hand.triggerSwing();
-                    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-                        const wearRes = invUI.damageSelectedTool(1);
-                        if (wearRes && wearRes.broken) addChatMessage("flint_and_steel が壊れました", "#ffaa55");
-                    }
+                    applySelectedToolWear(1, "flint_and_steel");
                 }
-                stopInteraction("right");
-                stopInteraction("touch");
+                stopPlaceInteractions();
                 return;
             }
 
@@ -1149,17 +1146,13 @@ export function createBlockInteraction(deps) {
                     }
                     if (flame.tryIgniteBlock(bx, by, bz, 0)) {
                         hand.triggerSwing();
-                        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-                            const wearRes = invUI.damageSelectedTool(1);
-                            if (wearRes && wearRes.broken) addChatMessage("flint_and_steel が壊れました", "#ffaa55");
-                        }
+                        applySelectedToolWear(1, "flint_and_steel");
                     } else if (targetId !== blockTypes.SKY && prevRawForFire > 0) {
                         setWorldBlock(bx, by, bz, prevRawForFire);
                     }
                 }
             }
-            stopInteraction("right");
-            stopInteraction("touch");
+            stopPlaceInteractions();
             return;
         }
 
@@ -1195,8 +1188,7 @@ export function createBlockInteraction(deps) {
                     }
                 }
             }
-            stopInteraction("right");
-            stopInteraction("touch");
+            stopPlaceInteractions();
             return;
         }
 
@@ -1212,14 +1204,10 @@ export function createBlockInteraction(deps) {
                     _center.set(hit.x + 0.5, hit.y + 0.95, hit.z + 0.5);
                     createMinecraftBreakParticles(_center, blockTypes.DIRT, 0.55, 0);
                     hand.triggerSwing();
-                    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-                        const wearRes = invUI.damageSelectedTool(1);
-                        if (wearRes && wearRes.broken) addChatMessage(`${newBlockCfg.name} が壊れました`, "#ffaa55");
-                    }
+                    applySelectedToolWear(1, newBlockCfg.name);
                 }
             }
-            stopInteraction("right");
-            stopInteraction("touch");
+            stopPlaceInteractions();
             return;
         }
 
@@ -1247,8 +1235,7 @@ export function createBlockInteraction(deps) {
                     }
                 }
             }
-            stopInteraction("right");
-            stopInteraction("touch");
+            stopPlaceInteractions();
             return;
         }
 
@@ -1288,8 +1275,7 @@ export function createBlockInteraction(deps) {
                     invUI.consumeSelectedSlot(1);
                 }
             }
-            stopInteraction("right");
-            stopInteraction("touch");
+            stopPlaceInteractions();
             return;
         }
 
@@ -1342,8 +1328,9 @@ export function createBlockInteraction(deps) {
         if (!canPlaceBlockAt(placeBlockId, meta, bx, by, bz, _getBlockIdForPlacement, _getRawForPlacement)) return;
 
         if (newBlockCfg.collision !== false) {
-            if (playerBox && blockIntersectsPlayer({ x: bx, y: by, z: bz }, playerBox, 0.001, placeBlockId, meta)) return;
-            if (blockIntersectsAnyMob({ x: bx, y: by, z: bz }, 0.001, placeBlockId, meta)) return;
+            _editPosTmp.x = bx; _editPosTmp.y = by; _editPosTmp.z = bz;
+            if (playerBox && blockIntersectsPlayer(_editPosTmp, playerBox, 0.001, placeBlockId, meta)) return;
+            if (blockIntersectsAnyMob(_editPosTmp, 0.001, placeBlockId, meta)) return;
         }
 
         if (playerBox && sneakActive && !getFlightMode() && !isReplacingBase) {
@@ -1388,34 +1375,11 @@ export function createBlockInteraction(deps) {
         hand.triggerSwing();
         lastPlacedKey = candidateHash;
         if (isSlabMerge || isSnowLayerStack) {
-            stopInteraction("right");
-            stopInteraction("touch");
+            stopPlaceInteractions();
         }
 
         const writtenRaw = ChunkSaveManager.getBlock(cx, cz, lx, by, lz) ?? blockTypes.SKY;
-        tickSched.cancelAt(bx, by, bz);
-        const extraCoords = updateNeighborBlockStates(bx, by, bz);
-        notifyNeighborsPP(bx, by, bz, voxel, writtenRaw);
-        notifyNeighborsNC(bx, by, bz);
-        redstone.onBlockChanged(bx, by, bz, voxel);
-        fluid.onBlockChanged(bx, by, bz);
-        flame.onBlockChanged(bx, by, bz);
-        checkFallingBlocksNear(bx, by, bz);
-
-        updateAffectedChunks({ x: bx, y: by, z: bz }, false, lightDirtySet);
-
-        for (let i = 0; i < extraCoords.length; i++) {
-            const pos = extraCoords[i];
-            tickSched.cancelAt(pos.x, pos.y, pos.z);
-            notifyNeighborsNC(pos.x, pos.y, pos.z);
-            redstone.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
-            fluid.onBlockChanged(pos.x, pos.y, pos.z);
-            flame.onBlockChanged(pos.x, pos.y, pos.z);
-            checkFallingBlocksNear(pos.x, pos.y, pos.z);
-            updateAffectedChunks(pos, false, null);
-        }
-
-        updateTargetBlockDisplay(true);
+        finalizeBlockEditAndNotify(bx, by, bz, voxel, writtenRaw);
     }
 
     return {

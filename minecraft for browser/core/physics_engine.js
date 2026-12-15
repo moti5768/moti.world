@@ -79,7 +79,6 @@ export function createPhysicsEngine(deps) {
         blockConfigFastArray,
         getVoxelAtWorld,
         getChunkBlock,
-        getChunkCoord,
         getYaw,
         getSneakActive,
         getDashActive,
@@ -1114,6 +1113,27 @@ export function createPhysicsEngine(deps) {
         return !checkAABBCollision(_fluidFreeBox) && !containsAnyFluid(_fluidFreeBox);
     }
 
+    function stepFluidVerticalInput(fluidHeight, swimUpAccel, sneakActive) {
+        // 本家 LivingEntity#aiStep: 深水(>0.4)または浮遊中は swim up(+0.04)、浅瀬(<=0.4)接地中は通常ジャンプ(0.42)
+        if (!keys[" "] && !getJumpRequest()) {
+            jumpCooldown = 0;
+        } else if (jumpCooldown > 0) {
+            jumpCooldown--;
+        }
+
+        if (keys[" "] || getJumpRequest()) {
+            if (!player.onGround || fluidHeight > JAVA_FLUID_JUMP_THRESHOLD) {
+                player.velocity.y += swimUpAccel;
+            } else if (jumpCooldown === 0) {
+                player.velocity.y = JAVA_JUMP_VELOCITY;
+                jumpCooldown = 10;
+            }
+        } else if (keys["shift"] || sneakActive) {
+            player.velocity.y -= swimUpAccel;
+        }
+        setJumpRequest(false);
+    }
+
     function updateUnderwaterPhysics() {
         const dashActive = getDashActive();
         const sneakActive = getSneakActive();
@@ -1123,24 +1143,7 @@ export function createPhysicsEngine(deps) {
         pendingOnLadder = isOnLadder();
         pendingWaterSprint = dashActive && !sneakActive && !isUsingItem;
 
-        // 本家 LivingEntity#aiStep: 深水(>0.4)または浮遊中は swim up(+0.04)、浅瀬(<=0.4)接地中は通常ジャンプ(0.42)
-        if (!keys[" "] && !getJumpRequest()) {
-            jumpCooldown = 0;
-        } else if (jumpCooldown > 0) {
-            jumpCooldown--;
-        }
-
-        if (keys[" "] || getJumpRequest()) {
-            if (!player.onGround || waterFluidHeight > JAVA_FLUID_JUMP_THRESHOLD) {
-                player.velocity.y += JAVA_WATER_SWIM_UP;
-            } else if (jumpCooldown === 0) {
-                player.velocity.y = JAVA_JUMP_VELOCITY;
-                jumpCooldown = 10;
-            }
-        } else if (keys["shift"] || sneakActive) {
-            player.velocity.y -= JAVA_WATER_SWIM_UP;
-        }
-        setJumpRequest(false);
+        stepFluidVerticalInput(waterFluidHeight, JAVA_WATER_SWIM_UP, sneakActive);
 
         // 本家 LivingEntity#travel (水中): 水平加速 0.02
         applyJavaMoveRelative(JAVA_WATER_ACCEL, false, isUsingItem);
@@ -1159,23 +1162,7 @@ export function createPhysicsEngine(deps) {
         pendingOnLadder = isOnLadder();
         pendingWaterSprint = false;
 
-        if (!keys[" "] && !getJumpRequest()) {
-            jumpCooldown = 0;
-        } else if (jumpCooldown > 0) {
-            jumpCooldown--;
-        }
-
-        if (keys[" "] || getJumpRequest()) {
-            if (!player.onGround || lavaFluidHeight > JAVA_FLUID_JUMP_THRESHOLD) {
-                player.velocity.y += JAVA_LAVA_SWIM_UP;
-            } else if (jumpCooldown === 0) {
-                player.velocity.y = JAVA_JUMP_VELOCITY;
-                jumpCooldown = 10;
-            }
-        } else if (keys["shift"] || sneakActive) {
-            player.velocity.y -= JAVA_LAVA_SWIM_UP;
-        }
-        setJumpRequest(false);
+        stepFluidVerticalInput(lavaFluidHeight, JAVA_LAVA_SWIM_UP, sneakActive);
 
         // 本家 LivingEntity#travel (溶岩内): 水平加速 0.02、ダッシュ泳ぎなし
         applyJavaMoveRelative(JAVA_LAVA_ACCEL, false, isUsingItem);
@@ -1184,6 +1171,15 @@ export function createPhysicsEngine(deps) {
     /**
      * 本家 Java Edition の移動後フェーズ（重力・摩擦・空気抵抗・飛行ドラッグ・ハシゴ登り・岸上がり・ゼロカット）
      */
+    function applyFluidFallingGravity(vel) {
+        // 本家 LivingEntity#getFluidFallingAdjustedMovement (gravity / 16 = 0.005)
+        let nextVy = vel.y - JAVA_WATER_GRAVITY;
+        if (stepStartVelY <= 0 && Math.abs(vel.y) >= JAVA_VELOCITY_EPSILON && Math.abs(nextVy) < JAVA_VELOCITY_EPSILON) {
+            nextVy = -JAVA_VELOCITY_EPSILON;
+        }
+        vel.y = nextVy;
+    }
+
     function applyPostMovePhysics() {
         const vel = player.velocity;
 
@@ -1200,13 +1196,8 @@ export function createPhysicsEngine(deps) {
             vel.z *= dragXZ;
             vel.y *= JAVA_WATER_DRAG;
 
-            // 本家 LivingEntity#getFluidFallingAdjustedMovement (gravity / 16 = 0.005)
             if (!pendingWaterSprint) {
-                let nextVy = vel.y - JAVA_WATER_GRAVITY;
-                if (stepStartVelY <= 0 && Math.abs(vel.y - JAVA_WATER_GRAVITY) >= JAVA_VELOCITY_EPSILON && Math.abs(nextVy) < JAVA_VELOCITY_EPSILON) {
-                    nextVy = -JAVA_VELOCITY_EPSILON;
-                }
-                vel.y = nextVy;
+                applyFluidFallingGravity(vel);
             }
 
             // 本家 LivingEntity#travel: 水平衝突かつ +0.6 上方が非衝突＆非液体なら 0.3 で岸へ跳び上がる
@@ -1222,11 +1213,7 @@ export function createPhysicsEngine(deps) {
                 vel.x *= JAVA_LAVA_DRAG;
                 vel.y *= JAVA_WATER_DRAG;
                 vel.z *= JAVA_LAVA_DRAG;
-                let nextVy = vel.y - JAVA_WATER_GRAVITY;
-                if (stepStartVelY <= 0 && Math.abs(vel.y - JAVA_WATER_GRAVITY) >= JAVA_VELOCITY_EPSILON && Math.abs(nextVy) < JAVA_VELOCITY_EPSILON) {
-                    nextVy = -JAVA_VELOCITY_EPSILON;
-                }
-                vel.y = nextVy;
+                applyFluidFallingGravity(vel);
             } else {
                 vel.x *= JAVA_LAVA_DRAG;
                 vel.y *= JAVA_LAVA_DRAG;

@@ -146,6 +146,7 @@ class GenLayerBase {
     }
 
     initIntCache(cache) {
+        if (this.intCache === cache) return;
         this.intCache = cache;
         if (this.parent) {
             this.parent.initIntCache(cache);
@@ -154,6 +155,18 @@ class GenLayerBase {
 
     _alloc(size) {
         return this.intCache ? this.intCache.get(size) : new Int32Array(size);
+    }
+
+    _cropArea(tmp, tmpW, tmpH, offX, offZ, areaW, areaH) {
+        if (offX === 0 && offZ === 0 && tmpW === areaW && tmpH >= areaH) {
+            return tmp;
+        }
+        const out = this._alloc(areaW * areaH);
+        for (let z = 0; z < areaH; z++) {
+            const srcRow = (z + offZ) * tmpW + offX;
+            out.set(tmp.subarray(srcRow, srcRow + areaW), z * areaW);
+        }
+        return out;
     }
 
     initWorldGenSeed(worldSeed) {
@@ -205,6 +218,95 @@ class GenLayerBase {
         this.chunkSeedHi = _lcgHi;
         this.chunkSeedLo = _lcgLo;
         return i | 0;
+    }
+}
+
+/**
+ * 分岐合流ノード (continent / riverZoom2) 向けの固定タイルキャッシュ
+ * - 同一呼び出し内の重複計算(3回->1回)と隣接チャンク間の再計算をゼロ化
+ * - 全レイヤーは座標に対する純粋関数のため、出力はキャッシュなしと 100% 完全一致
+ */
+class GenLayerTileCache extends GenLayerBase {
+    constructor(parent, tileShift = 2, maxTiles = 32) {
+        super(0, parent);
+        this.tileShift = tileShift;
+        this.tileSize = 1 << tileShift;
+        this.tileMask = this.tileSize - 1;
+        this.maxTiles = maxTiles;
+        this.tiles = new Map();
+    }
+
+    initWorldGenSeed(worldSeed) {
+        this.tiles.clear();
+        if (this.parent) {
+            this.parent.initWorldGenSeed(worldSeed);
+        }
+    }
+
+    _getTile(tx, tz) {
+        const key = ((tx & 0xFFFF) << 16) | (tz & 0xFFFF);
+        let tile = this.tiles.get(key);
+        if (tile !== undefined) {
+            this.tiles.delete(key);
+            this.tiles.set(key, tile);
+            return tile;
+        }
+        const ts = this.tileSize;
+        const raw = this.parent.getInts(tx << this.tileShift, tz << this.tileShift, ts, ts);
+        const len = ts * ts;
+        tile = new Int32Array(len);
+        tile.set(raw.subarray(0, len));
+        if (this.tiles.size >= this.maxTiles) {
+            this.tiles.delete(this.tiles.keys().next().value);
+        }
+        this.tiles.set(key, tile);
+        return tile;
+    }
+
+    getInts(areaX, areaZ, areaW, areaH) {
+        const ts = this.tileSize;
+        const sh = this.tileShift;
+        const mask = this.tileMask;
+        const tx0 = areaX >> sh;
+        const tz0 = areaZ >> sh;
+        const tx1 = (areaX + areaW - 1) >> sh;
+        const tz1 = (areaZ + areaH - 1) >> sh;
+
+        if (tx0 === tx1 && tz0 === tz1) {
+            const tile = this._getTile(tx0, tz0);
+            const offX = areaX & mask;
+            const offZ = areaZ & mask;
+            if (offX === 0 && offZ === 0 && areaW === ts && areaH <= ts) {
+                return tile;
+            }
+            const out = this._alloc(areaW * areaH);
+            for (let z = 0; z < areaH; z++) {
+                const src = (offZ + z) * ts + offX;
+                out.set(tile.subarray(src, src + areaW), z * areaW);
+            }
+            return out;
+        }
+
+        const out = this._alloc(areaW * areaH);
+        for (let tz = tz0; tz <= tz1; tz++) {
+            const tileZStart = tz << sh;
+            const zMin = tileZStart > areaZ ? tileZStart : areaZ;
+            const zMax = (tileZStart + ts) < (areaZ + areaH) ? (tileZStart + ts) : (areaZ + areaH);
+            for (let tx = tx0; tx <= tx1; tx++) {
+                const tile = this._getTile(tx, tz);
+                const tileXStart = tx << sh;
+                const xMin = tileXStart > areaX ? tileXStart : areaX;
+                const xMax = (tileXStart + ts) < (areaX + areaW) ? (tileXStart + ts) : (areaX + areaW);
+                const spanW = xMax - xMin;
+                const srcX = xMin - tileXStart;
+                const dstX = xMin - areaX;
+                for (let wz = zMin; wz < zMax; wz++) {
+                    const src = (wz - tileZStart) * ts + srcX;
+                    out.set(tile.subarray(src, src + spanW), (wz - areaZ) * areaW + dstX);
+                }
+            }
+        }
+        return out;
     }
 }
 
@@ -317,21 +419,7 @@ class GenLayerZoom extends GenLayerBase {
             }
         }
 
-        const offX = areaX & 1;
-        const offZ = areaZ & 1;
-        if (offX === 0 && offZ === 0 && tmpW === areaW && tmpH === areaH) {
-            return tmp;
-        }
-
-        const out = this._alloc(areaW * areaH);
-        for (let z = 0; z < areaH; z++) {
-            const srcRow = (z + offZ) * tmpW + offX;
-            const dstRow = z * areaW;
-            for (let x = 0; x < areaW; x++) {
-                out[dstRow + x] = tmp[srcRow + x];
-            }
-        }
-        return out;
+        return this._cropArea(tmp, tmpW, tmpH, areaX & 1, areaZ & 1, areaW, areaH);
     }
 
     static magnify(baseSalt, parent, count) {
@@ -541,9 +629,7 @@ class GenLayerBiomeJava extends GenLayerBase {
             for (let x = 0; x < areaW; x++) {
                 const climate = p[row + x] & ~0xF00;
 
-                if (climate === 0) {
-                    out[row + x] = BETA18_IDS.OCEAN;
-                } else if (climate === 1) {
+                if (climate === 1) {
                     this.initChunkSeed(areaX + x, wz);
                     out[row + x] = WARM_BIOMES[this.nextInt(WARM_BIOMES.length)];
                 } else if (climate === 2) {
@@ -810,6 +896,41 @@ class GenLayerRiverMix extends GenLayerBase {
 const VORONOI_SCALE = 3.6 / 1024.0;
 
 class GenLayerVoronoiZoom extends GenLayerBase {
+    constructor(salt, parent) {
+        super(salt, parent);
+        this._vCap = 0;
+        this._vStamp = null;
+        this._vRawX = null;
+        this._vRawZ = null;
+        this._stampId = 0;
+    }
+
+    _ensureVoronoiScratch(count) {
+        if (this._vCap < count) {
+            let next = this._vCap > 0 ? this._vCap : 128;
+            while (next < count) next <<= 1;
+            this._vCap = next;
+            this._vStamp = new Uint32Array(next);
+            this._vRawX = new Int16Array(next);
+            this._vRawZ = new Int16Array(next);
+            this._stampId = 0;
+        }
+        this._stampId = (this._stampId + 1) >>> 0;
+        if (this._stampId === 0) {
+            this._vStamp.fill(0);
+            this._stampId = 1;
+        }
+    }
+
+    _ensureVertex(vi, wx, wz, curStamp) {
+        if (this._vStamp[vi] !== curStamp) {
+            this._vStamp[vi] = curStamp;
+            this.initChunkSeed(wx, wz);
+            this._vRawX[vi] = this.nextInt(1024);
+            this._vRawZ[vi] = this.nextInt(1024);
+        }
+    }
+
     getInts(areaX, areaZ, areaW, areaH) {
         const ax = areaX - 2;
         const az = areaZ - 2;
@@ -824,6 +945,11 @@ class GenLayerVoronoiZoom extends GenLayerBase {
         const tmpW = (pw - 1) << 2;
         const tmpH = (ph - 1) << 2;
         const tmp = this._alloc(tmpW * tmpH);
+
+        this._ensureVoronoiScratch(pw * ph);
+        const vRawX = this._vRawX;
+        const vRawZ = this._vRawZ;
+        const curStamp = this._stampId;
 
         for (let iz = 0; iz < ph - 1; iz++) {
             const pRow0 = iz * pw;
@@ -856,23 +982,25 @@ class GenLayerVoronoiZoom extends GenLayerBase {
 
                 const wx0 = (pxMin + ix) << 2;
                 const wx1 = wx0 + 4;
+                const i00 = pRow0 + ix;
+                const i10 = i00 + 1;
+                const i01 = pRow1 + ix;
+                const i11 = i01 + 1;
 
-                // 4隅それぞれの決定論的ボロノイ中心点（0..3.6）
-                this.initChunkSeed(wx0, wz0);
-                const x00 = this.nextInt(1024) * VORONOI_SCALE - 1.8;
-                const z00 = this.nextInt(1024) * VORONOI_SCALE - 1.8;
+                // 共有頂点の決定論的ボロノイ中心点（0..1023整数）を1回だけ算出して再利用
+                this._ensureVertex(i00, wx0, wz0, curStamp);
+                this._ensureVertex(i10, wx1, wz0, curStamp);
+                this._ensureVertex(i01, wx0, wz1, curStamp);
+                this._ensureVertex(i11, wx1, wz1, curStamp);
 
-                this.initChunkSeed(wx1, wz0);
-                const x10 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
-                const z10 = this.nextInt(1024) * VORONOI_SCALE - 1.8;
-
-                this.initChunkSeed(wx0, wz1);
-                const x01 = this.nextInt(1024) * VORONOI_SCALE - 1.8;
-                const z01 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
-
-                this.initChunkSeed(wx1, wz1);
-                const x11 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
-                const z11 = this.nextInt(1024) * VORONOI_SCALE + 2.2;
+                const x00 = vRawX[i00] * VORONOI_SCALE - 1.8;
+                const z00 = vRawZ[i00] * VORONOI_SCALE - 1.8;
+                const x10 = vRawX[i10] * VORONOI_SCALE + 2.2;
+                const z10 = vRawZ[i10] * VORONOI_SCALE - 1.8;
+                const x01 = vRawX[i01] * VORONOI_SCALE - 1.8;
+                const z01 = vRawZ[i01] * VORONOI_SCALE + 2.2;
+                const x11 = vRawX[i11] * VORONOI_SCALE + 2.2;
+                const z11 = vRawZ[i11] * VORONOI_SCALE + 2.2;
 
                 for (let sz = 0; sz < 4; sz++) {
                     const rowOff = (baseTz + sz) * tmpW + baseTx;
@@ -897,21 +1025,7 @@ class GenLayerVoronoiZoom extends GenLayerBase {
             }
         }
 
-        const offX = ax & 3;
-        const offZ = az & 3;
-        if (offX === 0 && offZ === 0 && tmpW === areaW && tmpH === areaH) {
-            return tmp;
-        }
-
-        const out = this._alloc(areaW * areaH);
-        for (let z = 0; z < areaH; z++) {
-            const srcRow = (z + offZ) * tmpW + offX;
-            const dstRow = z * areaW;
-            for (let x = 0; x < areaW; x++) {
-                out[dstRow + x] = tmp[srcRow + x];
-            }
-        }
-        return out;
+        return this._cropArea(tmp, tmpW, tmpH, ax & 3, az & 3, areaW, areaH);
     }
 }
 
@@ -936,10 +1050,11 @@ export function createBeta18BiomeGenerator(seed = 0, biomeSize = 4) {
     continent = new GenLayerZoom(2002, continent, false);
     continent = new GenLayerZoom(2003, continent, false);
     continent = new GenLayerAddIsland(4, continent);
+    continent = new GenLayerTileCache(continent, 2, 32); // 4x4 タイル (1024x1024ブロック分) をキャッシュ
 
     // 2. 川＆変異共通シード層 (riverInit)
     const riverInit = new GenLayerRiverInit(100, continent);
-    const riverZoom2 = GenLayerZoom.magnify(1000, riverInit, 2);
+    const riverZoom2 = new GenLayerTileCache(GenLayerZoom.magnify(1000, riverInit, 2), 3, 32); // 8x8 タイル (512x512ブロック分) をキャッシュ
 
     // 3. バイオームブランチ（気候帯割当 → 2段ズーム → GenLayerHills変異 → biomeSize段ズーム → Smooth）
     let biomeLayer = new GenLayerBiomeJava(200, continent);

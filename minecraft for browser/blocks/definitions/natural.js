@@ -6,7 +6,7 @@ import {
     getRawBlockId,
     getRawLocalState
 } from '../../blockstate.js';
-import { createBox, getCustomCollision } from '../collision.js';
+import { getCustomCollision } from '../collision.js';
 import {
     BLOCK_TYPES,
     SUPPORT_TYPES,
@@ -17,17 +17,13 @@ import {
 } from '../registry.js';
 import {
     WORLD_HEIGHT,
-    isReplaceableBlock,
     isSoilBlock,
     getMaxLight,
-    matchesPartnerState,
+    canSurviveVerticalPair,
     placeVerticalPairUpper,
-    destroyVerticalPair
+    destroyVerticalPair,
+    tryGrowVerticalPlant
 } from './shared.js';
-
-const CACTUS_COLLISION = Object.freeze([
-    createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)
-]);
 
 function isSnowBlock(id) {
     return id === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && id === BLOCK_TYPES.SNOW_LAYER);
@@ -97,19 +93,11 @@ function doublePlantBlock(name, bottomTex, topTex, { biomeTint = null, overwrite
             "half=lower": { biomeTint, textures: { all: bottomTex } },
             "half=upper": { biomeTint, textures: { all: topTex } }
         },
-        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
-            if (getBlockStateProp(cfg.id, meta, "half") === "upper") {
-                return wy > 0 && matchesPartnerState(wx, wy - 1, wz, cfg.id, "half", "lower", getBlockIdFn, getRawFn);
-            }
-            if (wy <= 0 || wy >= WORLD_HEIGHT - 1 || !isSoilBlock(getBlockIdFn(wx, wy - 1, wz))) {
-                return false;
-            }
-            if (getBlockIdFn(wx, wy, wz) === cfg.id) {
-                return matchesPartnerState(wx, wy + 1, wz, cfg.id, "half", "upper", getBlockIdFn, getRawFn);
-            }
-            const aboveId = getBlockIdFn(wx, wy + 1, wz);
-            return aboveId === cfg.id || isReplaceableBlock(aboveId);
-        },
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) =>
+            canSurviveVerticalPair(
+                cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn,
+                (gx, gy, gz, gId) => isSoilBlock(gId(gx, gy, gz))
+            ),
         onAfterPlace: placeVerticalPairUpper,
         onDestroy: destroyVerticalPair,
         ...extra
@@ -508,14 +496,16 @@ defineBlocks({
 
     FLOWER: plant("flower", "textures/blocks/flower.png", 0.4, 0.3),
     FLOWER_ROSE: plant("flower_rose", "textures/blocks/flower_rose.png", 0.4, 0.3),
-    FLOWER_BLUE_ORCHID: plant("flower_blue_orchid", "textures/blocks/flower_blue_orchid.png", 0.5, 0.35, false, { creativeTab: "natural" }),
-    FLOWER_ALLIUM: plant("flower_allium", "textures/blocks/flower_allium.png", 0.5, 0.35, false, { creativeTab: "natural" }),
-    FLOWER_HOUSTONIA: plant("flower_houstonia", "textures/blocks/flower_houstonia.png", 0.5, 0.3, false, { creativeTab: "natural" }),
-    FLOWER_TULIP_RED: plant("flower_tulip_red", "textures/blocks/flower_tulip_red.png", 0.4, 0.35, false, { creativeTab: "natural" }),
-    FLOWER_TULIP_ORANGE: plant("flower_tulip_orange", "textures/blocks/flower_tulip_orange.png", 0.4, 0.35, false, { creativeTab: "natural" }),
-    FLOWER_TULIP_WHITE: plant("flower_tulip_white", "textures/blocks/flower_tulip_white.png", 0.4, 0.35, false, { creativeTab: "natural" }),
-    FLOWER_TULIP_PINK: plant("flower_tulip_pink", "textures/blocks/flower_tulip_pink.png", 0.4, 0.35, false, { creativeTab: "natural" }),
-    FLOWER_OXEYE_DAISY: plant("flower_oxeye_daisy", "textures/blocks/flower_oxeye_daisy.png", 0.5, 0.35, false, { creativeTab: "natural" }),
+    ...Object.fromEntries([
+        ["FLOWER_BLUE_ORCHID", "flower_blue_orchid", 0.5, 0.35],
+        ["FLOWER_ALLIUM", "flower_allium", 0.5, 0.35],
+        ["FLOWER_HOUSTONIA", "flower_houstonia", 0.5, 0.3],
+        ["FLOWER_TULIP_RED", "flower_tulip_red", 0.4, 0.35],
+        ["FLOWER_TULIP_ORANGE", "flower_tulip_orange", 0.4, 0.35],
+        ["FLOWER_TULIP_WHITE", "flower_tulip_white", 0.4, 0.35],
+        ["FLOWER_TULIP_PINK", "flower_tulip_pink", 0.4, 0.35],
+        ["FLOWER_OXEYE_DAISY", "flower_oxeye_daisy", 0.5, 0.35]
+    ].map(([key, name, size, oy]) => [key, plant(name, `textures/blocks/${name}.png`, size, oy, false, { creativeTab: "natural" })])),
     TALLGRASS: plant("tallgrass", "textures/blocks/tallgrass.png", 0.8, 0.4, true, { biomeTint: "grass" }),
     FERN: plant("fern", "textures/blocks/fern.png", 0.8, 0.4, true, { creativeTab: "natural", biomeTint: "grass" }),
     DOUBLE_TALLGRASS: doublePlantBlock("double_tallgrass", "textures/blocks/double_plant_grass_bottom.png", "textures/blocks/double_plant_grass_top.png", { biomeTint: "grass", overwrite: true }),
@@ -543,7 +533,7 @@ defineBlocks({
         cullAdjacentFaces: false,
         screenFill: false,
         collision: true,
-        customCollision: () => CACTUS_COLLISION,
+        customCollision: () => getCustomCollision("cactus"),
         selectionSize: { x: 14 / 16, y: 1, z: 14 / 16 },
         selectionOffset: { x: 0.5, y: 0.5, z: 0.5 },
         textures: {
@@ -557,15 +547,11 @@ defineBlocks({
             if (belowId !== BLOCK_TYPES.SAND && belowId !== BLOCK_TYPES.CACTUS) return false;
             return !hasCactusBlockingNeighbor(wx, wy, wz, getBlockIdFn);
         },
-        onRandomTick: ({ x, y, z, getBlockId, setBlock, nextRng, chunkHeight }) => {
-            const ny = y + 1;
-            if (ny >= chunkHeight || getBlockId(x, ny, z) !== BLOCK_TYPES.SKY) return;
-            let height = 1;
-            while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === BLOCK_TYPES.CACTUS) height++;
-            if (height >= 3 || (nextRng() & 15) !== 0) return;
-            if (hasCactusBlockingNeighbor(x, ny, z, getBlockId)) return;
-            setBlock(x, ny, z, BLOCK_TYPES.CACTUS);
-        }
+        onRandomTick: ({ x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight }) =>
+            tryGrowVerticalPlant(
+                x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight,
+                (nx, ny, nz, gId) => !hasCactusBlockingNeighbor(nx, ny, nz, gId)
+            )
     },
 
     SUGAR_CANE: {
@@ -586,13 +572,8 @@ defineBlocks({
                 getBlockIdFn(wx, by, wz - 1) === BLOCK_TYPES.WATER
             );
         },
-        onRandomTick: ({ x, y, z, getBlockId, setBlock, nextRng, chunkHeight }) => {
-            if (y + 1 >= chunkHeight || getBlockId(x, y + 1, z) !== BLOCK_TYPES.SKY) return;
-            let height = 1;
-            while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === BLOCK_TYPES.SUGAR_CANE) height++;
-            if (height >= 3 || (nextRng() & 15) !== 0) return;
-            setBlock(x, y + 1, z, BLOCK_TYPES.SUGAR_CANE);
-        }
+        onRandomTick: ({ x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight }) =>
+            tryGrowVerticalPlant(x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight)
     },
 
     VINE: {

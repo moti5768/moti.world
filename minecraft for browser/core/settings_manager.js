@@ -52,6 +52,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     fpsCap: 0,
     viewBobbing: true,
     cloudMode: "fancy",
+    smoothLighting: true,
     fovEffects: true,
     highDpi: true,
     showDebugHud: true,
@@ -142,6 +143,7 @@ function sanitizeSettings(raw) {
         fpsCap,
         viewBobbing: (typeof src.viewBobbing === "boolean") ? src.viewBobbing : DEFAULT_SETTINGS.viewBobbing,
         cloudMode: sanitizeCloudMode(src.cloudMode, src.cloudsEnabled),
+        smoothLighting: (typeof src.smoothLighting === "boolean") ? src.smoothLighting : DEFAULT_SETTINGS.smoothLighting,
         fovEffects: (typeof src.fovEffects === "boolean") ? src.fovEffects : DEFAULT_SETTINGS.fovEffects,
         highDpi: (typeof src.highDpi === "boolean") ? src.highDpi : DEFAULT_SETTINGS.highDpi,
         showDebugHud: (typeof src.showDebugHud === "boolean") ? src.showDebugHud : DEFAULT_SETTINGS.showDebugHud,
@@ -291,6 +293,7 @@ export function createSettingsManager(callbacks = {}) {
         if (typeof callbacks.onViewBobbing === "function") callbacks.onViewBobbing(settings.viewBobbing);
         if (typeof callbacks.onCloudMode === "function") callbacks.onCloudMode(settings.cloudMode);
         if (typeof callbacks.onCloudsEnabled === "function") callbacks.onCloudsEnabled(settings.cloudMode !== "off");
+        if (typeof callbacks.onSmoothLighting === "function") callbacks.onSmoothLighting(settings.smoothLighting);
         if (typeof callbacks.onFovEffects === "function") callbacks.onFovEffects(settings.fovEffects);
         if (typeof callbacks.onHighDpi === "function") callbacks.onHighDpi(settings.highDpi);
         if (typeof callbacks.onShowDebugHud === "function") callbacks.onShowDebugHud(settings.showDebugHud);
@@ -373,6 +376,9 @@ export function createSettingsManager(callbacks = {}) {
 
         const btnClouds = document.getElementById("btn-toggle-clouds");
         if (btnClouds) btnClouds.textContent = `雲の表示: ${formatCloudModeLabel(settings.cloudMode)}`;
+
+        const btnSmoothLight = document.getElementById("btn-toggle-smooth-light");
+        if (btnSmoothLight) btnSmoothLight.textContent = `スムースライティング: ${settings.smoothLighting ? "ON" : "OFF"}`;
 
         const btnFovFx = document.getElementById("btn-toggle-fov-fx");
         if (btnFovFx) btnFovFx.textContent = `動的視野(ダッシュ): ${settings.fovEffects ? "ON" : "OFF"}`;
@@ -589,6 +595,16 @@ export function createSettingsManager(callbacks = {}) {
                 syncUI();
                 if (typeof callbacks.onCloudMode === "function") callbacks.onCloudMode(settings.cloudMode);
                 if (typeof callbacks.onCloudsEnabled === "function") callbacks.onCloudsEnabled(settings.cloudMode !== "off");
+            });
+        }
+
+        const btnSmoothLight = document.getElementById("btn-toggle-smooth-light");
+        if (btnSmoothLight) {
+            btnSmoothLight.addEventListener("click", () => {
+                settings.smoothLighting = !settings.smoothLighting;
+                saveToStorage();
+                syncUI();
+                if (typeof callbacks.onSmoothLighting === "function") callbacks.onSmoothLighting(settings.smoothLighting);
             });
         }
 

@@ -85,19 +85,42 @@ export function createPlayerSurvivalSystem(deps) {
         return f > 1.0 ? 1.0 : f;
     }
 
+    let _lastBowBarPct = -1;
+    let _lastBowBarFull = false;
+
+    function isLookingAtInteractableBlock() {
+        if (getSneakActive()) return false;
+        camera.getWorldDirection(_camDir);
+        const hit = raycastVoxel(camera.position, _camDir, blockInteractRange, false);
+        if (!hit) return false;
+        const hitCfg = blockConfigFastArray[hit.blockId];
+        return !!(hitCfg && typeof hitCfg.onInteract === "function");
+    }
+
     function updateBowChargeUI() {
         const hand = getFirstPersonHand();
         if (hand) hand.setBowPullState(bowChargeState.active, bowChargeState.elapsed, bowChargeState.pullStage);
         if (!bowChargeState.active) {
             if (_bowChargeBarWrap.wrap.style.display !== "none") {
                 _bowChargeBarWrap.wrap.style.display = "none";
+                _lastBowBarPct = -1;
             }
             return;
         }
+        if (_bowChargeBarWrap.wrap.style.display !== "block") {
+            _bowChargeBarWrap.wrap.style.display = "block";
+        }
         const power = computeJavaBowPower(bowChargeState.elapsed);
-        _bowChargeBarWrap.wrap.style.display = "block";
-        _bowChargeBarWrap.fill.style.width = `${Math.round(power * 100)}%`;
-        _bowChargeBarWrap.fill.style.background = (power >= 0.98) ? "#ffff55" : "#e8e8e8";
+        const pct = Math.round(power * 100);
+        const isFull = power >= 0.98;
+        if (pct !== _lastBowBarPct) {
+            _lastBowBarPct = pct;
+            _bowChargeBarWrap.fill.style.width = `${pct}%`;
+        }
+        if (isFull !== _lastBowBarFull) {
+            _lastBowBarFull = isFull;
+            _bowChargeBarWrap.fill.style.background = isFull ? "#ffff55" : "#e8e8e8";
+        }
     }
 
     function cancelBowCharge() {
@@ -113,23 +136,14 @@ export function createPlayerSurvivalSystem(deps) {
         if (!pd || pd.data.gameMode === spectatorMode) return false;
         const cfg = blockConfigFastArray[getActiveBlockType()];
         if (!cfg || cfg.isBow !== true) return false;
-
-        if (!getSneakActive()) {
-            camera.getWorldDirection(_camDir);
-            const hit = raycastVoxel(camera.position, _camDir, blockInteractRange, false);
-            if (hit) {
-                const hitCfg = blockConfigFastArray[hit.blockId];
-                if (hitCfg && typeof hitCfg.onInteract === "function") return false;
-            }
-        }
-        return true;
+        return !isLookingAtInteractableBlock();
     }
 
-    function setBowChargeHeld(active, cancelled = false) {
+    function setBowChargeHeld(active, cancelled = false, skipCanCheck = false) {
         const pd = getPlayerData();
         const invUI = getInventoryUI();
         if (active) {
-            if (!canStartBowCharge()) return;
+            if (!skipCanCheck && !canStartBowCharge()) return;
             if (pd.data.gameMode === survivalMode && invUI && !invUI.hasItemKey("ARROW", 1)) {
                 addChatMessage("矢がありません", "#ffaa55");
                 return;
@@ -253,15 +267,7 @@ export function createPlayerSurvivalSystem(deps) {
             if (!heldSlot || heldSlot.count <= 0) return false;
         }
 
-        if (!getSneakActive()) {
-            camera.getWorldDirection(_camDir);
-            const hit = raycastVoxel(camera.position, _camDir, blockInteractRange, false);
-            if (hit) {
-                const hitCfg = blockConfigFastArray[hit.blockId];
-                if (hitCfg && typeof hitCfg.onInteract === "function") return false;
-            }
-        }
-        return true;
+        return !isLookingAtInteractableBlock();
     }
 
     function canStartRightHoldUse() {
@@ -272,7 +278,7 @@ export function createPlayerSurvivalSystem(deps) {
         if (active) {
             if (canStartBowCharge()) {
                 cancelEatState();
-                setBowChargeHeld(true, false);
+                setBowChargeHeld(true, false, true);
                 return;
             }
             if (canStartEating()) {

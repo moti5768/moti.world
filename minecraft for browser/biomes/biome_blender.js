@@ -13,6 +13,15 @@ const _bhGrass = new Uint16Array(24 * 17 * 3);
 const _bhFoliage = new Uint16Array(24 * 17 * 3);
 const _bhWater = new Uint16Array(24 * 17 * 3);
 
+function isQuadColorPure(verts, v00, v10, v01, v11, pr, pg, pb) {
+    return (
+        verts[v00] === pr && verts[v00 + 1] === pg && verts[v00 + 2] === pb &&
+        verts[v10] === pr && verts[v10 + 1] === pg && verts[v10 + 2] === pb &&
+        verts[v01] === pr && verts[v01 + 1] === pg && verts[v01 + 2] === pb &&
+        verts[v11] === pr && verts[v11 + 1] === pg && verts[v11 + 2] === pb
+    );
+}
+
 /**
  * 24x24 バイオームID配列からチャンク内のバイオーム着色テーブルを計算する
  * @param {Uint8Array} area24 - 24x24 バイオームID配列 (576要素)
@@ -20,7 +29,6 @@ const _bhWater = new Uint16Array(24 * 17 * 3);
  * @param {Uint8Array} foliagePalette - バイオーム別葉色パレット (BIOME_COUNT * 3)
  * @param {Uint8Array} waterPalette - バイオーム別水色パレット (BIOME_COUNT * 3)
  * @param {object} out - 出力先バッファ群 { ids, pureFlags, grassVerts, foliageVerts, waterVerts, grassCell?, foliageCell?, waterCell? }
- * @param {boolean} fillUniformArrays - true の場合、単一バイオームでも pureFlags / verts / cell 配列を埋める（メインスレッドキャッシュ用）
  * @returns {boolean} 単一バイオーム (isUniform) なら true
  */
 export function blendBiomeArea24(
@@ -28,8 +36,7 @@ export function blendBiomeArea24(
     grassPalette,
     foliagePalette,
     waterPalette,
-    out,
-    fillUniformArrays = false
+    out
 ) {
     const {
         ids,
@@ -56,26 +63,6 @@ export function blendBiomeArea24(
 
     if (allSame) {
         ids.fill(firstId);
-        if (fillUniformArrays) {
-            if (pureFlags) pureFlags.fill(1);
-            const p3 = firstId * 3;
-            const gr = grassPalette[p3], gg = grassPalette[p3 + 1], gb = grassPalette[p3 + 2];
-            const fr = foliagePalette[p3], fg = foliagePalette[p3 + 1], fb = foliagePalette[p3 + 2];
-            const wr = waterPalette[p3], wg = waterPalette[p3 + 1], wb = waterPalette[p3 + 2];
-
-            for (let i = 0; i < 289 * 3; i += 3) {
-                grassVerts[i] = gr; grassVerts[i + 1] = gg; grassVerts[i + 2] = gb;
-                foliageVerts[i] = fr; foliageVerts[i + 1] = fg; foliageVerts[i + 2] = fb;
-                waterVerts[i] = wr; waterVerts[i + 1] = wg; waterVerts[i + 2] = wb;
-            }
-            if (grassCell && foliageCell && waterCell) {
-                for (let i = 0; i < 256 * 3; i += 3) {
-                    grassCell[i] = gr; grassCell[i + 1] = gg; grassCell[i + 2] = gb;
-                    foliageCell[i] = fr; foliageCell[i + 1] = fg; foliageCell[i + 2] = fb;
-                    waterCell[i] = wr; waterCell[i + 1] = wg; waterCell[i + 2] = wb;
-                }
-            }
-        }
         return true;
     }
 
@@ -182,18 +169,9 @@ export function blendBiomeArea24(
             if (pureFlags) {
                 const p3 = cId * 3;
                 const isPure =
-                    grassVerts[v00] === grassPalette[p3] && grassVerts[v00 + 1] === grassPalette[p3 + 1] && grassVerts[v00 + 2] === grassPalette[p3 + 2] &&
-                    grassVerts[v10] === grassPalette[p3] && grassVerts[v10 + 1] === grassPalette[p3 + 1] && grassVerts[v10 + 2] === grassPalette[p3 + 2] &&
-                    grassVerts[v01] === grassPalette[p3] && grassVerts[v01 + 1] === grassPalette[p3 + 1] && grassVerts[v01 + 2] === grassPalette[p3 + 2] &&
-                    grassVerts[v11] === grassPalette[p3] && grassVerts[v11 + 1] === grassPalette[p3 + 1] && grassVerts[v11 + 2] === grassPalette[p3 + 2] &&
-                    foliageVerts[v00] === foliagePalette[p3] && foliageVerts[v00 + 1] === foliagePalette[p3 + 1] && foliageVerts[v00 + 2] === foliagePalette[p3 + 2] &&
-                    foliageVerts[v10] === foliagePalette[p3] && foliageVerts[v10 + 1] === foliagePalette[p3 + 1] && foliageVerts[v10 + 2] === foliagePalette[p3 + 2] &&
-                    foliageVerts[v01] === foliagePalette[p3] && foliageVerts[v01 + 1] === foliagePalette[p3 + 1] && foliageVerts[v01 + 2] === foliagePalette[p3 + 2] &&
-                    foliageVerts[v11] === foliagePalette[p3] && foliageVerts[v11 + 1] === foliagePalette[p3 + 1] && foliageVerts[v11 + 2] === foliagePalette[p3 + 2] &&
-                    waterVerts[v00] === waterPalette[p3] && waterVerts[v00 + 1] === waterPalette[p3 + 1] && waterVerts[v00 + 2] === waterPalette[p3 + 2] &&
-                    waterVerts[v10] === waterPalette[p3] && waterVerts[v10 + 1] === waterPalette[p3 + 1] && waterVerts[v10 + 2] === waterPalette[p3 + 2] &&
-                    waterVerts[v01] === waterPalette[p3] && waterVerts[v01 + 1] === waterPalette[p3 + 1] && waterVerts[v01 + 2] === waterPalette[p3 + 2] &&
-                    waterVerts[v11] === waterPalette[p3] && waterVerts[v11 + 1] === waterPalette[p3 + 1] && waterVerts[v11 + 2] === waterPalette[p3 + 2];
+                    isQuadColorPure(grassVerts, v00, v10, v01, v11, grassPalette[p3], grassPalette[p3 + 1], grassPalette[p3 + 2]) &&
+                    isQuadColorPure(foliageVerts, v00, v10, v01, v11, foliagePalette[p3], foliagePalette[p3 + 1], foliagePalette[p3 + 2]) &&
+                    isQuadColorPure(waterVerts, v00, v10, v01, v11, waterPalette[p3], waterPalette[p3 + 1], waterPalette[p3 + 2]);
                 pureFlags[idx] = isPure ? 1 : 0;
             }
         }

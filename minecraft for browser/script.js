@@ -68,7 +68,7 @@ import {
     saveWorldData
 } from './world/save_manager.js';
 
-import { TICKS_PER_DAY, getSkyLightFactor, getGameClock, createSkySystem } from './world/sky_system.js';
+import { TICKS_PER_DAY, getGameClock, createSkySystem } from './world/sky_system.js';
 import { createWeatherSystem } from './world/weather_system.js';
 import { createLightingEngine, LIGHT_LEVEL_FACTORS, applyJavaGamma } from './world/lighting_engine.js';
 import { SHARED_GAMMA_UNIFORM } from './blocks/materials.js';
@@ -1444,6 +1444,7 @@ let currentRenderFov = 70;
 let viewBobbingEnabled = true;
 let fovEffectsEnabled = true;
 let highDpiEnabled = true;
+let smoothLightingEnabled = true;
 let lookSensitivityScale = 1.0;
 
 export const camera = new THREE.PerspectiveCamera(
@@ -1562,8 +1563,7 @@ function initCanvas() {
         if (e.touches.length > 1) e.preventDefault();
     }, { passive: false });
 }
-let targetCamPos = player.position.clone().add(new THREE.Vector3(0, getCurrentPlayerHeight(), 0));
-camera.position.copy(targetCamPos);
+camera.position.set(player.position.x, player.position.y + getCurrentPlayerHeight(), player.position.z);
 // （全ブロック・雲・天体・パーティクルは自前ライトマップ＋MeshBasicMaterialで描画するため、未使用の Three.js ライトを撤去）
 
 // 初期化部分 (script.js の上の方)
@@ -2098,24 +2098,8 @@ function refreshChunkAt(cx, cz) {
     newChunk.userData.fadedIn = true;
     syncSingleChunkSkyLight(newChunk);
 
-    scene.add(newChunk);
-    loadedChunks.set(key, newChunk);
-    FarRegionBatcher.removeChunk(key);
-    if (oldChunk) {
-        OcclusionCuller.notifyChunkReplaced(oldChunk, newChunk);
-    } else {
-        OcclusionCuller.notifyChunkAdded(newChunk);
-    }
-
-    if (oldChunk) {
-        for (let i = activeFadeTasks.length - 1; i >= 0; i--) {
-            if (activeFadeTasks[i].object === oldChunk) {
-                activeFadeTasks.splice(i, 1);
-                break;
-            }
-        }
-        disposeMesh(oldChunk);
-    }
+    attachLoadedChunkMesh(cx, cz, key, newChunk, oldChunk);
+    disposeReplacedChunkMesh(oldChunk);
 }
 
 function encodeChunkKey(cx, cz) {
@@ -2293,7 +2277,8 @@ const {
     },
     farMergeChunkRadius: FAR_MERGE_CHUNK_RADIUS,
     fastLeafChunkRadius: FAST_LEAF_CHUNK_RADIUS,
-    farPlantChunkRadius: FAR_PLANT_CHUNK_RADIUS
+    farPlantChunkRadius: FAR_PLANT_CHUNK_RADIUS,
+    isSmoothLightingEnabled: () => smoothLightingEnabled
 });
 invalidateSparseRelay = _invalidateSparseRelay;
 
@@ -2391,47 +2376,12 @@ function popNearestQueuedChunk(pCx, pCz, lookX = 0, lookZ = 0) {
     return key;
 }
 
-function replaceLoadedChunkMesh(key, newMesh, oldChunk, needsBorderSync = false) {
-    newMesh.userData.fadedIn = true;
-    syncSingleChunkSkyLight(newMesh);
-    scene.add(newMesh);
-    loadedChunks.set(key, newMesh);
-    if (newMesh.userData.farRegionPayload) {
-        FarRegionBatcher.setChunk(key, newMesh.userData.cx, newMesh.userData.cz, newMesh, newMesh.userData.farRegionPayload);
-        newMesh.userData.farRegionPayload = null;
-    } else {
-        FarRegionBatcher.removeChunk(key);
-    }
-    if (oldChunk) {
-        OcclusionCuller.notifyChunkReplaced(oldChunk, newMesh);
-    } else {
-        OcclusionCuller.notifyChunkAdded(newMesh);
-    }
-
-    if (oldChunk) {
-        for (let i = activeFadeTasks.length - 1; i >= 0; i--) {
-            if (activeFadeTasks[i].object === oldChunk) {
-                activeFadeTasks.splice(i, 1);
-                break;
-            }
-        }
-        disposeMesh(oldChunk);
-    }
-
-    if (needsBorderSync) {
-        pendingChunkUpdates.add(key);
-    }
-}
-
-function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = false) {
+function attachLoadedChunkMesh(cx, cz, key, mesh, prevMesh, urgentRegion = false) {
     syncSingleChunkSkyLight(mesh);
-    mesh.userData.fadedIn = !useFade;
-
-    const prevMesh = loadedChunks.get(key) || null;
     scene.add(mesh);
     loadedChunks.set(key, mesh);
     if (mesh.userData.farRegionPayload) {
-        FarRegionBatcher.setChunk(key, cx, cz, mesh, mesh.userData.farRegionPayload);
+        FarRegionBatcher.setChunk(key, cx, cz, mesh, mesh.userData.farRegionPayload, urgentRegion);
         mesh.userData.farRegionPayload = null;
     } else {
         FarRegionBatcher.removeChunk(key);
@@ -2441,6 +2391,33 @@ function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = fal
     } else {
         OcclusionCuller.notifyChunkAdded(mesh);
     }
+}
+
+function disposeReplacedChunkMesh(oldChunk) {
+    if (!oldChunk) return;
+    for (let i = activeFadeTasks.length - 1; i >= 0; i--) {
+        if (activeFadeTasks[i].object === oldChunk) {
+            activeFadeTasks.splice(i, 1);
+            break;
+        }
+    }
+    disposeMesh(oldChunk);
+}
+
+function replaceLoadedChunkMesh(key, newMesh, oldChunk, needsBorderSync = false) {
+    newMesh.userData.fadedIn = true;
+    attachLoadedChunkMesh(newMesh.userData.cx, newMesh.userData.cz, key, newMesh, oldChunk, true);
+    disposeReplacedChunkMesh(oldChunk);
+
+    if (needsBorderSync) {
+        pendingChunkUpdates.add(key);
+    }
+}
+
+function commitLoadedChunkMesh(cx, cz, key, mesh, useFade, needsBorderSync = false) {
+    mesh.userData.fadedIn = !useFade;
+    const prevMesh = loadedChunks.get(key) || null;
+    attachLoadedChunkMesh(cx, cz, key, mesh, prevMesh);
 
     // 保留されていた予約Tickと自然生成された露出流体を起動（遠方地下の無駄な再構築を防ぐためシミュ距離内のみ）
     TickScheduler.onChunkLoaded(cx, cz);
@@ -2497,9 +2474,8 @@ function processChunkQueue(isInitialBoost = false, isUnderLoad = false, isHighRe
     const lookZ = -Math.cos(yaw);
     const nearWaitR2 = FAR_MERGE_CHUNK_RADIUS * FAR_MERGE_CHUNK_RADIUS;
 
-    // 描画距離0・初期スポーン・高速ダッシュ飛行・大量キュー時はフェード透過クローンを省略し GPU Early-Z を維持
-    const isHeavyGen = dashActive || (chunkQueue.length + priorityBuildQueue.length + MeshWorkerPool.readyCount) > 16;
-    const useFade = !isInitialBoost && !isHeavyGen && CHUNK_VISIBLE_DISTANCE > 0;
+    // 不透明ブロックの depthWrite=false フェードによる水面透過破綻・フラッシュと一時マテリアルGCを防止
+    const useFade = false;
     const useWorker = !isInitialBoost && TerrainWorkerPool.isAvailable();
     const useDecoWorker = !isInitialBoost && DecorationWorkerPool.isAvailable();
     const useLightWorker = !isInitialBoost && LightWorkerPool.isAvailable();
@@ -2515,6 +2491,11 @@ function processChunkQueue(isInitialBoost = false, isUnderLoad = false, isHighRe
         if (!res) break;
         const { key, cx, cz } = res;
         if (res.editVer !== (chunkEditVersions.get(key) || 0)) continue;
+        if (res.smoothLighting !== undefined && !!res.smoothLighting !== smoothLightingEnabled) {
+            if (loadedChunks.has(key)) pendingChunkUpdates.add(key);
+            else if (isChunkWithinRenderDistance(cx, cz, pCx, pCz)) enqueueChunkForBuild(key);
+            continue;
+        }
 
         const isRebuild = !!res.isRebuild;
         const oldChunk = loadedChunks.get(key);
@@ -2538,6 +2519,9 @@ function processChunkQueue(isInitialBoost = false, isUnderLoad = false, isHighRe
         if (assembled && assembled.container) {
             assembled.container.userData.fastLeaves = !!res.fastLeaves;
             assembled.container.userData.skipPlants = !!res.skipPlants;
+            assembled.container.userData.skipFarAO = !!res.skipFarAO;
+            assembled.container.userData.smoothLighting = (res.smoothLighting !== false);
+            assembled.container.userData.plantLod = res.plantLod | 0;
             const dirtyInfo = ChunkSaveManager.chunkUpdateInfo.get(key);
             const wasDirty = !!(dirtyInfo && dirtyInfo.needsRebuild);
             const needsSync = assembled.needsBorderSync || wasDirty;
@@ -3558,6 +3542,7 @@ const ChunkMesher = createChunkMesher({
     getFireConnectionMask: (x, y, z, getRawFn) => FlameEngine.getFireConnectionMask(x, y, z, getRawFn),
     hasActiveBlockAnimations: () => PistonAnimator.hasActiveAnimations() || ChestAnimator.hasActiveAnimations(),
     isCoordHiddenByAnimation: (wx, wy, wz) => PistonAnimator.isCoordHidden(wx, wy, wz) || ChestAnimator.isCoordHidden(wx, wy, wz),
+    isSmoothLightingEnabled: () => smoothLightingEnabled,
     onSectionBuilt: () => { chunkUpdatesInSecond++; }
 });
 
@@ -3665,7 +3650,11 @@ function updateChunks() {
             const dcx = _sharedChunkCoord.cx - pCx;
             const dcz = _sharedChunkCoord.cz - pCz;
             const d2 = dcx * dcx + dcz * dcz;
-            if ((chunkObj.userData.mergedFar || chunkObj.userData.fastLeaves || chunkObj.userData.skipPlants) && d2 <= unmergeR2) {
+            const curPlantLod = chunkObj.userData.plantLod | 0;
+            const needRestoreAO = smoothLightingEnabled && !!chunkObj.userData.skipFarAO;
+            if ((chunkObj.userData.mergedFar || chunkObj.userData.fastLeaves || chunkObj.userData.skipPlants || needRestoreAO || curPlantLod > 0) && d2 <= unmergeR2) {
+                pendingChunkUpdates.add(hashKey);
+            } else if ((curPlantLod >= 2 || needRestoreAO) && d2 <= 25) {
                 pendingChunkUpdates.add(hashKey);
             } else if (!chunkObj.userData.mergedFar && d2 > demoteFarR2) {
                 pendingChunkUpdates.add(hashKey);
@@ -3757,15 +3746,16 @@ function updateAffectedChunks(blockPos, forceImmediate = false, dirtyLightChunks
         }
     }
 
-    // 3. 光源変化が及んだ他チャンクは次フレーム予算へ分散し、照明設置・切替時のスパイクを防ぐ
+    // 3. 光源変化が及んだ3x3隣接チャンクは即時反映して境界の1フレーム遅延を解消し、それ以遠のみ次フレームへ分散
     if (dirtyLightChunks && dirtyLightChunks.size > 0) {
         if (dirtyLightChunks instanceof Map) {
             for (const [dKey, dMask] of dirtyLightChunks.entries()) {
                 if (!loadedChunks.has(dKey)) continue;
                 const remMask = dMask & ~(_refreshedMaskTmp.get(dKey) || 0);
                 if (remMask === 0) continue;
-                if (forceImmediate) {
-                    decodeChunkKey(dKey, _dirtyLightCoordTmp);
+                decodeChunkKey(dKey, _dirtyLightCoordTmp);
+                const isAdjChunk = Math.abs(_dirtyLightCoordTmp.cx - cx) <= 1 && Math.abs(_dirtyLightCoordTmp.cz - cz) <= 1;
+                if (forceImmediate || isAdjChunk) {
                     refreshChunkSections(_dirtyLightCoordTmp.cx, _dirtyLightCoordTmp.cz, remMask);
                 } else {
                     requestChunkUpdateMaskByKey(dKey, remMask);
@@ -3776,7 +3766,8 @@ function updateAffectedChunks(blockPos, forceImmediate = false, dirtyLightChunks
             for (const dKey of dirtyLightChunks) {
                 if (_refreshedMaskTmp.has(dKey) || !loadedChunks.has(dKey)) continue;
                 decodeChunkKey(dKey, _dirtyLightCoordTmp);
-                if (forceImmediate) refreshChunkAt(_dirtyLightCoordTmp.cx, _dirtyLightCoordTmp.cz);
+                const isAdjChunk = Math.abs(_dirtyLightCoordTmp.cx - cx) <= 1 && Math.abs(_dirtyLightCoordTmp.cz - cz) <= 1;
+                if (forceImmediate || isAdjChunk) refreshChunkAt(_dirtyLightCoordTmp.cx, _dirtyLightCoordTmp.cz);
                 else requestChunkUpdate(_dirtyLightCoordTmp.cx, _dirtyLightCoordTmp.cz);
                 _refreshedMaskTmp.set(dKey, 0xFFFF);
             }
@@ -4004,34 +3995,39 @@ function setWorldBlock(wx, wy, wz, newRaw, options = null) {
         notifyNeighborsPP(bx, by, bz, oldRaw, packed);
     }
 
-    if (notifyNC && _blockUpdateDepth < MAX_BLOCK_UPDATE_DEPTH) {
-        _blockUpdateDepth++;
-        try {
-            const extraCoords = updateNeighborBlockStates(bx, by, bz, _cascadeLightDirtySet, persist);
-            flushCascadeLightUpdates();
-            notifyNeighborsNC(bx, by, bz);
-
-            if (notifyRedstone) RedstoneEngine.onBlockChanged(bx, by, bz, oldRaw);
-            if (notifyFluid) FluidEngine.onBlockChanged(bx, by, bz);
-            FlameEngine.onBlockChanged(bx, by, bz);
-            checkFallingBlocksNear(bx, by, bz);
-
-            for (let i = 0; i < extraCoords.length; i++) {
-                const pos = extraCoords[i];
-                TickScheduler.cancelAt(pos.x, pos.y, pos.z);
-                notifyNeighborsNC(pos.x, pos.y, pos.z);
-                if (notifyRedstone) RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
-                if (notifyFluid) FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
-                FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
-                checkFallingBlocksNear(pos.x, pos.y, pos.z);
-                requestBlockSectionUpdate(pos.x, pos.y, pos.z);
-            }
-        } finally {
-            _blockUpdateDepth--;
-        }
+    if (notifyNC) {
+        dispatchNeighborUpdates(bx, by, bz, oldRaw, persist, notifyRedstone, notifyFluid);
     }
 
     return true;
+}
+
+function dispatchNeighborUpdates(bx, by, bz, oldRaw, persist = true, notifyRedstone = true, notifyFluid = true) {
+    if (_blockUpdateDepth >= MAX_BLOCK_UPDATE_DEPTH) return;
+    _blockUpdateDepth++;
+    try {
+        const extraCoords = updateNeighborBlockStates(bx, by, bz, _cascadeLightDirtySet, persist);
+        flushCascadeLightUpdates();
+        notifyNeighborsNC(bx, by, bz);
+
+        if (notifyRedstone) RedstoneEngine.onBlockChanged(bx, by, bz, oldRaw);
+        if (notifyFluid) FluidEngine.onBlockChanged(bx, by, bz);
+        FlameEngine.onBlockChanged(bx, by, bz);
+        checkFallingBlocksNear(bx, by, bz);
+
+        for (let i = 0; i < extraCoords.length; i++) {
+            const pos = extraCoords[i];
+            TickScheduler.cancelAt(pos.x, pos.y, pos.z);
+            notifyNeighborsNC(pos.x, pos.y, pos.z);
+            if (notifyRedstone) RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
+            if (notifyFluid) FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
+            FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
+            checkFallingBlocksNear(pos.x, pos.y, pos.z);
+            requestBlockSectionUpdate(pos.x, pos.y, pos.z);
+        }
+    } finally {
+        _blockUpdateDepth--;
+    }
 }
 
 /**
@@ -4064,31 +4060,7 @@ function notifyWorldBlockChanged(wx, wy, wz, oldRaw = 0, newRaw = null) {
         notifyNeighborsPP(bx, by, bz, oldRaw & 0xFFFF, currentRaw);
     }
 
-    if (_blockUpdateDepth < MAX_BLOCK_UPDATE_DEPTH) {
-        _blockUpdateDepth++;
-        try {
-            const extraCoords = updateNeighborBlockStates(bx, by, bz, _cascadeLightDirtySet);
-            flushCascadeLightUpdates();
-            notifyNeighborsNC(bx, by, bz);
-            RedstoneEngine.onBlockChanged(bx, by, bz, oldRaw);
-            FluidEngine.onBlockChanged(bx, by, bz);
-            FlameEngine.onBlockChanged(bx, by, bz);
-            checkFallingBlocksNear(bx, by, bz);
-
-            for (let i = 0; i < extraCoords.length; i++) {
-                const pos = extraCoords[i];
-                TickScheduler.cancelAt(pos.x, pos.y, pos.z);
-                notifyNeighborsNC(pos.x, pos.y, pos.z);
-                RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
-                FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
-                FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
-                checkFallingBlocksNear(pos.x, pos.y, pos.z);
-                requestBlockSectionUpdate(pos.x, pos.y, pos.z);
-            }
-        } finally {
-            _blockUpdateDepth--;
-        }
-    }
+    dispatchNeighborUpdates(bx, by, bz, oldRaw, true, true, true);
 }
 
 /**
@@ -5405,41 +5377,6 @@ function updateTargetBlockDisplay(forceRebuild = false) {
     updateBlockInfo(hit);
 }
 
-const elem = document.getElementById("headBlockInfo");
-function updateHeadBlockInfo() {
-    if (!elem) return;
-    const currentHeight = getCurrentPlayerHeight();
-    const headY = player.position.y + currentHeight * 0.85;
-
-    const hX = Math.floor(player.position.x);
-    const hY = Math.floor(headY);
-    const hZ = Math.floor(player.position.z);
-
-    const cx = getChunkCoord(hX);
-    const cz = getChunkCoord(hZ);
-
-    const hLx = hX & 15;
-    const hLz = hZ & 15;
-
-    const rawValue = ChunkSaveManager.getBlock(cx, cz, hLx, hY, hLz)
-        ?? getVoxelAtWorld(hX, hY, hZ, true);
-
-    const blockId = getRawBlockId(rawValue);
-    const meta = getRawLocalState(rawValue);
-    const blockName = BLOCK_NAMES[blockId] || "Unknown";
-    const stateStr = formatBlockStateString(blockId, meta);
-
-    if (elem) {
-        const newText = `Head Block: ${blockName}${stateStr} (ID: ${blockId})`;
-        if (elem.textContent !== newText) {
-            elem.textContent = newText;
-        }
-        if (elem.style.display !== "block") {
-            elem.style.display = "block";
-        }
-    }
-}
-
 const clock = new THREE.Clock();
 
 /* ======================================================
@@ -5490,7 +5427,6 @@ let chunkUpdatesInSecond = 0;
 let measuredChunkUpdates = 0;
 
 // タイマー管理用
-let chunkUpdateFrameTimer = 0;
 let chunkCacheEvictTimer = 0;
 let blockInfoTimer = 0;
 
@@ -7979,21 +7915,18 @@ function animate() {
     const updateBudget = isHighRefresh ? (isFrameUnderLoad ? 0.7 : 1.6) : (isFrameUnderLoad ? 1.5 : 3.5);
     processChunkUpdateQueue(updateBudget);
     processChunkUnloadQueue(isHighRefresh ? 0.8 : 2.0);
-    let builtChunksThisFrame = 0;
     const queueGateBudget = isHighRefresh ? (isFrameUnderLoad ? 1.2 : 2.8) : (isFrameUnderLoad ? 2.5 : 6.5);
     if ((performance.now() - chunkPhaseStart) < queueGateBudget) {
-        builtChunksThisFrame = processChunkQueue(false, isFrameUnderLoad, isHighRefresh);
+        processChunkQueue(false, isFrameUnderLoad, isHighRefresh);
     }
     updateChunkFadeIns(now);
-    chunkUpdateFrameTimer += delta;
-    if (chunkUpdateFrameTimer > 0.016) {
-        const pendingTotalBudget = isHighRefresh ? (isFrameUnderLoad ? 1.5 : 3.2) : (isFrameUnderLoad ? 3.0 : 7.5);
-        const pendingCap = isHighRefresh ? (isFrameUnderLoad ? 0.5 : 1.2) : (isFrameUnderLoad ? 1.0 : 3.0);
+    if (pendingChunkUpdates.size > 0) {
+        const pendingTotalBudget = isHighRefresh ? (isFrameUnderLoad ? 1.6 : 3.4) : (isFrameUnderLoad ? 3.2 : 8.0);
+        const pendingCap = isHighRefresh ? (isFrameUnderLoad ? 0.6 : 1.4) : (isFrameUnderLoad ? 1.2 : 3.2);
         const remPending = pendingTotalBudget - (performance.now() - chunkPhaseStart);
-        if (pendingChunkUpdates.size > 0 && remPending > 0.4) {
+        if (remPending > 0.3) {
             processPendingChunkUpdates(Math.min(pendingCap, remPending));
         }
-        chunkUpdateFrameTimer = 0;
     }
     chunkCacheEvictTimer += delta;
     if (chunkCacheEvictTimer > 0.25) {
@@ -8053,7 +7986,6 @@ function animate() {
             // カメラ静止中でもピストン・回路・流体・チャンク読込による変化を即時反映
             // （変化がない場合は updateBlockSelection 内の Dirty Check でジオメトリ再構築をスキップ）
             updateTargetBlockDisplay(false);
-            updateHeadBlockInfo();
             blockInfoTimer = 0;
         }
     }
@@ -8707,9 +8639,6 @@ function applyRenderDistance(val) {
     if (isNaN(val) || val < 0 || val > 32) return;
     CHUNK_VISIBLE_DISTANCE = val | 0;
 
-    const debugEl = document.getElementById("chunkDistance");
-    if (debugEl) debugEl.value = CHUNK_VISIBLE_DISTANCE;
-
     offsets = null;
     chunkQueue.length = 0;
     priorityBuildQueue.length = 0;
@@ -8764,6 +8693,25 @@ function applyHighDpiSetting(enabled) {
     }
 }
 
+function applySmoothLightingSetting(enabled) {
+    const next = !!enabled;
+    const changed = (smoothLightingEnabled !== next);
+    smoothLightingEnabled = next;
+    if (!changed || !renderer || loadedChunks.size === 0) return;
+
+    const pCx = getChunkCoord(player.position.x);
+    const pCz = getChunkCoord(player.position.z);
+    for (const [key, chunkObj] of loadedChunks.entries()) {
+        decodeChunkKey(key, _sharedChunkCoord);
+        const dx = _sharedChunkCoord.cx - pCx;
+        const dz = _sharedChunkCoord.cz - pCz;
+        // 半径6チャンク以内、またはAO付きで生成済みのチャンクだけ再構築（最遠景の無駄な再生成を回避）
+        if ((dx * dx + dz * dz) <= 36 || (chunkObj && !chunkObj.userData.skipFarAO)) {
+            pendingChunkUpdates.add(key);
+        }
+    }
+}
+
 function applyHudScaleSetting(val) {
     const scale = Math.max(0.7, Math.min(1.3, (Number.isFinite(val) ? val : 100) / 100.0));
     document.documentElement.style.setProperty("--hud-scale", scale.toFixed(2));
@@ -8801,6 +8749,7 @@ const SettingsManager = createSettingsManager({
     onCloudMode: (mode) => setCloudMode(mode),
     onFovEffects: (v) => { fovEffectsEnabled = !!v; },
     onHighDpi: applyHighDpiSetting,
+    onSmoothLighting: applySmoothLightingSetting,
     onShowDebugHud: applyShowDebugHudSetting,
     onShowCrosshair: applyShowCrosshairSetting,
     onTouchSettingsChanged: (s) => {
@@ -8821,13 +8770,6 @@ const SettingsManager = createSettingsManager({
 });
 SettingsManager.bindUI();
 SettingsManager.applyAll();
-
-window.updateGlobalBrightnessFromUI = function () {
-    const slider = document.getElementById("brightnessSlider");
-    if (!slider) return;
-    SettingsManager.set("brightness", parseInt(slider.value, 10));
-    applyBrightnessSetting(SettingsManager.values.brightness);
-};
 
 const InputController = createInputController({
     keys,
