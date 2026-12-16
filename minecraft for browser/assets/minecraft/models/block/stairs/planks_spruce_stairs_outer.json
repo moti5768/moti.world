@@ -1,0 +1,8 @@
+{
+    "parent": "./outer_stairs",
+    "textures": {
+        "bottom": "minecraft:block/planks_spruce",
+        "top": "minecraft:block/planks_spruce",
+        "side": "minecraft:block/planks_spruce"
+    }
+}
