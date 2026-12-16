@@ -459,9 +459,21 @@ defineBlocks({
             side: "textures/blocks/log_birch.png"
         }
     },
+    LOG_SPRUCE: {
+        name: "log_spruce",
+        creativeTab: "natural",
+        hardness: 2.0,
+        isLog: true,
+        textures: {
+            top: "textures/blocks/log_spruce_top.png",
+            bottom: "textures/blocks/log_spruce_top.png",
+            side: "textures/blocks/log_spruce.png"
+        }
+    },
 
     LEAVES_OAK: leavesBlock("leaves_oak", "textures/blocks/leaves_oak.png"),
     LEAVES_BIRCH: leavesBlock("leaves_birch", "textures/blocks/leaves_birch.png", { creativeTab: "natural" }),
+    LEAVES_SPRUCE: leavesBlock("leaves_spruce", "textures/blocks/leaves_spruce.png", { creativeTab: "natural" }),
 
     MUSHROOM_BLOCK_RED: {
         name: "red_mushroom_block",
@@ -520,6 +532,7 @@ defineBlocks({
     MUSHROOM_BROWN: plant("mushroom_brown", "textures/blocks/mushroom_brown.png", 0.5, 0.25, false),
     SAPLING_OAK: saplingBlock("sapling_oak", "textures/blocks/sapling_oak.png", "OAK_TREE"),
     SAPLING_BIRCH: saplingBlock("sapling_birch", "textures/blocks/sapling_birch.png", "BIRCH_TREE", { creativeTab: "natural" }),
+    SAPLING_SPRUCE: saplingBlock("sapling_spruce", "textures/blocks/sapling_spruce.png", "TAIGA_TREE", { creativeTab: "natural" }),
     DEADBUSH: plant("deadbush", "textures/blocks/deadbush.png", 0.8, 0.4),
 
     CACTUS: {

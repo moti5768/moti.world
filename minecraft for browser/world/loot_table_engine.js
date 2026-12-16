@@ -45,6 +45,20 @@ const ITEM_NAME_ALIASES = Object.freeze({
     planks_birch: "PLANKS_BIRCH",
     birch_sapling: "SAPLING_BIRCH",
     sapling_birch: "SAPLING_BIRCH",
+    spruce_log: "LOG_SPRUCE",
+    log_spruce: "LOG_SPRUCE",
+    spruce_leaves: "LEAVES_SPRUCE",
+    leaves_spruce: "LEAVES_SPRUCE",
+    spruce_planks: "PLANKS_SPRUCE",
+    planks_spruce: "PLANKS_SPRUCE",
+    spruce_sapling: "SAPLING_SPRUCE",
+    sapling_spruce: "SAPLING_SPRUCE",
+    spruce_fence: "PLANKS_SPRUCE_FENCE",
+    planks_spruce_fence: "PLANKS_SPRUCE_FENCE",
+    spruce_stairs: "PLANKS_SPRUCE_STAIRS",
+    planks_spruce_stairs: "PLANKS_SPRUCE_STAIRS",
+    spruce_slab: "PLANKS_SPRUCE_SLAB",
+    planks_spruce_slab: "PLANKS_SPRUCE_SLAB",
     brick: "BRICK",
     bricks: "BRICK",
     brick_block: "BRICK",
@@ -548,7 +562,11 @@ export function createLootTableEngine(deps) {
             const dropId = (Math.random() < 0.1) ? BLOCK_TYPES.FLINT : BLOCK_TYPES.GRAVEL;
             return [{ blockId: dropId, key: idToKey(dropId), count: 1 }];
         }
-        if (bid === BLOCK_TYPES.LEAVES_OAK || (BLOCK_TYPES.LEAVES_BIRCH && bid === BLOCK_TYPES.LEAVES_BIRCH)) {
+        if (
+            bid === BLOCK_TYPES.LEAVES_OAK ||
+            (BLOCK_TYPES.LEAVES_BIRCH && bid === BLOCK_TYPES.LEAVES_BIRCH) ||
+            (BLOCK_TYPES.LEAVES_SPRUCE && bid === BLOCK_TYPES.LEAVES_SPRUCE)
+        ) {
             if (withShears) {
                 return [{ blockId: bid, key: idToKey(bid), count: 1 }];
             }
@@ -556,12 +574,12 @@ export function createLootTableEngine(deps) {
             if (Math.random() < 0.05) {
                 const sapling = (bid === BLOCK_TYPES.LEAVES_OAK)
                     ? BLOCK_TYPES.SAPLING_OAK
-                    : BLOCK_TYPES.SAPLING_BIRCH;
+                    : (bid === BLOCK_TYPES.LEAVES_BIRCH ? BLOCK_TYPES.SAPLING_BIRCH : BLOCK_TYPES.SAPLING_SPRUCE);
                 if (sapling) {
                     leafDrops.push({ blockId: sapling, key: idToKey(sapling), count: 1 });
                 }
             }
-            // Java Edition 準拠: オークの葉は 0.5% の確率でリンゴをドロップ（シラカバからは出ない）
+            // Java Edition 準拠: オークの葉は 0.5% の確率でリンゴをドロップ（シラカバ・松からは出ない）
             if (bid === BLOCK_TYPES.LEAVES_OAK && BLOCK_TYPES.APPLE && Math.random() < 0.005) {
                 leafDrops.push({ blockId: BLOCK_TYPES.APPLE, key: "APPLE", count: 1 });
             }

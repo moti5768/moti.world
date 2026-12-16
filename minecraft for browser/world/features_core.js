@@ -286,6 +286,8 @@ export function createFeaturesEngine({
     const ID_LOG = bt.LOG_OAK | 0;
     const ID_LEAVES_BIRCH = bt.LEAVES_BIRCH | 0;
     const ID_LOG_BIRCH = bt.LOG_BIRCH | 0;
+    const ID_LEAVES_SPRUCE = bt.LEAVES_SPRUCE | 0;
+    const ID_LOG_SPRUCE = bt.LOG_SPRUCE | 0;
     const ID_MUSHROOM_BLOCK_RED = bt.MUSHROOM_BLOCK_RED | 0;
     const ID_MUSHROOM_BLOCK_BROWN = bt.MUSHROOM_BLOCK_BROWN | 0;
     const ID_MUSHROOM_STEM = bt.MUSHROOM_STEM | 0;
@@ -314,6 +316,7 @@ export function createFeaturesEngine({
     const ID_FARMLAND = bt.FARMLAND | 0;
     const ID_SAPLING_OAK = bt.SAPLING_OAK | 0;
     const ID_SAPLING_BIRCH = bt.SAPLING_BIRCH | 0;
+    const ID_SAPLING_SPRUCE = bt.SAPLING_SPRUCE | 0;
 
     // WorldGenLakes 用 16x16x8 再利用マスク（ゼロGC）
     const _lakeGrid = new Uint8Array(16 * 16 * 8);
@@ -386,8 +389,10 @@ export function createFeaturesEngine({
             id === ID_SKY ||
             id === ID_LEAVES ||
             (ID_LEAVES_BIRCH && id === ID_LEAVES_BIRCH) ||
+            (ID_LEAVES_SPRUCE && id === ID_LEAVES_SPRUCE) ||
             (ID_SAPLING_OAK && id === ID_SAPLING_OAK) ||
             (ID_SAPLING_BIRCH && id === ID_SAPLING_BIRCH) ||
+            (ID_SAPLING_SPRUCE && id === ID_SAPLING_SPRUCE) ||
             id === ID_TALLGRASS ||
             id === ID_VINE
         );
@@ -429,6 +434,8 @@ export function createFeaturesEngine({
             id === ID_LEAVES ||
             (ID_LOG_BIRCH && id === ID_LOG_BIRCH) ||
             (ID_LEAVES_BIRCH && id === ID_LEAVES_BIRCH) ||
+            (ID_LOG_SPRUCE && id === ID_LOG_SPRUCE) ||
+            (ID_LEAVES_SPRUCE && id === ID_LEAVES_SPRUCE) ||
             id === ID_MUSHROOM_STEM ||
             id === ID_MUSHROOM_BLOCK_RED ||
             id === ID_MUSHROOM_BLOCK_BROWN
@@ -787,25 +794,38 @@ export function createFeaturesEngine({
             return true;
         },
 
-        // タイガ針葉樹（本家 Beta 1.8 WorldGenTaiga2 準拠: 高さ 6〜9、段々円錐の葉冠）
-        TAIGA_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0) => {
+        // タイガ針葉樹（本家 Beta 1.8 WorldGenTaiga2 準拠: 高さ 6〜9、段々円錐の葉冠・ワールド生成＆苗木成長共通）
+        TAIGA_TREE: (lx, ly, lz, setBlock, rnd, getBlock, worldX = 0, worldZ = 0, options = null) => {
             const baseX = lx | 0;
             const baseY = ly | 0;
             const baseZ = lz | 0;
+            const fromSapling = !!(options && options.fromSapling);
 
-            if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return;
+            if (fromSapling) {
+                if (!canGrowSaplingSoil(baseX, baseY, baseZ, getBlock)) return false;
+            } else {
+                if (!canGrowTreeAt(baseX, baseY, baseZ, getBlock)) return false;
+            }
 
-            const next = makeCoordRng(worldX, baseY, worldZ, 0x7A16A);
+            const salt = (options && Number.isFinite(options.seedSalt)) ? (options.seedSalt | 0) : 0;
+            const next = makeCoordRng(worldX, baseY, worldZ, 0x7A16A ^ salt);
             const height = 6 + (next() % 4);
             const trunkTopLeafGap = 1 + (next() % 2);
             const maxLeafRadius = 2 + (next() % 2);
 
+            if (fromSapling && !hasSaplingTreeClearance(baseX, baseY, baseZ, height, getBlock)) {
+                return false;
+            }
+
             if (getBlock) {
                 const below = getBlock(baseX, baseY - 1, baseZ) & 0xFFF;
-                if (below === ID_GRASS || below === ID_SNOW) {
+                if (below === ID_GRASS || below === ID_SNOW || (ID_FARMLAND && below === ID_FARMLAND)) {
                     setBlock(baseX, baseY - 1, baseZ, ID_DIRT, true);
                 }
             }
+
+            const leafId = ID_LEAVES_SPRUCE || ID_LEAVES;
+            const logId = ID_LOG_SPRUCE || ID_LOG;
 
             let curRadius = next() % 2;
             let maxR = 1;
@@ -818,7 +838,7 @@ export function createFeaturesEngine({
                     for (let z = -curRadius; z <= curRadius; z++) {
                         const absZ = Math.abs(z);
                         if (absX === curRadius && absZ === curRadius && curRadius > 0) continue;
-                        setBlock(baseX + x, y, baseZ + z, ID_LEAVES, false);
+                        setBlock(baseX + x, y, baseZ + z, leafId, false);
                     }
                 }
 
@@ -833,8 +853,9 @@ export function createFeaturesEngine({
 
             const trunkHeight = height - 1;
             for (let y = 0; y < trunkHeight; y++) {
-                setBlock(baseX, baseY + y, baseZ, ID_LOG, true);
+                setBlock(baseX, baseY + y, baseZ, logId, true);
             }
+            return true;
         },
 
         // タイガ松型針葉樹（Java Edition WorldGenTaiga1 準拠: 下半分が露出した幹＋上端の傘状葉冠）
@@ -859,6 +880,9 @@ export function createFeaturesEngine({
                 }
             }
 
+            const leafId = ID_LEAVES_SPRUCE || ID_LEAVES;
+            const logId = ID_LOG_SPRUCE || ID_LOG;
+
             let curR = 0;
             for (let dy = height; dy >= leafStart; dy--) {
                 const wy = baseY + dy;
@@ -867,7 +891,7 @@ export function createFeaturesEngine({
                     for (let z = -curR; z <= curR; z++) {
                         const absZ = Math.abs(z);
                         if (absX === curR && absZ === curR && curR > 0) continue;
-                        setBlock(baseX + x, wy, baseZ + z, ID_LEAVES, false);
+                        setBlock(baseX + x, wy, baseZ + z, leafId, false);
                     }
                 }
                 if (curR >= 1 && dy === leafStart + 1) {
@@ -878,7 +902,7 @@ export function createFeaturesEngine({
             }
 
             for (let y = 0; y < height - 1; y++) {
-                setBlock(baseX, baseY + y, baseZ, ID_LOG, true);
+                setBlock(baseX, baseY + y, baseZ, logId, true);
             }
         },
 
@@ -1235,7 +1259,12 @@ export function createFeaturesEngine({
             if (getBlock) {
                 while (by > 0) {
                     const cur = getBlock(bx, by, bz) & 0xFFF;
-                    if (cur !== ID_SKY && cur !== ID_LEAVES && (!ID_LEAVES_BIRCH || cur !== ID_LEAVES_BIRCH)) break;
+                    if (
+                        cur !== ID_SKY &&
+                        cur !== ID_LEAVES &&
+                        (!ID_LEAVES_BIRCH || cur !== ID_LEAVES_BIRCH) &&
+                        (!ID_LEAVES_SPRUCE || cur !== ID_LEAVES_SPRUCE)
+                    ) break;
                     by--;
                 }
             }

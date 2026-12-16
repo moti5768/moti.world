@@ -493,7 +493,7 @@ export function createRecipeEngine(deps) {
             pattern: ["WWW", "PPP"],
             key: {
                 W: allWoolKeys,
-                P: ["PLANKS_OAK", "PLANKS_BIRCH"]
+                P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"]
             },
             result: { key: "RED_BED", count: 1 }
         })) added++;
@@ -607,6 +607,89 @@ export function createRecipeEngine(deps) {
                     key: { M: tier.material },
                     result: { key: `${tier.prefix}_${shape.suffix}`, count: 1 }
                 })) added++;
+            }
+        }
+
+        // 18. 松（Spruce）木材関連クラフト＆精錬＆燃料レシピ（Java Edition 準拠）
+        const spruceCraftRecipes = [
+            {
+                id: "builtin_planks_spruce",
+                type: "crafting_shapeless",
+                ingredients: ["LOG_SPRUCE"],
+                result: { key: "PLANKS_SPRUCE", count: 4 }
+            },
+            {
+                id: "builtin_planks_spruce_stairs",
+                type: "crafting_shaped",
+                pattern: ["P  ", "PP ", "PPP"],
+                key: { P: "PLANKS_SPRUCE" },
+                result: { key: "PLANKS_SPRUCE_STAIRS", count: 4 }
+            },
+            {
+                id: "builtin_planks_spruce_slab",
+                type: "crafting_shaped",
+                pattern: ["PPP"],
+                key: { P: "PLANKS_SPRUCE" },
+                result: { key: "PLANKS_SPRUCE_SLAB", count: 6 }
+            },
+            {
+                id: "builtin_planks_spruce_fence",
+                type: "crafting_shaped",
+                pattern: ["PSP", "PSP"],
+                key: { P: "PLANKS_SPRUCE", S: "STICK" },
+                result: { key: "PLANKS_SPRUCE_FENCE", count: 3 }
+            },
+            {
+                id: "builtin_stick_from_spruce",
+                type: "crafting_shaped",
+                pattern: ["P", "P"],
+                key: { P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"] },
+                result: { key: "STICK", count: 4 }
+            },
+            {
+                id: "builtin_crafting_table_spruce",
+                type: "crafting_shaped",
+                pattern: ["PP", "PP"],
+                key: { P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"] },
+                result: { key: "CRAFTING_TABLE", count: 1 }
+            },
+            {
+                id: "builtin_chest_spruce",
+                type: "crafting_shaped",
+                pattern: ["PPP", "P P", "PPP"],
+                key: { P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"] },
+                result: { key: "CHEST", count: 1 }
+            }
+        ];
+        for (let i = 0; i < spruceCraftRecipes.length; i++) {
+            if (registerRecipe(spruceCraftRecipes[i])) added++;
+        }
+        added += registerToolSet({
+            id: "builtin_wood_spruce",
+            prefix: "WOODEN",
+            material: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"]
+        });
+
+        if (!smeltingMap.has("LOG_SPRUCE")) {
+            if (registerSmeltingRecipe({
+                id: "builtin_smelt_spruce_charcoal",
+                ingredient: "LOG_SPRUCE",
+                result: "CHARCOAL",
+                experience: 0.15,
+                cookingTime: 200
+            })) added++;
+        }
+        const spruceFuels = [
+            ["LOG_SPRUCE", 300],
+            ["PLANKS_SPRUCE", 300],
+            ["PLANKS_SPRUCE_STAIRS", 300],
+            ["PLANKS_SPRUCE_FENCE", 300],
+            ["PLANKS_SPRUCE_SLAB", 150],
+            ["SAPLING_SPRUCE", 100]
+        ];
+        for (let i = 0; i < spruceFuels.length; i++) {
+            if (!fuelBurnTicks.has(spruceFuels[i][0])) {
+                registerFuel(spruceFuels[i][0], spruceFuels[i][1]);
             }
         }
 

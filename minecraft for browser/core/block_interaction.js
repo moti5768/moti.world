@@ -393,7 +393,7 @@ export function createBlockInteraction(deps) {
             return { tool: null, requiresTool: false, minTier: 0 };
         }
         if (
-            bCfg.isLog || n.includes("plank") || n.includes("oak") || n.includes("birch") ||
+            bCfg.isLog || n.includes("plank") || n.includes("oak") || n.includes("birch") || n.includes("spruce") ||
             n === "chest" || n === "crafting_table" || n === "ladder" || n.includes("mushroom_block")
         ) {
             return { tool: "axe", requiresTool: false, minTier: 0 };

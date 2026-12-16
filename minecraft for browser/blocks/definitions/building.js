@@ -167,6 +167,7 @@ defineBlocks({
     EMERALD_ORE: oreBlock("emerald_ore", "textures/blocks/emerald_ore.png"),
     PLANKS_OAK: cube("planks_oak", "textures/blocks/planks_oak.png", { hardness: 2.0 }),
     PLANKS_BIRCH: cube("planks_birch", "textures/blocks/planks_birch.png", { hardness: 2.0 }),
+    PLANKS_SPRUCE: cube("planks_spruce", "textures/blocks/planks_spruce.png", { hardness: 2.0 }),
     BRICK: cube("brick", "textures/blocks/brick.png", { hardness: 2.0 }),
     BEDROCK: cube("bedrock", "textures/blocks/bedrock.png", { hardness: -1, pistonPushReaction: "block" }),
     GLOWSTONE: cube("glowstone", "textures/blocks/glowstone.png", {
@@ -188,6 +189,7 @@ defineBlocks({
     COBBLESTONE_STAIRS: stairs("cobblestone_stairs", "textures/blocks/cobblestone.png"),
     PLANKS_OAK_STAIRS: stairs("planks_oak_stairs", "textures/blocks/planks_oak.png"),
     PLANKS_BIRCH_STAIRS: stairs("planks_birch_stairs", "textures/blocks/planks_birch.png"),
+    PLANKS_SPRUCE_STAIRS: stairs("planks_spruce_stairs", "textures/blocks/planks_spruce.png"),
 
     STONE_SLAB: slab("stone_slab", "textures/blocks/stone.png"),
     COBBLESTONE_SLAB: slab("cobblestone_slab", "textures/blocks/cobblestone.png"),
@@ -199,6 +201,7 @@ defineBlocks({
     BRICK_SLAB: slab("brick_slab", "textures/blocks/brick.png"),
     PLANKS_OAK_SLAB: slab("planks_oak_slab", "textures/blocks/planks_oak.png"),
     PLANKS_BIRCH_SLAB: slab("planks_birch_slab", "textures/blocks/planks_birch.png"),
+    PLANKS_SPRUCE_SLAB: slab("planks_spruce_slab", "textures/blocks/planks_spruce.png"),
 
     LADDER: {
         name: "ladder",
@@ -219,6 +222,7 @@ defineBlocks({
 
     PLANKS_OAK_FENCE: fenceBlock("planks_oak_fence", "textures/blocks/planks_oak.png"),
     PLANKS_BIRCH_FENCE: fenceBlock("planks_birch_fence", "textures/blocks/planks_birch.png"),
+    PLANKS_SPRUCE_FENCE: fenceBlock("planks_spruce_fence", "textures/blocks/planks_spruce.png"),
 
     GLASS_PANE: {
         name: "glass_pane",

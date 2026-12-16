@@ -435,6 +435,7 @@ export const ChunkSaveManager = {
             const ids = [
                 BLOCK_TYPES.LEAVES_OAK,
                 BLOCK_TYPES.LEAVES_BIRCH,
+                BLOCK_TYPES.LEAVES_SPRUCE,
                 BLOCK_TYPES.TALLGRASS,
                 BLOCK_TYPES.FLOWER,
                 BLOCK_TYPES.FLOWER_ROSE,
@@ -557,7 +558,7 @@ export const ChunkSaveManager = {
 
         const {
             SKY, WATER, LAVA, DIRT, SAND, GRAVEL, CLAY, GRANITE, DIORITE, ANDESITE,
-            LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH,
+            LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH, LEAVES_SPRUCE, LOG_SPRUCE,
             MUSHROOM_BLOCK_RED, MUSHROOM_BLOCK_BROWN, MUSHROOM_STEM,
             TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN, DEADBUSH, CACTUS,
             SUGAR_CANE, VINE, SNOW_LAYER
@@ -567,7 +568,7 @@ export const ChunkSaveManager = {
         if (!nonSurface) {
             nonSurface = new Uint8Array(MAX_BLOCK_IDS);
             const skipIds = [
-                LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH,
+                LEAVES_OAK, LOG_OAK, LEAVES_BIRCH, LOG_BIRCH, LEAVES_SPRUCE, LOG_SPRUCE,
                 MUSHROOM_BLOCK_RED, MUSHROOM_BLOCK_BROWN, MUSHROOM_STEM,
                 TALLGRASS, FLOWER, FLOWER_ROSE, MUSHROOM_RED, MUSHROOM_BROWN,
                 DEADBUSH, CACTUS, SUGAR_CANE, VINE, SNOW_LAYER
@@ -6900,13 +6901,18 @@ function growFeatureFromSapling(featureName, wx, wy, wz) {
     const featureFn = Features[featureName];
     if (typeof featureFn !== "function") return false;
 
-    const { SKY, TALLGRASS, VINE, SAPLING_OAK, SAPLING_BIRCH, LEAVES_OAK, LEAVES_BIRCH } = BLOCK_TYPES;
+    const {
+        SKY, TALLGRASS, VINE,
+        SAPLING_OAK, SAPLING_BIRCH, SAPLING_SPRUCE,
+        LEAVES_OAK, LEAVES_BIRCH, LEAVES_SPRUCE
+    } = BLOCK_TYPES;
     const isReplaceable = (id) => (
         id === SKY ||
         id === TALLGRASS ||
         id === VINE ||
         (SAPLING_OAK && id === SAPLING_OAK) ||
-        (SAPLING_BIRCH && id === SAPLING_BIRCH)
+        (SAPLING_BIRCH && id === SAPLING_BIRCH) ||
+        (SAPLING_SPRUCE && id === SAPLING_SPRUCE)
     );
 
     const safeSetter = (bx, by, bz, packed, allowOverwrite) => {
@@ -6914,7 +6920,12 @@ function growFeatureFromSapling(featureName, wx, wy, wz) {
         if (curId < 0) return;
         if (allowOverwrite) {
             setBlockFromWorldTick(bx, by, bz, packed, true);
-        } else if (isReplaceable(curId) || curId === LEAVES_OAK || (LEAVES_BIRCH && curId === LEAVES_BIRCH)) {
+        } else if (
+            isReplaceable(curId) ||
+            curId === LEAVES_OAK ||
+            (LEAVES_BIRCH && curId === LEAVES_BIRCH) ||
+            (LEAVES_SPRUCE && curId === LEAVES_SPRUCE)
+        ) {
             if (isReplaceable(curId)) {
                 setBlockFromWorldTick(bx, by, bz, packed, true);
             }
