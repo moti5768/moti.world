@@ -2,18 +2,8 @@
 import * as THREE from '../build/three.module.js';
 import { getRawBlockId, getRawLocalState, getTransformMeta } from '../blockstate.js';
 import { getCollisionBoxesReadOnly, applyRotationToCollisionBox } from '../blocks.js';
-import { MOB_TYPES, SHEEP_COLORS, getMobDefinition, listMobTypes, createMobMesh, disposeMobMesh } from './mob_registry.js';
-
-// Java Edition Sheep#getRandomSheepColor 完全準拠 (白81.836% / 黒5% / 灰5% / 薄灰5% / 茶3% / ピンク0.164%)
-function rollNaturalSheepColor() {
-    const r = Math.random() * 100.0;
-    if (r < 5.0) return 15;
-    if (r < 10.0) return 7;
-    if (r < 15.0) return 8;
-    if (r < 18.0) return 12;
-    if (r < 18.164) return 6;
-    return 0;
-}
+import { MOB_TYPES, SHEEP_COLORS, rollNaturalSheepColor, getMobDefinition, listMobTypes, createMobMesh, disposeMobMesh } from './mob_registry.js';
+import { createEntityShadowRenderer } from './entity_shadows.js';
 
 /* ======================================================
    【エンティティ・モブ管理エンジン】(entities/entity_manager.js)
@@ -66,10 +56,19 @@ const ENTITY_RENDER_MAX_DIST = 48.0;        // 高高度・遠方モブの過剰
 const MONSTER_SPAWN_INTERVAL = 4;           // 4 ticks (0.2秒) ごとに敵湧き抽選
 const CREATURE_SPAWN_INTERVAL = 40;         // 40 ticks (2秒) ごとに動物湧き抽選
 
-// エンティティ視錐台カリング用再利用オブジェクト（ゼロGC）
+// エンティティ視錐台カリング＆モブ固有アニメーション用再利用オブジェクト（ゼロGC）
 const _entFrustum = new THREE.Frustum();
 const _entProjScreenMat = new THREE.Matrix4();
 const _entCullSphere = new THREE.Sphere();
+const _mobAnimCtx = {
+    ent: null,
+    t: 0,
+    isRiding: false,
+    limbSwing: 0,
+    limbSwingAmount: 0,
+    ageInTicks: 0,
+    legAngle: 0
+};
 
 // Java Edition WalkNodeEvaluator / MoveControl / LookControl / BodyRotationControl 定数
 const NODE_BLOCKED = 0;
@@ -145,12 +144,23 @@ export function createEntityManager(deps) {
         onSheepEatGrass = null,
         onProjectileTouchBlock = null,
         getFireAnimationTexture = null,
-        spawnEffectParticle = null
+        spawnEffectParticle = null,
+        getSpawners = null
     } = deps;
 
     const entities = [];
     const projectiles = [];
     const entitiesByChunk = new Map(); // Java Edition EntitySectionStorage 準拠: Map<chunkKey, Array<Entity>>
+    const spawnerVisuals = new Map();  // Map<blockKey, { mobType, mesh, lastLightCell, lastSkyQ }>
+    const shadowRenderer = createEntityShadowRenderer({
+        scene,
+        chunkHeight,
+        isChunkLoaded,
+        getWorldBlockIdLoaded,
+        blockConfigFastArray,
+        getBlockTopY,
+        getLightBrightnessAt
+    });
     const MAX_MOB_HALF_WIDTH = 0.85;   // 最大モブ(Spider width=1.4 -> 半径0.7) + 余裕
     let nextEntityRuntimeId = 1;
     const _entLightRgb = { r: 1.0, g: 1.0, b: 1.0 };
@@ -1079,6 +1089,7 @@ export function createEntityManager(deps) {
             inWater: false,
             inLava: false,
             inFire: false,
+            inCactus: false,
             fallDistance: 0,
             jumpCooldown: 0,
             health: (saved && Number.isFinite(saved.health)) ? saved.health : def.maxHealth,
@@ -1102,6 +1113,7 @@ export function createEntityManager(deps) {
             // Java Edition Goal / Navigation / LookControl 状態
             path: null,
             pathIndex: 0,
+            pathGoalType: "none",     // "none" | "escape" | "panic" | "shelter" | "combat" | "breed" | "tempt" | "follow" | "stroll"
             pathStuckTicks: 0,
             pathRepathCooldown: 0,
             pathAllowsWater: false,
@@ -1201,6 +1213,11 @@ export function createEntityManager(deps) {
         }
         entities.length = 0;
         entitiesByChunk.clear();
+        for (const rec of spawnerVisuals.values()) {
+            disposeMobMesh(rec.mesh);
+        }
+        spawnerVisuals.clear();
+        shadowRenderer.clear();
         for (let i = projectiles.length - 1; i >= 0; i--) {
             removeProjectileAt(i);
         }
@@ -1637,25 +1654,52 @@ export function createEntityManager(deps) {
         if (!isChunkLoaded(bx >> 4, bz >> 4)) return NODE_BLOCKED;
 
         let hasWater = false;
+        let standingOnLowBlock = false;
+        let lowBlockTopRel = 0;
+
         for (let dy = 0; dy < needHeight; dy++) {
             const id = getWorldBlockIdLoaded(bx, by + dy, bz);
             if (id <= 0) continue;
             if (isDirectHazardBlockId(id)) return NODE_BLOCKED;
             if (blockTypes && id === blockTypes.WATER) { hasWater = true; continue; }
             const cfg = blockConfigFastArray[id];
+            if (!cfg) continue;
             // Java Edition WalkNodeEvaluator 準拠: レール上へは通常経路探索で踏み込まない
-            if (cfg && (cfg.collision !== false || cfg.isRail === true)) return NODE_BLOCKED;
+            if (cfg.isRail === true) return NODE_BLOCKED;
+            if (cfg.collision === false) continue;
+
+            // カーペット・雪層・下付きハーフブロック・階段・ベッド等(高さ<=0.6m)は障害物ではなく足場として通過可
+            if (dy === 0 && !isFenceOrWallGeometry(cfg.geometryType)) {
+                const topRel = getBlockTopY(bx, by, bz) - by;
+                if (Number.isFinite(topRel) && topRel > 0 && topRel <= ENTITY_STEP_HEIGHT + 0.02) {
+                    standingOnLowBlock = true;
+                    lowBlockTopRel = topRel;
+                    continue;
+                }
+            }
+            return NODE_BLOCKED;
         }
         if (hasWater) return NODE_WATER;
 
-        const floorId = getWorldBlockIdLoaded(bx, by - 1, bz);
-        if (isDirectHazardBlockId(floorId)) return NODE_BLOCKED;
-        if (blockTypes && floorId === blockTypes.WATER) return NODE_WATER;
-        if (floorId <= 0) return NODE_BLOCKED;
+        if (standingOnLowBlock && lowBlockTopRel > 0.1) {
+            const topNeedY = by + Math.ceil(lowBlockTopRel + needHeight - 0.1) - 1;
+            if (topNeedY >= by + needHeight && topNeedY < chunkHeight && isSolidBlockAt(bx, topNeedY, bz)) {
+                return NODE_BLOCKED;
+            }
+        }
 
-        const floorCfg = blockConfigFastArray[floorId];
-        if (!floorCfg || floorCfg.collision === false) return NODE_BLOCKED;
-        if (isFenceOrWallGeometry(floorCfg.geometryType)) return NODE_BLOCKED;
+        let isLeafFloor = false;
+        if (!standingOnLowBlock) {
+            const floorId = getWorldBlockIdLoaded(bx, by - 1, bz);
+            if (isDirectHazardBlockId(floorId)) return NODE_BLOCKED;
+            if (blockTypes && floorId === blockTypes.WATER) return NODE_WATER;
+            if (floorId <= 0) return NODE_BLOCKED;
+
+            const floorCfg = blockConfigFastArray[floorId];
+            if (!floorCfg || floorCfg.collision === false) return NODE_BLOCKED;
+            if (isFenceOrWallGeometry(floorCfg.geometryType)) return NODE_BLOCKED;
+            isLeafFloor = (floorCfg.geometryType === "leaves");
+        }
 
         // 幅広モブ(クモ1.4m等)は1マス幅の狭い両側壁の隙間を避ける
         if (isWideMob) {
@@ -1667,7 +1711,7 @@ export function createEntityManager(deps) {
         }
 
         if (hasAdjacentDirectHazard(bx, by, bz, needHeight)) return NODE_DANGER;
-        if (floorCfg.geometryType === "leaves") return NODE_LEAVES;
+        if (isLeafFloor) return NODE_LEAVES;
 
         return NODE_WALKABLE;
     }
@@ -1699,35 +1743,7 @@ export function createEntityManager(deps) {
         return null;
     }
 
-    /**
-     * 水中に入ったモブが最寄りの乾いた岸辺へ這い上がる目的地を探す
-     */
-    function findDryShoreTarget(ent, radius = 8) {
-        const sx = Math.floor(ent.x);
-        const sy = Math.floor(ent.y + 0.5);
-        const sz = Math.floor(ent.z);
-        const needH = Math.max(1, Math.ceil(ent.def.height));
-        const isWide = ent.def.width > 1.0;
-        let best = null;
-        let bestDistSq = Infinity;
-
-        for (let dx = -radius; dx <= radius; dx++) {
-            for (let dz = -radius; dz <= radius; dz++) {
-                const dSq = dx * dx + dz * dz;
-                if (dSq === 0 || dSq >= bestDistSq) continue;
-                for (let dy = 1; dy >= -1; dy--) {
-                    const ty = sy + dy;
-                    const t = evaluateNodeType(sx + dx, ty, sz + dz, needH, isWide);
-                    if (t === NODE_WALKABLE || t === NODE_LEAVES) {
-                        bestDistSq = dSq;
-                        best = { x: sx + dx, y: ty, z: sz + dz };
-                        break;
-                    }
-                }
-            }
-        }
-        return best;
-    }
+    // （Java Edition 準拠: 水中からの強制岸逃げは廃止し、FloatGoal＋WaterAvoidingRandomStrollGoal へ統一）
 
     /**
       * 指定ブロックの実衝突ボックス最大 Y 座標（ワールド座標）を返す
@@ -1815,75 +1831,62 @@ export function createEntityManager(deps) {
     }
 
     /**
-     * Java Edition FleeSunGoal 準拠:
-     * 昼間に燃えている・日光下のアンデッド用に最寄りの日陰または水ブロックを探索する
-     */
-    function findShadeOrWaterTarget(ent, radiusXZ = 12, radiusY = 4) {
+      * 昼間の日光下・炎上アンデッド用: 近傍7マスを網羅スキャンし、無ければ半径12マスから日陰または水を探索
+      */
+    function findSunShelterTarget(ent, radiusXZ = 12, radiusY = 4) {
         const sx = Math.floor(ent.x);
         const sy = Math.floor(ent.y + 0.5);
         const sz = Math.floor(ent.z);
         const needH = Math.max(1, Math.ceil(ent.def.height));
         const isWide = ent.def.width > 1.0;
+        const burning = ent.fireTicks > 0;
 
         let best = null;
         let bestScore = Infinity;
 
-        // 1. 周囲6マス以内を網羅スキャン（すぐ近くの木陰・軒下・池を確実に見つける）
-        const nearR = 6;
-        for (let dx = -nearR; dx <= nearR; dx++) {
-            for (let dz = -nearR; dz <= nearR; dz++) {
-                const tx = sx + dx;
-                const tz = sz + dz;
-                for (let dy = 2; dy >= -2; dy--) {
-                    const ty = sy + dy;
-                    const t = evaluateNodeType(tx, ty, tz, needH, isWide);
-                    if (t === NODE_WATER && blockTypes && getWorldBlockIdLoaded(tx, ty, tz) === blockTypes.WATER) {
-                        const score = Math.hypot(dx, dz) + Math.abs(dy) - (ent.fireTicks > 0 ? 2.5 : 0.0);
-                        if (score < bestScore) {
-                            bestScore = score;
-                            best = { x: tx, y: ty, z: tz, isWater: true };
-                        }
-                        break;
-                    }
-                    if ((t === NODE_WALKABLE || t === NODE_LEAVES) && !isExposedToSun(tx, ty, tz, ent.def.height)) {
-                        const score = Math.hypot(dx, dz) + Math.abs(dy);
-                        if (score < bestScore) {
-                            bestScore = score;
-                            best = { x: tx, y: ty, z: tz, isWater: false };
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if (best) return best;
-
-        // 2. 近傍に無ければ半径 radiusXZ 内をランダムサンプリング（Java版 FleeSunGoal 準拠）
-        for (let attempt = 0; attempt < 24; attempt++) {
-            const dx = ((Math.random() * (radiusXZ * 2 + 1)) | 0) - radiusXZ;
-            const dz = ((Math.random() * (radiusXZ * 2 + 1)) | 0) - radiusXZ;
+        const evaluateCandidate = (dx, dz, ySpan) => {
             const tx = sx + dx;
             const tz = sz + dz;
-            for (let dy = radiusY; dy >= -radiusY; dy--) {
+            const distXZ = Math.hypot(dx, dz);
+            if (distXZ >= bestScore + 2.0) return;
+            for (let dy = ySpan; dy >= -ySpan; dy--) {
                 const ty = sy + dy;
                 const t = evaluateNodeType(tx, ty, tz, needH, isWide);
                 if (t === NODE_WATER && blockTypes && getWorldBlockIdLoaded(tx, ty, tz) === blockTypes.WATER) {
-                    const score = Math.hypot(dx, dz) + Math.abs(dy) - (ent.fireTicks > 0 ? 2.5 : 0.0);
+                    const score = distXZ + Math.abs(dy) * 0.9 - (burning ? 1.2 : 0.0);
                     if (score < bestScore) {
                         bestScore = score;
                         best = { x: tx, y: ty, z: tz, isWater: true };
                     }
-                    break;
+                    return;
                 }
                 if ((t === NODE_WALKABLE || t === NODE_LEAVES) && !isExposedToSun(tx, ty, tz, ent.def.height)) {
-                    const score = Math.hypot(dx, dz) + Math.abs(dy);
+                    const score = distXZ + Math.abs(dy) * 0.9;
                     if (score < bestScore) {
                         bestScore = score;
                         best = { x: tx, y: ty, z: tz, isWater: false };
                     }
-                    break;
+                    return;
                 }
             }
+        };
+
+        // 1. 周囲7マス以内を確実に網羅（小さな木陰・軒下・池を見落とさない）
+        const nearR = 7;
+        for (let dx = -nearR; dx <= nearR; dx++) {
+            for (let dz = -nearR; dz <= nearR; dz++) {
+                if (dx === 0 && dz === 0) continue;
+                evaluateCandidate(dx, dz, 3);
+            }
+        }
+        if (best) return best;
+
+        // 2. 近傍に無ければ半径 radiusXZ 内をサンプリング
+        for (let attempt = 0; attempt < 36; attempt++) {
+            const dx = ((Math.random() * (radiusXZ * 2 + 1)) | 0) - radiusXZ;
+            const dz = ((Math.random() * (radiusXZ * 2 + 1)) | 0) - radiusXZ;
+            if (dx === 0 && dz === 0) continue;
+            evaluateCandidate(dx, dz, radiusY);
         }
         return best;
     }
@@ -2051,6 +2054,10 @@ export function createEntityManager(deps) {
         );
 
         const getNodeFloorY = (bx, by, bz) => {
+            const selfTop = getBlockTopY(bx, by, bz);
+            if (Number.isFinite(selfTop) && (selfTop - by) <= ENTITY_STEP_HEIGHT + 0.02) {
+                return selfTop;
+            }
             const top = getBlockTopY(bx, by - 1, bz);
             return Number.isFinite(top) ? top : by;
         };
@@ -2268,22 +2275,24 @@ export function createEntityManager(deps) {
         const fy = Math.floor(ent.y + 0.5);
         const needH = Math.max(1, Math.ceil(ent.def.height));
         const avoidWater = (!ent.inWater && !ent.pathAllowsWater && ent.fireTicks <= 0);
-        const alreadyNearHazard = hasAdjacentDirectHazard(curBX, fy, curBZ, needH);
+        const alreadyNearHazard = ent.inCactus || hasAdjacentDirectHazard(curBX, fy, curBZ, needH);
 
-        // 既に炎の中にいる場合は、溶岩へ飛び込む方向だけブロックして炎の外への脱出を全面許可
-        if (ent.inFire) {
-            const fxFire = Math.floor(ent.x + moveDirX * probeDist);
-            const fzFire = Math.floor(ent.z + moveDirZ * probeDist);
+        // 既に炎・サボテンに接触中の場合は、正面に溶岩・サボテンへ突っ込む方向だけ止め、離脱方向は全面許可
+        if (ent.inFire || ent.inCactus) {
+            const fxEsc = Math.floor(ent.x + moveDirX * probeDist);
+            const fzEsc = Math.floor(ent.z + moveDirZ * probeDist);
             for (let dy = -1; dy < needH; dy++) {
-                const bid = getWorldBlockIdLoaded(fxFire, fy + dy, fzFire);
+                const bid = getWorldBlockIdLoaded(fxEsc, fy + dy, fzEsc);
                 if (blockTypes && bid === blockTypes.LAVA) return true;
+                if (ent.inCactus && blockTypes && bid === blockTypes.CACTUS && (fxEsc !== curBX || fzEsc !== curBZ)) return true;
             }
             return false;
         }
 
-        // 1. 肩幅3点(中央・右・左)に溶岩・炎・サボテンが直接あるか即判定（追跡中でも絶対回避）
+        // 1. 危険隣接時は正面中心のみチェック（横のサボテン掠りで離脱まで止まらないようにする）
+        const probeCount = alreadyNearHazard ? 1 : 3;
         const lateralOffsets = [0, 1, -1];
-        for (let s = 0; s < 3; s++) {
+        for (let s = 0; s < probeCount; s++) {
             const px = Math.floor(ent.x + moveDirX * probeDist + sideX * lateralOffsets[s]);
             const pz = Math.floor(ent.z + moveDirZ * probeDist + sideZ * lateralOffsets[s]);
             for (let dy = -1; dy < needH; dy++) {
@@ -2441,23 +2450,35 @@ export function createEntityManager(deps) {
         let useDirectEscape = false;
 
         const isDaylight = getSkyLightFactor() >= 0.72;
-        const inSunNow = !!(def.burnsInSunlight && isDaylight && !ent.inWater && isExposedToSun(Math.floor(ent.x), ent.y, Math.floor(ent.z), def.height));
-        const needsSunShelter = !!(def.burnsInSunlight && isDaylight && !ent.inWater && (inSunNow || ent.fireTicks > 0));
-        const isSeekingFireEscape = !!(ent.inFire || ent.inLava) && !ent.swelling;
+        const canSeekSunShelter = !!(def.burnsInSunlight && isDaylight);
+        const inSunNow = !!(canSeekSunShelter && !ent.inWater && isExposedToSun(Math.floor(ent.x), ent.y, Math.floor(ent.z), def.height));
+        const hasCombatInRange = !!(
+            combatTarget &&
+            ((combatTarget.x - ent.x) ** 2 + (combatTarget.y - ent.y) ** 2 + (combatTarget.z - ent.z) ** 2) < (def.chaseRange * def.chaseRange)
+        );
+        // 昼間に日向にいるアンデッド（燃えているゾンビ・スケルトン、または日向のスケルトン）は非戦闘時に即座に日陰・水へ避難
+        const needsSunShelter = !!(canSeekSunShelter && !hasCombatInRange && inSunNow && (ent.fireTicks > 0 || def.aiType === "skeleton"));
+        const isSeekingFireEscape = !!(ent.inFire || ent.inLava || ent.inCactus) && !ent.swelling;
 
         if (isSeekingFireEscape) {
-            // 1. 最優先: 炎・溶岩の中に完全にいる場合は種別問わず即座に外（または水）へ脱出
+            // 1. 炎・溶岩・サボテンへ直接接触中は既存パスを即座に破棄して外へ脱出
             speedModifier = 1.25;
+            if (ent.pathGoalType !== "escape") {
+                ent.path = null;
+                ent.pathGoalType = "none";
+                ent.pathRepathCooldown = 0;
+            }
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
-                const esc = findEscapeFromFireTarget(ent, 6);
+                const esc = ent.inCactus ? findRandomLandTarget(ent, 5, 2) : findEscapeFromFireTarget(ent, 6);
                 if (esc) {
-                    ent.path = computeGridPath(ent, esc.x, esc.y, esc.z, true, {
-                        exactGoal: true,
+                    ent.path = computeGridPath(ent, esc.x, esc.y, esc.z, !ent.inCactus, {
+                        exactGoal: !ent.inCactus,
                         preferWater: !!esc.isWater,
-                        allowFire: true
+                        allowFire: ent.inFire
                     });
                     ent.pathIndex = 0;
-                    ent.pathAllowsWater = true;
+                    ent.pathGoalType = ent.path ? "escape" : "none";
+                    ent.pathAllowsWater = !ent.inCactus;
                     ent.pathTargetIsWater = !!esc.isWater;
                 }
                 ent.pathRepathCooldown = 6;
@@ -2470,9 +2491,9 @@ export function createEntityManager(deps) {
                     const nz = sz + PATH_DIR_DZ[d];
                     if (isSolidBlockAt(nx, sy, nz) && isSolidBlockAt(nx, sy + 1, nz)) continue;
                     const nid = getWorldBlockIdLoaded(nx, sy, nz);
-                    if (blockTypes && nid === blockTypes.LAVA) continue;
+                    if (blockTypes && (nid === blockTypes.LAVA || nid === blockTypes.CACTUS)) continue;
                     let sc = 0;
-                    if (blockTypes && nid === blockTypes.WATER) sc += 20;
+                    if (!ent.inCactus && blockTypes && nid === blockTypes.WATER) sc += 20;
                     else if (!isDirectHazardBlockId(nid)) sc += 10;
                     if (!isSolidBlockAt(nx, sy, nz)) sc += 4;
                     sc += Math.random() * 0.5;
@@ -2485,69 +2506,55 @@ export function createEntityManager(deps) {
                     }
                 }
             }
-        } else if (ent.inWater && ent.panicTicks <= 0 && !combatTarget && !(def.burnsInSunlight && isDaylight)) {
-            if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
-                const shore = findDryShoreTarget(ent, 8);
-                if (shore) {
-                    ent.path = computeGridPath(ent, shore.x, shore.y, shore.z, true, { exactGoal: true });
-                    ent.pathIndex = 0;
-                    ent.pathAllowsWater = true;
-                    ent.pathTargetIsWater = false;
-                }
-                ent.pathRepathCooldown = 15;
-            }
         } else if (ent.panicTicks > 0 || (ent.fireTicks > 0 && def.fleeOnHurt && !ent.inWater)) {
             if (ent.panicTicks > 0) ent.panicTicks--;
             speedModifier = 1.25;
+            if (ent.pathGoalType !== "panic") {
+                ent.path = null;
+                ent.pathGoalType = "none";
+                ent.pathRepathCooldown = 0;
+            }
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
-                const waterTarget = (ent.fireTicks > 0) ? findNearbyWaterTarget(ent, 6) : null;
+                // Java Edition PanicGoal#lookForWater 準拠: 動物が燃えているときのみ半径5mの水を探す
+                const waterTarget = (ent.fireTicks > 0 && !ent.inWater) ? findNearbyWaterTarget(ent, 5) : null;
                 const target = waterTarget || findRandomLandTarget(ent, 7, 3);
                 if (target) {
-                    const allowW = !!(waterTarget || ent.fireTicks > 0 || ent.inWater);
+                    const allowW = !!(waterTarget || ent.inWater);
                     ent.path = computeGridPath(ent, target.x, target.y, target.z, allowW, {
                         exactGoal: !!waterTarget,
                         preferWater: !!waterTarget,
                         allowFire: ent.inFire
                     });
                     ent.pathIndex = 0;
+                    ent.pathGoalType = ent.path ? "panic" : "none";
                     ent.pathAllowsWater = allowW;
                     ent.pathTargetIsWater = !!waterTarget;
                 }
                 ent.pathRepathCooldown = 10;
             }
         } else if (needsSunShelter) {
+            // 日向の散歩パスが残っていれば即座に破棄して日陰・水へ避難
             speedModifier = 1.15;
+            if (ent.pathGoalType !== "shelter") {
+                ent.path = null;
+                ent.pathGoalType = "none";
+                ent.pathRepathCooldown = 0;
+            }
             if ((!ent.path || ent.pathIndex >= ent.path.length) && ent.pathRepathCooldown <= 0) {
-                const shelter = findShadeOrWaterTarget(ent, 12, 4);
+                const shelter = findSunShelterTarget(ent, 12, 4);
                 if (shelter) {
-                    ent.path = computeGridPath(ent, shelter.x, shelter.y, shelter.z, true, {
+                    const isWaterShelter = !!shelter.isWater;
+                    ent.path = computeGridPath(ent, shelter.x, shelter.y, shelter.z, isWaterShelter, {
                         exactGoal: true,
-                        preferWater: !!shelter.isWater,
+                        preferWater: isWaterShelter,
                         allowFire: ent.inFire
                     });
                     ent.pathIndex = 0;
-                    ent.pathAllowsWater = true;
-                    ent.pathTargetIsWater = !!shelter.isWater;
+                    ent.pathGoalType = ent.path ? "shelter" : "none";
+                    ent.pathAllowsWater = isWaterShelter;
+                    ent.pathTargetIsWater = isWaterShelter;
                 }
-                ent.pathRepathCooldown = 12;
-            }
-            if (combatTarget && !combatTarget.isMob && def.attackDamage > 0 && ent.attackCooldown <= 0) {
-                const dx = combatTarget.x - ent.x;
-                const dy = combatTarget.y - ent.y;
-                const dz = combatTarget.z - ent.z;
-                const reach = def.attackRange + 0.3;
-                if (
-                    (dx * dx + dy * dy + dz * dz) <= reach * reach &&
-                    Math.abs(dy) <= 1.8 &&
-                    hasLineOfSight(ent.x, ent.y + def.eyeHeight, ent.z, combatTarget.x, combatTarget.y + combatTarget.height * 0.6, combatTarget.z) &&
-                    typeof onDamagePlayer === "function"
-                ) {
-                    ent.attackCooldown = def.attackCooldown;
-                    const fireOpts = (ent.type === MOB_TYPES.ZOMBIE && ent.fireTicks > 0 && Math.random() < 0.5)
-                        ? { fireTicks: 80 }
-                        : null;
-                    onDamagePlayer(def.attackDamage, dx, dz, def.name, fireOpts);
-                }
+                ent.pathRepathCooldown = 10;
             }
         } else if (combatTarget) {
             const dx = combatTarget.x - ent.x;
@@ -2575,6 +2582,7 @@ export function createEntityManager(deps) {
 
                     if (ent.swelling) {
                         ent.path = null;
+                        ent.pathGoalType = "none";
                         ent.yaw = rotlerp(ent.yaw, Math.atan2(dx, dz), 0.25);
                     } else if (ent.pathRepathCooldown <= 0) {
                         const ptx = Math.floor(combatTarget.x);
@@ -2582,6 +2590,7 @@ export function createEntityManager(deps) {
                         const ptz = Math.floor(combatTarget.z);
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
+                        ent.pathGoalType = ent.path ? "combat" : "none";
                         ent.pathAllowsWater = true;
                         ent.pathTargetIsWater = false;
                         ent.pathRepathCooldown = 12;
@@ -2632,6 +2641,7 @@ export function createEntityManager(deps) {
                         const ptz = Math.floor(combatTarget.z);
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
+                        ent.pathGoalType = ent.path ? "combat" : "none";
                         ent.pathAllowsWater = true;
                         ent.pathTargetIsWater = false;
                         ent.pathRepathCooldown = 12;
@@ -2643,6 +2653,7 @@ export function createEntityManager(deps) {
                         const ptz = Math.floor(combatTarget.z);
                         ent.path = computeGridPath(ent, ptx, pty, ptz, true);
                         ent.pathIndex = 0;
+                        ent.pathGoalType = ent.path ? "combat" : "none";
                         ent.pathAllowsWater = true;
                         ent.pathTargetIsWater = false;
                         ent.pathRepathCooldown = 12;
@@ -2887,19 +2898,22 @@ export function createEntityManager(deps) {
             }
         }
 
-        // 平常時の WaterAvoidingRandomStrollGoal（Java Edition: 平均120 ticks間隔で乾燥地面へ散歩）
-        if (!isBreedOrTemptMoving && !isSeekingFireEscape && !needsSunShelter && !isChasingPlayer && ent.panicTicks <= 0 && !ent.inWater && ent.eatGrassTicks <= 0 && !ent.ignited) {
+        // 平常時の WaterAvoidingRandomStrollGoal（Java Edition: 平均120 ticks間隔で乾燥地面へ散歩・昼間に日陰/水中へ避難したアンデッドは日向へ出ない）
+        if (!isBreedOrTemptMoving && !isSeekingFireEscape && !needsSunShelter && !isChasingPlayer && ent.panicTicks <= 0 && ent.eatGrassTicks <= 0 && !ent.ignited) {
+            const stayInSunShelter = !!(canSeekSunShelter && (ent.inWater || !inSunNow));
+            if (stayInSunShelter && ent.pathGoalType === "stroll") {
+                ent.path = null;
+                ent.pathGoalType = "none";
+            }
             const isStaringAtPlayer = (ent.lookMode === "player");
-            if ((!ent.path || ent.pathIndex >= ent.path.length) && !isStaringAtPlayer && ent.strollCooldown <= 0) {
+            if (!stayInSunShelter && (!ent.path || ent.pathIndex >= ent.path.length) && !isStaringAtPlayer && ent.strollCooldown <= 0) {
                 if (Math.random() < (1 / 120)) {
-                    // 昼間のアンデッドは日陰に留まる (RestrictSunGoal 準拠)
-                    const target = (def.burnsInSunlight && isDaylight)
-                        ? null
-                        : findRandomLandTarget(ent, 10, 4);
-                    if (target) {
-                        ent.path = computeGridPath(ent, target.x, target.y, target.z, false);
+                    const target = findRandomLandTarget(ent, 10, 4);
+                    if (target && !(canSeekSunShelter && isExposedToSun(target.x, target.y, target.z, def.height))) {
+                        ent.path = computeGridPath(ent, target.x, target.y, target.z, ent.inWater);
                         ent.pathIndex = 0;
-                        ent.pathAllowsWater = false;
+                        ent.pathGoalType = ent.path ? "stroll" : "none";
+                        ent.pathAllowsWater = ent.inWater;
                         ent.pathTargetIsWater = false;
                         ent.pathStuckTicks = 0;
                     }
@@ -2936,6 +2950,7 @@ export function createEntityManager(deps) {
             if (arrivedAtWp) {
                 if (reachedWaterNow) {
                     ent.path = null;
+                    ent.pathGoalType = "none";
                     ent.pathAllowsWater = false;
                     ent.pathTargetIsWater = false;
                     ent.pathStuckTicks = 0;
@@ -2944,6 +2959,7 @@ export function createEntityManager(deps) {
                     ent.pathStuckTicks = 0;
                     if (ent.pathIndex >= ent.path.length) {
                         ent.path = null;
+                        ent.pathGoalType = "none";
                         ent.pathAllowsWater = false;
                         ent.pathTargetIsWater = false;
                         ent.strollCooldown = 40 + ((Math.random() * 80) | 0);
@@ -2957,6 +2973,7 @@ export function createEntityManager(deps) {
                 // 入水直前(1m以内)は対岸の障害物や崖を誤検知してブレーキをかけない
                 if (!(isFinalWaterPlunge && wpDistSq < 1.0) && isHazardousAhead(ent, probeDirX, probeDirZ)) {
                     ent.path = null;
+                    ent.pathGoalType = "none";
                     ent.pathTargetIsWater = false;
                     ent.pathStuckTicks = 0;
                     ent.strollCooldown = 30 + ((Math.random() * 40) | 0);
@@ -3381,12 +3398,12 @@ export function createEntityManager(deps) {
         let inCactus = false;
 
         if (blockTypes) {
-            const minX = Math.floor(ent.x - halfW);
-            const maxX = Math.floor(ent.x + halfW);
-            const minY = Math.floor(ent.y);
+            const minX = Math.floor(ent.x - halfW + 1e-4);
+            const maxX = Math.floor(ent.x + halfW - 1e-4);
+            const minY = Math.floor(ent.y + 1e-4);
             const maxY = Math.floor(ent.y + height - 0.05);
-            const minZ = Math.floor(ent.z - halfW);
-            const maxZ = Math.floor(ent.z + halfW);
+            const minZ = Math.floor(ent.z - halfW + 1e-4);
+            const maxZ = Math.floor(ent.z + halfW - 1e-4);
 
             for (let y = minY; y <= maxY; y++) {
                 if (y < 0 || y >= chunkHeight) continue;
@@ -3405,6 +3422,7 @@ export function createEntityManager(deps) {
         ent.inWater = inWater;
         ent.inLava = inLava;
         ent.inFire = inFire;
+        ent.inCactus = inCactus;
 
         // 2. ジャンプ発火（LivingEntity#jumpFromGround: 移動前に vy = 0.42 を適用）
         if (ent.deathTime === 0 && ent.wantsJump && ent.onGround && !inWater && !inLava) {
@@ -3416,11 +3434,14 @@ export function createEntityManager(deps) {
             ent.wantsJump = false;
         }
 
-        // 水中・溶岩内の自動浮上 (FloatGoal)
-        if (ent.deathTime === 0) {
-            if (inWater) {
-                ent.vy += JAVA_WATER_FLOAT_UP;
-            } else if (inLava) {
+        // Java Edition FloatGoal 準拠: 水面下へ沈みかけたときに 80% 確率で浮上し自然にぷかぷか浮く
+        if (ent.deathTime === 0 && (inWater || inLava)) {
+            const fluidJumpThreshold = ent.def.eyeHeight < 0.4 ? 0.0 : 0.4;
+            const feetBy = Math.floor(ent.y);
+            const aboveFeetBid = getWorldBlockIdLoaded(Math.floor(ent.x), feetBy + 1, Math.floor(ent.z));
+            const deepFluid = !!(blockTypes && (aboveFeetBid === blockTypes.WATER || aboveFeetBid === blockTypes.LAVA));
+            const submergeDepth = deepFluid ? 1.0 : ((feetBy + 0.88) - ent.y);
+            if ((inLava || submergeDepth > fluidJumpThreshold) && Math.random() < 0.8) {
                 ent.vy += JAVA_WATER_FLOAT_UP;
             }
         }
@@ -3535,8 +3556,8 @@ export function createEntityManager(deps) {
             ent.vy *= JAVA_WATER_DRAG;
             ent.vz *= JAVA_WATER_DRAG;
             ent.vy -= JAVA_WATER_GRAVITY;
-            // 水辺の岸へ這い上がるジャンプ
-            if (ent.horizontalCollision && ent.deathTime === 0) {
+            // Java Edition 準拠: +0.6 上方が空いている水辺の岸のみ這い上がりジャンプ
+            if (ent.horizontalCollision && ent.deathTime === 0 && !hasSolidCollisionAt(ent.x + ent.vx, ent.y + 0.6, ent.z + ent.vz, halfW, height)) {
                 ent.vy = 0.3;
             }
         } else if (inLava) {
@@ -3544,7 +3565,7 @@ export function createEntityManager(deps) {
             ent.vy *= JAVA_LAVA_DRAG;
             ent.vz *= JAVA_LAVA_DRAG;
             ent.vy -= JAVA_LAVA_GRAVITY;
-            if (ent.horizontalCollision && ent.deathTime === 0) {
+            if (ent.horizontalCollision && ent.deathTime === 0 && !hasSolidCollisionAt(ent.x + ent.vx, ent.y + 0.6, ent.z + ent.vz, halfW, height)) {
                 ent.vy = 0.3;
             }
         } else {
@@ -3608,6 +3629,7 @@ export function createEntityManager(deps) {
             }
         }
 
+        // Java Edition CactusBlock#entityInside 準拠: ノックバック無しの継続ダメージ (1 dmg / 10 ticks)
         if (inCactus && ent.deathTime === 0) {
             damageEntity(ent, 1);
         }
@@ -4223,13 +4245,150 @@ export function createEntityManager(deps) {
     /**
      * 毎フレームの高 FPS 補間描画（Java Edition QuadrupedModel / ZombieModel 完全準拠）
      */
-    function updateRenderInterpolation(alpha, camera = null, sharedFrustum = null) {
-        if (entities.length === 0 && projectiles.length === 0) return;
+    function resolveSpawnerMobDef(rawType) {
+        if (rawType) {
+            const direct = getMobDefinition(rawType);
+            if (direct) return direct;
+            const prefixed = getMobDefinition(`minecraft:${String(rawType).toLowerCase()}`);
+            if (prefixed) return prefixed;
+        }
+        return getMobDefinition(MOB_TYPES.PIG);
+    }
+
+    function updateSpawnerVisuals(t, refPos, activeFrustum) {
+        if (typeof getSpawners !== "function") return;
+        const spawners = getSpawners();
+        if (!spawners || spawners.size === 0) {
+            if (spawnerVisuals.size > 0) {
+                for (const rec of spawnerVisuals.values()) disposeMobMesh(rec.mesh);
+                spawnerVisuals.clear();
+            }
+            return;
+        }
+
+        const activeKeys = new Set();
+        const maxDistSq = 32.0 * 32.0;
+        const skyQ = (getSkyLightFactor() * 255.0 + 0.5) | 0;
+
+        for (const be of spawners) {
+            const cx = be.x >> 4;
+            const cz = be.z >> 4;
+            if (!isChunkLoaded(cx, cz)) continue;
+            activeKeys.add(be.key);
+
+            const wx = be.x + 0.5;
+            const wy = be.y + 0.5;
+            const wz = be.z + 0.5;
+            if (refPos) {
+                const dx = wx - refPos.x;
+                const dy = wy - refPos.y;
+                const dz = wz - refPos.z;
+                if ((dx * dx + dy * dy + dz * dz) > maxDistSq) {
+                    const hiddenRec = spawnerVisuals.get(be.key);
+                    if (hiddenRec) hiddenRec.mesh.visible = false;
+                    continue;
+                }
+            }
+
+            if (activeFrustum) {
+                _entCullSphere.center.set(wx, wy, wz);
+                _entCullSphere.radius = 0.9;
+                if (!activeFrustum.intersectsSphere(_entCullSphere)) {
+                    const hiddenRec = spawnerVisuals.get(be.key);
+                    if (hiddenRec) hiddenRec.mesh.visible = false;
+                    continue;
+                }
+            }
+
+            if (isEntitySectionVisible && !isEntitySectionVisible(wx, be.y, be.y + 1.0, wz)) {
+                const hiddenRec = spawnerVisuals.get(be.key);
+                if (hiddenRec) hiddenRec.mesh.visible = false;
+                continue;
+            }
+
+            const mobType = (be.data && be.data.mobType) ? String(be.data.mobType) : MOB_TYPES.PIG;
+            let rec = spawnerVisuals.get(be.key);
+            if (!rec || rec.mobType !== mobType) {
+                if (rec) disposeMobMesh(rec.mesh);
+                const def = resolveSpawnerMobDef(mobType);
+                if (!def) continue;
+
+                const mesh = createMobMesh(def);
+                const maxDim = Math.max(def.width, def.height);
+                const scale = maxDim > 1.0 ? (0.53125 / maxDim) : 0.53125;
+                const pivot = mesh.userData.visualPivot;
+                if (pivot) {
+                    pivot.scale.setScalar(scale);
+                    pivot.rotation.x = -0.35; // Java Edition SpawnerRenderer 準拠の前傾回転
+                }
+                const parts = mesh.userData.partGroups;
+                if (parts && typeof def.initSpawnerPose === "function") {
+                    def.initSpawnerPose(parts);
+                }
+                mesh.position.set(wx, be.y + 0.28, wz);
+                scene.add(mesh);
+
+                rec = { mobType, mesh, lastLightCell: -2, lastSkyQ: -1 };
+                spawnerVisuals.set(be.key, rec);
+            }
+
+            rec.mesh.visible = true;
+            const prevSpin = (be.data && Number.isFinite(be.data.prevSpin)) ? be.data.prevSpin : 0;
+            const curSpin = (be.data && Number.isFinite(be.data.spin)) ? be.data.spin : 0;
+            let spinDiff = curSpin - prevSpin;
+            if (spinDiff < -180.0) spinDiff += 360.0;
+            const interpDeg = prevSpin + spinDiff * t;
+            rec.mesh.rotation.y = interpDeg * (Math.PI / 180.0);
+
+            const curCell = (typeof getWorldLightCell === "function") ? getWorldLightCell(be.x, be.y, be.z) : -2;
+            if (curCell !== rec.lastLightCell || skyQ !== rec.lastSkyQ) {
+                rec.lastLightCell = curCell;
+                rec.lastSkyQ = skyQ;
+                const lrgb = sampleEntityLightRgb(be.x, be.y, be.z);
+                const mats = rec.mesh.userData.partMaterials;
+                if (mats) {
+                    for (let m = 0; m < mats.length; m++) {
+                        const bc = mats[m].userData.baseColor;
+                        if (mats[m].userData && mats[m].userData.emissive) {
+                            mats[m].color.setRGB(bc.r, bc.g, bc.b);
+                        } else {
+                            mats[m].color.setRGB(bc.r * lrgb.r, bc.g * lrgb.g, bc.b * lrgb.b);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 破壊・アンロードされたスポナーのメッシュを自動解放
+        for (const [k, rec] of spawnerVisuals.entries()) {
+            if (!activeKeys.has(k)) {
+                disposeMobMesh(rec.mesh);
+                spawnerVisuals.delete(k);
+            }
+        }
+    }
+
+    function updateRenderInterpolation(alpha, camera = null, sharedFrustum = null, playerShadow = null) {
+        const hasPlayerShadow = !!(playerShadow && playerShadow.visible);
+        const hasSpawners = (typeof getSpawners === "function") && (spawnerVisuals.size > 0 || (getSpawners()?.size ?? 0) > 0);
+        if (entities.length === 0 && projectiles.length === 0 && !hasSpawners && !hasPlayerShadow) {
+            shadowRenderer.clear();
+            return;
+        }
         const t = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
         const playerPos = getPlayerPosition();
         const refPos = (camera && camera.position) ? camera.position : playerPos;
         const maxRenderDist = Math.min(ENTITY_RENDER_MAX_DIST, Math.max(32.0, getRenderDistance() * 16.0 - 8.0));
         const maxRenderDistSq = maxRenderDist * maxRenderDist;
+
+        shadowRenderer.beginFrame();
+        if (hasPlayerShadow && refPos) {
+            shadowRenderer.addShadow(
+                playerShadow.x, playerShadow.y, playerShadow.z,
+                playerShadow.radius ?? 0.5,
+                refPos.x, refPos.y, refPos.z
+            );
+        }
 
         let activeFrustum = null;
         if (sharedFrustum) {
@@ -4278,6 +4437,11 @@ export function createEntityManager(deps) {
 
             ent.mesh.visible = true;
             ent.mesh.position.set(rx, ry, rz);
+
+            if (refPos && !ent.ridingMinecart) {
+                const sRad = (ent.def.shadowRadius ?? 0.5) * (ent.isBaby ? 0.5 : 1.0);
+                shadowRenderer.addShadow(rx, ry, rz, sRad, refPos.x, refPos.y, refPos.z);
+            }
 
             const interpBodyYaw = ent.prevBodyYaw + wrapAngle(ent.bodyYaw - ent.prevBodyYaw) * t;
             ent.mesh.rotation.y = interpBodyYaw;
@@ -4349,100 +4513,17 @@ export function createEntityManager(deps) {
             const ageInTicks = Math.max(0, ent.age - 1) + t;
             const legAngle = isRiding ? 0 : (Math.cos(limbSwing * 0.6662) * 1.4 * limbSwingAmount);
 
-            if (ent.def.modelType === "zombie") {
-                if (isRiding) {
-                    if (parts.legBR) { parts.legBR.rotation.order = "ZYX"; parts.legBR.rotation.set(-1.4137, -0.314, -0.0785); }
-                    if (parts.legBL) { parts.legBL.rotation.order = "ZYX"; parts.legBL.rotation.set(-1.4137, 0.314, 0.0785); }
-                } else {
-                    if (parts.legBR) parts.legBR.rotation.set(legAngle, 0, 0);
-                    if (parts.legBL) parts.legBL.rotation.set(-legAngle, 0, 0);
-                }
-
-                // AnimationUtils#animateZombieArms 準拠（前方 -PI/2 + 緩やかな呼吸揺れ）
-                const breathX = Math.sin(ageInTicks * 0.067) * 0.05;
-                const breathZ = Math.cos(ageInTicks * 0.09) * 0.05 + 0.05;
-                if (parts.armR) {
-                    parts.armR.rotation.x = -Math.PI * 0.5 + breathX;
-                    parts.armR.rotation.z = -breathZ;
-                }
-                if (parts.armL) {
-                    parts.armL.rotation.x = -Math.PI * 0.5 - breathX;
-                    parts.armL.rotation.z = breathZ;
-                }
-            } else if (ent.def.modelType === "skeleton") {
-                if (isRiding) {
-                    if (parts.legBR) { parts.legBR.rotation.order = "ZYX"; parts.legBR.rotation.set(-1.4137, -0.314, -0.0785); }
-                    if (parts.legBL) { parts.legBL.rotation.order = "ZYX"; parts.legBL.rotation.set(-1.4137, 0.314, 0.0785); }
-                } else {
-                    if (parts.legBR) parts.legBR.rotation.set(legAngle, 0, 0);
-                    if (parts.legBL) parts.legBL.rotation.set(-legAngle, 0, 0);
-                }
-                const breathX = Math.sin(ageInTicks * 0.067) * 0.05;
-                const breathZ = Math.cos(ageInTicks * 0.09) * 0.05 + 0.05;
-                const heldGroup = ent.mesh.userData.heldItemGroup;
-                const setHeldStage = ent.mesh.userData.setHeldItemStage;
-                const hi = ent.def.heldItem;
-
-                if (ent.bowAiming) {
-                    if (parts.armR) {
-                        parts.armR.rotation.x = -Math.PI * 0.5 + (ent.headPitch * 0.6) + breathX;
-                        parts.armR.rotation.z = -breathZ;
-                    }
-                    if (parts.armL) {
-                        parts.armL.rotation.x = -Math.PI * 0.48 + (ent.headPitch * 0.6) - breathX;
-                        parts.armL.rotation.z = breathZ + 0.15;
-                    }
-                    if (heldGroup && hi && hi.aimRot) {
-                        heldGroup.rotation.set(hi.aimRot[0], hi.aimRot[1], hi.aimRot[2]);
-                    }
-                    if (typeof setHeldStage === "function") {
-                        const cdMax = Math.max(1, ent.def.rangedCooldown || 40);
-                        const drawRatio = 1.0 - (ent.rangedCooldown / cdMax);
-                        const stage = drawRatio >= 0.80 ? 2 : (drawRatio >= 0.55 ? 1 : (drawRatio >= 0.25 ? 0 : -1));
-                        setHeldStage(stage);
-                    }
-                } else {
-                    const rideArm = isRiding ? -(Math.PI / 5) : 0;
-                    if (parts.armR) {
-                        parts.armR.rotation.x = -legAngle * 0.7 + rideArm + breathX;
-                        parts.armR.rotation.z = -breathZ;
-                    }
-                    if (parts.armL) {
-                        parts.armL.rotation.x = legAngle * 0.7 + rideArm - breathX;
-                        parts.armL.rotation.z = breathZ;
-                    }
-                    if (heldGroup && hi && hi.idleRot) {
-                        heldGroup.rotation.set(hi.idleRot[0], hi.idleRot[1], hi.idleRot[2]);
-                    }
-                    if (typeof setHeldStage === "function") setHeldStage(-1);
-                }
-            } else if (ent.def.modelType === "spider") {
-                const c0 = -Math.cos(limbSwing * 0.6662 * 2.0 + 0.0) * 0.4 * limbSwingAmount;
-                const c1 = -Math.cos(limbSwing * 0.6662 * 2.0 + Math.PI) * 0.4 * limbSwingAmount;
-                const c2 = -Math.cos(limbSwing * 0.6662 * 2.0 + Math.PI * 0.5) * 0.4 * limbSwingAmount;
-                const c3 = -Math.cos(limbSwing * 0.6662 * 2.0 + Math.PI * 1.5) * 0.4 * limbSwingAmount;
-                const s0 = Math.abs(Math.sin(limbSwing * 0.6662 + 0.0) * 0.4) * limbSwingAmount;
-                const s1 = Math.abs(Math.sin(limbSwing * 0.6662 + Math.PI) * 0.4) * limbSwingAmount;
-                const s2 = Math.abs(Math.sin(limbSwing * 0.6662 + Math.PI * 0.5) * 0.4) * limbSwingAmount;
-                const s3 = Math.abs(Math.sin(limbSwing * 0.6662 + Math.PI * 1.5) * 0.4) * limbSwingAmount;
-
-                if (parts.legR0) { parts.legR0.rotation.y = -Math.PI / 4 + c0; parts.legR0.rotation.z = Math.PI / 4 - s0; }
-                if (parts.legL0) { parts.legL0.rotation.y = Math.PI / 4 - c0; parts.legL0.rotation.z = -Math.PI / 4 + s0; }
-                if (parts.legR1) { parts.legR1.rotation.y = -Math.PI / 8 + c1; parts.legR1.rotation.z = 0.581195 - s1; }
-                if (parts.legL1) { parts.legL1.rotation.y = Math.PI / 8 - c1; parts.legL1.rotation.z = -0.581195 + s1; }
-                if (parts.legR2) { parts.legR2.rotation.y = Math.PI / 8 + c2; parts.legR2.rotation.z = 0.581195 - s2; }
-                if (parts.legL2) { parts.legL2.rotation.y = -Math.PI / 8 - c2; parts.legL2.rotation.z = -0.581195 + s2; }
-                if (parts.legR3) { parts.legR3.rotation.y = Math.PI / 4 + c3; parts.legR3.rotation.z = Math.PI / 4 - s3; }
-                if (parts.legL3) { parts.legL3.rotation.y = -Math.PI / 4 - c3; parts.legL3.rotation.z = -Math.PI / 4 + s3; }
-            } else if (ent.def.modelType === "chicken") {
-                if (parts.legBR) parts.legBR.rotation.set(legAngle, 0, 0);
-                if (parts.legBL) parts.legBL.rotation.set(-legAngle, 0, 0);
-                const interpFlap = ent.prevFlap + (ent.flap - ent.prevFlap) * t;
-                const interpFlapSpeed = ent.prevFlapSpeed + (ent.flapSpeed - ent.prevFlapSpeed) * t;
-                const wingAngle = (Math.sin(interpFlap) + 1.0) * interpFlapSpeed;
-                if (parts.wingR) parts.wingR.rotation.z = -wingAngle;
-                if (parts.wingL) parts.wingL.rotation.z = wingAngle;
+            if (ent.def.animateParts) {
+                _mobAnimCtx.ent = ent;
+                _mobAnimCtx.t = t;
+                _mobAnimCtx.isRiding = isRiding;
+                _mobAnimCtx.limbSwing = limbSwing;
+                _mobAnimCtx.limbSwingAmount = limbSwingAmount;
+                _mobAnimCtx.ageInTicks = ageInTicks;
+                _mobAnimCtx.legAngle = legAngle;
+                ent.def.animateParts(parts, _mobAnimCtx);
             } else {
+                // 標準四足歩行フォールバック（ブタ・羊・牛・クリーパー等）
                 if (parts.legBR) parts.legBR.rotation.set(legAngle, 0, 0);
                 if (parts.legFL) parts.legFL.rotation.set(legAngle, 0, 0);
                 if (parts.legBL) parts.legBL.rotation.set(-legAngle, 0, 0);
@@ -4496,6 +4577,12 @@ export function createEntityManager(deps) {
                 }
             }
         }
+
+        shadowRenderer.endFrame();
+
+        if (hasSpawners) {
+            updateSpawnerVisuals(t, refPos, activeFrustum);
+        }
     }
 
     function isAnyEntityInBox(minX, minY, minZ, maxX, maxY, maxZ) {
@@ -4524,6 +4611,57 @@ export function createEntityManager(deps) {
             }
         }
         return false;
+    }
+
+    function canSpawnerSpawnAt(mobType, sx, sy, sz) {
+        const def = resolveSpawnerMobDef(mobType);
+        if (!def) return false;
+        const bx = Math.floor(sx);
+        const by = Math.floor(sy);
+        const bz = Math.floor(sz);
+        const needH = Math.max(1, Math.ceil(def.height));
+        if (by < 1 || by + needH >= chunkHeight) return false;
+        if (!isChunkLoaded(bx >> 4, bz >> 4)) return false;
+
+        // 胴体空間の流体・危険ブロック・固体衝突チェック
+        for (let oy = 0; oy < needH; oy++) {
+            const bid = getWorldBlockIdLoaded(bx, by + oy, bz);
+            if (bid <= 0) continue;
+            if (blockTypes && (bid === blockTypes.WATER || bid === blockTypes.LAVA || bid === blockTypes.FIRE || bid === blockTypes.CACTUS)) {
+                return false;
+            }
+            const cfg = blockConfigFastArray[bid];
+            if (cfg && cfg.collision !== false) return false;
+        }
+        if (hasSolidCollisionAt(sx, sy, sz, def.width * 0.5, def.height)) {
+            return false;
+        }
+
+        // Java Edition 準拠: 動物は草ブロック上＋実効光量9以上、敵モブは実効光量7以下（空中湧き可）
+        const skyFactor = getSkyLightFactor();
+        if (def.category === "creature") {
+            if (!blockTypes || getWorldBlockIdLoaded(bx, by - 1, bz) !== blockTypes.GRASS) return false;
+            if (typeof getWorldLightCell === "function") {
+                const cell = getWorldLightCell(bx, by, bz);
+                if (cell >= 0) {
+                    const effSky = Math.floor(((cell >> 4) & 15) * skyFactor);
+                    const blk = cell & 15;
+                    if (Math.max(effSky, blk) < 9) return false;
+                }
+            }
+            return true;
+        }
+
+        if (typeof getWorldLightCell === "function") {
+            const cell = getWorldLightCell(bx, by, bz);
+            if (cell >= 0) {
+                const rawSky = (cell >> 4) & 15;
+                const effSky = isThundering() ? Math.max(0, rawSky - 10) : Math.floor(rawSky * skyFactor);
+                const blk = cell & 15;
+                if (Math.max(effSky, blk) > 7) return false;
+            }
+        }
+        return true;
     }
 
     function countNearbyByType(mobType, cx, cy, cz, range) {
@@ -4705,6 +4843,7 @@ export function createEntityManager(deps) {
         isAnyEntityInBox,
         forEachEntityInBox,
         isAnyProjectileInBox,
+        canSpawnerSpawnAt,
         countNearbyByType,
         exportState,
         importState

@@ -1144,7 +1144,7 @@ export function createChunkMesher(deps) {
             return getRawBlockId(getRawLocal(x, y, z));
         }
 
-        function getLightLevel(lx, ly, lz) {
+        function getLightLevel(lx, ly, lz, fallbackLight = -1) {
             if (ly < 0) return 0;
             if (ly >= CH_H) return 0xF0;
 
@@ -1161,6 +1161,8 @@ export function createChunkMesher(deps) {
                 }
             }
 
+            if (fallbackLight >= 0) return fallbackLight;
+
             const clampedX = lx < 0 ? 0 : (lx > 15 ? 15 : lx);
             const clampedZ = lz < 0 ? 0 : (lz > 15 ? 15 : lz);
             const colBase = (clampedZ << 8) | (clampedX << 12);
@@ -1170,7 +1172,7 @@ export function createChunkMesher(deps) {
                 const aboveLight = lightMap[colBase | (ly + 1)];
                 if (aboveLight !== 0) return aboveLight;
             }
-            return ly >= 62 ? 0xF0 : 0;
+            return 0;
         }
 
         _innerLeafStamp += 2;
@@ -1455,19 +1457,19 @@ export function createChunkMesher(deps) {
             const opVm = isOpaqueBlock[get(nx - vx, ny - vy, nz - vz)] === 1;
             const opVp = isOpaqueBlock[get(nx + vx, ny + vy, nz + vz)] === 1;
 
-            const lUm = opUm ? centerLight : getLightLevel(nx - ux, ny - uy, nz - uz);
-            const lUp = opUp ? centerLight : getLightLevel(nx + ux, ny + uy, nz + uz);
-            const lVm = opVm ? centerLight : getLightLevel(nx - vx, ny - vy, nz - vz);
-            const lVp = opVp ? centerLight : getLightLevel(nx + vx, ny + vy, nz + vz);
+            const lUm = opUm ? centerLight : getLightLevel(nx - ux, ny - uy, nz - uz, centerLight);
+            const lUp = opUp ? centerLight : getLightLevel(nx + ux, ny + uy, nz + uz, centerLight);
+            const lVm = opVm ? centerLight : getLightLevel(nx - vx, ny - vy, nz - vz, centerLight);
+            const lVp = opVp ? centerLight : getLightLevel(nx + vx, ny + vy, nz + vz, centerLight);
 
             const lC0 = ((opUm && opVm) || isOpaqueBlock[get(nx - ux - vx, ny - uy - vy, nz - uz - vz)] === 1)
-                ? centerLight : getLightLevel(nx - ux - vx, ny - uy - vy, nz - uz - vz);
+                ? centerLight : getLightLevel(nx - ux - vx, ny - uy - vy, nz - uz - vz, centerLight);
             const lC1 = ((opUp && opVm) || isOpaqueBlock[get(nx + ux - vx, ny + uy - vy, nz + uz - vz)] === 1)
-                ? centerLight : getLightLevel(nx + ux - vx, ny + uy - vy, nz + uz - vz);
+                ? centerLight : getLightLevel(nx + ux - vx, ny + uy - vy, nz + uz - vz, centerLight);
             const lC2 = ((opUp && opVp) || isOpaqueBlock[get(nx + ux + vx, ny + uy + vy, nz + uz + vz)] === 1)
-                ? centerLight : getLightLevel(nx + ux + vx, ny + uy + vy, nz + uz + vz);
+                ? centerLight : getLightLevel(nx + ux + vx, ny + uy + vy, nz + uz + vz, centerLight);
             const lC3 = ((opUm && opVp) || isOpaqueBlock[get(nx - ux + vx, ny - uy + vy, nz - uz + vz)] === 1)
-                ? centerLight : getLightLevel(nx - ux + vx, ny - uy + vy, nz - uz + vz);
+                ? centerLight : getLightLevel(nx - ux + vx, ny - uy + vy, nz - uz + vz, centerLight);
 
             // 周囲8マスすべて同一ライトなら 4頂点均一のため通常 Greedy Meshing へ流す
             if (
@@ -2293,8 +2295,14 @@ export function createChunkMesher(deps) {
             }
         }
 
-        const isLiquidOccludedById = (nId) => (
+        // 水面コーナー高さ計算用: ガラス・氷などの透過フルキューブ際でも水面が下がらないよう固体扱い
+        const isLiquidCornerSolidById = (nId) => (
             nId !== 0 && (isOpaqueBlock[nId] === 1 || (isGreedyCubeBlock[nId] === 1 && (!isLeavesBlock || isLeavesBlock[nId] === 0)))
+        );
+
+        // 面カリング用: 完全不透明ブロックのみ液体の面を隠す（ガラス・氷・スポナー越しには必ず描画）
+        const isLiquidFaceOccludedById = (nId) => (
+            nId !== 0 && isOpaqueBlock[nId] === 1
         );
 
         const isLiquidBoundaryLoaded = (nx, nz) => {
@@ -2328,7 +2336,7 @@ export function createChunkMesher(deps) {
                             sum += h;
                             count += 1;
                         }
-                    } else if (!isLiquidOccludedById(id)) {
+                    } else if (!isLiquidCornerSolidById(id)) {
                         count += 1;
                     }
                 }
@@ -2494,8 +2502,8 @@ export function createChunkMesher(deps) {
                     const lySec = y - yStart;
                     const aboveType = (y < CH_H - 1) ? getRawBlockId(voxelData[vIdx + 1]) : 0;
                     const upSame = (aboveType === type);
-                    const upOccludes = isLiquidOccludedById(aboveType);
-                    const myRank = (upSame || upOccludes) ? 9 : ((((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)));
+                    const upOpaque = isLiquidFaceOccludedById(aboveType);
+                    const myRank = upSame ? 9 : ((((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)));
 
                     const bLiqIdx = (z << 4) | x;
                     const bIdxVal = (biomeTintTable && cfg.biomeTint)
@@ -2505,7 +2513,7 @@ export function createChunkMesher(deps) {
                         : 0;
 
                     let h00, h10, h11, h01;
-                    if (upSame || upOccludes) {
+                    if (upSame) {
                         h00 = h10 = h11 = h01 = 1.0;
                     } else {
                         h00 = computeLiquidCornerHeightSync(x, y, z, type);
@@ -2513,6 +2521,7 @@ export function createChunkMesher(deps) {
                         h11 = computeLiquidCornerHeightSync(x + 1, y, z + 1, type);
                         h01 = computeLiquidCornerHeightSync(x, y, z + 1, type);
 
+                        const topLight = upOpaque ? lightMap[vIdx] : getLightLevel(x, y + 1, z);
                         const flatRef = LIQUID_HEIGHTS[myRank] || 0.88;
                         const isFlatTop = (
                             Math.abs(h00 - flatRef) < 1e-4 &&
@@ -2522,21 +2531,21 @@ export function createChunkMesher(deps) {
                         );
                         if (isFlatTop) {
                             const sid = getLiquidStyleId(targetMat, flatRef, FACE_FW[2] * 255.0, isWaterBlock);
-                            _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y + 1, z);
+                            _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | topLight;
                             liquidTopLayerMask |= (1 << lySec);
                         } else {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 2, h00, bIdxVal, getLightLevel(x, y + 1, z), wx, wy, wz, h10, h11, h01);
+                            emitLiquidQuadSync(targetBatchMap, targetMat, 2, h00, bIdxVal, topLight, wx, wy, wz, h10, h11, h01);
                         }
                     }
 
                     const belowType = (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0;
-                    if (belowType !== type && !isLiquidOccludedById(belowType)) {
+                    if (belowType !== type && !isLiquidFaceOccludedById(belowType)) {
                         const sid = getLiquidStyleId(targetMat, 0.0, FACE_FW[3] * 255.0, isWaterBlock);
                         _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y - 1, z);
                         liquidBotLayerMask |= (1 << lySec);
                     }
 
-                    const showSide = (nId) => (nId !== type && !isLiquidOccludedById(nId));
+                    const showSide = (nId) => (nId !== type && !isLiquidFaceOccludedById(nId));
                     if (x < 15) {
                         if (showSide(getRawBlockId(voxelData[vIdx + STRIDE_X]))) {
                             emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(x + 1, y, z), wx, wy, wz, h11);
@@ -3404,6 +3413,8 @@ export function createChunkMesher(deps) {
         let lightPX = null, lightNX = null, lightPZ = null, lightNZ = null;
         let voxCorners = null;
         let cornerMask = 0;
+        let lightCorners = null;
+        let lightCornerMask = 0;
 
         if (borderH > 0) {
             const border2ColLen = borderH * 32;
@@ -3480,16 +3491,28 @@ export function createChunkMesher(deps) {
                 0
             ];
             let cornerArr = null;
+            let lightCornerArr = null;
             for (let c = 0; c < 4; c++) {
                 const nV = _boundaryVoxelGrid[cGridIdx[c]];
-                if (!nV) continue;
-                if (!cornerArr) cornerArr = new Uint16Array(borderH * 4);
-                cornerArr.set(nV.subarray(cSrcOff[c], cSrcOff[c] + borderH), c * borderH);
-                cornerMask |= (1 << c);
+                if (nV) {
+                    if (!cornerArr) cornerArr = new Uint16Array(borderH * 4);
+                    cornerArr.set(nV.subarray(cSrcOff[c], cSrcOff[c] + borderH), c * borderH);
+                    cornerMask |= (1 << c);
+                }
+                const nL = _boundaryLightGrid[cGridIdx[c]];
+                if (nL) {
+                    if (!lightCornerArr) lightCornerArr = new Uint8Array(borderH * 4);
+                    lightCornerArr.set(nL.subarray(cSrcOff[c], cSrcOff[c] + borderH), c * borderH);
+                    lightCornerMask |= (1 << c);
+                }
             }
             if (cornerArr) {
                 voxCorners = cornerArr.buffer;
                 transferables.push(voxCorners);
+            }
+            if (lightCornerArr) {
+                lightCorners = lightCornerArr.buffer;
+                transferables.push(lightCorners);
             }
 
             // 4近傍の1マス幅ライト（16 x borderH）
@@ -3563,6 +3586,7 @@ export function createChunkMesher(deps) {
                 voxPX, voxNX, voxPZ, voxNZ,
                 voxCorners, cornerMask,
                 lightPX, lightNX, lightPZ, lightNZ,
+                lightCorners, lightCornerMask,
                 missingNeighborMask
             }
         };
@@ -3718,10 +3742,10 @@ export function createChunkMesher(deps) {
                     const myOp = isOpaqueBlock[type];
                     const myCs = cullSameBlock[type];
                     const isLiquidOccludedBy = (nType) => (
-                        isLiquid && nType !== 0 && isGreedyCubeBlock[nType] === 1 && (!isLeavesBlock || isLeavesBlock[nType] === 0)
+                        isLiquid && nType !== 0 && isOpaqueBlock[nType] === 1
                     );
                     const myLiquidRank = isLiquid
-                        ? ((aboveType === type || isLiquidOccludedBy(aboveType) || ((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)))
+                        ? ((aboveType === type || ((meta >> 3) & 1) !== 0) ? 9 : (8 - (meta & 7)))
                         : 0;
 
                     const showHorizFace = (nx, nz, nRaw) => {
@@ -3729,7 +3753,7 @@ export function createChunkMesher(deps) {
                         if (isLiquid && nType === type) {
                             const nMeta = getRawLocalState(nRaw);
                             const nAboveType = (y < 255) ? get(nx, y + 1, nz) : 0;
-                            const nRank = (nAboveType === type || isLiquidOccludedBy(nAboveType) || ((nMeta >> 3) & 1) !== 0) ? 9 : (8 - (nMeta & 7));
+                            const nRank = (nAboveType === type || ((nMeta >> 3) & 1) !== 0) ? 9 : (8 - (nMeta & 7));
                             return myLiquidRank > nRank;
                         }
                         if (isLiquidOccludedBy(nType)) return false;
@@ -3748,7 +3772,7 @@ export function createChunkMesher(deps) {
                         if (showHorizFace(-1, z, getRawLocal(-1, y, z))) visMask |= 2;
                     }
                     const belowType = (y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0;
-                    if (!isLiquidOccludedBy(aboveType) && shouldShowFaceSimple(type, myOp, myCs, aboveType)) visMask |= 4;
+                    if (isLiquid ? (aboveType !== type) : shouldShowFaceSimple(type, myOp, myCs, aboveType)) visMask |= 4;
                     if (!isLiquidOccludedBy(belowType) && shouldShowFaceSimple(type, myOp, myCs, belowType)) visMask |= 8;
                     if (z < 15) {
                         if (showHorizFace(x, z + 1, voxelData[vIdx + STRIDE_Z])) visMask |= 16;

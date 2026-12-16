@@ -377,21 +377,38 @@ registerBlockEntityType("minecraft:furnace", {
     }
 });
 
+function normalizeSpawnerMobType(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return "minecraft:pig";
+    const s = raw.trim().toLowerCase();
+    return s.includes(":") ? s : `minecraft:${s}`;
+}
+
 registerBlockEntityType("minecraft:mob_spawner", {
     createData: () => ({
-        mobType: "zombie",
-        delay: 20
+        mobType: "minecraft:pig",
+        delay: 20,
+        spin: 0,
+        prevSpin: 0
+    }),
+    serialize: (data) => ({
+        mobType: normalizeSpawnerMobType(data && data.mobType),
+        delay: Math.max(0, (data && data.delay) | 0)
     }),
     deserialize: (saved) => {
         const s = saved || {};
         return {
-            mobType: (typeof s.mobType === "string" && s.mobType) ? s.mobType : "zombie",
-            delay: Math.max(0, (s.delay | 0) || 20)
+            mobType: normalizeSpawnerMobType(s.mobType),
+            delay: Math.max(0, (s.delay | 0) || 20),
+            spin: 0,
+            prevSpin: 0
         };
     },
     tick: (be, ctx) => {
         const d = be.data;
         if (!d || typeof ctx.getPlayerPosition !== "function") return;
+
+        d.mobType = normalizeSpawnerMobType(d.mobType);
+        d.prevSpin = d.spin || 0;
 
         const pPos = ctx.getPlayerPosition();
         if (!pPos) return;
@@ -402,8 +419,11 @@ registerBlockEntityType("minecraft:mob_spawner", {
         const dx = pPos.x - cx;
         const dy = pPos.y - cy;
         const dz = pPos.z - cz;
-        // Java Edition MobSpawnerBaseLogic#isNearPlayer 準拠: 16ブロック以内でのみ稼働
+        // Java Edition MobSpawnerBaseLogic#isNearPlayer 準拠: 16ブロック以内でのみ稼働＆回転
         if (dx * dx + dy * dy + dz * dz > 256.0) return;
+
+        // Java Edition BaseSpawner#clientTick 準拠: スポーン直前(delay小)ほど高速回転
+        d.spin = (d.prevSpin + 1000.0 / (d.delay + 200.0)) % 360.0;
 
         if (typeof ctx.spawnEffectParticle === "function" && Math.random() < 0.25) {
             const px = be.x + Math.random();
@@ -439,20 +459,23 @@ registerBlockEntityType("minecraft:mob_spawner", {
             const sx = be.x + (Math.random() - Math.random()) * 4.0 + 0.5;
             const sy = be.y + ((Math.random() * 3) | 0) - 1;
             const sz = be.z + (Math.random() - Math.random()) * 4.0 + 0.5;
-            const bx = Math.floor(sx);
-            const by = Math.floor(sy);
-            const bz = Math.floor(sz);
 
-            if (typeof ctx.isSolidAt === "function") {
-                if (ctx.isSolidAt(bx, by, bz) || ctx.isSolidAt(bx, by + 1, bz)) continue;
-            }
-
-            if (typeof ctx.getWorldLightCell === "function") {
-                const cell = ctx.getWorldLightCell(bx, by, bz);
-                if (cell >= 0) {
-                    const blkLight = cell & 15;
-                    const effSkyLight = ((cell >> 4) & 15) * skyFactor;
-                    if (blkLight > 7 || effSkyLight > 7.5) continue;
+            if (typeof ctx.canSpawnerSpawnAt === "function") {
+                if (!ctx.canSpawnerSpawnAt(d.mobType, sx, sy, sz)) continue;
+            } else {
+                const bx = Math.floor(sx);
+                const by = Math.floor(sy);
+                const bz = Math.floor(sz);
+                if (typeof ctx.isSolidAt === "function") {
+                    if (ctx.isSolidAt(bx, by, bz) || ctx.isSolidAt(bx, by + 1, bz)) continue;
+                }
+                if (typeof ctx.getWorldLightCell === "function") {
+                    const cell = ctx.getWorldLightCell(bx, by, bz);
+                    if (cell >= 0) {
+                        const blkLight = cell & 15;
+                        const effSkyLight = ((cell >> 4) & 15) * skyFactor;
+                        if (blkLight > 7 || effSkyLight > 7.5) continue;
+                    }
                 }
             }
 
@@ -472,9 +495,10 @@ registerBlockEntityType("minecraft:mob_spawner", {
             }
         }
 
+        // Java Edition 準拠: 湧き成功時は 200..799 ticks 待機、条件未達時は 20 ticks 後に再チェック
         d.delay = spawnedAny
             ? (200 + ((Math.random() * 600) | 0))
-            : (100 + ((Math.random() * 100) | 0));
+            : 20;
     }
 });
 
@@ -495,6 +519,7 @@ export function createBlockEntityManager(deps) {
         getSkyLightFactor = null,
         isSolidAt = null,
         countNearbyMobs = null,
+        canSpawnerSpawnAt = null,
         spawnMob = null,
         spawnEffectParticle = null,
         pullWorldItem = null,
@@ -506,6 +531,7 @@ export function createBlockEntityManager(deps) {
     const entitiesByKey = new Map();
     const entitiesByChunk = new Map(); // Map<chunkKey, Set<BlockEntity>>
     const tickingSet = new Set();
+    const spawnerSet = new Set();
 
     function encodeChunkKeyLocal(cx, cz) {
         return ((cx & 0xFFFF) << 16) | (cz & 0xFFFF);
@@ -573,6 +599,7 @@ export function createBlockEntityManager(deps) {
         getSkyLightFactor,
         isSolidAt,
         countNearbyMobs,
+        canSpawnerSpawnAt,
         spawnMob,
         spawnEffectParticle,
         pullWorldItem,
@@ -891,6 +918,7 @@ export function createBlockEntityManager(deps) {
         entitiesByKey.set(key, be);
         addToChunkIndex(be);
         if (spec.tick) tickingSet.add(be);
+        if (typeId === "minecraft:mob_spawner") spawnerSet.add(be);
         return be;
     }
 
@@ -909,6 +937,7 @@ export function createBlockEntityManager(deps) {
             bucket.delete(be);
             entitiesByKey.delete(be.key);
             tickingSet.delete(be);
+            spawnerSet.delete(be);
             removed++;
         }
         if (bucket.size === 0) {
@@ -929,6 +958,7 @@ export function createBlockEntityManager(deps) {
         entitiesByKey.delete(key);
         removeFromChunkIndex(be);
         tickingSet.delete(be);
+        spawnerSet.delete(be);
         if (be.spec.onRemoved) {
             be.spec.onRemoved(be, tickCtx);
         }
@@ -952,6 +982,7 @@ export function createBlockEntityManager(deps) {
         entitiesByKey.clear();
         entitiesByChunk.clear();
         tickingSet.clear();
+        spawnerSet.clear();
     }
 
     function exportState() {
@@ -995,6 +1026,7 @@ export function createBlockEntityManager(deps) {
 
     return {
         get count() { return entitiesByKey.size; },
+        getSpawners: () => spawnerSet,
         create,
         get,
         remove,

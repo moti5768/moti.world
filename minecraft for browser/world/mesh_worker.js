@@ -274,6 +274,8 @@ function buildChunkInWorker(msg) {
     const lightNX = msg.lightNX ? new Uint8Array(msg.lightNX) : null;
     const lightPZ = msg.lightPZ ? new Uint8Array(msg.lightPZ) : null;
     const lightNZ = msg.lightNZ ? new Uint8Array(msg.lightNZ) : null;
+    const lightCorners = msg.lightCorners ? new Uint8Array(msg.lightCorners) : null;
+    const lightCornerMask = msg.lightCornerMask | 0;
 
     function getRawPadded(x, y, z) {
         if (y < 0 || y >= CH_H) return 0;
@@ -300,7 +302,7 @@ function buildChunkInWorker(msg) {
         return 0;
     }
 
-    function getLightPadded(lx, ly, lz) {
+    function getLightPadded(lx, ly, lz, fallbackLight = -1) {
         if (ly < 0) return 0;
         if (ly >= CH_H) return 0xF0;
 
@@ -312,6 +314,14 @@ function buildChunkInWorker(msg) {
         if (lx === -1 && (lz & ~15) === 0 && lightNX) return lightNX[lz * borderH + ly];
         if (lz === 16 && (lx & ~15) === 0 && lightPZ) return lightPZ[lx * borderH + ly];
         if (lz === -1 && (lx & ~15) === 0 && lightNZ) return lightNZ[lx * borderH + ly];
+        if ((lx === -1 || lx === 16) && (lz === -1 || lz === 16) && lightCorners) {
+            const cIdx = (lx === 16 ? 2 : 0) | (lz === 16 ? 1 : 0);
+            if (((lightCornerMask >> cIdx) & 1) !== 0) {
+                return lightCorners[cIdx * borderH + ly];
+            }
+        }
+
+        if (fallbackLight >= 0) return fallbackLight;
 
         const clampedX = lx < 0 ? 0 : (lx > 15 ? 15 : lx);
         const clampedZ = lz < 0 ? 0 : (lz > 15 ? 15 : lz);
@@ -322,7 +332,7 @@ function buildChunkInWorker(msg) {
             const aboveLight = lightMap[colBase | (ly + 1)];
             if (aboveLight !== 0) return aboveLight;
         }
-        return ly >= 62 ? 0xF0 : 0;
+        return 0;
     }
 
     function isLeafOrOpaqueRaw(r) {
@@ -884,19 +894,19 @@ function buildChunkInWorker(msg) {
                     const opVm = isOpaquePadded(nx - vx, ny - vy, nz - vz);
                     const opVp = isOpaquePadded(nx + vx, ny + vy, nz + vz);
 
-                    const lUm = opUm ? centerLight : getLightPadded(nx - ux, ny - uy, nz - uz);
-                    const lUp = opUp ? centerLight : getLightPadded(nx + ux, ny + uy, nz + uz);
-                    const lVm = opVm ? centerLight : getLightPadded(nx - vx, ny - vy, nz - vz);
-                    const lVp = opVp ? centerLight : getLightPadded(nx + vx, ny + vy, nz + vz);
+                    const lUm = opUm ? centerLight : getLightPadded(nx - ux, ny - uy, nz - uz, centerLight);
+                    const lUp = opUp ? centerLight : getLightPadded(nx + ux, ny + uy, nz + uz, centerLight);
+                    const lVm = opVm ? centerLight : getLightPadded(nx - vx, ny - vy, nz - vz, centerLight);
+                    const lVp = opVp ? centerLight : getLightPadded(nx + vx, ny + vy, nz + vz, centerLight);
 
                     const lC0 = ((opUm && opVm) || isOpaquePadded(nx - ux - vx, ny - uy - vy, nz - uz - vz))
-                        ? centerLight : getLightPadded(nx - ux - vx, ny - uy - vy, nz - uz - vz);
+                        ? centerLight : getLightPadded(nx - ux - vx, ny - uy - vy, nz - uz - vz, centerLight);
                     const lC1 = ((opUp && opVm) || isOpaquePadded(nx + ux - vx, ny + uy - vy, nz + uz - vz))
-                        ? centerLight : getLightPadded(nx + ux - vx, ny + uy - vy, nz + uz - vz);
+                        ? centerLight : getLightPadded(nx + ux - vx, ny + uy - vy, nz + uz - vz, centerLight);
                     const lC2 = ((opUp && opVp) || isOpaquePadded(nx + ux + vx, ny + uy + vy, nz + uz + vz))
-                        ? centerLight : getLightPadded(nx + ux + vx, ny + uy + vy, nz + uz + vz);
+                        ? centerLight : getLightPadded(nx + ux + vx, ny + uy + vy, nz + uz + vz, centerLight);
                     const lC3 = ((opUm && opVp) || isOpaquePadded(nx - ux + vx, ny - uy + vy, nz - uz + vz))
-                        ? centerLight : getLightPadded(nx - ux + vx, ny - uy + vy, nz - uz + vz);
+                        ? centerLight : getLightPadded(nx - ux + vx, ny - uy + vy, nz - uz + vz, centerLight);
 
                     if (
                         lUm === centerLight && lUp === centerLight && lVm === centerLight && lVp === centerLight &&
@@ -1886,10 +1896,16 @@ function buildChunkInWorker(msg) {
                     }
                 };
 
-                const isFullCubeLiquidOccluding = (r) => {
+                // 水面コーナー高さ計算用: ガラス・氷などの透過フルキューブ際でも水面が下がらないよう固体扱い
+                const isLiquidCornerSolid = (r) => {
                     if (r === 0) return false;
                     const fl = rawFlags[r];
                     return (fl & FLAG_OPAQUE) !== 0 || ((fl & FLAG_GREEDY_CUBE) !== 0 && (fl & FLAG_LEAVES) === 0);
+                };
+
+                // 面カリング用: 完全不透明ブロックのみ液体の面を隠す（ガラス・氷・スポナー越しには必ず描画）
+                const isLiquidFaceOccluded = (r) => {
+                    return r !== 0 && (rawFlags[r] & FLAG_OPAQUE) !== 0;
                 };
 
                 const computeLiquidCornerHeight = (cxCorner, yVal, czCorner, myType) => {
@@ -1925,7 +1941,7 @@ function buildChunkInWorker(msg) {
                                     sum += h;
                                     count += 1;
                                 }
-                            } else if (!isFullCubeLiquidOccluding(r)) {
+                            } else if (!isLiquidCornerSolid(r)) {
                                 count += 1;
                             }
                         }
@@ -1935,7 +1951,7 @@ function buildChunkInWorker(msg) {
 
                 const shouldShowLiquidSide = (myType, nRaw) => {
                     if (nRaw === 0) return true;
-                    if (isFullCubeLiquidOccluding(nRaw)) return false;
+                    if (isLiquidFaceOccluded(nRaw)) return false;
                     if (rawToBlockId[nRaw] === myType) return false;
                     return true;
                 };
@@ -1979,8 +1995,8 @@ function buildChunkInWorker(msg) {
                             const myType = rawToBlockId[raw];
                             const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
                             const upSame = (upRaw !== 0 && rawToBlockId[upRaw] === myType);
-                            const upOccludes = isFullCubeLiquidOccluding(upRaw);
-                            const myRank = (upSame || upOccludes) ? 9 : rawToSnowLayers[raw];
+                            const upOpaque = isLiquidFaceOccluded(upRaw);
+                            const myRank = upSame ? 9 : rawToSnowLayers[raw];
 
                             const bIdxVal = (matBiomeMode[matId] > 0 && biomeIds)
                                 ? ((biomePure && biomePure[cellIdx] === 0) ? 15 : ((biomeIds[cellIdx] + 1) & 15))
@@ -1988,7 +2004,7 @@ function buildChunkInWorker(msg) {
 
                             const wxWorld = baseX + x;
                             let h00, h10, h11, h01;
-                            if (upSame || upOccludes) {
+                            if (upSame) {
                                 h00 = h10 = h11 = h01 = 1.0;
                                 _greedyMaskPos[cellIdx] = 0;
                             } else {
@@ -2001,6 +2017,7 @@ function buildChunkInWorker(msg) {
                                 h11 = getLiquidCornerHeightCached(x + 1, y, z + 1, myType);
                                 h01 = getLiquidCornerHeightCached(x, y, z + 1, myType);
 
+                                const topLight = upOpaque ? lightMap[vIdx] : getLightPadded(x, y + 1, z);
                                 const flatRef = LIQUID_HEIGHTS[myRank] || 0.88;
                                 const isFlatTop = (
                                     Math.abs(h00 - flatRef) < 1e-4 &&
@@ -2009,17 +2026,17 @@ function buildChunkInWorker(msg) {
                                     Math.abs(h01 - flatRef) < 1e-4
                                 );
                                 if (isFlatTop) {
-                                    _greedyMaskPos[cellIdx] = ((matId << 16) | (myRank << 12) | (bIdxVal << 8) | getLightPadded(x, y + 1, z)) >>> 0;
+                                    _greedyMaskPos[cellIdx] = ((matId << 16) | (myRank << 12) | (bIdxVal << 8) | topLight) >>> 0;
                                     hasTop = true;
                                 } else {
                                     _greedyMaskPos[cellIdx] = 0;
-                                    emitLiquidQuad(2, matId, h00, bIdxVal, getLightPadded(x, y + 1, z), wxWorld, wyWorld, wzWorld, 1, 1, h10, h11, h01);
+                                    emitLiquidQuad(2, matId, h00, bIdxVal, topLight, wxWorld, wyWorld, wzWorld, 1, 1, h10, h11, h01);
                                 }
                             }
 
                             // 底面 (-Y)
                             const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
-                            if (!accumulateMerged && (dnRaw === 0 || (!isFullCubeLiquidOccluding(dnRaw) && rawToBlockId[dnRaw] !== myType))) {
+                            if (!accumulateMerged && (dnRaw === 0 || (!isLiquidFaceOccluded(dnRaw) && rawToBlockId[dnRaw] !== myType))) {
                                 _greedyMaskNeg[cellIdx] = ((matId << 16) | (myRank << 12) | (bIdxVal << 8) | getLightPadded(x, y - 1, z)) >>> 0;
                                 hasBot = true;
                             } else {

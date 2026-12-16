@@ -1450,7 +1450,7 @@ let lookSensitivityScale = 1.0;
 export const camera = new THREE.PerspectiveCamera(
     baseCameraFov,                          // 視野角（設定から変更・保存可能）
     window.innerWidth / window.innerHeight, // アスペクト比
-    0.1,                                    // near
+    0.05,                                   // near（Java Edition 0.05F 準拠: 頭上トラップドア等のニアクリップ貫通を防止）
     2500                                    // far
 );
 camera.rotation.order = "YXZ";
@@ -1497,6 +1497,10 @@ const PhysicsEngine = createPhysicsEngine({
 });
 
 const getCurrentPlayerHeight = PhysicsEngine.getCurrentPlayerHeight;
+// Minecraft Java Edition 1.10 完全準拠の目線高さ (立ち: 1.62 / スニーク: 1.54)
+const PLAYER_EYE_HEIGHT_STAND = 1.62;
+const PLAYER_EYE_HEIGHT_SNEAK = 1.54;
+const getPlayerEyeHeight = () => (sneakActive ? PLAYER_EYE_HEIGHT_SNEAK : PLAYER_EYE_HEIGHT_STAND);
 const getPlayerAABB = PhysicsEngine.getPlayerAABB;
 const resolvePlayerCollision = PhysicsEngine.resolvePlayerCollision;
 const pushPlayerByPiston = PhysicsEngine.pushPlayerByPiston;
@@ -1519,11 +1523,11 @@ function getTargetPixelRatio() {
 }
 
 function initCanvas() {
-    // 1. レンダラーの生成（logarithmicDepthBuffer 廃止で GPU Early-Z 有効化 ＋ 高DPI時は4x MSAAを自動オフ）
+    // 1. レンダラーの生成（logarithmicDepthBuffer 廃止で GPU Early-Z 有効化 ＋ 3Dステンシル影を有効化）
     renderer = new THREE.WebGLRenderer({
         antialias: (window.devicePixelRatio || 1) < 1.5,
         powerPreference: "high-performance",
-        stencil: false
+        stencil: true
     });
     // three.js r128 最適化: 初回シェーダーコンパイル時の同期 gl.getProgramParameter ストールを回避
     renderer.debug.checkShaderErrors = false;
@@ -1563,7 +1567,7 @@ function initCanvas() {
         if (e.touches.length > 1) e.preventDefault();
     }, { passive: false });
 }
-camera.position.set(player.position.x, player.position.y + getCurrentPlayerHeight(), player.position.z);
+camera.position.set(player.position.x, player.position.y + getPlayerEyeHeight(), player.position.z);
 // （全ブロック・雲・天体・パーティクルは自前ライトマップ＋MeshBasicMaterialで描画するため、未使用の Three.js ライトを撤去）
 
 // 初期化部分 (script.js の上の方)
@@ -5432,7 +5436,8 @@ let blockInfoTimer = 0;
 
 // 最適化：再利用するベクトル・マップ群（ゼロGC）
 const _interpPlayerPos = new THREE.Vector3();
-let smoothEyeHeight = PLAYER_HEIGHT;
+const _playerShadowInfo = { visible: false, x: 0, y: 0, z: 0, radius: 0.5 };
+let smoothEyeHeight = PLAYER_EYE_HEIGHT_STAND;
 const _tickLightDirtySet = new Map();
 
 // 予約ブロックTickスケジューラ（world/tick_scheduler.js へ分離）
@@ -5594,7 +5599,8 @@ const EntityManager = createEntityManager({
     isPrecipitationAt: (wx, wy, wz) => WeatherSystem.isPrecipitationAt(wx, wy, wz),
     isThundering: () => WeatherSystem.isThundering(),
     getFireAnimationTexture: getSharedFireAnimationTexture,
-    spawnEffectParticle
+    spawnEffectParticle,
+    getSpawners: () => (BlockEntityManager ? BlockEntityManager.getSpawners() : null)
 });
 
 const FallingBlockManager = createFallingBlockManager({
@@ -5803,6 +5809,8 @@ const BlockEntityManager = createBlockEntityManager({
     },
     countNearbyMobs: (mobType, cx, cy, cz, range) =>
         EntityManager.countNearbyByType(mobType, cx, cy, cz, range),
+    canSpawnerSpawnAt: (mobType, sx, sy, sz) =>
+        EntityManager.canSpawnerSpawnAt(mobType, sx, sy, sz),
     spawnMob: (mobType, sx, sy, sz) => !!EntityManager.spawn(mobType, sx, sy, sz),
     spawnEffectParticle,
     pullWorldItem: (minX, minY, minZ, maxX, maxY, maxZ, acceptFn) =>
@@ -7347,7 +7355,7 @@ function runPhysicsStep() {
         }
 
         // 6. 窒息ダメージ (Java Edition Entity#isInWall 準拠: 目線周囲が固体フルブロックに埋没)
-        const eyeY = player.position.y + getCurrentPlayerHeight() - 0.08;
+        const eyeY = player.position.y + getPlayerEyeHeight();
         const sx0 = Math.floor(player.position.x - 0.22) | 0;
         const sx1 = Math.floor(player.position.x + 0.22) | 0;
         const sy0 = Math.floor(eyeY - 0.04) | 0;
@@ -7943,9 +7951,9 @@ function animate() {
     const physicsAlpha = isPaused ? 1.0 : (physicsAccumulator * PHYSICS_TPS);
     _interpPlayerPos.lerpVectors(player.prevPosition, player.position, physicsAlpha);
 
-    // スニーク・飛行・トロッコ乗車による目線高さ差分のみを滑らかに補間し、ジャンプ・落下は遅延ゼロで直結
+    // スニーク・トロッコ乗車による目線高さ差分のみを滑らかに補間し、ジャンプ・落下は遅延ゼロで直結（Java Edition 1.62m 準拠）
     const isRidingCart = MinecartManager.isPlayerRiding();
-    const targetEyeHeight = getCurrentPlayerHeight() - (flightMode ? 0.15 : 0) - (isRidingCart ? 0.38 : 0);
+    const targetEyeHeight = getPlayerEyeHeight() - (isRidingCart ? 0.38 : 0);
     const eyeLerp = 1.0 - Math.exp(-18.0 * delta);
     smoothEyeHeight = THREE.MathUtils.lerp(smoothEyeHeight, targetEyeHeight, eyeLerp);
 
@@ -8044,7 +8052,11 @@ function animate() {
     FarRegionBatcher.flushDirtyRegions(farRegionBudget);
     updateChunkFrustumCulling();
     FarRegionBatcher.syncVisibility();
-    EntityManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera, OcclusionCuller.getFrustum());
+    _playerShadowInfo.visible = isThirdPerson && !SurvivalSystem.isDead() && !isRidingCart;
+    _playerShadowInfo.x = _interpPlayerPos.x;
+    _playerShadowInfo.y = _interpPlayerPos.y;
+    _playerShadowInfo.z = _interpPlayerPos.z;
+    EntityManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera, OcclusionCuller.getFrustum(), _playerShadowInfo);
     XpOrbManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera);
 
     // 9. -------- 最終処理 & レンダリング --------
@@ -8450,7 +8462,7 @@ async function startGame(
     hurtCamPrevTicks = 0;
     lastTrackedPlayerHealth = PlayerData.data.health;
     SkySystem.update(gameTime);
-    smoothEyeHeight = getCurrentPlayerHeight() - (flightMode ? 0.15 : 0) - (MinecartManager.isPlayerRiding() ? 0.38 : 0);
+    smoothEyeHeight = getPlayerEyeHeight() - (MinecartManager.isPlayerRiding() ? 0.38 : 0);
     camera.position.set(
         player.position.x,
         player.position.y + smoothEyeHeight,

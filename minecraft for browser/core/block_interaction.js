@@ -1080,11 +1080,44 @@ export function createBlockInteraction(deps) {
             return;
         }
 
-        // スポーンエッグ
+        // スポーンエッグ（Java Edition 準拠: スポナー右クリックで中身変更、それ以外はモブ召喚）
         if (newBlockCfg.isSpawnEgg === true && newBlockCfg.spawnMobType) {
             if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
                 const heldSlot = invUI.getSelectedSlotItem();
                 if (!heldSlot || heldSlot.count <= 0) return;
+            }
+
+            if (blockTypes.MOB_SPAWNER && hit.blockId === blockTypes.MOB_SPAWNER) {
+                let spawnerBE = beMgr.get(hit.x, hit.y, hit.z);
+                if (!spawnerBE) {
+                    spawnerBE = beMgr.create(hit.x, hit.y, hit.z, "minecraft:mob_spawner");
+                }
+                if (spawnerBE && spawnerBE.data) {
+                    const nextMobType = newBlockCfg.spawnMobType;
+                    if (spawnerBE.data.mobType !== nextMobType) {
+                        spawnerBE.data.mobType = nextMobType;
+                        spawnerBE.data.delay = 20;
+                        beMgr.markTouched(spawnerBE);
+                        const sKey = (((hit.x >> 4) & 0xFFFF) << 16) | ((hit.z >> 4) & 0xFFFF);
+                        ChunkSaveManager.playerModifiedKeys.add(sKey);
+                        ChunkSaveManager.dirtySaveKeys.add(sKey);
+                        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                            invUI.consumeSelectedSlot(1);
+                        }
+                        for (let p = 0; p < 6; p++) {
+                            spawnEffectParticle(
+                                "flame",
+                                hit.x + Math.random(),
+                                hit.y + Math.random(),
+                                hit.z + Math.random(),
+                                0, 0.03, 0, 0.9
+                            );
+                        }
+                    }
+                    hand.triggerSwing();
+                }
+                stopPlaceInteractions();
+                return;
             }
 
             const mobDef = getMobDefinition(newBlockCfg.spawnMobType);

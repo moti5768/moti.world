@@ -1,44 +1,17 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { FALLBACK_2D_ITEM_GEO, loadExtruded2DItem } from '../blocks/item_2d_mesh.js';
+import { MOB_TYPES, SHEEP_COLORS, rollNaturalSheepColor, ALL_MOB_DEFINITIONS } from '../mobs/index.js';
 
 /* ======================================================
    【モブ定義レジストリ＆Java Edition準拠3Dモデル生成】(entities/mob_registry.js)
    - Minecraft Java Edition EntityType / ModelPart 準拠
    - 関節ピボット階層 + Box UV自動展開 (64x32 / 64x64 自動判別)
    - テクスチャ未配置時は単色フォールバック、ロード完了時に自動切替
+   - 各モブ固有の定義・アニメーションは mobs/ フォルダへ分離管理
    ====================================================== */
 
-export const MOB_TYPES = Object.freeze({
-    PIG: "minecraft:pig",
-    SHEEP: "minecraft:sheep",
-    COW: "minecraft:cow",
-    CHICKEN: "minecraft:chicken",
-    ZOMBIE: "minecraft:zombie",
-    CREEPER: "minecraft:creeper",
-    SKELETON: "minecraft:skeleton",
-    SPIDER: "minecraft:spider"
-});
-
-// Minecraft Java Edition DyeColor.java 準拠 16色パレット (0..15)
-export const SHEEP_COLORS = Object.freeze([
-    Object.freeze({ id: 0, name: "white", woolKey: "WHITE_WOOL", dyeKey: "WHITE_DYE", hex: 0xF9FFFE }),
-    Object.freeze({ id: 1, name: "orange", woolKey: "ORANGE_WOOL", dyeKey: "ORANGE_DYE", hex: 0xF9801D }),
-    Object.freeze({ id: 2, name: "magenta", woolKey: "MAGENTA_WOOL", dyeKey: "MAGENTA_DYE", hex: 0xC74EBD }),
-    Object.freeze({ id: 3, name: "light_blue", woolKey: "LIGHT_BLUE_WOOL", dyeKey: "LIGHT_BLUE_DYE", hex: 0x3AB3DA }),
-    Object.freeze({ id: 4, name: "yellow", woolKey: "YELLOW_WOOL", dyeKey: "YELLOW_DYE", hex: 0xFED83D }),
-    Object.freeze({ id: 5, name: "lime", woolKey: "LIME_WOOL", dyeKey: "LIME_DYE", hex: 0x80C71F }),
-    Object.freeze({ id: 6, name: "pink", woolKey: "PINK_WOOL", dyeKey: "PINK_DYE", hex: 0xF38BAA }),
-    Object.freeze({ id: 7, name: "gray", woolKey: "GRAY_WOOL", dyeKey: "GRAY_DYE", hex: 0x474F52 }),
-    Object.freeze({ id: 8, name: "light_gray", woolKey: "LIGHT_GRAY_WOOL", dyeKey: "LIGHT_GRAY_DYE", hex: 0x9D9D97 }),
-    Object.freeze({ id: 9, name: "cyan", woolKey: "CYAN_WOOL", dyeKey: "CYAN_DYE", hex: 0x169C9C }),
-    Object.freeze({ id: 10, name: "purple", woolKey: "PURPLE_WOOL", dyeKey: "PURPLE_DYE", hex: 0x8932B8 }),
-    Object.freeze({ id: 11, name: "blue", woolKey: "BLUE_WOOL", dyeKey: "BLUE_DYE", hex: 0x3C44AA }),
-    Object.freeze({ id: 12, name: "brown", woolKey: "BROWN_WOOL", dyeKey: "BROWN_DYE", hex: 0x835432 }),
-    Object.freeze({ id: 13, name: "green", woolKey: "GREEN_WOOL", dyeKey: "GREEN_DYE", hex: 0x5E7C16 }),
-    Object.freeze({ id: 14, name: "red", woolKey: "RED_WOOL", dyeKey: "RED_DYE", hex: 0xB02E26 }),
-    Object.freeze({ id: 15, name: "black", woolKey: "BLACK_WOOL", dyeKey: "BLACK_DYE", hex: 0x1D1D21 })
-]);
+export { MOB_TYPES, SHEEP_COLORS, rollNaturalSheepColor };
 
 const _mobDefinitions = new Map();
 const _textureLoader = new THREE.TextureLoader();
@@ -572,6 +545,7 @@ export function registerMobType(id, def) {
         moveSpeed: def.moveSpeed ?? 0.23,
         jumpSpeed: def.jumpSpeed ?? 0.42,      // LivingEntity#getJumpPower (0.42)
         eyeHeight: def.eyeHeight ?? ((def.height ?? 1.8) * 0.85),
+        shadowRadius: def.shadowRadius ?? Math.min(0.8, (def.width ?? 0.6) * 0.75),
         aiType: def.aiType || "wander",        // "wander" | "chase_player"
         chaseRange: def.chaseRange ?? 16.0,
         lookRange: def.lookRange ?? 6.0,       // LookAtPlayerGoal (動物: 6.0, 敵: 8.0)
@@ -605,7 +579,9 @@ export function registerMobType(id, def) {
             ? Object.freeze([def.xpReward[0] | 0, (def.xpReward[1] ?? def.xpReward[0]) | 0])
             : null,
         drops: Object.freeze(def.drops || []),
-        parts: Object.freeze(def.parts || [])
+        parts: Object.freeze(def.parts || []),
+        animateParts: typeof def.animateParts === "function" ? def.animateParts : null,
+        initSpawnerPose: typeof def.initSpawnerPose === "function" ? def.initSpawnerPose : null
     });
     _mobDefinitions.set(id, normalized);
     return normalized;
@@ -620,336 +596,14 @@ export function listMobTypes() {
 }
 
 // ======================================================
-// 標準モブ登録（Java Edition ソースコード準拠のモデル寸法・UV・速度）
+// 標準モブ一括登録（mobs/ フォルダ内の各モブ定義を自動登録）
 // ======================================================
-
-// 1. ブタ (PigModel.java / QuadrupedModel.java - 64x32)
-registerMobType(MOB_TYPES.PIG, {
-    name: "Pig",
-    category: "creature",
-    modelType: "quadruped",
-    width: 0.9,
-    height: 0.9,
-    eyeHeight: 0.765,
-    maxHealth: 10.0,
-    moveSpeed: 0.25,
-    jumpSpeed: 0.42,
-    aiType: "wander",
-    lookRange: 6.0,
-    fleeOnHurt: true,
-    canDespawn: false,
-    spawnWeight: 10,
-    spawnGroupMin: 2,
-    spawnGroupMax: 4,
-    texture: "textures/entity/pig/pig.png",
-    defaultTexSize: [64, 32],
-    breedItems: ["CARROT", "POTATO", "BEETROOT", "WHEAT"],
-    xpReward: [1, 3],
-    drops: [{ key: "PORKCHOP", cookedKey: "COOKED_PORKCHOP", min: 1, max: 3 }],
-    parts: [
-        // 頭＋鼻（首関節 pivot: y=12px, z=+6px）
-        { role: "head", pivot: [0, 12, 6], offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [0, 0], color: 0xf4b2af },
-        { role: "snout", parent: "head", offset: [0, -1.5, 8.5], pxSize: [4, 3, 1], uv: [16, 16], color: 0xe28a86 },
-        // 胴体（QuadrupedModel準拠: 10x16x8 を X軸 +90° 回転して横に寝かせる）
-        { role: "body", pivot: [0, 13, -2], offset: [0, 2, 3], pxSize: [10, 16, 8], uv: [28, 8], rotX: Math.PI / 2, color: 0xf0a5a2 },
-        // 4本脚（股関節 pivot: y=6px、下向きに6px伸びる）
-        { role: "legFR", pivot: [-3, 6, 5], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0xe39491 },
-        { role: "legFL", pivot: [3, 6, 5], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0xe39491 },
-        { role: "legBR", pivot: [-3, 6, -7], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0xe39491 },
-        { role: "legBL", pivot: [3, 6, -7], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0xe39491 }
-    ]
-});
-
-// 2. 羊 (SheepModel.java + SheepFurModel.java - 64x64統合版 / 64x32+sheep_fur.png 両対応)
-registerMobType(MOB_TYPES.SHEEP, {
-    name: "Sheep",
-    category: "creature",
-    modelType: "quadruped",
-    width: 0.9,
-    height: 1.3,
-    eyeHeight: 1.235,
-    maxHealth: 8.0,
-    moveSpeed: 0.23,
-    jumpSpeed: 0.42,
-    aiType: "wander",
-    lookRange: 6.0,
-    fleeOnHurt: true,
-    canDespawn: false,
-    spawnWeight: 12,
-    spawnGroupMin: 2,
-    spawnGroupMax: 4,
-    texture: "textures/entity/sheep/sheep.tga",
-    overlayTint: 0xffffff,
-    defaultTexSize: [64, 64],
-    breedItems: ["WHEAT"],
-    xpReward: [1, 3],
-    drops: [{ key: "WHITE_WOOL", min: 1, max: 1 }],
-    parts: [
-        // 素体 (sheep.png 上半分 y=0..31)
-        { role: "head", pivot: [0, 18, 8], offset: [0, 1, 2], pxSize: [6, 6, 8], uv: [0, 0], color: 0xe6d4be },
-        { role: "body", pivot: [0, 19, -2], offset: [0, 2, 4], pxSize: [8, 16, 6], uv: [28, 8], rotX: Math.PI / 2, color: 0xf2f2f2 },
-        { role: "legFR", pivot: [-3, 12, 5], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0xdcc7ae },
-        { role: "legFL", pivot: [3, 12, 5], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0xdcc7ae },
-        { role: "legBR", pivot: [-3, 12, -7], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0xdcc7ae },
-        { role: "legBL", pivot: [3, 12, -7], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0xdcc7ae },
-        // 羊毛コート (64x64 sheep.png 下半分 y=32..63 または 64x32 sheep_fur.png を自動適用)
-        { role: "furHead", parent: "head", overlay: true, offset: [0, 1, 1], pxSize: [6, 6, 6], uv: [0, 0], uv64: [0, 32], inflate: 0.6, color: 0xffffff },
-        { role: "furBody", parent: "body", overlay: true, offset: [0, 2, 4], pxSize: [8, 16, 6], uv: [28, 8], uv64: [28, 40], inflate: 1.75, color: 0xffffff },
-        { role: "furLegFR", parent: "legFR", overlay: true, offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], uv64: [0, 48], inflate: 0.5, color: 0xffffff },
-        { role: "furLegFL", parent: "legFL", overlay: true, offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], uv64: [0, 48], inflate: 0.5, color: 0xffffff },
-        { role: "furLegBR", parent: "legBR", overlay: true, offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], uv64: [0, 48], inflate: 0.5, color: 0xffffff },
-        { role: "furLegBL", parent: "legBL", overlay: true, offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], uv64: [0, 48], inflate: 0.5, color: 0xffffff }
-    ]
-});
-
-// 3. ゾンビ (ZombieModel.java / HumanoidModel.java - 64x32 / 64x64 自動対応)
-registerMobType(MOB_TYPES.ZOMBIE, {
-    name: "Zombie",
-    category: "monster",
-    modelType: "zombie",
-    width: 0.6,
-    height: 1.95,
-    eyeHeight: 1.74,
-    maxHealth: 20.0,
-    moveSpeed: 0.23,
-    jumpSpeed: 0.42,
-    aiType: "chase_player",
-    chaseRange: 16.0,
-    lookRange: 8.0,
-    attackDamage: 3.0,
-    attackRange: 1.65,
-    attackCooldown: 20,
-    burnsInSunlight: true,
-    canDespawn: true,
-    spawnWeight: 100,
-    spawnGroupMin: 1,
-    spawnGroupMax: 4,
-    texture: "textures/entity/zombie/zombie.png",
-    defaultTexSize: [64, 64],
-    xpReward: [5, 5],
-    drops: [{ key: "ROTTEN_FLESH", min: 0, max: 2 }],
-    parts: [
-        { role: "head", pivot: [0, 24, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0x568249 },
-        { role: "body", pivot: [0, 24, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0x2b8b96 },
-        { role: "armR", pivot: [-6, 22, 0], offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [40, 16], color: 0x4f7843 },
-        { role: "armL", pivot: [6, 22, 0], offset: [0, -4, 0], pxSize: [4, 12, 4], uv: [40, 16], uv64: [32, 48], mirror32: true, color: 0x4f7843 },
-        { role: "legBR", pivot: [-2, 12, 0], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3a3f8f },
-        { role: "legBL", pivot: [2, 12, 0], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], uv64: [16, 48], mirror32: true, color: 0x3a3f8f }
-    ]
-});
-
-// 4. 牛 (CowModel.java / QuadrupedModel.java - 64x32)
-registerMobType(MOB_TYPES.COW, {
-    name: "Cow",
-    category: "creature",
-    modelType: "quadruped",
-    width: 0.9,
-    height: 1.4,
-    eyeHeight: 1.3,
-    maxHealth: 10.0,
-    moveSpeed: 0.20,
-    jumpSpeed: 0.42,
-    aiType: "wander",
-    lookRange: 6.0,
-    fleeOnHurt: true,
-    canDespawn: false,
-    spawnWeight: 8,
-    spawnGroupMin: 2,
-    spawnGroupMax: 4,
-    texture: "textures/entity/cow/cow.png",
-    defaultTexSize: [64, 32],
-    breedItems: ["WHEAT"],
-    xpReward: [1, 3],
-    drops: [
-        { key: "BEEF", cookedKey: "COOKED_BEEF", min: 1, max: 3 },
-        { key: "LEATHER", min: 0, max: 2 }
-    ],
-    parts: [
-        { role: "head", pivot: [0, 20, 8], offset: [0, 0, 3], pxSize: [8, 8, 6], uv: [0, 0], color: 0x443626 },
-        { role: "hornR", parent: "head", offset: [-4.5, 3.5, 3.5], pxSize: [1, 3, 1], uv: [22, 0], color: 0xc2b8a3 },
-        { role: "hornL", parent: "head", offset: [4.5, 3.5, 3.5], pxSize: [1, 3, 1], uv: [22, 0], color: 0xc2b8a3 },
-        { role: "body", pivot: [0, 19, -2], offset: [0, 2, 2], pxSize: [12, 18, 10], uv: [18, 4], rotX: Math.PI / 2, color: 0x4b3b2a },
-        { role: "udder", parent: "body", offset: [0, -3, 7.5], pxSize: [4, 6, 1], uv: [52, 0], color: 0xe6a8a8 },
-        { role: "legFR", pivot: [-4, 12, 7], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3e3123 },
-        { role: "legFL", pivot: [4, 12, 7], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3e3123 },
-        { role: "legBR", pivot: [-4, 12, -6], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3e3123 },
-        { role: "legBL", pivot: [4, 12, -6], offset: [0, -6, 0], pxSize: [4, 12, 4], uv: [0, 16], color: 0x3e3123 }
-    ]
-});
-
-// 5. ニワトリ (ChickenModel.java - 64x32、羽ばたき低速落下対応)
-registerMobType(MOB_TYPES.CHICKEN, {
-    name: "Chicken",
-    category: "creature",
-    modelType: "chicken",
-    width: 0.4,
-    height: 0.7,
-    eyeHeight: 0.644,
-    maxHealth: 4.0,
-    moveSpeed: 0.25,
-    jumpSpeed: 0.42,
-    aiType: "wander",
-    lookRange: 6.0,
-    fleeOnHurt: true,
-    slowFall: true,
-    canDespawn: false,
-    spawnWeight: 10,
-    spawnGroupMin: 2,
-    spawnGroupMax: 4,
-    texture: "textures/entity/chicken.png",
-    defaultTexSize: [64, 32],
-    breedItems: ["WHEAT_SEEDS"],
-    xpReward: [1, 3],
-    drops: [
-        { key: "RAW_CHICKEN", cookedKey: "COOKED_CHICKEN", min: 1, max: 1 },
-        { key: "FEATHER", min: 0, max: 2 }
-    ],
-    parts: [
-        { role: "head", pivot: [0, 9, 4], offset: [0, 3, 0.5], pxSize: [4, 6, 3], uv: [0, 0], color: 0xf4f4f4 },
-        { role: "beak", parent: "head", offset: [0, 3, 3], pxSize: [4, 2, 2], uv: [14, 0], color: 0xd9a032 },
-        { role: "wattle", parent: "head", offset: [0, 1, 2], pxSize: [2, 2, 2], uv: [14, 4], color: 0xb82828 },
-        { role: "body", pivot: [0, 8, 0], offset: [0, 0, 0], pxSize: [6, 8, 6], uv: [0, 9], rotX: Math.PI / 2, color: 0xeeeeee },
-        { role: "wingR", pivot: [-3.5, 11, 0], offset: [0, -2, 0], pxSize: [1, 4, 6], uv: [24, 13], color: 0xe6e6e6 },
-        { role: "wingL", pivot: [3.5, 11, 0], offset: [0, -2, 0], pxSize: [1, 4, 6], uv: [24, 13], color: 0xe6e6e6 },
-        { role: "legBR", pivot: [-1.5, 5, 1], offset: [0, -2.5, 0], pxSize: [3, 5, 3], uv: [26, 0], alphaTest: 0.5, doubleSide: true, color: 0xd9a032 },
-        { role: "legBL", pivot: [1.5, 5, 1], offset: [0, -2.5, 0], pxSize: [3, 5, 3], uv: [26, 0], alphaTest: 0.5, doubleSide: true, color: 0xd9a032 }
-    ]
-});
-
-// 6. クリーパー (CreeperModel.java - 64x32、接近起爆＆膨張爆発)
-registerMobType(MOB_TYPES.CREEPER, {
-    name: "Creeper",
-    category: "monster",
-    modelType: "creeper",
-    width: 0.6,
-    height: 1.7,
-    eyeHeight: 1.445,
-    maxHealth: 20.0,
-    moveSpeed: 0.25,
-    jumpSpeed: 0.42,
-    aiType: "creeper",
-    chaseRange: 16.0,
-    lookRange: 8.0,
-    explodePower: 3.0,
-    fuseTicks: 30,
-    burnsInSunlight: false,
-    canDespawn: true,
-    spawnWeight: 100,
-    spawnGroupMin: 1,
-    spawnGroupMax: 2,
-    texture: "textures/entity/creeper/creeper.png",
-    defaultTexSize: [64, 32],
-    xpReward: [5, 5],
-    drops: [{ key: "GUNPOWDER", min: 0, max: 2 }],
-    parts: [
-        { role: "head", pivot: [0, 18, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0x4ca64c },
-        { role: "body", pivot: [0, 18, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0x3f963f },
-        { role: "legFR", pivot: [-2, 6, 4], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0x358235 },
-        { role: "legFL", pivot: [2, 6, 4], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0x358235 },
-        { role: "legBR", pivot: [-2, 6, -4], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0x358235 },
-        { role: "legBL", pivot: [2, 6, -4], offset: [0, -3, 0], pxSize: [4, 6, 4], uv: [0, 16], color: 0x358235 }
-    ]
-});
-
-// 7. スケルトン (SkeletonModel.java - 64x32、細身2px手足・弓矢遠距離攻撃・日光炎上)
-registerMobType(MOB_TYPES.SKELETON, {
-    name: "Skeleton",
-    category: "monster",
-    modelType: "skeleton",
-    width: 0.6,
-    height: 1.99,
-    eyeHeight: 1.74,
-    maxHealth: 20.0,
-    moveSpeed: 0.25,
-    jumpSpeed: 0.42,
-    aiType: "skeleton",
-    chaseRange: 16.0,
-    rangedRange: 15.0,
-    rangedCooldown: 40,
-    lookRange: 8.0,
-    burnsInSunlight: true,
-    canDespawn: true,
-    spawnWeight: 100,
-    spawnGroupMin: 1,
-    spawnGroupMax: 4,
-    cutout: true,
-    texture: "textures/entity/skeleton/skeleton.png",
-    defaultTexSize: [64, 32],
-    heldItem: {
-        parent: "armR",
-        texture: "textures/items/bow_standby.png",
-        pullTextures: [
-            "textures/items/bow_pulling_0.png",
-            "textures/items/bow_pulling_1.png",
-            "textures/items/bow_pulling_2.png"
-        ],
-        pos: [-0.5, -10.5, 1.5],
-        scale: 0.85,
-        idleRot: [-0.25, Math.PI * 0.5, Math.PI * 0.75], // 待機時: 体の側面に沿って前後横向き＋下向き（プレイヤーへ面を向けない）
-        aimRot: [0, Math.PI * 0.5, Math.PI * 0.75]       // 敵対時: 縦構え・正面照準
-    },
-    xpReward: [5, 5],
-    drops: [
-        { key: "ARROW", min: 0, max: 2 },
-        { key: "BONE", min: 0, max: 2 }
-    ],
-    parts: [
-        { role: "head", pivot: [0, 24, 0], offset: [0, 4, 0], pxSize: [8, 8, 8], uv: [0, 0], color: 0xd8d8d8 },
-        { role: "body", pivot: [0, 24, 0], offset: [0, -6, 0], pxSize: [8, 12, 4], uv: [16, 16], color: 0xc8c8c8 },
-        { role: "armR", pivot: [-5, 22, 0], offset: [0, -5, 0], pxSize: [2, 12, 2], uv: [40, 16], color: 0xc4c4c4 },
-        { role: "armL", pivot: [5, 22, 0], offset: [0, -5, 0], pxSize: [2, 12, 2], uv: [40, 16], mirror: true, color: 0xc4c4c4 },
-        { role: "legBR", pivot: [-2, 12, 0], offset: [0, -6, 0], pxSize: [2, 12, 2], uv: [0, 16], color: 0xbcbcbc },
-        { role: "legBL", pivot: [2, 12, 0], offset: [0, -6, 0], pxSize: [2, 12, 2], uv: [0, 16], mirror: true, color: 0xbcbcbc }
-    ]
-});
-
-// 8. クモ (SpiderModel.java - 64x32、横長当たり判定・8本脚・壁登り・飛びかかり・昼間中立)
-registerMobType(MOB_TYPES.SPIDER, {
-    name: "Spider",
-    category: "monster",
-    modelType: "spider",
-    width: 1.4,
-    height: 0.9,
-    eyeHeight: 0.65,
-    maxHealth: 16.0,
-    moveSpeed: 0.30,
-    jumpSpeed: 0.42,
-    aiType: "spider",
-    chaseRange: 16.0,
-    lookRange: 8.0,
-    attackDamage: 2.0,
-    attackRange: 1.9,
-    attackCooldown: 20,
-    climbsWalls: true,
-    neutralInDaylight: true,
-    burnsInSunlight: false,
-    canDespawn: true,
-    spawnWeight: 100,
-    spawnGroupMin: 1,
-    spawnGroupMax: 4,
-    texture: "textures/entity/spider/spider.tga",
-    emissiveTexture: "textures/entity/spider/spider_eyes.png",
-    emissiveFallbackTextures: ["textures/entity/spider_eyes.png"],
-    emissiveExtractRedFallback: true,
-    defaultTexSize: [64, 32],
-    xpReward: [5, 5],
-    drops: [{ key: "STRING", min: 0, max: 2 }],
-    parts: [
-        { role: "head", pivot: [0, 9, 3], offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], color: 0x342d27 },
-        { role: "eyesHead", parent: "head", overlay: true, emissive: true, offset: [0, 0, 4], pxSize: [8, 8, 8], uv: [32, 4], inflate: 0.08, color: 0xff2222 },
-        { role: "body", pivot: [0, 9, 0], offset: [0, 0, 0], pxSize: [6, 6, 6], uv: [0, 0], color: 0x2e2823 },
-        { role: "body1", parent: "body", offset: [0, 0, -9], pxSize: [10, 8, 12], uv: [0, 12], color: 0x26211d },
-        // 8本脚 (SpiderModel.java 準拠: 右脚 -X / 左脚 +X、YXZ 回転順で接地＆ハの字開き)
-        { role: "legR0", pivot: [-4, 9, -2], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 4, rotZ: Math.PI / 4, color: 0x2b2520 },
-        { role: "legL0", pivot: [4, 9, -2], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 4, rotZ: -Math.PI / 4, color: 0x2b2520 },
-        { role: "legR1", pivot: [-4, 9, -1], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 8, rotZ: 0.581195, color: 0x2b2520 },
-        { role: "legL1", pivot: [4, 9, -1], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 8, rotZ: -0.581195, color: 0x2b2520 },
-        { role: "legR2", pivot: [-4, 9, 0], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 8, rotZ: 0.581195, color: 0x2b2520 },
-        { role: "legL2", pivot: [4, 9, 0], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 8, rotZ: -0.581195, color: 0x2b2520 },
-        { role: "legR3", pivot: [-4, 9, 1], offset: [-7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: Math.PI / 4, rotZ: Math.PI / 4, color: 0x2b2520 },
-        { role: "legL3", pivot: [4, 9, 1], offset: [7, 0, 0], pxSize: [16, 2, 2], uv: [18, 0], rotOrder: "YXZ", rotY: -Math.PI / 4, rotZ: -Math.PI / 4, color: 0x2b2520 }
-    ]
-});
+for (let i = 0; i < ALL_MOB_DEFINITIONS.length; i++) {
+    const def = ALL_MOB_DEFINITIONS[i];
+    if (def && def.id) {
+        registerMobType(def.id, def);
+    }
+}
 
 /**
  * モブ1体分の Three.js グループを生成する（関節ピボット・UVテクスチャ・個体別ライティング対応）
