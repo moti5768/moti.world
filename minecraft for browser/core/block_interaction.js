@@ -91,7 +91,10 @@ export function createBlockInteraction(deps) {
         getFlameEngine,
         getMinecartManager = null,
         onSpawnXpOrbs = null,
-        growFeature = null
+        growFeature = null,
+        tryLightNetherPortal = null,
+        onPortalFrameBroken = null,
+        isWaterVaporized = null
     } = deps;
 
     // ゼロGC用の再利用オブジェクト群
@@ -435,10 +438,10 @@ export function createBlockInteraction(deps) {
         getFirstPersonHand().triggerSwing();
 
         const activeBlockType = getActiveBlockType();
+        const heldCfg = blockConfigFastArray[activeBlockType];
         const isSurvival = (PlayerData.data.gameMode === GAME_MODES.SURVIVAL);
         if (isSurvival) {
             addPlayerExhaustion(0.005);
-            const heldCfg = blockConfigFastArray[activeBlockType];
             const canHarvest = canHarvestBlockWithTool(cfg, heldCfg);
             if (cfg?.noDrop !== true && canHarvest) {
                 const drops = getLootTableEngine().resolveBlockDrops(voxelIdOnly, voxelMeta, heldCfg);
@@ -461,6 +464,8 @@ export function createBlockInteraction(deps) {
         updateLightAtBlockChange(bx, by, bz, voxel, blockTypes.SKY, lightDirtySet);
 
         if (cfg && typeof cfg.onDestroy === "function") {
+            const tickSched = getTickScheduler();
+            const redstone = getRedstoneEngine();
             cfg.onDestroy({
                 x: bx,
                 y: by,
@@ -468,9 +473,17 @@ export function createBlockInteraction(deps) {
                 blockId: voxelIdOnly,
                 state: voxelMeta,
                 isSurvival,
+                withShears: !!(heldCfg && heldCfg.isShears === true),
                 getRaw: _getRawForPlacement,
-                setBlock: setWorldBlock
+                setBlock: setWorldBlock,
+                scheduleTick: (wx, wy, wz, delay, type = "redstone_device", priority = 0, payload = 0) =>
+                    tickSched.schedule(wx, wy, wz, delay, type, priority, payload),
+                notifyRedstone: (wx, wy, wz, prevRaw = 0) => redstone.onBlockChanged(wx, wy, wz, prevRaw)
             });
+        }
+
+        if (blockTypes.OBSIDIAN && voxelIdOnly === blockTypes.OBSIDIAN && typeof onPortalFrameBroken === "function") {
+            onPortalFrameBroken(bx, by, bz);
         }
 
         const candidateHash = getVoxelHash(bx, by, bz);
@@ -1017,6 +1030,17 @@ export function createBlockInteraction(deps) {
                     }
                 },
                 trySleepAtBed,
+                consumeHeldItem: (count = 1) => {
+                    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                        invUI.consumeSelectedSlot(count);
+                    }
+                },
+                giveItem: (itemBlockId, count = 1) => {
+                    if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL || !itemBlockId) return;
+                    if (!invUI.addPickedBlock(itemBlockId, count)) {
+                        getItemEntityManager().spawnBlockDrop(itemBlockId, hit.x, hit.y, hit.z, count);
+                    }
+                },
                 getBlock: _getBlockIdForPlacement,
                 getRaw: _getRawForPlacement,
                 setBlock: setWorldBlock,
@@ -1049,7 +1073,10 @@ export function createBlockInteraction(deps) {
             }
         }
 
-        const placeBlockId = activeBlockType;
+        let placeBlockId = activeBlockType;
+        if (blockTypes.STRING && placeBlockId === blockTypes.STRING && blockTypes.TRIPWIRE) {
+            placeBlockId = blockTypes.TRIPWIRE;
+        }
         const newBlockCfg = getBlockConfiguration(placeBlockId);
         if (!newBlockCfg || placeBlockId === blockTypes.SKY) return;
 
@@ -1173,6 +1200,12 @@ export function createBlockInteraction(deps) {
                 const targetCfg = blockConfigFastArray[targetId];
                 const canPlaceFireHere = (targetId === blockTypes.SKY) || (targetCfg && targetCfg.overwrite === true);
                 if (canPlaceFireHere) {
+                    if (typeof tryLightNetherPortal === "function" && tryLightNetherPortal(bx, by, bz)) {
+                        hand.triggerSwing();
+                        applySelectedToolWear(1, "flint_and_steel");
+                        stopPlaceInteractions();
+                        return;
+                    }
                     const prevRawForFire = getWorldRawLoaded(bx, by, bz);
                     if (targetId !== blockTypes.SKY) {
                         setWorldBlock(bx, by, bz, blockTypes.SKY);
@@ -1189,10 +1222,31 @@ export function createBlockInteraction(deps) {
             return;
         }
 
-        // 水バケツ・溶岩バケツ: 水源・溶岩源の設置
+        // 水バケツ・溶岩バケツ: 水源・溶岩源の設置（ネザーでは水が蒸発）
         if (newBlockCfg.isBucket === true && newBlockCfg.bucketFluid) {
             const fluidId = blockTypes[newBlockCfg.bucketFluid];
             if (fluidId && by >= 0 && by < chunkHeight) {
+                if (fluidId === blockTypes.WATER && typeof isWaterVaporized === "function" && isWaterVaporized()) {
+                    for (let p = 0; p < 8; p++) {
+                        spawnEffectParticle(
+                            "smoke",
+                            bx + 0.15 + Math.random() * 0.7,
+                            by + 0.15 + Math.random() * 0.7,
+                            bz + 0.15 + Math.random() * 0.7,
+                            (Math.random() - 0.5) * 0.04,
+                            0.05 + Math.random() * 0.04,
+                            (Math.random() - 0.5) * 0.04,
+                            1.0
+                        );
+                    }
+                    hand.triggerSwing();
+                    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                        PlayerData.setSlot(getSelectedHotbarIndex(), "BUCKET", 1);
+                        invUI.syncFromPlayerData();
+                    }
+                    stopPlaceInteractions();
+                    return;
+                }
                 const curId = getWorldBlockIdLoaded(bx, by, bz);
                 const curCfg = blockConfigFastArray[curId];
                 const canReplace = (
@@ -1397,7 +1451,10 @@ export function createBlockInteraction(deps) {
                 state: meta,
                 getBlock: _getBlockIdForPlacement,
                 getRaw: _getRawForPlacement,
-                setBlock: setWorldBlock
+                setBlock: setWorldBlock,
+                scheduleTick: (wx, wy, wz, delay, type = "redstone_device", priority = 0, payload = 0) =>
+                    tickSched.schedule(wx, wy, wz, delay, type, priority, payload),
+                notifyRedstone: (wx, wy, wz, prevRaw = 0) => redstone.onBlockChanged(wx, wy, wz, prevRaw)
             });
         }
 

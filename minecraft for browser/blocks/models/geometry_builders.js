@@ -1693,6 +1693,432 @@ const GEOMETRY_BUILDERS = {
         geom.clearGroups();
         geom.addGroup(0, idx.length, 0);
         return geom;
+    },
+    soul_sand: () => {
+        const geom = new THREE.BoxGeometry(1, 1, 1);
+        geom.translate(0.5, 0.5, 0.5);
+        return geom;
+    },
+    enchanting_table: () => {
+        // Java Edition models/block/enchanting_table.json 準拠: 高さ 12/16 (0.75) ブロック
+        const h = 12 / 16;
+        const geom = new THREE.BoxGeometry(1, h, 1);
+        geom.translate(0.5, h * 0.5, 0.5);
+        const posAttr = geom.getAttribute('position');
+        const normAttr = geom.getAttribute('normal');
+        const uvAttr = geom.getAttribute('uv');
+        const indexAttr = geom.index;
+
+        geom.clearGroups();
+        for (let i = 0; i < indexAttr.count; i += 6) {
+            const vi = indexAttr.array[i] * 3;
+            const nx = normAttr.array[vi];
+            const ny = normAttr.array[vi + 1];
+            const nz = normAttr.array[vi + 2];
+
+            let matIdx = 0;
+            if (nx > 0.5) matIdx = 0;
+            else if (nx < -0.5) matIdx = 1;
+            else if (ny > 0.5) matIdx = 2;
+            else if (ny < -0.5) matIdx = 3;
+            else if (nz > 0.5) matIdx = 4;
+            else if (nz < -0.5) matIdx = 5;
+
+            geom.addGroup(i, 6, matIdx);
+
+            for (let f = 0; f < 6; f++) {
+                const idx = indexAttr.array[i + f];
+                const vx = posAttr.array[idx * 3];
+                const vy = posAttr.array[idx * 3 + 1];
+                const vz = posAttr.array[idx * 3 + 2];
+                let u = 0, v = 0;
+                switch (matIdx) {
+                    case 0: u = 1.0 - vz; v = vy; break;
+                    case 1: u = vz; v = vy; break;
+                    case 2: u = vx; v = 1.0 - vz; break;
+                    case 3: u = vx; v = vz; break;
+                    case 4: u = vx; v = vy; break;
+                    case 5: u = 1.0 - vx; v = vy; break;
+                }
+                uvAttr.array[idx * 2] = u;
+                uvAttr.array[idx * 2 + 1] = v;
+            }
+        }
+        uvAttr.needsUpdate = true;
+        return geom;
+    },
+    end_portal_frame: (config, meta = 0) => {
+        // Java Edition models/block/end_portal_frame.json / end_portal_frame_filled.json 準拠
+        // matIdx: 0=side(endframe_side), 2=top(endframe_top), 3=bottom(end_stone), 4=eye(endframe_eye)
+        // ※ 4方向の向き回転は blockstate.js の getTransformMeta へ一元化（二重回転による相殺を防止）
+        const hasId = !!(config && typeof config.id === "number");
+        const hasEye = hasId
+            ? !!getBlockStateProp(config.id, meta, "eye")
+            : (((meta >> 2) & 1) !== 0);
+
+        const parts = [];
+        const baseH = 13 / 16;
+        const base = new THREE.BoxGeometry(1, baseH, 1);
+        base.translate(0.5, baseH * 0.5, 0.5);
+
+        const bPos = base.getAttribute('position');
+        const bNorm = base.getAttribute('normal');
+        const bUv = base.getAttribute('uv');
+        const bIdx = base.index;
+        base.clearGroups();
+        for (let i = 0; i < bIdx.count; i += 6) {
+            const vi = bIdx.array[i] * 3;
+            const nx = bNorm.array[vi];
+            const ny = bNorm.array[vi + 1];
+            const nz = bNorm.array[vi + 2];
+            const matIdx = ny > 0.5 ? 2 : (ny < -0.5 ? 3 : 0);
+            base.addGroup(i, 6, matIdx);
+
+            for (let f = 0; f < 6; f++) {
+                const k = bIdx.array[i + f];
+                const vx = bPos.array[k * 3];
+                const vy = bPos.array[k * 3 + 1];
+                const vz = bPos.array[k * 3 + 2];
+                let u = 0, v = 0;
+                if (ny > 0.5) { u = vx; v = 1.0 - vz; }
+                else if (ny < -0.5) { u = vx; v = vz; }
+                else if (nx > 0.5) { u = 1.0 - vz; v = vy; }
+                else if (nx < -0.5) { u = vz; v = vy; }
+                else if (nz > 0.5) { u = vx; v = vy; }
+                else { u = 1.0 - vx; v = vy; }
+                bUv.array[k * 2] = u;
+                bUv.array[k * 2 + 1] = v;
+            }
+        }
+        bUv.needsUpdate = true;
+        parts.push(base);
+
+        if (hasEye) {
+            const eyeBox = new THREE.BoxGeometry(8 / 16, 3 / 16, 8 / 16);
+            eyeBox.translate(0.5, 14.5 / 16, 0.5);
+            const eNorm = eyeBox.getAttribute('normal');
+            const eUv = eyeBox.getAttribute('uv');
+            for (let i = 0; i < eUv.count; i++) {
+                const ny = eNorm.getY(i);
+                const su = eUv.getX(i);
+                const sv = eUv.getY(i);
+                // endframe_eye.png (16x16) の中央 8x8 領域 [4..12, 4..12] のみを切り抜く
+                const u = (4 + su * 8) / 16;
+                const v = (Math.abs(ny) >= 0.5)
+                    ? ((4 + sv * 8) / 16)
+                    : ((4 + sv * 3) / 16);
+                eUv.setXY(i, u, v);
+            }
+            eUv.needsUpdate = true;
+            eyeBox.clearGroups();
+            eyeBox.addGroup(0, eyeBox.index.count, 4);
+            parts.push(eyeBox);
+        }
+
+        const merged = mergeGeometriesPreservingGroups(parts);
+        if (parts.length > 1) {
+            for (let i = 0; i < parts.length; i++) parts[i].dispose();
+        }
+
+        return splitGroupsByFaceNormal(merged);
+    },
+    flower_pot: (config, meta = 0) => {
+        // Java Edition models/block/flower_pot.json 準拠:
+        // matIdx: 0=side(flower_pot), 2=top(植えた植物テクスチャ), 3=bottom(dirt)
+        const parts = [];
+        const addWorldUvBox = (x0, y0, z0, x1, y1, z1, matIdx) => {
+            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
+            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
+            const pos = b.getAttribute('position');
+            const norm = b.getAttribute('normal');
+            const uv = b.getAttribute('uv');
+            for (let i = 0; i < pos.count; i++) {
+                const nx = Math.abs(norm.getX(i));
+                const ny = Math.abs(norm.getY(i));
+                const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+                if (ny > 0.5) uv.setXY(i, vx, 1.0 - vz);
+                else if (nx > 0.5) uv.setXY(i, vz, vy);
+                else uv.setXY(i, vx, vy);
+            }
+            uv.needsUpdate = true;
+            b.clearGroups();
+            b.addGroup(0, b.index.count, matIdx);
+            parts.push(b);
+        };
+
+        // 1. 鉢の外壁4枚 (5..11 x 0..6 x 5..11) + 底板 (6..10 x 0..1 x 6..10)
+        addWorldUvBox(5, 0, 5, 6, 6, 11, 0);
+        addWorldUvBox(10, 0, 5, 11, 6, 11, 0);
+        addWorldUvBox(6, 0, 5, 10, 6, 6, 0);
+        addWorldUvBox(6, 0, 10, 10, 6, 11, 0);
+        addWorldUvBox(6, 0, 6, 10, 1, 10, 0);
+
+        // 2. 内底の土 (6..10 x 1..4 x 6..10)
+        addWorldUvBox(6, 1, 6, 10, 4, 10, 3);
+
+        // 3. 植えられた植物 (meta: 0=empty, 1..17=cross植物, 18=cactus)
+        const contentIdx = meta & 31;
+        if (contentIdx === 18) {
+            // サボテン: 鉢中央から生える 4x12x4 px の角柱
+            const cBox = new THREE.BoxGeometry(4 / 16, 12 / 16, 4 / 16);
+            cBox.translate(0.5, 10 / 16, 0.5);
+            cBox.clearGroups();
+            cBox.addGroup(0, cBox.index.count, 2);
+            parts.push(cBox);
+        } else if (contentIdx > 0) {
+            // 花・苗木・キノコ・枯れ木: 鉢の土(y=4/16)から伸びる交差クロスプレーン
+            const p1 = new THREE.PlaneGeometry(0.75, 0.75);
+            p1.rotateY(Math.PI / 4);
+            const p2 = new THREE.PlaneGeometry(0.75, 0.75);
+            p2.rotateY(-Math.PI / 4);
+            const crossSingle = BufferGeometryUtils.mergeBufferGeometries([p1, p2], false);
+            p1.dispose();
+            p2.dispose();
+            crossSingle.translate(0.5, 10 / 16, 0.5);
+            const crossDouble = makeDoubleSidedPlane(crossSingle, 2, false);
+            crossSingle.dispose();
+            parts.push(crossDouble);
+        }
+
+        const merged = mergeGeometriesPreservingGroups(parts);
+        for (let i = 0; i < parts.length; i++) parts[i].dispose();
+        return splitGroupsByFaceNormal(merged);
+    },
+    tripwire_hook: (config, meta = 0) => {
+        // Java Edition models/block/tripwire_hook*.json 準拠
+        // meta: bits 0..1=facing(0:north,1:east,2:south,3:west), bit2=attached, bit3=powered
+        // matIdx: 0=木製土台・レバー(planks_oak), 2=中抜き鉄リング(stone), 3=張られた糸(trip_wire)
+        const facingIdx = meta & 3;
+        const isAttached = ((meta >> 2) & 1) !== 0;
+        const isPowered = ((meta >> 3) & 1) !== 0;
+
+        const parts = [];
+        const addBoxPx = (x0, y0, z0, x1, y1, z1, matIdx, rotX = 0, pivotY = 0, pivotZ = 0) => {
+            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
+            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
+            const pos = b.attributes.position;
+            const norm = b.attributes.normal;
+            const uv = b.attributes.uv;
+            for (let i = 0; i < pos.count; i++) {
+                const nx = Math.abs(norm.getX(i));
+                const ny = Math.abs(norm.getY(i));
+                const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+                if (ny > 0.5) uv.setXY(i, vx, 1.0 - vz);
+                else if (nx > 0.5) uv.setXY(i, vz, vy);
+                else uv.setXY(i, vx, vy);
+            }
+            uv.needsUpdate = true;
+            if (rotX !== 0) {
+                b.translate(0, -pivotY / 16, -pivotZ / 16);
+                b.rotateX(rotX);
+                b.translate(0, pivotY / 16, pivotZ / 16);
+            }
+            b.clearGroups();
+            b.addGroup(0, b.index.count, matIdx);
+            parts.push(b);
+        };
+
+        // 基準向き north(-Z突き出し): 壁は +Z (z=16px) 側、選択枠は [5..11, 0..10, 10..16]
+        // 1. 木製ベース (4x8x2 px・Java Edition 準拠 y=1..9)
+        addBoxPx(6, 1, 14, 10, 9, 16, 0);
+
+        // 2. 木製レバー軸 + 先端の中抜き3D鉄リング（同じ支点 (8, 5.5, 14) で一体回転）
+        // 全状態とも下向き角度（未接続 -0.25 -> 接続 -0.45 -> 起動 -0.68）
+        const leverTilt = isPowered ? -0.68 : (isAttached ? -0.45 : -0.25);
+        addBoxPx(7.4, 4.9, 11.0, 8.6, 6.1, 14.5, 0, leverTilt, 5.5, 14);
+
+        // 中央に 1.4x1.1 px の穴が開いた鉄リング（外寸 2.6x2.3 px, 厚み 0.7 px）
+        addBoxPx(6.7, 5.15, 10.5, 9.3, 5.85, 11.1, 2, leverTilt, 5.5, 14); // 根元辺
+        addBoxPx(6.7, 5.15, 8.8, 9.3, 5.85, 9.4, 2, leverTilt, 5.5, 14);   // 先端辺
+        addBoxPx(6.7, 5.15, 9.4, 7.3, 5.85, 10.5, 2, leverTilt, 5.5, 14);  // 左辺
+        addBoxPx(8.7, 5.15, 9.4, 9.3, 5.85, 10.5, 2, leverTilt, 5.5, 14);  // 右辺
+
+        // 3. 接続時はリング先端からブロック前端 (z=0, y=1.5/16) へ糸を隙間なく接続
+        if (isAttached) {
+            const ringL = 4.9;
+            const hookY = Math.max(1.5 / 16, (5.5 + ringL * Math.sin(leverTilt)) / 16);
+            const hookZ = (14 - ringL * Math.cos(leverTilt)) / 16;
+            const edgeY = 1.5 / 16;
+            const halfW = 0.5 / 16;
+            const vMin = 12 / 16;
+            const vMax = 14 / 16;
+
+            const wirePos = new Float32Array([
+                // 表面 (+Y)
+                0.5 - halfW, edgeY, 0.0,
+                0.5 + halfW, edgeY, 0.0,
+                0.5 + halfW, hookY, hookZ,
+                0.5 - halfW, hookY, hookZ,
+                // 裏面 (-Y)
+                0.5 - halfW, edgeY, 0.0,
+                0.5 + halfW, edgeY, 0.0,
+                0.5 + halfW, hookY, hookZ,
+                0.5 - halfW, hookY, hookZ
+            ]);
+            const wireNorm = new Float32Array([
+                0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0,
+                0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0
+            ]);
+            const wireUv = new Float32Array([
+                0.0, vMin, 0.0, vMax, hookZ, vMax, hookZ, vMin,
+                0.0, vMin, 0.0, vMax, hookZ, vMax, hookZ, vMin
+            ]);
+            const wireIdx = new Uint16Array([
+                0, 3, 2, 0, 2, 1,
+                4, 6, 7, 4, 5, 6
+            ]);
+
+            const wg = new THREE.BufferGeometry();
+            wg.setAttribute('position', new THREE.BufferAttribute(wirePos, 3));
+            wg.setAttribute('normal', new THREE.BufferAttribute(wireNorm, 3));
+            wg.setAttribute('uv', new THREE.BufferAttribute(wireUv, 2));
+            wg.setIndex(new THREE.BufferAttribute(wireIdx, 1));
+            wg.clearGroups();
+            wg.addGroup(0, 12, 3);
+            parts.push(wg);
+        }
+
+        const merged = mergeGeometriesPreservingGroups(parts);
+        for (let i = 0; i < parts.length; i++) parts[i].dispose();
+
+        let rotY = 0;
+        if (facingIdx === 1) rotY = -Math.PI / 2;     // east
+        else if (facingIdx === 2) rotY = Math.PI;     // south
+        else if (facingIdx === 3) rotY = Math.PI / 2; // west
+        if (rotY !== 0) {
+            merged.translate(-0.5, 0, -0.5);
+            merged.rotateY(rotY);
+            merged.translate(0.5, 0, 0.5);
+        }
+        return splitGroupsByFaceNormal(merged);
+    },
+    tripwire: (config, meta = 0) => {
+        // meta: bit0=powered, bit1=attached, bit2=north, bit3=south, bit4=east, bit5=west
+        const isAttached = ((meta >> 1) & 1) !== 0;
+        const n = ((meta >> 2) & 1) !== 0;
+        const s = ((meta >> 3) & 1) !== 0;
+        const e = ((meta >> 4) & 1) !== 0;
+        const w = ((meta >> 5) & 1) !== 0;
+
+        // Java Edition 準拠:
+        // attached=true  -> y=1.5/16, 幅 1.0px (trip_wire.png y=2..4 -> v=12/16..14/16)
+        // attached=false -> y=0.75/16, 幅 1.0px (trip_wire.png y=0..2 -> v=14/16..16/16)
+        const y = isAttached ? (1.5 / 16) : (0.75 / 16);
+        const halfW = 0.5 / 16;
+        const vMin = isAttached ? (12 / 16) : (14 / 16);
+        const vSpan = 2 / 16;
+        const parts = [];
+
+        const addStrand = (x0, z0, x1, z1, alongX) => {
+            const g = new THREE.PlaneGeometry(x1 - x0, z1 - z0);
+            g.rotateX(-Math.PI / 2);
+            g.translate((x0 + x1) * 0.5, y, (z0 + z1) * 0.5);
+            const uv = g.attributes.uv;
+            for (let i = 0; i < uv.count; i++) {
+                const su = uv.getX(i);
+                const sv = uv.getY(i);
+                if (alongX) {
+                    uv.setXY(i, su, vMin + sv * vSpan);
+                } else {
+                    uv.setXY(i, sv, vMin + su * vSpan);
+                }
+            }
+            uv.needsUpdate = true;
+            const ds = makeDoubleSidedPlane(g, 0, false);
+            g.dispose();
+            parts.push(ds);
+        };
+
+        if (!n && !s && !e && !w) {
+            // 単独設置時: 中央に短い十字表示
+            addStrand(0.5 - halfW, 0.25, 0.5 + halfW, 0.75, false);
+            addStrand(0.25, 0.5 - halfW, 0.75, 0.5 + halfW, true);
+        } else {
+            if (n || s) addStrand(0.5 - halfW, n ? 0.0 : (0.5 - halfW), 0.5 + halfW, s ? 1.0 : (0.5 + halfW), false);
+            if (e || w) addStrand(w ? 0.0 : (0.5 - halfW), 0.5 - halfW, e ? 1.0 : (0.5 + halfW), 0.5 + halfW, true);
+        }
+
+        const merged = mergeGeometriesPreservingGroups(parts);
+        if (parts.length > 1) {
+            for (let i = 0; i < parts.length; i++) parts[i].dispose();
+        }
+        return merged;
+    },
+    nether_portal: (config, meta = 0) => {
+        // Java Edition 1.10 models/block/nether_portal_ns.json / nether_portal_ew.json 準拠
+        // axis='x' (meta bit0 === 0): 東西方向に広がる板 (z = 6/16 .. 10/16)
+        // axis='z' (meta bit0 === 1): 南北方向に広がる板 (x = 6/16 .. 10/16)
+        const hasId = !!(config && typeof config.id === "number");
+        const axis = hasId ? getBlockStateProp(config.id, meta, "axis") : ((meta & 1) ? "z" : "x");
+        const minT = 6 / 16;
+        const maxT = 10 / 16;
+
+        const pos = [];
+        const norm = [];
+        const uv = [];
+        const idx = [];
+        let vBase = 0;
+
+        const addQuad = (c0, c1, c2, c3, nx, ny, nz) => {
+            pos.push(
+                c0[0], c0[1], c0[2],
+                c1[0], c1[1], c1[2],
+                c2[0], c2[1], c2[2],
+                c3[0], c3[1], c3[2]
+            );
+            for (let k = 0; k < 4; k++) norm.push(nx, ny, nz);
+            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+            idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
+            vBase += 4;
+        };
+
+        if (axis === "z") {
+            addQuad([maxT, 1, 1], [maxT, 1, 0], [maxT, 0, 0], [maxT, 0, 1], 1, 0, 0);
+            addQuad([minT, 1, 0], [minT, 1, 1], [minT, 0, 1], [minT, 0, 0], -1, 0, 0);
+        } else {
+            addQuad([0, 1, maxT], [1, 1, maxT], [1, 0, maxT], [0, 0, maxT], 0, 0, 1);
+            addQuad([1, 1, minT], [0, 1, minT], [0, 0, minT], [1, 0, minT], 0, 0, -1);
+        }
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+        geom.setIndex(idx);
+        geom.clearGroups();
+        geom.addGroup(0, idx.length, 0);
+        return splitGroupsByFaceNormal(geom);
+    },
+    end_portal: () => {
+        // Java Edition 1.10 BlockEndPortal 準拠: 上面 y = 12/16 (0.75) + 下面 y = 0.0
+        const topY = 12 / 16;
+        const pos = new Float32Array([
+            // +Y (上面)
+            0, topY, 0, 1, topY, 0, 1, topY, 1, 0, topY, 1,
+            // -Y (下面)
+            0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0
+        ]);
+        const norm = new Float32Array([
+            0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0,
+            0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0
+        ]);
+        const uv = new Float32Array([
+            0, 1, 1, 1, 1, 0, 0, 0,
+            0, 1, 1, 1, 1, 0, 0, 0
+        ]);
+        const idx = new Uint16Array([
+            0, 3, 2, 0, 2, 1,
+            4, 7, 6, 4, 6, 5
+        ]);
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geom.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+        geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+        geom.setIndex(new THREE.BufferAttribute(idx, 1));
+        geom.clearGroups();
+        geom.addGroup(0, 12, 0);
+        return splitGroupsByFaceNormal(geom);
     }
 };
 

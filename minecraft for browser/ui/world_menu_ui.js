@@ -7,6 +7,11 @@ import {
     renameWorld,
     deleteWorld
 } from '../world/save_manager.js';
+import {
+    WORLD_TYPE_IDS,
+    getWorldTypeConfig,
+    listWorldTypes
+} from '../world/dimensions.js';
 
 /* ======================================================
    【タイトル・複数ワールド選択・作成・リネームUI】(ui/world_menu_ui.js)
@@ -65,6 +70,7 @@ export function createWorldMenuUI(deps) {
         nameInput: document.getElementById("world-name"),
         seedInput: document.getElementById("world-seed"),
         btnConfigGameMode: document.getElementById("btn-config-gamemode"),
+        btnConfigWorldType: document.getElementById("btn-config-worldtype"),
         btnPlaySelected: document.getElementById("btn-play-selected"),
         btnWorldCreateNew: document.getElementById("btn-world-create-new"),
         btnRenameWorld: document.getElementById("btn-rename-world"),
@@ -78,6 +84,7 @@ export function createWorldMenuUI(deps) {
 
     let isLaunchingWorld = false;
     let configSelectedGameMode = GAME_MODES.CREATIVE;
+    let configSelectedWorldType = WORLD_TYPE_IDS.DEFAULT;
     let configReturnTarget = "menu"; // "menu" | "world-select"
     let cachedWorldList = [];
     let selectedWorldUid = null;
@@ -88,10 +95,19 @@ export function createWorldMenuUI(deps) {
         }
     }
 
+    function syncConfigWorldTypeButton() {
+        if (ui.btnConfigWorldType) {
+            const wtCfg = getWorldTypeConfig(configSelectedWorldType);
+            ui.btnConfigWorldType.textContent = `ワールドタイプ: ${wtCfg.label}`;
+        }
+    }
+
     function openWorldConfigScreen(from = "menu") {
         configReturnTarget = from;
         configSelectedGameMode = GAME_MODES.CREATIVE;
+        configSelectedWorldType = WORLD_TYPE_IDS.DEFAULT;
         syncConfigGameModeButton();
+        syncConfigWorldTypeButton();
         if (ui.nameInput) ui.nameInput.value = "";
         if (ui.seedInput) ui.seedInput.value = "";
 
@@ -133,8 +149,10 @@ export function createWorldMenuUI(deps) {
 
             const metaEl = document.createElement("div");
             metaEl.className = "world-card-meta";
+            const wtCfg = getWorldTypeConfig(w.worldType);
+            const dimTag = (w.dimension && w.dimension !== "overworld") ? ` | ${w.dimension}` : "";
             metaEl.textContent =
-                `${getGameModeLabelJa(w.gameMode)} | Seed: ${w.seed} | ` +
+                `${getGameModeLabelJa(w.gameMode)} | ${wtCfg.id}${dimTag} | Seed: ${w.seed} | ` +
                 `更新: ${formatWorldTimestamp(w.savedAt)} | 編集チャンク: ${w.chunkCount}`;
 
             card.appendChild(nameEl);
@@ -298,7 +316,9 @@ export function createWorldMenuUI(deps) {
                     {
                         worldName: saveData.worldName || "新しい世界",
                         gameMode: Number.isInteger(saveData.gameMode) ? saveData.gameMode : GAME_MODES.CREATIVE,
-                        dimension: saveData.dimension || "overworld"
+                        dimension: saveData.dimension || "overworld",
+                        worldType: saveData.worldType || WORLD_TYPE_IDS.DEFAULT,
+                        dimensionStates: saveData.dimensionStates || null
                     }
                 );
             } else {
@@ -326,6 +346,16 @@ export function createWorldMenuUI(deps) {
                     ? GAME_MODES.SURVIVAL
                     : GAME_MODES.CREATIVE;
                 syncConfigGameModeButton();
+            };
+        }
+
+        if (ui.btnConfigWorldType) {
+            const types = listWorldTypes();
+            ui.btnConfigWorldType.onclick = () => {
+                const curIdx = types.findIndex((t) => t.id === configSelectedWorldType);
+                const nextIdx = (curIdx + 1) % types.length;
+                configSelectedWorldType = types[nextIdx].id;
+                syncConfigWorldTypeButton();
             };
         }
 
@@ -389,7 +419,8 @@ export function createWorldMenuUI(deps) {
                     await startGame(seed, null, null, 0, null, null, null, null, {
                         worldName,
                         gameMode: configSelectedGameMode,
-                        dimension: "overworld"
+                        dimension: "overworld",
+                        worldType: configSelectedWorldType
                     });
                 } catch (error) {
                     console.error("新規ワールド生成中にエラーが発生しました:", error);

@@ -31,6 +31,10 @@ const CUSTOM_COLLISION_CACHE = {
     chest: Object.freeze([createBox(0.0625, 0, 0.0625, 0.9375, 0.875, 0.9375)]),
     bed: Object.freeze([createBox(0, 0, 0, 1, 9 / 16, 1)]),
     farmland: Object.freeze([createBox(0, 0, 0, 1, 15 / 16, 1)]),
+    enchanting_table: Object.freeze([createBox(0, 0, 0, 1, 12 / 16, 1)]),
+    flower_pot: Object.freeze([createBox(5 / 16, 0, 5 / 16, 11 / 16, 6 / 16, 11 / 16)]),
+    // Java Edition SoulSandBlock.COLLISION_SHAPE: Block.box(0, 0, 0, 16, 14, 16)
+    soul_sand: Object.freeze([createBox(0, 0, 0, 1, 14 / 16, 1)]),
     // Java Edition CactusBlock.COLLISION_SHAPE: Block.box(1, 0, 1, 15, 15, 15)
     cactus: Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)])
 };
@@ -253,6 +257,40 @@ const HOPPER_SELECTION_BOXES = Object.freeze([
 const RAIL_FLAT_SELECTION_BOX = Object.freeze([createBox(0, 0, 0, 1, 2 / 16, 1)]);
 const RAIL_SLOPE_SELECTION_BOX = Object.freeze([createBox(0, 0, 0, 1, 8 / 16, 1)]);
 
+// Java Edition EndPortalFrameBlock 準拠: 0=アイ無し(高さ13/16), 1=アイ有り(台座+突起)
+const END_PORTAL_FRAME_BOXES = Object.freeze([
+    Object.freeze([createBox(0, 0, 0, 1, 13 / 16, 1)]),
+    Object.freeze([
+        createBox(0, 0, 0, 1, 13 / 16, 1),
+        createBox(4 / 16, 13 / 16, 4 / 16, 12 / 16, 1, 12 / 16)
+    ])
+]);
+
+// Java Edition TripWireHookBlock 準拠 4方向選択枠 (0:north/+Z壁, 1:east/-X壁, 2:south/-Z壁, 3:west/+X壁)
+const TRIPWIRE_HOOK_SELECTION_BOXES = Object.freeze([
+    Object.freeze([createBox(5 / 16, 0, 10 / 16, 11 / 16, 10 / 16, 1)]),
+    Object.freeze([createBox(0, 0, 5 / 16, 6 / 16, 10 / 16, 11 / 16)]),
+    Object.freeze([createBox(5 / 16, 0, 0, 11 / 16, 10 / 16, 6 / 16)]),
+    Object.freeze([createBox(10 / 16, 0, 5 / 16, 1, 10 / 16, 11 / 16)])
+]);
+
+// Java Edition TripWireBlock 準拠選択枠 (0:未接続 0..8/16, 1:接続済 1/16..2.5/16)
+const TRIPWIRE_SELECTION_BOXES = Object.freeze([
+    Object.freeze([createBox(0, 0, 0, 1, 8 / 16, 1)]),
+    Object.freeze([createBox(0, 1 / 16, 0, 1, 2.5 / 16, 1)])
+]);
+
+// Java Edition 1.10 NetherPortalBlock 準拠選択枠 (0:axis=x, 1:axis=z)
+const NETHER_PORTAL_SELECTION_BOXES = Object.freeze([
+    Object.freeze([createBox(0, 0, 6 / 16, 1, 1, 10 / 16)]),
+    Object.freeze([createBox(6 / 16, 0, 0, 10 / 16, 1, 1)])
+]);
+
+// Java Edition 1.10 BlockEndPortal 準拠選択枠 (高さ 12/16)
+const END_PORTAL_SELECTION_BOXES = Object.freeze([
+    createBox(0, 0, 0, 1, 12 / 16, 1)
+]);
+
 export function getCollisionBoxesReadOnly(type, meta = 0) {
     if (type === "fence") return FENCE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "fence_gate") return FENCE_GATE_COLLISION_BOXES[meta & 7];
@@ -260,6 +298,7 @@ export function getCollisionBoxesReadOnly(type, meta = 0) {
     if (type === "pane") return PANE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "chest") return CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0];
     if (type === "snow_layer") return SNOW_LAYER_COLLISION_BOXES[meta & 7];
+    if (type === "end_portal_frame") return END_PORTAL_FRAME_BOXES[(meta >> 2) & 1];
     const byMeta = CUSTOM_COLLISION_BY_META[type];
     if (byMeta) {
         const idx = (meta >= 0 && meta < byMeta.length) ? meta : 0;
@@ -289,6 +328,14 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "chest") return CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0];
     if (preset === "bed") return CUSTOM_COLLISION_CACHE.bed;
     if (preset === "farmland") return CUSTOM_COLLISION_CACHE.farmland;
+    if (preset === "enchanting_table") return CUSTOM_COLLISION_CACHE.enchanting_table;
+    if (preset === "flower_pot") return CUSTOM_COLLISION_CACHE.flower_pot;
+    if (preset === "end_portal_frame") return END_PORTAL_FRAME_BOXES[(meta >> 2) & 1];
+    if (preset === "tripwire_hook") return TRIPWIRE_HOOK_SELECTION_BOXES[meta & 3];
+    if (preset === "tripwire") return TRIPWIRE_SELECTION_BOXES[(meta >> 1) & 1];
+    if (preset === "nether_portal") return NETHER_PORTAL_SELECTION_BOXES[meta & 1];
+    if (preset === "end_portal") return END_PORTAL_SELECTION_BOXES;
+    if (preset === "soul_sand") return DEFAULT_BOX_ARRAY;
     if (preset === "crop") return CROP_SELECTION_BOXES[meta & 7];
     if (preset === "snow_layer") return SNOW_LAYER_SELECTION_BOXES[meta & 7];
     if (preset === "cactus") return CACTUS_SELECTION_BOXES;

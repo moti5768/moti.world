@@ -15,12 +15,17 @@ import { packSparseLight, unpackSparseLight } from './sparse_chunk.js';
    ====================================================== */
 
 export const LIGHT_LEVEL_FACTORS = new Float32Array(16);
-for (let i = 0; i <= 15; i++) {
-    // Java Edition DimensionType#fillBrightnessRamp (Overworld: ambientLight = 0.0)
-    // ※明るさスライダー(0%〜100%)に応じた notGamma 補正はシェーダー側でリアルタイム適用する
-    const f = i / 15.0;
-    LIGHT_LEVEL_FACTORS[i] = f / (4.0 - 3.0 * f);
+
+export function setDimensionAmbientLight(ambientLight = 0.0) {
+    const amb = Math.max(0.0, Math.min(0.5, Number(ambientLight) || 0.0));
+    for (let i = 0; i <= 15; i++) {
+        // Java Edition DimensionType#fillBrightnessRamp 完全準拠
+        const f = i / 15.0;
+        const base = f / (4.0 - 3.0 * f);
+        LIGHT_LEVEL_FACTORS[i] = amb + (1.0 - amb) * base;
+    }
 }
+setDimensionAmbientLight(0.0);
 
 /**
  * Java Edition LightTexture#updateLightTexture 準拠のガンマ補間 (gamma: 0.0=暗い 〜 1.0=明るい)

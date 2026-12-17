@@ -123,7 +123,7 @@ export function createChunkWorkerPools(deps) {
         let prewarmOnProgress = null;
         let prewarmResolve = null;
 
-        function buildInitPayload(seed) {
+        function buildInitPayload(seed, dimension = "overworld", worldType = "default") {
             const biomes = [];
             for (let i = 0; i < BIOME_COUNT; i++) {
                 const b = BIOME_CONFIG[i];
@@ -142,6 +142,8 @@ export function createChunkWorkerPools(deps) {
                 type: "init",
                 gen: generation,
                 seed: seed >>> 0,
+                dimension,
+                worldType,
                 seaLevel: SEA_LEVEL,
                 biomes,
                 blockIds: {
@@ -165,7 +167,13 @@ export function createChunkWorkerPools(deps) {
                     REDSTONE_ORE: BLOCK_TYPES.REDSTONE_ORE,
                     DIAMOND_ORE: BLOCK_TYPES.DIAMOND_ORE,
                     LAPIS_ORE: BLOCK_TYPES.LAPIS_ORE,
-                    EMERALD_ORE: BLOCK_TYPES.EMERALD_ORE
+                    EMERALD_ORE: BLOCK_TYPES.EMERALD_ORE,
+                    NETHERRACK: BLOCK_TYPES.NETHERRACK,
+                    SOUL_SAND: BLOCK_TYPES.SOUL_SAND,
+                    NETHER_BRICK: BLOCK_TYPES.NETHER_BRICK,
+                    GLOWSTONE: BLOCK_TYPES.GLOWSTONE,
+                    END_STONE: BLOCK_TYPES.END_STONE,
+                    OBSIDIAN: BLOCK_TYPES.OBSIDIAN
                 }
             };
         }
@@ -374,7 +382,7 @@ export function createChunkWorkerPools(deps) {
         }
 
         return {
-            reset(seed) {
+            reset(seed, dimension = "overworld", worldType = "default") {
                 generation++;
                 inFlight.clear();
                 pendingMap.clear();
@@ -387,7 +395,7 @@ export function createChunkWorkerPools(deps) {
                 }
                 ensureWorkers();
                 if (!available) return;
-                const payload = buildInitPayload(seed);
+                const payload = buildInitPayload(seed, dimension, worldType);
                 for (let i = 0; i < workers.length; i++) {
                     workers[i].postMessage(payload);
                 }
@@ -1121,7 +1129,7 @@ export function createChunkWorkerPools(deps) {
         const inFlight = new Set();
         const workerBaseKeys = new Set();
 
-        function buildInitPayload(seed) {
+        function buildInitPayload(seed, dimension = "overworld", worldType = "default") {
             const biomes = [];
             for (let i = 0; i < BIOME_COUNT; i++) {
                 const b = BIOME_CONFIG[i];
@@ -1153,7 +1161,7 @@ export function createChunkWorkerPools(deps) {
             const nonSurfaceTbl = new Uint8Array(MAX_BLOCK_IDS);
 
             const repIds = [
-                BLOCK_TYPES.LEAVES_OAK, BLOCK_TYPES.LEAVES_BIRCH,
+                BLOCK_TYPES.LEAVES_OAK, BLOCK_TYPES.LEAVES_BIRCH, BLOCK_TYPES.LEAVES_SPRUCE,
                 BLOCK_TYPES.TALLGRASS, BLOCK_TYPES.FLOWER, BLOCK_TYPES.FLOWER_ROSE,
                 BLOCK_TYPES.MUSHROOM_RED, BLOCK_TYPES.MUSHROOM_BROWN, BLOCK_TYPES.DEADBUSH,
                 BLOCK_TYPES.SNOW_LAYER, BLOCK_TYPES.VINE
@@ -1165,6 +1173,7 @@ export function createChunkWorkerPools(deps) {
             const skipIds = [
                 BLOCK_TYPES.LEAVES_OAK, BLOCK_TYPES.LOG_OAK,
                 BLOCK_TYPES.LEAVES_BIRCH, BLOCK_TYPES.LOG_BIRCH,
+                BLOCK_TYPES.LEAVES_SPRUCE, BLOCK_TYPES.LOG_SPRUCE,
                 BLOCK_TYPES.MUSHROOM_BLOCK_RED, BLOCK_TYPES.MUSHROOM_BLOCK_BROWN, BLOCK_TYPES.MUSHROOM_STEM,
                 BLOCK_TYPES.TALLGRASS, BLOCK_TYPES.FLOWER, BLOCK_TYPES.FLOWER_ROSE,
                 BLOCK_TYPES.MUSHROOM_RED, BLOCK_TYPES.MUSHROOM_BROWN, BLOCK_TYPES.DEADBUSH,
@@ -1203,7 +1212,7 @@ export function createChunkWorkerPools(deps) {
             };
 
             const logAxisRaw = {};
-            const logIds = [BLOCK_TYPES.LOG_OAK, BLOCK_TYPES.LOG_BIRCH];
+            const logIds = [BLOCK_TYPES.LOG_OAK, BLOCK_TYPES.LOG_BIRCH, BLOCK_TYPES.LOG_SPRUCE];
             for (let i = 0; i < logIds.length; i++) {
                 const lid = logIds[i];
                 if (lid > 0) {
@@ -1271,6 +1280,8 @@ export function createChunkWorkerPools(deps) {
                     type: "init",
                     gen: generation,
                     seed: seed >>> 0,
+                    dimension,
+                    worldType,
                     seaLevel: SEA_LEVEL,
                     blockTypes: { ...BLOCK_TYPES },
                     biomes,
@@ -1448,14 +1459,14 @@ export function createChunkWorkerPools(deps) {
         }
 
         return {
-            reset(seed) {
+            reset(seed, dimension = "overworld", worldType = "default") {
                 generation++;
                 inFlight.clear();
                 workerBaseKeys.clear();
                 sparseVoxelRelay.clear();
                 ensureWorker();
                 if (!available || !worker) return;
-                const { msg, transferables } = buildInitPayload(seed);
+                const { msg, transferables } = buildInitPayload(seed, dimension, worldType);
                 worker.postMessage(msg, transferables);
             },
 

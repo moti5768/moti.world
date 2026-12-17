@@ -261,8 +261,29 @@ const ITEM_NAME_ALIASES = Object.freeze({
     sugar: "SUGAR",
     paper: "PAPER",
     book: "BOOK",
-    bookshelf: "BOOKSHELF"
+    bookshelf: "BOOKSHELF",
+    stone_bricks: "STONE_BRICKS",
+    stonebrick: "STONE_BRICKS",
+    mossy_stone_bricks: "MOSSY_STONE_BRICKS",
+    cracked_stone_bricks: "CRACKED_STONE_BRICKS",
+    chiseled_stone_bricks: "CHISELED_STONE_BRICKS",
+    netherrack: "NETHERRACK",
+    soul_sand: "SOUL_SAND",
+    nether_brick: "NETHER_BRICK",
+    nether_bricks: "NETHER_BRICK",
+    end_stone: "END_STONE",
+    jukebox: "JUKEBOX",
+    enchanting_table: "ENCHANTING_TABLE",
+    enchantment_table: "ENCHANTING_TABLE",
+    end_portal_frame: "END_PORTAL_FRAME",
+    flower_pot: "FLOWER_POT",
+    tripwire_hook: "TRIPWIRE_HOOK",
+    tripwire: "TRIPWIRE",
+    nether_portal: "NETHER_PORTAL",
+    portal: "NETHER_PORTAL",
+    end_portal: "END_PORTAL"
 });
+
 function stripNamespace(str) {
     if (typeof str !== "string") return "";
     const trimmed = str.trim().toLowerCase();
@@ -511,7 +532,9 @@ export function createLootTableEngine(deps) {
             bid === BLOCK_TYPES.FIRE ||
             bid === BLOCK_TYPES.PISTON_HEAD ||
             bid === BLOCK_TYPES.GLASS ||
-            bid === BLOCK_TYPES.GLASS_PANE
+            bid === BLOCK_TYPES.GLASS_PANE ||
+            (BLOCK_TYPES.NETHER_PORTAL && bid === BLOCK_TYPES.NETHER_PORTAL) ||
+            (BLOCK_TYPES.END_PORTAL && bid === BLOCK_TYPES.END_PORTAL)
         ) {
             return [];
         }
@@ -590,6 +613,39 @@ export function createLootTableEngine(deps) {
             return [{ blockId: BLOCK_TYPES.BOOK, key: "BOOK", count: 3 }];
         }
 
+        if (BLOCK_TYPES.FLOWER_POT && bid === BLOCK_TYPES.FLOWER_POT) {
+            const potDrops = [{ blockId: bid, key: "FLOWER_POT", count: 1 }];
+            const content = hasBlockStateProp(bid, "content")
+                ? getBlockStateProp(bid, meta, "content")
+                : "empty";
+            if (content && content !== "empty") {
+                const plantKeyMap = {
+                    flower: "FLOWER",
+                    flower_rose: "FLOWER_ROSE",
+                    blue_orchid: "FLOWER_BLUE_ORCHID",
+                    allium: "FLOWER_ALLIUM",
+                    houstonia: "FLOWER_HOUSTONIA",
+                    tulip_red: "FLOWER_TULIP_RED",
+                    tulip_orange: "FLOWER_TULIP_ORANGE",
+                    tulip_white: "FLOWER_TULIP_WHITE",
+                    tulip_pink: "FLOWER_TULIP_PINK",
+                    oxeye_daisy: "FLOWER_OXEYE_DAISY",
+                    fern: "FERN",
+                    sapling_oak: "SAPLING_OAK",
+                    sapling_birch: "SAPLING_BIRCH",
+                    sapling_spruce: "SAPLING_SPRUCE",
+                    mushroom_red: "MUSHROOM_RED",
+                    mushroom_brown: "MUSHROOM_BROWN",
+                    deadbush: "DEADBUSH",
+                    cactus: "CACTUS"
+                };
+                const pKey = plantKeyMap[content];
+                const pId = pKey ? keyToId(pKey) : 0;
+                if (pId > 0) potDrops.push({ blockId: pId, key: pKey, count: 1 });
+            }
+            return potDrops;
+        }
+
         if (BLOCK_TYPES.FARMLAND && bid === BLOCK_TYPES.FARMLAND && BLOCK_TYPES.DIRT) {
             return [{ blockId: BLOCK_TYPES.DIRT, key: "DIRT", count: 1 }];
         }
@@ -623,6 +679,9 @@ export function createLootTableEngine(deps) {
                 ? BLOCK_TYPES.MUSHROOM_RED
                 : BLOCK_TYPES.MUSHROOM_BROWN;
             return [{ blockId: dropId, key: idToKey(dropId), count }];
+        }
+        if (BLOCK_TYPES.TRIPWIRE && bid === BLOCK_TYPES.TRIPWIRE && BLOCK_TYPES.STRING) {
+            return [{ blockId: BLOCK_TYPES.STRING, key: "STRING", count: 1 }];
         }
         if (bid === BLOCK_TYPES.REDSTONE_REPEATER_ON) {
             const rep = BLOCK_TYPES.REDSTONE_REPEATER;

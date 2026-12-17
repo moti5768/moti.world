@@ -693,6 +693,63 @@ export function createRecipeEngine(deps) {
             }
         }
 
+        // 19. エンチャント台・ジュークボックス・石レンガ・フラワーポット（Java Edition 準拠）
+        const extraBlockRecipes = [
+            {
+                id: "builtin_enchanting_table",
+                type: "crafting_shaped",
+                pattern: [" B ", "DOD", "OOO"],
+                key: { B: "BOOK", D: "DIAMOND", O: "OBSIDIAN" },
+                result: { key: "ENCHANTING_TABLE", count: 1 }
+            },
+            {
+                id: "builtin_jukebox",
+                type: "crafting_shaped",
+                pattern: ["PPP", "PDP", "PPP"],
+                key: { P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"], D: "DIAMOND" },
+                result: { key: "JUKEBOX", count: 1 }
+            },
+            {
+                id: "builtin_stone_bricks",
+                type: "crafting_shaped",
+                pattern: ["SS", "SS"],
+                key: { S: "STONE" },
+                result: { key: "STONE_BRICKS", count: 4 }
+            },
+            {
+                id: "builtin_mossy_stone_bricks",
+                type: "crafting_shapeless",
+                ingredients: ["STONE_BRICKS", "VINE"],
+                result: { key: "MOSSY_STONE_BRICKS", count: 1 }
+            },
+            {
+                id: "builtin_flower_pot",
+                type: "crafting_shaped",
+                pattern: ["B B", " B "],
+                key: { B: ["BRICK_ITEM", "BRICK"] },
+                result: { key: "FLOWER_POT", count: 1 }
+            },
+            {
+                id: "builtin_tripwire_hook",
+                type: "crafting_shaped",
+                pattern: ["I", "S", "P"],
+                key: { I: "IRON_INGOT", S: "STICK", P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"] },
+                result: { key: "TRIPWIRE_HOOK", count: 2 }
+            }
+        ];
+        for (let i = 0; i < extraBlockRecipes.length; i++) {
+            if (registerRecipe(extraBlockRecipes[i])) added++;
+        }
+        if (!smeltingMap.has("STONE_BRICKS")) {
+            if (registerSmeltingRecipe({
+                id: "builtin_smelt_cracked_stone_bricks",
+                ingredient: "STONE_BRICKS",
+                result: "CRACKED_STONE_BRICKS",
+                experience: 0.1,
+                cookingTime: 200
+            })) added++;
+        }
+
         return added;
     }
 

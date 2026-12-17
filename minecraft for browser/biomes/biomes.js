@@ -16,7 +16,9 @@ export const BIOME_TYPES = {
     RIVER: BETA18_IDS.RIVER,                 // 5
     OCEAN: BETA18_IDS.OCEAN,                 // 6
     SWAMPLAND: BETA18_IDS.SWAMPLAND,         // 7
-    FLOWER_FOREST: BETA18_IDS.FLOWER_FOREST  // 8
+    FLOWER_FOREST: BETA18_IDS.FLOWER_FOREST, // 8
+    NETHER: 9,                               // 9 (旧ネザー Hell)
+    THE_END: 10                              // 10 (ジ・エンド Sky)
 };
 
 /**
@@ -167,6 +169,38 @@ export const BIOME_CONFIG = {
         noiseScale: 0.012,
         grassColor: 0x79C05A,
         foliageColor: 0x59AE30,
+        waterColor: 0x3F76E4
+    },
+    [BIOME_TYPES.NETHER]: {
+        id: 9,
+        name: 'Hell',
+        temperature: 2.0,
+        hasPrecipitation: false,
+        topBlock: BLOCK_TYPES.NETHERRACK || BLOCK_TYPES.STONE,
+        fillerBlock: BLOCK_TYPES.NETHERRACK || BLOCK_TYPES.STONE,
+        minHeight: 0.1,
+        maxHeight: 0.2,
+        baseHeight: 64,
+        heightVariation: 0,
+        noiseScale: 0.01,
+        grassColor: 0x90814D,
+        foliageColor: 0x90814D,
+        waterColor: 0x3F76E4
+    },
+    [BIOME_TYPES.THE_END]: {
+        id: 10,
+        name: 'The End',
+        temperature: 0.5,
+        hasPrecipitation: false,
+        topBlock: BLOCK_TYPES.END_STONE || BLOCK_TYPES.STONE,
+        fillerBlock: BLOCK_TYPES.END_STONE || BLOCK_TYPES.STONE,
+        minHeight: 0.1,
+        maxHeight: 0.2,
+        baseHeight: 56,
+        heightVariation: 0,
+        noiseScale: 0.01,
+        grassColor: 0x8EB971,
+        foliageColor: 0x71A74D,
         waterColor: 0x3F76E4
     }
 };

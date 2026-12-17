@@ -1,7 +1,20 @@
 "use strict";
-import { getBlockStateProp, setBlockStateProp } from '../../blockstate.js';
+import {
+    getBlockStateProp,
+    setBlockStateProp,
+    getRawBlockId,
+    getRawLocalState,
+    packRawBlock
+} from '../../blockstate.js';
 import { getCustomCollision } from '../collision.js';
-import { defineBlocks } from '../registry.js';
+import {
+    BLOCK_TYPES,
+    SUPPORT_TYPES,
+    canSupportSide,
+    defineBlocks,
+    registerPlacementRule
+} from '../registry.js';
+import { FACING_4, DIR4_DX, DIR4_DZ } from './shared.js';
 
 function buttonBlock(name, pressTicks, options = {}) {
     return {
@@ -303,4 +316,348 @@ defineBlocks({
     OAK_BUTTON: buttonBlock("oak_button", 30, { arrowsCanPress: true }),
     STONE_PRESSURE_PLATE: pressurePlateBlock("stone_pressure_plate", 20),
     OAK_PRESSURE_PLATE: pressurePlateBlock("oak_pressure_plate", 20)
+});
+
+// ======================================================
+// トリップワイヤーフック＆トリップワイヤー (Java Edition 1.10 準拠)
+// ======================================================
+const TRIPWIRE_MAX_SPAN = 42; // 間に最大40個の糸 + 41マス目に対向フック
+
+registerPlacementRule("tripwire_hook", (cfg, camDir, rawNormal) => {
+    if (!rawNormal || Math.abs(rawNormal.y) > 0.5) return -1;
+    let facing = null;
+    if (rawNormal.z < -0.5) facing = 'north';
+    else if (rawNormal.x > 0.5) facing = 'east';
+    else if (rawNormal.z > 0.5) facing = 'south';
+    else if (rawNormal.x < -0.5) facing = 'west';
+    if (!facing) return -1;
+    return setBlockStateProp(cfg.id, 0, "facing", facing);
+});
+
+function writeTripwireBlockSilent(x, y, z, raw, setBlock) {
+    if (typeof setBlock !== "function") return;
+    setBlock(x, y, z, raw, { notifyNC: false, notifyPP: true, notifyRedstone: false, notifyFluid: false });
+}
+
+function notifyHookNeighbors(hx, hy, hz, facingIdx, oldRaw, notifyRedstone) {
+    if (typeof notifyRedstone !== "function") return;
+    notifyRedstone(hx, hy, hz, oldRaw);
+    notifyRedstone(hx - DIR4_DX[facingIdx], hy, hz - DIR4_DZ[facingIdx], 0);
+}
+
+/**
+ * Java Edition 1.10 BlockTripWireHook#calculateState 準拠:
+ * フックから正面方向へ最大 41 マス走査し、対向フックと間の糸の attached / powered を一括同期
+ */
+function calculateTripwireHookState(hx, hy, hz, hookId, hookMeta, opts = null) {
+    const getRaw = opts && opts.getRaw;
+    const setBlock = opts && opts.setBlock;
+    if (typeof getRaw !== "function" || typeof setBlock !== "function") return;
+
+    const beingRemoved = !!(opts && opts.beingRemoved);
+    const triggeredByBreak = !!(opts && opts.triggeredByBreak);
+    const ignoreX = opts && Number.isInteger(opts.ignoreX) ? opts.ignoreX : 0x7FFFFFFF;
+    const ignoreZ = opts && Number.isInteger(opts.ignoreZ) ? opts.ignoreZ : 0x7FFFFFFF;
+    const scheduleTick = opts && opts.scheduleTick;
+    const notifyRedstone = opts && opts.notifyRedstone;
+
+    const fIdx = hookMeta & 3;
+    const dx = DIR4_DX[fIdx];
+    const dz = DIR4_DZ[fIdx];
+    const oppIdx = (fIdx + 2) & 3;
+
+    const wasAttached = !!getBlockStateProp(hookId, hookMeta, "attached");
+    const wasPowered = !!getBlockStateProp(hookId, hookMeta, "powered");
+
+    let canAttach = !beingRemoved;
+    let shouldPower = false;
+    let otherDist = 0;
+    const wireMetas = new Int16Array(TRIPWIRE_MAX_SPAN);
+    wireMetas.fill(-1);
+
+    for (let dist = 1; dist < TRIPWIRE_MAX_SPAN; dist++) {
+        const wx = hx + dx * dist;
+        const wz = hz + dz * dist;
+        if (wx === ignoreX && wz === ignoreZ) {
+            if (triggeredByBreak) shouldPower = true;
+            canAttach = false;
+            continue;
+        }
+        const raw = getRaw(wx, hy, wz);
+        if (raw <= 0) {
+            canAttach = false;
+            break;
+        }
+        const bid = getRawBlockId(raw);
+        if (bid === hookId) {
+            if ((getRawLocalState(raw) & 3) === oppIdx) {
+                otherDist = dist;
+            } else {
+                canAttach = false;
+            }
+            break;
+        }
+        if (bid === BLOCK_TYPES.TRIPWIRE) {
+            const wMeta = getRawLocalState(raw);
+            wireMetas[dist] = wMeta;
+            if (getBlockStateProp(bid, wMeta, "powered")) {
+                shouldPower = true;
+            }
+        } else {
+            canAttach = false;
+            break;
+        }
+    }
+
+    const nextAttached = canAttach && (otherDist > 1);
+    const nextPowered = (shouldPower && nextAttached) || (triggeredByBreak && wasAttached);
+
+    // 1. 対向フックの状態同期
+    if (otherDist > 1) {
+        const ox = hx + dx * otherDist;
+        const oz = hz + dz * otherDist;
+        const otherRaw = getRaw(ox, hy, oz);
+        if (otherRaw > 0 && getRawBlockId(otherRaw) === hookId) {
+            const otherOldMeta = getRawLocalState(otherRaw);
+            let otherNewMeta = setBlockStateProp(hookId, otherOldMeta, "attached", nextAttached);
+            otherNewMeta = setBlockStateProp(hookId, otherNewMeta, "powered", nextPowered);
+            if (otherNewMeta !== otherOldMeta) {
+                writeTripwireBlockSilent(ox, hy, oz, packRawBlock(hookId, otherNewMeta), setBlock);
+                notifyHookNeighbors(ox, hy, oz, oppIdx, otherRaw, notifyRedstone);
+            }
+            if (nextPowered && typeof scheduleTick === "function") {
+                scheduleTick(ox, hy, oz, 10, "redstone_device", 0, 0);
+            }
+        }
+    }
+
+    // 2. 間の糸の attached フラグを同期
+    const maxWireDist = otherDist > 0 ? otherDist : TRIPWIRE_MAX_SPAN;
+    for (let dist = 1; dist < maxWireDist; dist++) {
+        const wMeta = wireMetas[dist];
+        if (wMeta < 0) continue;
+        const curWireAttached = !!getBlockStateProp(BLOCK_TYPES.TRIPWIRE, wMeta, "attached");
+        if (curWireAttached !== nextAttached) {
+            const wx = hx + dx * dist;
+            const wz = hz + dz * dist;
+            const nextWireMeta = setBlockStateProp(BLOCK_TYPES.TRIPWIRE, wMeta, "attached", nextAttached);
+            writeTripwireBlockSilent(wx, hy, wz, packRawBlock(BLOCK_TYPES.TRIPWIRE, nextWireMeta), setBlock);
+        }
+    }
+
+    // 3. 自身フックの状態同期
+    if (!beingRemoved) {
+        let selfNewMeta = setBlockStateProp(hookId, hookMeta, "attached", nextAttached);
+        selfNewMeta = setBlockStateProp(hookId, selfNewMeta, "powered", nextPowered);
+        const selfOldRaw = packRawBlock(hookId, hookMeta);
+        if (selfNewMeta !== hookMeta) {
+            writeTripwireBlockSilent(hx, hy, hz, packRawBlock(hookId, selfNewMeta), setBlock);
+            notifyHookNeighbors(hx, hy, hz, fIdx, selfOldRaw, notifyRedstone);
+        } else if (wasPowered && !nextPowered) {
+            notifyHookNeighbors(hx, hy, hz, fIdx, selfOldRaw, notifyRedstone);
+        }
+        if (nextPowered && typeof scheduleTick === "function") {
+            scheduleTick(hx, hy, hz, 10, "redstone_device", 0, 0);
+        }
+    }
+}
+
+function notifyHooksFromWire(wx, wy, wz, opts) {
+    const getRaw = opts && opts.getRaw;
+    if (typeof getRaw !== "function" || !BLOCK_TYPES.TRIPWIRE_HOOK) return;
+
+    const hookId = BLOCK_TYPES.TRIPWIRE_HOOK;
+    const wireId = BLOCK_TYPES.TRIPWIRE;
+
+    for (let d = 0; d < 4; d++) {
+        const dx = DIR4_DX[d];
+        const dz = DIR4_DZ[d];
+        const oppIdx = (d + 2) & 3;
+        for (let dist = 1; dist < TRIPWIRE_MAX_SPAN; dist++) {
+            const nx = wx + dx * dist;
+            const nz = wz + dz * dist;
+            const raw = getRaw(nx, wy, nz);
+            if (raw <= 0) break;
+            const bid = getRawBlockId(raw);
+            if (bid === hookId) {
+                const hMeta = getRawLocalState(raw);
+                if ((hMeta & 3) === oppIdx) {
+                    calculateTripwireHookState(nx, wy, nz, hookId, hMeta, opts);
+                }
+                break;
+            }
+            if (bid !== wireId) break;
+        }
+    }
+}
+
+function computeTripwireConnections(wx, wy, wz, blockId, baseMeta, getRaw) {
+    const hookId = BLOCK_TYPES.TRIPWIRE_HOOK;
+    const checkDir = (dx, dz, expectHookFacingIdx) => {
+        const raw = getRaw(wx + dx, wy, wz + dz);
+        if (raw <= 0) return false;
+        const bid = getRawBlockId(raw);
+        if (bid === blockId) return true;
+        if (hookId && bid === hookId) {
+            return (getRawLocalState(raw) & 3) === expectHookFacingIdx;
+        }
+        return false;
+    };
+
+    let m = baseMeta;
+    m = setBlockStateProp(blockId, m, "north", checkDir(0, -1, 2)); // 北にある南向きフック
+    m = setBlockStateProp(blockId, m, "south", checkDir(0, 1, 0));  // 南にある北向きフック
+    m = setBlockStateProp(blockId, m, "east", checkDir(1, 0, 3));   // 東にある西向きフック
+    m = setBlockStateProp(blockId, m, "west", checkDir(-1, 0, 1));  // 西にある東向きフック
+    return m;
+}
+
+defineBlocks({
+    TRIPWIRE_HOOK: {
+        name: "tripwire_hook",
+        creativeTab: "redstone",
+        redstoneRole: "tripwire_hook",
+        redstoneDevice: true,
+        redstoneConductive: false,
+        redstoneConnectsWire: "all",
+        pistonPushReaction: "destroy",
+        properties: {
+            facing: FACING_4,
+            attached: { bool: true, shift: 2 },
+            powered: { bool: true, shift: 3 }
+        },
+        defaultState: { facing: "north", attached: false, powered: false },
+        previewState: { facing: "north", attached: false, powered: false },
+        placementRule: "tripwire_hook",
+        shapeMode: "raw",
+        transformMask: 0,
+        geometryType: "tripwire_hook",
+        selectionPreset: "tripwire_hook",
+        itemIcon: "textures/blocks/trip_wire_source.png",
+        collision: false,
+        transparent: true,
+        alphaCutout: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        hardness: 0.0,
+        textures: {
+            side: "textures/blocks/planks_oak.png",
+            top: "textures/blocks/stone.png",
+            bottom: "textures/blocks/trip_wire.png"
+        },
+        fallbackTexture: "textures/blocks/planks_oak.png",
+        canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn, getRawFn) => {
+            const fIdx = meta & 3;
+            const facingName = FACING_4[fIdx];
+            return canSupportSide(
+                wx - DIR4_DX[fIdx], wy, wz - DIR4_DZ[fIdx],
+                facingName, SUPPORT_TYPES.FULL, getBlockIdFn, getRawFn
+            );
+        },
+        onAfterPlace: ({ x, y, z, blockId, state, getRaw, setBlock, scheduleTick, notifyRedstone }) => {
+            calculateTripwireHookState(x, y, z, blockId, state, {
+                getRaw, setBlock, scheduleTick, notifyRedstone
+            });
+        },
+        onDestroy: ({ x, y, z, blockId, state, getRaw, setBlock, scheduleTick, notifyRedstone }) => {
+            calculateTripwireHookState(x, y, z, blockId, state, {
+                beingRemoved: true, getRaw, setBlock, scheduleTick, notifyRedstone
+            });
+        },
+        onScheduledTick: ({ x, y, z, id, meta, getRaw, setWorldBlock, scheduleTick, engine }) => {
+            calculateTripwireHookState(x, y, z, id, meta, {
+                getRaw,
+                setBlock: setWorldBlock,
+                scheduleTick,
+                notifyRedstone: (wx, wy, wz, prevRaw) => engine.onBlockChanged(wx, wy, wz, prevRaw)
+            });
+            return false;
+        }
+    },
+
+    TRIPWIRE: {
+        name: "tripwire",
+        itemdisplay: false,
+        creativeTab: "redstone",
+        redstoneRole: "tripwire",
+        redstoneDevice: true,
+        redstoneConductive: false,
+        redstoneConnectsWire: false,
+        pistonPushReaction: "destroy",
+        properties: {
+            powered: { bool: true, shift: 0 },
+            attached: { bool: true, shift: 1 },
+            north: { bool: true, shift: 2 },
+            south: { bool: true, shift: 3 },
+            east: { bool: true, shift: 4 },
+            west: { bool: true, shift: 5 }
+        },
+        defaultState: { powered: false, attached: false, north: false, south: false, east: false, west: false },
+        previewState: { powered: false, attached: true, north: true, south: true, east: false, west: false },
+        placementRule: "default_state",
+        shapeMode: "raw",
+        transformMask: 0,
+        geometryType: "tripwire",
+        selectionPreset: "tripwire",
+        collision: false,
+        transparent: true,
+        alphaCutout: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        hardness: 0.0,
+        textures: { all: "textures/blocks/trip_wire.png" },
+        fallbackTexture: "textures/blocks/wool_colored_white.png",
+        onPlace: ({ x, y, z, blockId, state, getRaw }) =>
+            computeTripwireConnections(x, y, z, blockId, state, getRaw),
+        onAfterPlace: ({ x, y, z, getRaw, setBlock, scheduleTick, notifyRedstone }) => {
+            notifyHooksFromWire(x, y, z, { getRaw, setBlock, scheduleTick, notifyRedstone });
+        },
+        onNeighborChange: ({ x, y, z, blockId, state, getRaw }) => {
+            const nextMeta = computeTripwireConnections(x, y, z, blockId, state, getRaw);
+            return nextMeta !== state ? nextMeta : null;
+        },
+        onDestroy: ({ x, y, z, state, withShears, getRaw, setBlock, scheduleTick, notifyRedstone }) => {
+            const wasAttached = !!getBlockStateProp(BLOCK_TYPES.TRIPWIRE, state, "attached");
+            if (!wasAttached) return;
+            notifyHooksFromWire(x, y, z, {
+                ignoreX: x,
+                ignoreZ: z,
+                triggeredByBreak: !withShears,
+                getRaw,
+                setBlock,
+                scheduleTick,
+                notifyRedstone
+            });
+        },
+        onEntityStep: ({ x, y, z, blockId, state, setState, scheduleTick, getRaw, setBlock, scheduleAt, notifyRedstone }) => {
+            if (!getBlockStateProp(blockId, state, "powered")) {
+                setState(setBlockStateProp(blockId, state, "powered", true));
+                scheduleTick(10, "redstone_device", 0, 0);
+                notifyHooksFromWire(x, y, z, {
+                    getRaw,
+                    setBlock,
+                    scheduleTick: scheduleAt,
+                    notifyRedstone
+                });
+            }
+        },
+        onScheduledTick: ({ x, y, z, id, meta, getRaw, setBlock, setWorldBlock, scheduleTick, isEntityOnBlock, engine }) => {
+            if (!getBlockStateProp(id, meta, "powered")) return false;
+            if (isEntityOnBlock(x, y, z)) {
+                scheduleTick(x, y, z, 10, "redstone_device", 0, 0);
+                return false;
+            }
+            const nextMeta = setBlockStateProp(id, meta, "powered", false);
+            setBlock(x, y, z, packRawBlock(id, nextMeta));
+            notifyHooksFromWire(x, y, z, {
+                getRaw,
+                setBlock: setWorldBlock,
+                scheduleTick,
+                notifyRedstone: (wx, wy, wz, prevRaw) => engine.onBlockChanged(wx, wy, wz, prevRaw)
+            });
+            return false;
+        }
+    }
 });

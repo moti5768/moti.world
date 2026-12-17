@@ -6,8 +6,9 @@ import {
     getRawLocalState
 } from '../../blockstate.js';
 import { getCustomCollision, getFenceCollisionBoxes, getPaneCollisionBoxes } from '../collision.js';
-import { defineBlocks, getBlockConfiguration, registerPlacementRule } from '../registry.js';
+import { BLOCK_TYPES, defineBlocks, getBlockConfiguration, registerPlacementRule } from '../registry.js';
 import { FACING_4, DIR4_DX, DIR4_DZ, getHorizontalFacingIdx, isUpperHalfClick } from './shared.js';
+import { clearConnectedNetherPortal, activateOrClearEndPortal } from '../../world/portal_system.js';
 
 const cube = (name, texture, extra = null) => ({
     name,
@@ -363,5 +364,294 @@ defineBlocks({
         lightOpacity: 1,
         cullAdjacentFaces: true,
         screenFill: false
+    }
+});
+
+// 4方向向き配置ルール（エンドポータルフレーム等用）
+registerPlacementRule("horizontal_facing_opposite", (cfg, camDir) => {
+    const facingIdx = (getHorizontalFacingIdx(camDir) + 2) & 3;
+    return setBlockStateProp(cfg.id, 0, "facing", FACING_4[facingIdx]);
+});
+
+// フラワーポットに植えられる植物一覧（インデックス 0..18 が geometry_builders.js と完全一致）
+export const FLOWER_POT_ENTRIES = Object.freeze([
+    { state: "empty", key: null, texture: "textures/blocks/flower_pot.png" },
+    { state: "flower", key: "FLOWER", texture: "textures/blocks/flower.png" },
+    { state: "flower_rose", key: "FLOWER_ROSE", texture: "textures/blocks/flower_rose.png" },
+    { state: "blue_orchid", key: "FLOWER_BLUE_ORCHID", texture: "textures/blocks/flower_blue_orchid.png" },
+    { state: "allium", key: "FLOWER_ALLIUM", texture: "textures/blocks/flower_allium.png" },
+    { state: "houstonia", key: "FLOWER_HOUSTONIA", texture: "textures/blocks/flower_houstonia.png" },
+    { state: "tulip_red", key: "FLOWER_TULIP_RED", texture: "textures/blocks/flower_tulip_red.png" },
+    { state: "tulip_orange", key: "FLOWER_TULIP_ORANGE", texture: "textures/blocks/flower_tulip_orange.png" },
+    { state: "tulip_white", key: "FLOWER_TULIP_WHITE", texture: "textures/blocks/flower_tulip_white.png" },
+    { state: "tulip_pink", key: "FLOWER_TULIP_PINK", texture: "textures/blocks/flower_tulip_pink.png" },
+    { state: "oxeye_daisy", key: "FLOWER_OXEYE_DAISY", texture: "textures/blocks/flower_oxeye_daisy.png" },
+    { state: "fern", key: "FERN", texture: "textures/blocks/fern.png" },
+    { state: "sapling_oak", key: "SAPLING_OAK", texture: "textures/blocks/sapling_oak.png" },
+    { state: "sapling_birch", key: "SAPLING_BIRCH", texture: "textures/blocks/sapling_birch.png" },
+    { state: "sapling_spruce", key: "SAPLING_SPRUCE", texture: "textures/blocks/sapling_spruce.png" },
+    { state: "mushroom_red", key: "MUSHROOM_RED", texture: "textures/blocks/mushroom_red.png" },
+    { state: "mushroom_brown", key: "MUSHROOM_BROWN", texture: "textures/blocks/mushroom_brown.png" },
+    { state: "deadbush", key: "DEADBUSH", texture: "textures/blocks/deadbush.png" },
+    { state: "cactus", key: "CACTUS", texture: "textures/blocks/cactus_side.tga" }
+]);
+
+const FLOWER_POT_VARIANTS = {};
+for (let i = 0; i < FLOWER_POT_ENTRIES.length; i++) {
+    const e = FLOWER_POT_ENTRIES[i];
+    FLOWER_POT_VARIANTS[`content=${e.state}`] = {
+        textures: {
+            side: "textures/blocks/flower_pot.png",
+            bottom: "textures/blocks/dirt.png",
+            top: e.texture
+        }
+    };
+}
+
+defineBlocks({
+    STONE_BRICKS: cube("stone_bricks", "textures/blocks/stonebrick.png", {
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/stone.png"
+    }),
+    MOSSY_STONE_BRICKS: cube("mossy_stone_bricks", "textures/blocks/stonebrick_mossy.png", {
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/cobblestone_mossy.png"
+    }),
+    CRACKED_STONE_BRICKS: cube("cracked_stone_bricks", "textures/blocks/stonebrick_cracked.png", {
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/stonebrick.png"
+    }),
+    CHISELED_STONE_BRICKS: cube("chiseled_stone_bricks", "textures/blocks/stonebrick_carved.png", {
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/stonebrick.png"
+    }),
+    NETHERRACK: cube("netherrack", "textures/blocks/netherrack.png", {
+        creativeTab: "natural",
+        hardness: 0.4,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/cobblestone.png"
+    }),
+    SOUL_SAND: {
+        name: "soul_sand",
+        creativeTab: "natural",
+        hardness: 0.5,
+        harvestTool: "shovel",
+        requiresTool: false,
+        minToolTier: 0,
+        geometryType: "soul_sand",
+        collision: true,
+        customCollision: () => getCustomCollision("soul_sand"),
+        textures: { all: "textures/blocks/soul_sand.png" },
+        fallbackTexture: "textures/blocks/dirt.png"
+    },
+    NETHER_BRICK: cube("nether_brick", "textures/blocks/nether_brick.png", {
+        hardness: 2.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/brick.png"
+    }),
+    END_STONE: cube("end_stone", "textures/blocks/end_stone.png", {
+        creativeTab: "natural",
+        hardness: 3.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/sandstone_normal.png"
+    }),
+    JUKEBOX: {
+        name: "jukebox",
+        creativeTab: "functional",
+        hardness: 2.0,
+        harvestTool: "axe",
+        requiresTool: false,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/jukebox_top.png",
+            bottom: "textures/blocks/jukebox_side.png",
+            side: "textures/blocks/jukebox_side.png"
+        },
+        fallbackTexture: "textures/blocks/planks_oak.png"
+    },
+    ENCHANTING_TABLE: {
+        name: "enchanting_table",
+        creativeTab: "functional",
+        hardness: 5.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        pistonPushReaction: "block",
+        geometryType: "enchanting_table",
+        collision: true,
+        customCollision: () => getCustomCollision("enchanting_table"),
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        textures: {
+            top: "textures/blocks/enchanting_table_top.png",
+            bottom: "textures/blocks/enchanting_table_bottom.png",
+            side: "textures/blocks/enchanting_table_side.png"
+        },
+        fallbackTexture: "textures/blocks/obsidian.png"
+    },
+    END_PORTAL_FRAME: {
+        name: "end_portal_frame",
+        creativeTab: "functional",
+        hardness: -1,
+        pistonPushReaction: "block",
+        properties: {
+            facing: FACING_4,
+            eye: false
+        },
+        defaultState: { facing: "north", eye: false },
+        previewState: { facing: "north", eye: false },
+        placementRule: "horizontal_facing_opposite",
+        shapeMode: "raw",
+        geometryType: "end_portal_frame",
+        collision: true,
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        textures: {
+            top: "textures/blocks/endframe_top.png",
+            bottom: "textures/blocks/end_stone.png",
+            side: "textures/blocks/endframe_side.png",
+            south: "textures/blocks/endframe_eye.png",
+            front: "textures/blocks/endframe_eye.png",
+            north: "textures/blocks/endframe_eye.png",
+            back: "textures/blocks/endframe_eye.png"
+        },
+        fallbackTexture: "textures/blocks/end_stone.png",
+        onInteract: ({ x, y, z, blockId, state, getRaw, setBlock }) => {
+            const nextEye = !getBlockStateProp(blockId, state, "eye");
+            activateOrClearEndPortal(x, y, z, blockId, nextEye, getRaw, setBlock, BLOCK_TYPES);
+            return setBlockStateProp(blockId, state, "eye", nextEye);
+        },
+        onDestroy: ({ x, y, z, blockId, getRaw, setBlock }) => {
+            activateOrClearEndPortal(x, y, z, blockId, false, getRaw, setBlock, BLOCK_TYPES);
+        }
+    },
+    FLOWER_POT: {
+        name: "flower_pot",
+        creativeTab: "functional",
+        hardness: 0.0,
+        pistonPushReaction: "destroy",
+        itemIcon: "textures/items/flower_pot.png",
+        properties: {
+            content: FLOWER_POT_ENTRIES.map((e) => e.state)
+        },
+        defaultState: { content: "empty" },
+        previewState: { content: "empty" },
+        shapeMode: "raw",
+        geometryType: "flower_pot",
+        collision: true,
+        customCollision: () => getCustomCollision("flower_pot"),
+        transparent: true,
+        alphaCutout: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        textures: {
+            side: "textures/blocks/flower_pot.png",
+            bottom: "textures/blocks/dirt.png",
+            top: "textures/blocks/flower_pot.png"
+        },
+        stateVariants: FLOWER_POT_VARIANTS,
+        fallbackTexture: "textures/blocks/brick.png",
+        onInteract: ({ blockId, state, activeBlockType, consumeHeldItem, giveItem }) => {
+            const curContent = getBlockStateProp(blockId, state, "content") || "empty";
+            if (curContent === "empty") {
+                for (let i = 1; i < FLOWER_POT_ENTRIES.length; i++) {
+                    const entry = FLOWER_POT_ENTRIES[i];
+                    if (entry.key && BLOCK_TYPES[entry.key] === activeBlockType) {
+                        if (typeof consumeHeldItem === "function") consumeHeldItem(1);
+                        return setBlockStateProp(blockId, state, "content", entry.state);
+                    }
+                }
+                return null;
+            }
+            const curEntry = FLOWER_POT_ENTRIES.find((e) => e.state === curContent);
+            if (curEntry && curEntry.key && BLOCK_TYPES[curEntry.key] && typeof giveItem === "function") {
+                giveItem(BLOCK_TYPES[curEntry.key], 1);
+            }
+            return setBlockStateProp(blockId, state, "content", "empty");
+        }
+    }
+});
+
+// ネザーポータル手動配置ルール（プレイヤー視線と垂直方向に板を配置）
+registerPlacementRule("nether_portal", (cfg, camDir) => {
+    const fIdx = getHorizontalFacingIdx(camDir);
+    const axis = (fIdx === 0 || fIdx === 2) ? "x" : "z";
+    return setBlockStateProp(cfg.id, 0, "axis", axis);
+});
+
+defineBlocks({
+    NETHER_PORTAL: {
+        name: "nether_portal",
+        creativeTab: "functional",
+        hardness: -1,
+        noDrop: true,
+        pistonPushReaction: "block",
+        lightLevel: 11,
+        isLightSource: true,
+        properties: { axis: ["x", "z"] },
+        defaultState: { axis: "x" },
+        previewState: { axis: "x" },
+        placementRule: "nether_portal",
+        shapeMode: "raw",
+        transformMask: 0,
+        geometryType: "nether_portal",
+        selectionPreset: "nether_portal",
+        previewType: "2D",
+        collision: false,
+        transparent: true,
+        isTranslucent: true,
+        opacity: 0.85,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: { enabled: true, opacity: 0.45 },
+        animated: { frameTime: 2 },
+        textures: { all: "textures/blocks/portal.png" },
+        fallbackTexture: "textures/blocks/wool_colored_purple.png",
+        onDestroy: ({ x, y, z, blockId, state, getRaw, setBlock }) => {
+            const axis = getBlockStateProp(blockId, state, "axis") || "x";
+            clearConnectedNetherPortal(x, y, z, axis, getRaw, setBlock, BLOCK_TYPES, false);
+        }
+    },
+    END_PORTAL: {
+        name: "end_portal",
+        creativeTab: "functional",
+        hardness: -1,
+        noDrop: true,
+        pistonPushReaction: "block",
+        lightLevel: 15,
+        isLightSource: true,
+        geometryType: "end_portal",
+        selectionPreset: "end_portal",
+        previewType: "2D",
+        collision: false,
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        textures: { all: "textures/entity/end_portal.png" },
+        fallbackTexture: "textures/blocks/obsidian.png"
     }
 });

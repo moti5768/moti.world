@@ -1,5 +1,6 @@
 "use strict";
 import { createBeta18TerrainEngine } from './beta18_terrain.js';
+import { generateSpecialChunkBaseTerrain, applyNetherChunkDecorations } from './dimension_terrain.js';
 import { packSparseVoxels, unpackSparseVoxels } from './sparse_chunk.js';
 import { isSnowyAt } from '../biomes/biome_climate.js';
 import { FeatureRules as SHARED_FEATURE_RULES } from '../feature_rules.js';
@@ -20,6 +21,8 @@ const terrainEngine = createBeta18TerrainEngine();
 
 let currentGen = -1;
 let currentSeed = 0;
+let currentDimension = "overworld";
+let currentWorldType = "default";
 let SEA_LEVEL = 62;
 let BLOCK_TYPES = null;
 let BIOME_LIST = null;
@@ -159,7 +162,12 @@ function getOrCreateChunkEntry(cx, cz) {
     if (!entry) {
         const data = flatPool.length > 0 ? flatPool.pop() : new Uint16Array(65536);
         const biome24 = new Uint8Array(576);
-        terrainEngine.generateChunkBaseTerrain(cx, cz, data, SEA_LEVEL, BLOCK_TYPES, BIOME_LIST, biome24);
+        const handled = generateSpecialChunkBaseTerrain(
+            currentDimension, currentWorldType, cx, cz, currentSeed, data, BLOCK_TYPES, biome24
+        );
+        if (!handled) {
+            terrainEngine.generateChunkBaseTerrain(cx, cz, data, SEA_LEVEL, BLOCK_TYPES, BIOME_LIST, biome24);
+        }
         entry = {
             key,
             cx: cx | 0,
@@ -202,6 +210,63 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
         if (entry.featuresDone || entry.playerMod) return;
         entry.featuresDone = true;
         outFeaturesDoneKeys.push(entry.key);
+    }
+
+    // フラット・奈落・ジ・エンドは通常装飾なし
+    if (currentDimension === "the_end" || (currentDimension === "overworld" && currentWorldType !== "default")) {
+        entry.receivedFeaturesMask = 0x1FF;
+        entry.overhangMask = 0;
+        return;
+    }
+
+    // 旧ネザー専用装飾（グロウストーン塊・自然の炎・赤茶キノコ・壁溶岩）
+    if (currentDimension === "nether") {
+        if (replayOnly) return;
+        const nCenterData = ensureFlatData(entry);
+        const nBaseX = (cx << 4) | 0;
+        const nBaseZ = (cz << 4) | 0;
+        const getNetherBlock = (wx, wy, wz) => {
+            if (wy < 0 || wy >= CHUNK_HEIGHT) return ID_SKY;
+            const lx = wx - nBaseX;
+            const lz = wz - nBaseZ;
+            if (((lx | lz) & ~15) === 0) {
+                return getRawBlockId(nCenterData[wy | (lz << 8) | (lx << 12)]);
+            }
+            const ne = getOrCreateChunkEntry(wx >> 4, wz >> 4);
+            const nd = ensureFlatData(ne);
+            return getRawBlockId(nd[wy | ((wz & 15) << 8) | ((wx & 15) << 12)]);
+        };
+        const setNetherBlock = (wx, wy, wz, bid, allowOw) => {
+            if (wy < 0 || wy >= CHUNK_HEIGHT) return;
+            const lx = wx - nBaseX;
+            const lz = wz - nBaseZ;
+            const packed = bid & 0xFFFF;
+            if (((lx | lz) & ~15) === 0) {
+                const idx = wy | (lz << 8) | (lx << 12);
+                if (allowOw || getRawBlockId(nCenterData[idx]) === ID_SKY) {
+                    nCenterData[idx] = packed;
+                    entry.flatDirty = true;
+                    const sy = wy >> 4;
+                    if (sy > entry.maxSy) entry.maxSy = sy;
+                }
+                return;
+            }
+            const ne = getOrCreateChunkEntry(wx >> 4, wz >> 4);
+            if (ne.playerMod) return;
+            const nd = ensureFlatData(ne);
+            const idx = wy | ((wz & 15) << 8) | ((wx & 15) << 12);
+            if (allowOw || getRawBlockId(nd[idx]) === ID_SKY) {
+                nd[idx] = packed;
+                ne.flatDirty = true;
+                const sy = wy >> 4;
+                if (sy > ne.maxSy) ne.maxSy = sy;
+                recordTouchedSent(touchedSentMap, ne, wy, idx, packed, allowOw, false);
+            }
+        };
+        applyNetherChunkDecorations(cx, cz, currentSeed, BLOCK_TYPES, setNetherBlock, getNetherBlock);
+        entry.receivedFeaturesMask = 0x1FF;
+        entry.overhangMask = 0x1FF;
+        return;
     }
 
     const baseX = (cx << 4) | 0;
@@ -734,6 +799,7 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
 function applySnowLayerWorker(entry) {
     if (entry.decoratedDone) return;
     entry.decoratedDone = true;
+    if (currentDimension !== "overworld" || currentWorldType !== "default") return;
     if (!ID_SNOW_LAYER || entry.playerMod) return;
 
     const baseX = (entry.cx << 4) | 0;
@@ -824,6 +890,8 @@ self.onmessage = (e) => {
     if (msg.type === "init") {
         currentGen = msg.gen | 0;
         currentSeed = msg.seed >>> 0;
+        currentDimension = msg.dimension || "overworld";
+        currentWorldType = msg.worldType || "default";
         SEA_LEVEL = msg.seaLevel | 0;
         BLOCK_TYPES = msg.blockTypes;
         BIOME_LIST = msg.biomes;

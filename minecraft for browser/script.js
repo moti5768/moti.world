@@ -65,12 +65,35 @@ import { FeatureRules } from './feature_rules.js';
 
 import {
     generateWorldUid,
-    saveWorldData
+    saveWorldData,
+    loadDimensionChunks
 } from './world/save_manager.js';
+import {
+    DIMENSION_IDS,
+    WORLD_TYPE_IDS,
+    normalizeDimension,
+    getDimensionConfig,
+    normalizeWorldType,
+    getWorldTypeConfig,
+    listWorldTypes
+} from './world/dimensions.js';
+import {
+    generateSpecialChunkBaseTerrain,
+    applyNetherChunkDecorations
+} from './world/dimension_terrain.js';
+import {
+    tryLightNetherPortal,
+    breakInvalidAdjacentNetherPortals
+} from './world/portal_system.js';
 
 import { TICKS_PER_DAY, getGameClock, createSkySystem } from './world/sky_system.js';
 import { createWeatherSystem } from './world/weather_system.js';
-import { createLightingEngine, LIGHT_LEVEL_FACTORS, applyJavaGamma } from './world/lighting_engine.js';
+import {
+    createLightingEngine,
+    LIGHT_LEVEL_FACTORS,
+    setDimensionAmbientLight,
+    applyJavaGamma
+} from './world/lighting_engine.js';
 import { SHARED_GAMMA_UNIFORM } from './blocks/materials.js';
 import {
     createChunkMesher,
@@ -219,6 +242,14 @@ function applySeed(seedInput) {
 const Beta18Terrain = createBeta18TerrainEngine();
 
 const _getBiomeAt = (wx, wz) => {
+    const dimCfg = getDimensionConfig(currentDimension);
+    if (dimCfg.fixedBiomeId >= 0) {
+        return BIOME_CONFIG[dimCfg.fixedBiomeId] || BIOME_CONFIG[0];
+    }
+    const wtCfg = getWorldTypeConfig(currentWorldType);
+    if (wtCfg.fixedBiomeId >= 0) {
+        return BIOME_CONFIG[wtCfg.fixedBiomeId] || BIOME_CONFIG[0];
+    }
     const ix = wx | 0;
     const iz = wz | 0;
     const cEntry = chunkBiomeColorCache.get(encodeChunkKey(ix >> 4, iz >> 4));
@@ -383,19 +414,31 @@ export const ChunkSaveManager = {
         return dataArray[idx];
     },
 
-    // 1. Beta 1.8 準拠 3D密度地形の生成（terrain_worker.js と100%共有）
+    // 1. ディメンション＆ワールドタイプ対応のベース地形生成（terrain_worker.js と100%共有）
     generateBaseTerrain: function (cx, cz) {
         const key = encodeChunkKey(cx, cz);
         const biome24 = new Uint8Array(576);
-        const res = Beta18Terrain.generateChunkBaseTerrain(
+        const handledSpecial = generateSpecialChunkBaseTerrain(
+            currentDimension,
+            currentWorldType,
             cx,
             cz,
+            currentSeed,
             this._sharedDataBuffer,
-            SEA_LEVEL,
             BLOCK_TYPES,
-            BIOME_CONFIG,
             biome24
         );
+        const res = handledSpecial
+            ? this._sharedDataBuffer
+            : Beta18Terrain.generateChunkBaseTerrain(
+                cx,
+                cz,
+                this._sharedDataBuffer,
+                SEA_LEVEL,
+                BLOCK_TYPES,
+                BIOME_CONFIG,
+                biome24
+            );
         if (!chunkBiomeColorCache.has(key)) {
             this.workerBiomeAreaCache.set(key, biome24);
         }
@@ -521,6 +564,25 @@ export const ChunkSaveManager = {
         if (!replayOnly) {
             if (this.featuresAppliedChunks.has(selfKey) || this.playerModifiedKeys.has(selfKey)) return;
             this.featuresAppliedChunks.add(selfKey);
+        }
+
+        if (currentDimension === DIMENSION_IDS.THE_END || (currentDimension === DIMENSION_IDS.OVERWORLD && currentWorldType !== WORLD_TYPE_IDS.DEFAULT)) {
+            this.receivedFeaturesMasks.set(selfKey, 0x1FF);
+            this.overhangMasks.set(selfKey, 0);
+            return;
+        }
+
+        if (currentDimension === DIMENSION_IDS.NETHER) {
+            if (replayOnly) return;
+            this.getOrCreateBaseTerrain(cx, cz);
+            applyNetherChunkDecorations(
+                cx, cz, currentSeed, BLOCK_TYPES,
+                (wx, wy, wz, bid, ow) => this.setBlockWorldDecoration(wx, wy, wz, bid, ow, false),
+                (wx, wy, wz) => this.getBlockWorldDecoration(wx, wy, wz)
+            );
+            this.receivedFeaturesMasks.set(selfKey, 0x1FF);
+            this.overhangMasks.set(selfKey, 0x1FF);
+            return;
         }
 
         const baseX = (cx << 4) | 0;
@@ -1227,6 +1289,7 @@ export const ChunkSaveManager = {
         const selfKey = encodeChunkKey(cx, cz);
         if (this.decoratedChunks.has(selfKey)) return;
         this.decoratedChunks.add(selfKey);
+        if (currentDimension !== DIMENSION_IDS.OVERWORLD || currentWorldType !== WORLD_TYPE_IDS.DEFAULT) return;
 
         const SNOW_LAYER = BLOCK_TYPES.SNOW_LAYER;
         if (!SNOW_LAYER || this.playerModifiedKeys.has(selfKey)) return;
@@ -1470,6 +1533,7 @@ const SkySystem = createSkySystem({
         return getBiomeTemperatureAt(b, py, px, pz);
     },
     getWeatherState: () => WeatherSystem.getSkyState(),
+    getDimension: () => currentDimension,
     sharedSkyUniform: SHARED_SKY_UNIFORM
 });
 
@@ -3451,9 +3515,17 @@ function getChunkBiome24(cx, cz) {
     const key = encodeChunkKey(cx, cz);
     let area = ChunkSaveManager.workerBiomeAreaCache.get(key);
     if (area !== undefined) return area;
-    const raw = Beta18Terrain.getBiomeArea((cx << 4) - 4, (cz << 4) - 4, 24, 24);
+    const dimCfg = getDimensionConfig(currentDimension);
+    const fixedId = dimCfg.fixedBiomeId >= 0
+        ? dimCfg.fixedBiomeId
+        : getWorldTypeConfig(currentWorldType).fixedBiomeId;
     area = new Uint8Array(576);
-    for (let i = 0; i < 576; i++) area[i] = raw[i];
+    if (fixedId >= 0) {
+        area.fill(fixedId);
+    } else {
+        const raw = Beta18Terrain.getBiomeArea((cx << 4) - 4, (cz << 4) - 4, 24, 24);
+        for (let i = 0; i < 576; i++) area[i] = raw[i];
+    }
     ChunkSaveManager.workerBiomeAreaCache.set(key, area);
     return area;
 }
@@ -4161,6 +4233,22 @@ function updateNeighborBlockStates(originX, originY, originZ, outLightDirty = _l
             } else {
                 setBlockFromWorldTick(wx, wy, wz, BLOCK_TYPES.SKY, false, false);
             }
+            if (typeof cfg.onDestroy === "function") {
+                cfg.onDestroy({
+                    x: wx,
+                    y: wy,
+                    z: wz,
+                    blockId: id,
+                    state: meta,
+                    isSurvival: PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
+                    withShears: false,
+                    getRaw: _getRawForPlacement,
+                    setBlock: setWorldBlock,
+                    scheduleTick: (tx, ty, tz, delay, type = "redstone_device", priority = 0, payload = 0) =>
+                        TickScheduler.schedule(tx, ty, tz, delay, type, priority, payload),
+                    notifyRedstone: (tx, ty, tz, prevRaw = 0) => RedstoneEngine.onBlockChanged(tx, ty, tz, prevRaw)
+                });
+            }
 
             if (wx !== originX || wy !== originY || wz !== originZ) {
                 if (!extraCoords) extraCoords = [];
@@ -4351,7 +4439,15 @@ const BlockInteraction = createBlockInteraction({
     getFlameEngine: () => FlameEngine,
     getMinecartManager: () => MinecartManager,
     onSpawnXpOrbs: (x, y, z, xp) => XpOrbManager.spawn(x, y, z, xp),
-    growFeature: growFeatureFromSapling
+    growFeature: growFeatureFromSapling,
+    tryLightNetherPortal: (wx, wy, wz) => {
+        if (currentDimension === DIMENSION_IDS.THE_END) return false;
+        return tryLightNetherPortal(wx, wy, wz, _getWorldRawLoaded, setWorldBlock, BLOCK_TYPES);
+    },
+    onPortalFrameBroken: (wx, wy, wz) => {
+        breakInvalidAdjacentNetherPortals(wx, wy, wz, _getWorldRawLoaded, setWorldBlock, BLOCK_TYPES);
+    },
+    isWaterVaporized: () => !!getDimensionConfig(currentDimension).waterVaporizes
 });
 
 // --- 選択管理・インベントリ・ホットバー・プレビュー（./ui/inventory_ui.js へ分離済） ---
@@ -5561,6 +5657,7 @@ const EntityManager = createEntityManager({
     getHeldItemKey: () => idToKey(activeBlockType) || "",
     isPlayerPushable: () => PlayerData.data.gameMode !== GAME_MODES.SPECTATOR,
     getRenderDistance: () => CHUNK_VISIBLE_DISTANCE,
+    isNaturalSpawningEnabled: () => currentDimension === DIMENSION_IDS.OVERWORLD && currentWorldType !== WORLD_TYPE_IDS.VOID,
     isPlayerTargetable: () => PlayerData.data.gameMode === GAME_MODES.SURVIVAL,
     onMessage: (text, color) => {
         if (typeof addChatMessage === "function") addChatMessage(text, color);
@@ -6024,13 +6121,30 @@ function isPlayerSteppingOnBlock(wx, wy, wz) {
  * - 木の感圧板: プレイヤー・モブ・ドロップアイテム・矢
  */
 function isAnyEntityOnBlock(wx, wy, wz) {
-    if (isPlayerSteppingOnBlock(wx, wy, wz)) return true;
-    const minX = wx + 0.125, minY = wy - 0.02, minZ = wz + 0.125;
-    const maxX = wx + 0.875, maxY = wy + 0.30, maxZ = wz + 0.875;
+    const bid = _getWorldBlockIdLoaded(wx, wy, wz);
+    const isTripwire = !!(BLOCK_TYPES.TRIPWIRE && bid === BLOCK_TYPES.TRIPWIRE);
+
+    if (isTripwire) {
+        if (player) {
+            const aabb = getPlayerAABB(player.position);
+            if (
+                aabb.max.x > wx && aabb.min.x < wx + 1 &&
+                aabb.max.y > wy && aabb.min.y < wy + 0.5 &&
+                aabb.max.z > wz && aabb.min.z < wz + 1
+            ) {
+                return true;
+            }
+        }
+    } else if (isPlayerSteppingOnBlock(wx, wy, wz)) {
+        return true;
+    }
+
+    const pad = isTripwire ? 0.0 : 0.125;
+    const minX = wx + pad, minY = wy - 0.02, minZ = wz + pad;
+    const maxX = wx + 1.0 - pad, maxY = wy + (isTripwire ? 0.5 : 0.30), maxZ = wz + 1.0 - pad;
     if (EntityManager.isAnyEntityInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
 
-    const bid = _getWorldBlockIdLoaded(wx, wy, wz);
-    // Java Edition 準拠: 石の感圧板はプレイヤー・モブのみ（トロッコ・アイテム・矢は木の感圧板のみ）
+    // Java Edition 準拠: 石の感圧板はプレイヤー・モブのみ（トロッコ・アイテム・矢は木の感圧板・トリップワイヤー対応）
     if (bid === BLOCK_TYPES.STONE_PRESSURE_PLATE) return false;
 
     if (MinecartManager.isAnyMinecartInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
@@ -7423,8 +7537,70 @@ function runPhysicsStep() {
     }
     lastTrackedPlayerHealth = PlayerData.data.health;
 
+    stepPlayerPortalCheck();
     PlayerAvatar.stepTick();
     BlockInteraction.resetLastPlacedIfOnGround();
+}
+
+let portalTimeTicks = 0;
+let mustLeavePortal = false;
+
+function stepPlayerPortalCheck() {
+    if (isSwitchingDimension || !player) return;
+    const netherPortalId = BLOCK_TYPES.NETHER_PORTAL;
+    const endPortalId = BLOCK_TYPES.END_PORTAL;
+    if (!netherPortalId && !endPortalId) return;
+
+    const aabb = getPlayerAABB(player.position);
+    const eps = 0.01;
+    const ix0 = Math.floor(aabb.min.x + eps) | 0;
+    const ix1 = Math.floor(aabb.max.x - eps) | 0;
+    const iy0 = Math.floor(aabb.min.y + eps) | 0;
+    const iy1 = Math.floor(aabb.max.y - eps) | 0;
+    const iz0 = Math.floor(aabb.min.z + eps) | 0;
+    const iz1 = Math.floor(aabb.max.z - eps) | 0;
+
+    let inNether = false;
+    let inEnd = false;
+    for (let y = iy0; y <= iy1; y++) {
+        for (let x = ix0; x <= ix1; x++) {
+            for (let z = iz0; z <= iz1; z++) {
+                const bid = _getWorldBlockIdLoaded(x, y, z);
+                if (netherPortalId && bid === netherPortalId) inNether = true;
+                else if (endPortalId && bid === endPortalId) inEnd = true;
+            }
+        }
+    }
+
+    if (!inNether && !inEnd) {
+        mustLeavePortal = false;
+        portalTimeTicks = 0;
+        return;
+    }
+    if (mustLeavePortal) return;
+
+    if (inEnd) {
+        portalTimeTicks = 0;
+        const destDim = (currentDimension === DIMENSION_IDS.THE_END)
+            ? DIMENSION_IDS.OVERWORLD
+            : DIMENSION_IDS.THE_END;
+        switchDimension(destDim, null, { viaPortal: "end" }).catch((err) => {
+            console.warn("[Portal] End transition error:", err);
+        });
+        return;
+    }
+
+    portalTimeTicks++;
+    const requiredTicks = (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) ? 80 : 10;
+    if (portalTimeTicks >= requiredTicks) {
+        portalTimeTicks = 0;
+        const destDim = (currentDimension === DIMENSION_IDS.NETHER)
+            ? DIMENSION_IDS.OVERWORLD
+            : DIMENSION_IDS.NETHER;
+        switchDimension(destDim, null, { viaPortal: "nether" }).catch((err) => {
+            console.warn("[Portal] Nether transition error:", err);
+        });
+    }
 }
 
 const _entityStepCtx = {
@@ -7434,8 +7610,12 @@ const _entityStepCtx = {
     blockId: 0,
     state: 0,
     cfg: null,
+    getRaw: _getWorldRawLoaded,
+    setBlock: null,
     setState: null,
-    scheduleTick: null
+    scheduleTick: null,
+    scheduleAt: null,
+    notifyRedstone: null
 };
 
 function triggerEntityStepAt(x, y, z) {
@@ -7453,6 +7633,7 @@ function triggerEntityStepAt(x, y, z) {
     _entityStepCtx.blockId = id;
     _entityStepCtx.state = getRawLocalState(raw);
     _entityStepCtx.cfg = cfg;
+    _entityStepCtx.setBlock = setWorldBlock;
     _entityStepCtx.setState = (nextMeta) => {
         const packed = packRawBlock(id, nextMeta);
         if (setBlockFromWorldTick(x, y, z, packed, true)) {
@@ -7461,6 +7642,12 @@ function triggerEntityStepAt(x, y, z) {
     };
     _entityStepCtx.scheduleTick = (delay, type = "redstone_device", priority = 0, payload = 0) => {
         TickScheduler.schedule(x, y, z, delay, type, priority, payload);
+    };
+    _entityStepCtx.scheduleAt = (wx, wy, wz, delay, type = "redstone_device", priority = 0, payload = 0) => {
+        TickScheduler.schedule(wx, wy, wz, delay, type, priority, payload);
+    };
+    _entityStepCtx.notifyRedstone = (wx, wy, wz, prevRaw = 0) => {
+        RedstoneEngine.onBlockChanged(wx, wy, wz, prevRaw);
     };
     cfg.onEntityStep(_entityStepCtx);
 }
@@ -7494,7 +7681,11 @@ function processEntityBlockSteps() {
         const e = ents[i];
         const ex = Math.floor(e.x), ez = Math.floor(e.z);
         if (!modKeys.has(encodeChunkKey(ex >> 4, ez >> 4))) continue;
-        triggerEntityStepAt(ex, Math.floor(e.y), ez);
+        const ey0 = Math.floor(e.y);
+        const ey1 = Math.floor(e.y + Math.max(0.1, (e.def?.height || 1.0) - 0.05));
+        for (let ey = ey0; ey <= ey1; ey++) {
+            triggerEntityStepAt(ex, ey, ez);
+        }
     }
 
     const droppedItems = ItemEntityManager.items;
@@ -7677,7 +7868,9 @@ function runWorldTick(pCx, pCz) {
     isInsideWorldTick = true;
     try {
         gameTime = (gameTime + TIME_SPEED) % TICKS_PER_DAY;
-        WeatherSystem.tick();
+        if (getDimensionConfig(currentDimension).hasWeather) {
+            WeatherSystem.tick();
+        }
         TextureAnimator.tick();
         EntityManager.tick();
         FallingBlockManager.tick();
@@ -7752,6 +7945,12 @@ let lastRenderedFrameMs = 0;
 
 function animate() {
     requestAnimationFrame(animate);
+    if (isSwitchingDimension) {
+        clock.getDelta();
+        physicsAccumulator = 0;
+        worldTickAccumulator = 0;
+        return;
+    }
     const frameCpuStart = performance.now();
     if (maxFpsCap > 0) {
         const targetMs = 1000.0 / maxFpsCap;
@@ -7805,8 +8004,8 @@ function animate() {
     }
     frameCount++;
 
-    // 1. -------- 固定タイムステップ実行（ポーズ中はシミュレーション完全停止） --------
-    if (!isPaused) {
+    // 1. -------- 固定タイムステップ実行（ポーズ・ディメンション切替中はシミュレーション完全停止） --------
+    if (!isPaused && !isSwitchingDimension) {
         // 1-A. 固定 20 TPS 物理シミュレーション（どのリフレッシュレートでも同一の移動・重力・ジャンプ）
         camera.rotation.set(pitch, yaw, 0);
         physicsAccumulator += delta;
@@ -7906,7 +8105,7 @@ function animate() {
         <b>Draw calls: ${drawCalls}</b> (Tri: ${triangles.toLocaleString()})<br>
         ${editedCount} edited chunks (${unsavedCount} unsaved / ${cachedChunkCount} flat, ${sparseChunkCount} sparse)<br>
         C: ${OcclusionCuller.stats.renderedSections}/${OcclusionCuller.stats.totalSections} sections (${loadedChunks.size} chunks, Quality: ${CHUNK_VISIBLE_DISTANCE})<br>
-        Dimension: Overworld<br>
+        Dimension: ${getDimensionConfig(currentDimension).displayName} (${currentWorldType})<br>
         <b>Biome: ${biomeName}</b> (Temp: ${currentTemp.toFixed(2)} / ${tempStateLabel})<br>
         x: ${pxInt} (C: ${curPCx})<br>
         y: ${Math.round(py)} (feet)<br>
@@ -8050,13 +8249,18 @@ function animate() {
         isRidingCart
     );
 
+    const activeDimCfg = getDimensionConfig(currentDimension);
     // 6.8. -------- 天候（雨・雪・稲妻）の描画更新 --------
-    WeatherSystem.updateRender(camera.position, isPaused ? 0 : delta, isPaused ? 1.0 : worldTickAlpha);
+    if (activeDimCfg.hasWeather) {
+        WeatherSystem.updateRender(camera.position, isPaused ? 0 : delta, isPaused ? 1.0 : worldTickAlpha);
+    }
 
     // 7. -------- クラウド（雲）の描画更新 --------
-    updateCloudGrid(scene, camera.position);
-    updateCloudOpacity(camera.position, SkySystem.getCloudColor());
-    adjustCloudLayerDepth(null, camera);
+    if (activeDimCfg.hasClouds) {
+        updateCloudGrid(scene, camera.position);
+        updateCloudOpacity(camera.position, SkySystem.getCloudColor());
+        adjustCloudLayerDepth(null, camera);
+    }
 
     // 8. -------- チャンク単位 精密 AABB フラスタムカリング ＆ 遠景4x4リージョン同期 --------
     const farRegionBudget = isHighRefresh ? (isFrameUnderLoad ? 0.6 : 1.3) : (isFrameUnderLoad ? 1.5 : 3.5);
@@ -8214,21 +8418,11 @@ async function prewarmSpawnChunks(updateProgressFn, startPct, endPct) {
     }
     OcclusionCuller.invalidate();
 
-    // 新規ワールド時（y === 40）は事前生成した中央チャンクの実ボクセルから正確な地表高度へ着地させる
+    // 新規ワールド・ディメンション移動時は安全足場へ着地させる（ネザーは岩盤天井下 Y=33..115 を探索）
     if (!player.spawnFixed) {
         const sx = Math.floor(player.position.x);
         const sz = Math.floor(player.position.z);
-        let safeY = SEA_LEVEL + 2;
-        for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
-            const bid = getVoxelAtWorld(sx, y, sz, false);
-            if (bid === BLOCK_TYPES.SKY) continue;
-            const cfg = _blockConfigFastArray[bid];
-            if (cfg && (cfg.collision !== false || cfg.geometryType === "water")) {
-                safeY = y + 1.05;
-                break;
-            }
-        }
-        player.position.y = safeY;
+        player.position.y = findSafeDimensionSpawnY(sx, sz);
         player.prevPosition.copy(player.position);
         player.spawnFixed = true;
     }
@@ -8239,11 +8433,363 @@ async function prewarmSpawnChunks(updateProgressFn, startPct, endPct) {
     updateChunks();
 }
 
-// ワールド一意識別子・名前・ディメンション管理
+// ワールド一意識別子・名前・ディメンション・ワールドタイプ管理
 let currentWorldUid = null;
 let currentWorldName = "新しい世界";
-let currentDimension = "overworld";
+let currentDimension = DIMENSION_IDS.OVERWORLD;
+let currentWorldType = WORLD_TYPE_IDS.DEFAULT;
+let dimensionStatesCache = {};
+let isSwitchingDimension = false;
+let savedCloudMode = null;
 let isWorldSavedToDB = false;
+
+function applyDimensionFog(dim = currentDimension) {
+    if (typeof scene === "undefined" || !scene.fog) return;
+    const dimCfg = getDimensionConfig(dim);
+    const baseFar = Math.max(32, CHUNK_VISIBLE_DISTANCE * 16);
+    if (scene.fog.isFogExp2) {
+        scene.fog.density = 0.8 / baseFar;
+    } else if (!dimCfg.hasCelestials && dimCfg.maxFogDist > 0) {
+        const fogFar = Math.min(baseFar, dimCfg.maxFogDist);
+        const fogNear = dimCfg.minFogNear > 0 ? Math.min(fogFar * 0.35, dimCfg.minFogNear) : Math.max(0, fogFar * 0.22);
+        scene.fog.near = fogNear;
+        scene.fog.far = fogFar;
+    } else {
+        const margin = Math.max(16, Math.min(64, baseFar * 0.25));
+        scene.fog.near = Math.max(0, baseFar - margin);
+        scene.fog.far = baseFar;
+    }
+    scene.fog.color.setHex(dimCfg.fogColor);
+    if (renderer) renderer.setClearColor(dimCfg.fogColor);
+}
+
+function findSafeDimensionSpawnY(sx, sz, avoidWaterAndLeaves = false) {
+    if (currentDimension === DIMENSION_IDS.NETHER) {
+        for (let y = 96; y >= 33; y--) {
+            const floorId = getVoxelAtWorld(sx, y - 1, sz, false);
+            const body0 = getVoxelAtWorld(sx, y, sz, false);
+            const body1 = getVoxelAtWorld(sx, y + 1, sz, false);
+            if (floorId === BLOCK_TYPES.SKY || floorId === BLOCK_TYPES.LAVA || floorId === BLOCK_TYPES.BEDROCK) continue;
+            const fCfg = _blockConfigFastArray[floorId];
+            if (fCfg && fCfg.collision !== false && body0 === BLOCK_TYPES.SKY && body1 === BLOCK_TYPES.SKY) {
+                return y + 0.05;
+            }
+        }
+        // 溶岩海上などで安全地面が無い場合は Y=64 にネザーラックの安全足場 (3x3) を確保
+        const platY = 64;
+        const padBlock = BLOCK_TYPES.NETHERRACK || BLOCK_TYPES.COBBLE_STONE;
+        for (let dx = -1; dx <= 1; dx++) {
+            for (let dz = -1; dz <= 1; dz++) {
+                ChunkSaveManager.setBlock((sx + dx) >> 4, (sz + dz) >> 4, (sx + dx) & 15, platY - 1, (sz + dz) & 15, padBlock);
+                ChunkSaveManager.setBlock((sx + dx) >> 4, (sz + dz) >> 4, (sx + dx) & 15, platY, (sz + dz) & 15, BLOCK_TYPES.SKY);
+                ChunkSaveManager.setBlock((sx + dx) >> 4, (sz + dz) >> 4, (sx + dx) & 15, platY + 1, (sz + dz) & 15, BLOCK_TYPES.SKY);
+            }
+        }
+        return platY + 0.05;
+    }
+
+    const startY = (currentDimension === DIMENSION_IDS.THE_END) ? 120 : (CHUNK_HEIGHT - 2);
+    for (let y = startY; y >= 1; y--) {
+        const bid = getVoxelAtWorld(sx, y, sz, false);
+        if (bid === BLOCK_TYPES.SKY) continue;
+        if (avoidWaterAndLeaves && (_isLeavesBlock[bid] === 1 || bid === BLOCK_TYPES.WATER || bid === BLOCK_TYPES.LAVA)) {
+            continue;
+        }
+        const cfg = _blockConfigFastArray[bid];
+        if (cfg && (cfg.collision !== false || cfg.geometryType === "water")) {
+            return y + 1.05;
+        }
+    }
+    if (avoidWaterAndLeaves && currentDimension === DIMENSION_IDS.OVERWORLD) {
+        return SEA_LEVEL + 1.05;
+    }
+    return getWorldTypeConfig(currentWorldType).defaultSpawnY;
+}
+
+function applyDimensionEnvironment(dim) {
+    const dimCfg = getDimensionConfig(dim);
+    setDimensionAmbientLight(dimCfg.ambientLight);
+    if (!dimCfg.hasWeather) {
+        WeatherSystem.reset();
+    }
+    if (dimCfg.hasClouds) {
+        if (savedCloudMode !== null) setCloudMode(savedCloudMode);
+    } else {
+        setCloudMode("off");
+    }
+    applyDimensionFog(dim);
+    if (typeof SkySystem.snapBiomeColor === "function") {
+        SkySystem.snapBiomeColor();
+    }
+}
+
+function clearRuntimeDimensionChunksAndEntities() {
+    for (const key of Array.from(loadedChunks.keys())) {
+        unloadChunkByKey(key);
+    }
+    TerrainWorkerPool.reset(currentSeed, currentDimension, currentWorldType);
+    DecorationWorkerPool.reset(currentSeed, currentDimension, currentWorldType);
+    LightWorkerPool.reset();
+    MeshWorkerPool.reset();
+    OcclusionCuller.reset();
+    FarRegionBatcher.clear();
+    LightingEngine.clear();
+    chunkBiomeColorCache.clear();
+    chunkEditVersions.clear();
+    _chunkVisDirtyMasks.clear();
+    _decoTouchedNeighbors.clear();
+    pendingChunkUpdates.clear();
+    chunkUpdateQueue.length = 0;
+    chunkUpdateIdx = 0;
+    chunkUpdateLookup.clear();
+    chunkUpdateMasks.clear();
+    chunkQueue.length = 0;
+    priorityBuildQueue.length = 0;
+    chunkQueueSet.clear();
+    waitingNeighborLightSet.clear();
+    chunkUnloadQueue.length = 0;
+    chunkUnloadLookup.clear();
+    _vC0_key = null; _vC0_data = null;
+    _vC1_key = null; _vC1_data = null;
+
+    ChunkSaveManager.modifiedChunks = new Map();
+    ChunkSaveManager.sparseVoxelArchive.clear();
+    ChunkSaveManager.workerBaseCache.clear();
+    ChunkSaveManager.workerBiomeAreaCache.clear();
+    ChunkSaveManager.chunkUpdateInfo.clear();
+    ChunkSaveManager.playerModifiedKeys.clear();
+    ChunkSaveManager.dirtySaveKeys.clear();
+    ChunkSaveManager.featuresAppliedChunks.clear();
+    ChunkSaveManager.decoratedChunks.clear();
+    ChunkSaveManager.receivedFeaturesMasks.clear();
+    ChunkSaveManager.overhangMasks.clear();
+
+    TickScheduler.clear();
+    RedstoneEngine.clearAllBurnouts();
+    FluidEngine.resetActivatedChunks();
+    FlameEngine.reset();
+    BlockEntityManager.clear();
+    PistonEngine.clear();
+    PistonAnimator.clear();
+    ChestAnimator.clear();
+    EntityManager.clear();
+    FallingBlockManager.clear();
+    ItemEntityManager.clear();
+    XpOrbManager.clear();
+    MinecartManager.clear();
+    _lastOvMode = -1;
+    _lastOvEditSig = -1;
+    lastChunk.x = null;
+    lastChunk.z = null;
+}
+
+function findExistingNetherPortal(cx, cz, radius = 64) {
+    const portalId = BLOCK_TYPES.NETHER_PORTAL;
+    if (!portalId) return null;
+
+    let best = null;
+    let bestDistSq = Infinity;
+    const minChunkX = (cx - radius) >> 4;
+    const maxChunkX = (cx + radius) >> 4;
+    const minChunkZ = (cz - radius) >> 4;
+    const maxChunkZ = (cz + radius) >> 4;
+
+    for (const [k, data] of ChunkSaveManager.modifiedChunks.entries()) {
+        const chX = k >> 16;
+        const chZ = (k << 16) >> 16;
+        if (chX < minChunkX || chX > maxChunkX || chZ < minChunkZ || chZ > maxChunkZ) continue;
+        const baseX = chX << 4;
+        const baseZ = chZ << 4;
+
+        for (let lx = 0; lx < 16; lx++) {
+            const wx = baseX + lx;
+            if (Math.abs(wx - cx) > radius) continue;
+            const xOff = lx << 12;
+            for (let lz = 0; lz < 16; lz++) {
+                const wz = baseZ + lz;
+                if (Math.abs(wz - cz) > radius) continue;
+                const col = xOff | (lz << 8);
+                for (let y = 2; y < 250; y++) {
+                    const raw = data[col | y];
+                    if (raw === 0 || getRawBlockId(raw) !== portalId) continue;
+                    const dx = wx - cx;
+                    const dz = wz - cz;
+                    const d2 = dx * dx + dz * dz;
+                    if (d2 < bestDistSq) {
+                        bestDistSq = d2;
+                        best = { x: wx, y, z: wz };
+                    }
+                    break; // その列の一番低いポータルセルを採用
+                }
+            }
+        }
+    }
+    return best;
+}
+
+function buildNetherReturnPortal(bx, baseY, bz) {
+    const obsidian = BLOCK_TYPES.OBSIDIAN;
+    const portalId = BLOCK_TYPES.NETHER_PORTAL;
+    if (!obsidian || !portalId) return;
+
+    const portalRaw = packRawBlock(portalId, setBlockStateProp(portalId, 0, "axis", "x"));
+    const write = (wx, wy, wz, raw) => {
+        if (wy < 1 || wy >= CHUNK_HEIGHT - 1) return;
+        ChunkSaveManager.setBlock(wx >> 4, wz >> 4, wx & 15, wy, wz & 15, raw);
+    };
+
+    // 前後の安全足場（溶岩海上でも落ちない 4x3 ステージ）
+    for (let dx = -1; dx <= 2; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+            write(bx + dx, baseY - 1, bz + dz, obsidian);
+            for (let dy = 0; dy <= 2; dy++) {
+                write(bx + dx, baseY + dy, bz + dz, BLOCK_TYPES.SKY);
+            }
+        }
+    }
+
+    // 4x5 黒曜石枠 + 2x3 ポータル本体
+    for (let dx = -1; dx <= 2; dx++) {
+        write(bx + dx, baseY - 1, bz, obsidian);
+        write(bx + dx, baseY + 3, bz, obsidian);
+    }
+    for (let dy = 0; dy <= 2; dy++) {
+        write(bx - 1, baseY + dy, bz, obsidian);
+        write(bx + 2, baseY + dy, bz, obsidian);
+        write(bx, baseY + dy, bz, portalRaw);
+        write(bx + 1, baseY + dy, bz, portalRaw);
+    }
+}
+
+async function switchDimension(targetDim, targetCoords = null, options = null) {
+    const nextDim = normalizeDimension(targetDim);
+    if (isSwitchingDimension || nextDim === currentDimension) return false;
+    isSwitchingDimension = true;
+    const prevDim = currentDimension;
+    const viaPortal = options && options.viaPortal ? options.viaPortal : null;
+
+    try {
+        if (isContainerOpen) ContainerUI.close();
+        if (isInventoryOpen) InventoryUI.close();
+        if (MinecartManager.isPlayerRiding()) MinecartManager.dismountPlayer();
+        BlockInteraction.resetAll();
+        SurvivalSystem.cancelAll();
+        releaseAllActiveInputs();
+
+        // 1. 現在ディメンションの全動的状態をスナップショット保存＆DBへコミット
+        dimensionStatesCache[prevDim] = {
+            blockEntities: BlockEntityManager.exportState(),
+            entities: EntityManager.exportState(),
+            items: ItemEntityManager.exportState(),
+            minecarts: MinecartManager.exportState(),
+            fallingBlocks: FallingBlockManager.exportState(),
+            xpOrbs: XpOrbManager.exportState(),
+            scheduledTicks: TickScheduler.exportState(),
+            redstoneBurnouts: RedstoneEngine.exportBurnoutState(),
+            pistonState: PistonEngine.exportState(worldTickCount)
+        };
+        await saveCurrentWorld();
+
+        // 2. 座標変換（Java Edition 準拠: Overworld ⇔ Nether は X/Z が 1:8、The End は中央島 (0, 0)）
+        let destX = player.position.x;
+        let destZ = player.position.z;
+        if (targetCoords && Number.isFinite(targetCoords.x) && Number.isFinite(targetCoords.z)) {
+            destX = targetCoords.x;
+            destZ = targetCoords.z;
+        } else if (nextDim === DIMENSION_IDS.THE_END) {
+            destX = 0.5;
+            destZ = 0.5;
+        } else if (prevDim === DIMENSION_IDS.OVERWORLD && nextDim === DIMENSION_IDS.NETHER) {
+            destX = player.position.x / 8.0;
+            destZ = player.position.z / 8.0;
+        } else if (prevDim === DIMENSION_IDS.NETHER && nextDim === DIMENSION_IDS.OVERWORLD) {
+            destX = player.position.x * 8.0;
+            destZ = player.position.z * 8.0;
+        }
+
+        // 3. 新ディメンションへ切替・環境光＆霧＆Workerプール再初期化
+        currentDimension = nextDim;
+        wasUnderwater = false;
+        wasInLava = false;
+        isEyeInWater = false;
+        PlayerData.data.fallDistance = 0;
+        applyDimensionEnvironment(currentDimension);
+        clearRuntimeDimensionChunksAndEntities();
+
+        // 4. 移動先ディメンションの保存済みチャンク＆動的状態を復元
+        const savedDimChunks = await loadDimensionChunks(currentWorldUid, currentDimension);
+        if (savedDimChunks && savedDimChunks.size > 0) {
+            ChunkSaveManager.modifiedChunks = savedDimChunks;
+            for (const savedKey of savedDimChunks.keys()) {
+                ChunkSaveManager.playerModifiedKeys.add(savedKey);
+                ChunkSaveManager.featuresAppliedChunks.add(savedKey);
+                ChunkSaveManager.decoratedChunks.add(savedKey);
+                ChunkSaveManager.receivedFeaturesMasks.set(savedKey, 0x1FF);
+                ChunkSaveManager.overhangMasks.set(savedKey, 0x1FF);
+            }
+        }
+
+        const savedDimState = dimensionStatesCache[currentDimension];
+        if (savedDimState) {
+            if (Array.isArray(savedDimState.blockEntities)) BlockEntityManager.importState(savedDimState.blockEntities);
+            if (Array.isArray(savedDimState.entities)) EntityManager.importState(savedDimState.entities);
+            if (Array.isArray(savedDimState.items)) ItemEntityManager.importState(savedDimState.items);
+            if (Array.isArray(savedDimState.minecarts)) MinecartManager.importState(savedDimState.minecarts);
+            if (savedDimState.fallingBlocks) FallingBlockManager.importState(savedDimState.fallingBlocks);
+            if (Array.isArray(savedDimState.xpOrbs)) XpOrbManager.importState(savedDimState.xpOrbs);
+            if (savedDimState.redstoneBurnouts) RedstoneEngine.importBurnoutState(savedDimState.redstoneBurnouts);
+            if (savedDimState.pistonState) PistonEngine.importState(savedDimState.pistonState, worldTickCount);
+            if (Array.isArray(savedDimState.scheduledTicks)) TickScheduler.importState(savedDimState.scheduledTicks);
+        }
+
+        // 5. プレイヤー位置セット＆帰還ポータル/安全足場配置＆周辺3x3事前生成
+        const destBx = Math.floor(destX);
+        const destBz = Math.floor(destZ);
+        player.velocity.set(0, 0, 0);
+        portalTimeTicks = 0;
+        mustLeavePortal = !!viaPortal;
+
+        if (viaPortal === "nether" && (currentDimension === DIMENSION_IDS.NETHER || currentDimension === DIMENSION_IDS.OVERWORLD)) {
+            const existing = findExistingNetherPortal(destBx, destBz, 64);
+            if (existing) {
+                player.position.set(existing.x + 0.5, existing.y + 0.05, existing.z + 0.5);
+                player.spawnFixed = true;
+            } else {
+                const baseY = Math.floor(findSafeDimensionSpawnY(destBx, destBz, true));
+                buildNetherReturnPortal(destBx, baseY, destBz);
+                player.position.set(destBx + 0.5, baseY + 0.05, destBz + 0.5);
+                player.spawnFixed = true;
+            }
+        } else if (viaPortal === "end" && currentDimension === DIMENSION_IDS.THE_END) {
+            const safeY = findSafeDimensionSpawnY(destBx, destBz, true);
+            const floorY = Math.floor(safeY) - 1;
+            if (BLOCK_TYPES.OBSIDIAN && getVoxelAtWorld(destBx, floorY, destBz, false) === BLOCK_TYPES.SKY) {
+                for (let ox = -1; ox <= 1; ox++) {
+                    for (let oz = -1; oz <= 1; oz++) {
+                        ChunkSaveManager.setBlock((destBx + ox) >> 4, (destBz + oz) >> 4, (destBx + ox) & 15, floorY, (destBz + oz) & 15, BLOCK_TYPES.OBSIDIAN);
+                    }
+                }
+            }
+            player.position.set(destBx + 0.5, safeY, destBz + 0.5);
+            player.spawnFixed = true;
+        } else {
+            player.position.set(destX, 64, destZ);
+            player.spawnFixed = false;
+        }
+        player.prevPosition.copy(player.position);
+
+        await prewarmSpawnChunks(async () => { }, 0, 100);
+        SkySystem.update(gameTime);
+        updateTargetBlockDisplay(true);
+        clock.getDelta();
+        physicsAccumulator = 0;
+        worldTickAccumulator = 0;
+        addChatMessage(`ディメンション移動: ${getDimensionConfig(currentDimension).displayName}`, "#aa88ff");
+        return true;
+    } finally {
+        isSwitchingDimension = false;
+    }
+}
 
 async function startGame(
     seed,
@@ -8286,10 +8832,16 @@ async function startGame(
     // 25%：基本システム初期化完了
     await updateProgress(25);
 
-    // --- 1. シード値とキャッシュ・ワールド所有権・データの適用 ---
+    // --- 1. シード値・ディメンション・ワールドタイプとキャッシュの適用 ---
+    currentDimension = normalizeDimension(worldOptions && worldOptions.dimension);
+    currentWorldType = normalizeWorldType(worldOptions && worldOptions.worldType);
+    dimensionStatesCache = (worldOptions && worldOptions.dimensionStates && typeof worldOptions.dimensionStates === "object")
+        ? { ...worldOptions.dimensionStates }
+        : {};
+    applyDimensionEnvironment(currentDimension);
     applySeed(seed);
-    TerrainWorkerPool.reset(currentSeed);
-    DecorationWorkerPool.reset(currentSeed);
+    TerrainWorkerPool.reset(currentSeed, currentDimension, currentWorldType);
+    DecorationWorkerPool.reset(currentSeed, currentDimension, currentWorldType);
     LightWorkerPool.reset();
     MeshWorkerPool.reset();
     OcclusionCuller.reset();
@@ -8319,7 +8871,6 @@ async function startGame(
     currentWorldName = (worldOptions && typeof worldOptions.worldName === "string" && worldOptions.worldName.trim())
         ? worldOptions.worldName.trim().slice(0, 40)
         : "新しい世界";
-    currentDimension = (worldOptions && worldOptions.dimension) ? worldOptions.dimension : "overworld";
     isWorldSavedToDB = isLoadedWorld;
 
     ChunkSaveManager.sparseVoxelArchive.clear();
@@ -8565,11 +9116,24 @@ async function saveCurrentWorld() {
             minecarts: MinecartManager.exportState(),
             xpOrbs: XpOrbManager.exportState()
         };
+        dimensionStatesCache[currentDimension] = {
+            blockEntities: worldEntitiesState.blockEntities,
+            entities: worldEntitiesState.entities,
+            items: worldEntitiesState.items,
+            minecarts: worldEntitiesState.minecarts,
+            fallingBlocks: worldEntitiesState.fallingBlocks,
+            xpOrbs: worldEntitiesState.xpOrbs,
+            scheduledTicks: simulationState.scheduledTicks,
+            redstoneBurnouts: simulationState.redstoneBurnouts,
+            pistonState: simulationState.pistonState
+        };
         const result = await saveWorldData({
             seed: s,
             worldName: currentWorldName,
             gameMode: PlayerData.data.gameMode,
             dimension: currentDimension,
+            worldType: currentWorldType,
+            dimensionStates: dimensionStatesCache,
             playerPos: pPos,
             chunkManager: ChunkSaveManager,
             gameTime,
@@ -8669,17 +9233,8 @@ function applyRenderDistance(val) {
     lastChunk.x = null;
     lastChunk.z = null;
 
-    // Java Edition FogRenderer#setupFog 準拠の線形フォグ距離（RD=32でも遠景がクリアに見える）
-    if (typeof scene !== "undefined" && scene.fog) {
-        const fogFar = Math.max(32, CHUNK_VISIBLE_DISTANCE * 16);
-        if (scene.fog.isFogExp2) {
-            scene.fog.density = 0.8 / fogFar;
-        } else {
-            const margin = Math.max(16, Math.min(64, fogFar * 0.25));
-            scene.fog.near = Math.max(0, fogFar - margin);
-            scene.fog.far = fogFar;
-        }
-    }
+    // ディメンション別フォグ距離を即時反映（Overworld / Nether / The End）
+    applyDimensionFog(currentDimension);
 
     if (renderer && typeof updateChunks === "function") updateChunks();
 }
@@ -8769,7 +9324,12 @@ const SettingsManager = createSettingsManager({
     onFpsCap: applyFpsCapSetting,
     onMouseSensitivity: applyMouseSensitivitySetting,
     onViewBobbing: (v) => { viewBobbingEnabled = !!v; },
-    onCloudMode: (mode) => setCloudMode(mode),
+    onCloudMode: (mode) => {
+        savedCloudMode = mode;
+        if (getDimensionConfig(currentDimension).hasClouds) {
+            setCloudMode(mode);
+        }
+    },
     onFovEffects: (v) => { fovEffectsEnabled = !!v; },
     onHighDpi: applyHighDpiSetting,
     onSmoothLighting: applySmoothLightingSetting,
@@ -8969,6 +9529,10 @@ window.MinecraftEngine = Object.freeze({
         EntityManager.spawn(typeId, x, y, z),
     cycleCameraPerspective,
     getCameraPerspective: () => cameraPerspective,
+    switchDimension,
+    getDimension: () => currentDimension,
+    getWorldType: () => currentWorldType,
+    listWorldTypes,
     setWeather: (mode, durationTicks) => WeatherSystem.setWeather(mode, durationTicks),
     cycleWeather: () => WeatherSystem.cycleWeather(),
     strikeLightning: (wx, wy, wz) => WeatherSystem.strikeLightning(wx, wy, wz),

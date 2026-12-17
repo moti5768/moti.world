@@ -19,6 +19,9 @@ import { encodeWorldBlockKey as encodeBlockKey } from './world/tick_scheduler.js
 
 export const REPEATER_OUT_DX = new Int8Array([1, 0, -1, 0]);
 export const REPEATER_OUT_DZ = new Int8Array([0, -1, 0, 1]);
+// トリップワイヤーフック facing(0:north,1:east,2:south,3:west) の取り付け先（背面）方向
+const HOOK_BACK_DX = new Int8Array([0, -1, 0, 1]);
+const HOOK_BACK_DZ = new Int8Array([1, 0, -1, 0]);
 // Java Edition NeighborUpdater.UPDATE_ORDER 完全準拠: WEST(-X), EAST(+X), NORTH(-Z), SOUTH(+Z)
 export const RS_HORIZ_DX = new Int8Array([-1, 1, 0, 0]);
 export const RS_HORIZ_DZ = new Int8Array([0, 0, -1, 1]);
@@ -339,6 +342,13 @@ export function createRedstoneEngine(deps) {
             return targetIsConductor ? ((tx === sx && ty === sy - 1 && tz === sz) ? 15 : 0) : 15;
         }
 
+        if (role === "tripwire_hook") {
+            if (!getBlockStateProp(id, meta, "powered")) return 0;
+            if (!targetIsConductor) return 15;
+            const fIdx = getBlockStateRawProp(id, meta, "facing") & 3;
+            return (tx === sx + HOOK_BACK_DX[fIdx] && ty === sy && tz === sz + HOOK_BACK_DZ[fIdx]) ? 15 : 0;
+        }
+
         if (role === "torch") {
             if (!getBlockStateProp(id, meta, "lit")) return 0;
             const mount = Math.min(getBlockStateRawProp(id, meta, "mount"), 4);
@@ -638,7 +648,7 @@ export function createRedstoneEngine(deps) {
             return;
         }
 
-        if (role === "button" || role === "pressure_plate") return;
+        if (role === "button" || role === "pressure_plate" || role === "tripwire_hook" || role === "tripwire") return;
 
         if (role === "torch") {
             const mount = Math.min(getBlockStateRawProp(id, meta, "mount"), 4);
@@ -768,6 +778,9 @@ export function createRedstoneEngine(deps) {
                 evalPistonsAround(bx + MOUNT_SUPPORT_DX[mount], by + MOUNT_SUPPORT_DY[mount], bz + MOUNT_SUPPORT_DZ[mount], true);
             } else if (role === "pressure_plate" || role === "detector_rail") {
                 evalPistonsAround(bx, by - 1, bz, true);
+            } else if (role === "tripwire_hook") {
+                const fIdx = getBlockStateRawProp(rId, rMeta, "facing") & 3;
+                evalPistonsAround(bx + HOOK_BACK_DX[fIdx], by, bz + HOOK_BACK_DZ[fIdx], true);
             } else if (role === "repeater" || role === "comparator") {
                 const rot = getBlockStateRawProp(rId, rMeta, "facing");
                 evalPistonsAround(bx + REPEATER_OUT_DX[rot], by, bz + REPEATER_OUT_DZ[rot], true);
@@ -1059,6 +1072,21 @@ export function createRedstoneEngine(deps) {
             const changed = custom.onScheduledTick({
                 x, y, z, id, meta, cfg, payload, currentTick,
                 setBlock: setBlockFromWorldTick,
+                engine: api
+            });
+            if (changed) resolveFromOrigin(x, y, z, raw);
+            return;
+        }
+
+        if (typeof cfg.onScheduledTick === "function") {
+            const changed = cfg.onScheduledTick({
+                x, y, z, id, meta, cfg, payload, currentTick,
+                getRaw,
+                setBlock: setBlockFromWorldTick,
+                setWorldBlock: setWorldBlock || setBlockFromWorldTick,
+                scheduleTick: (wx, wy, wz, delay, type = "redstone_device", priority = 0, p = 0) =>
+                    tickScheduler.schedule(wx, wy, wz, delay, type, priority, p),
+                isEntityOnBlock,
                 engine: api
             });
             if (changed) resolveFromOrigin(x, y, z, raw);

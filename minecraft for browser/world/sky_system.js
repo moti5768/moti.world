@@ -1,5 +1,6 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
+import { getDimensionConfig } from './dimensions.js';
 
 /* ======================================================
    【昼夜サイクル・天体・空＆フォグ色エンジン】(world/sky_system.js)
@@ -106,6 +107,7 @@ export function createSkySystem(deps) {
         getRenderDistance = () => 6,
         getBiomeTemperature = () => 0.8,
         getWeatherState = null,
+        getDimension = () => "overworld",
         sharedSkyUniform
     } = deps;
 
@@ -129,6 +131,7 @@ export function createSkySystem(deps) {
     // バイオーム空色の滑らかな遷移補間
     const _targetBiomeSky = { r: 120 / 255, g: 167 / 255, b: 1.0 };
     const _smoothBiomeSky = { r: 120 / 255, g: 167 / 255, b: 1.0 };
+    let snapNextBiomeColor = false;
     const _sunriseCol = { r: 0, g: 0, b: 0, a: 0 };
     const _skyColorObj = new THREE.Color();
     const _fogColorObj = new THREE.Color();
@@ -416,9 +419,16 @@ export function createSkySystem(deps) {
         // 1. バイオーム温度からベース空色を計算し、バイオーム境界移動時に滑らかに補間
         const temp = typeof getBiomeTemperature === "function" ? getBiomeTemperature() : 0.8;
         calculateBiomeSkyColorRGB(Number.isFinite(temp) ? temp : 0.8, _targetBiomeSky);
-        _smoothBiomeSky.r += (_targetBiomeSky.r - _smoothBiomeSky.r) * 0.06;
-        _smoothBiomeSky.g += (_targetBiomeSky.g - _smoothBiomeSky.g) * 0.06;
-        _smoothBiomeSky.b += (_targetBiomeSky.b - _smoothBiomeSky.b) * 0.06;
+        if (snapNextBiomeColor) {
+            _smoothBiomeSky.r = _targetBiomeSky.r;
+            _smoothBiomeSky.g = _targetBiomeSky.g;
+            _smoothBiomeSky.b = _targetBiomeSky.b;
+            snapNextBiomeColor = false;
+        } else {
+            _smoothBiomeSky.r += (_targetBiomeSky.r - _smoothBiomeSky.r) * 0.06;
+            _smoothBiomeSky.g += (_targetBiomeSky.g - _smoothBiomeSky.g) * 0.06;
+            _smoothBiomeSky.b += (_targetBiomeSky.b - _smoothBiomeSky.b) * 0.06;
+        }
 
         const weather = (typeof getWeatherState === "function") ? getWeatherState() : null;
         const rainLevel = weather ? Math.max(0.0, Math.min(1.0, weather.rainLevel || 0.0)) : 0.0;
@@ -572,7 +582,17 @@ export function createSkySystem(deps) {
 
         const renderer = typeof getRenderer === "function" ? getRenderer() : null;
         if (renderer) renderer.setClearColor(_fogColorObj);
-        if (scene.fog) scene.fog.color.copy(_fogColorObj);
+        if (scene.fog) {
+            scene.fog.color.copy(_fogColorObj);
+            const baseFogFar = Math.max(32.0, renderDist * 16.0);
+            if (scene.fog.isFogExp2) {
+                scene.fog.density = 0.8 / baseFogFar;
+            } else {
+                const margin = Math.max(16.0, Math.min(64.0, baseFogFar * 0.25));
+                scene.fog.near = Math.max(0.0, baseFogFar - margin);
+                scene.fog.far = baseFogFar;
+            }
+        }
         if (sharedSkyUniform) sharedSkyUniform.value = finalSkyLight;
         return finalSkyLight;
     }
@@ -580,6 +600,43 @@ export function createSkySystem(deps) {
     function updateSunMoonPosition(renderTime) {
         const player = typeof getPlayer === "function" ? getPlayer() : null;
         if (!sunMesh || !moonMesh || !player) return getSkyLightFactor(renderTime);
+
+        const dimCfg = getDimensionConfig(typeof getDimension === "function" ? getDimension() : "overworld");
+        if (!dimCfg.hasCelestials) {
+            sunMesh.visible = false;
+            moonMesh.visible = false;
+            if (sunriseMesh) sunriseMesh.visible = false;
+            if (starGroup) starGroup.visible = false;
+
+            _skyColorObj.setHex(dimCfg.skyColor);
+            _fogColorObj.setHex(dimCfg.fogColor);
+            _voidColorObj.setHex(dimCfg.voidColor);
+
+            const renderDist = Math.max(2, Math.min(32, (typeof getRenderDistance === "function" ? getRenderDistance() : 6)));
+            const baseFar = Math.max(32.0, renderDist * 16.0);
+            const fogFar = dimCfg.maxFogDist > 0 ? Math.min(baseFar, dimCfg.maxFogDist) : baseFar;
+            const fogNear = dimCfg.minFogNear > 0 ? Math.min(fogFar * 0.35, dimCfg.minFogNear) : Math.max(0.0, fogFar * 0.22);
+
+            if (skyDomeMesh && skyDomeUniforms) {
+                skyDomeMesh.position.copy(player.position);
+                skyDomeUniforms.uSkyColor.value.copy(_skyColorObj);
+                skyDomeUniforms.uFogColor.value.copy(_fogColorObj);
+                skyDomeUniforms.uVoidColor.value.copy(_voidColorObj);
+                skyDomeUniforms.uFogStart.value = fogNear;
+                skyDomeUniforms.uFogEnd.value = fogFar;
+            }
+            const renderer = typeof getRenderer === "function" ? getRenderer() : null;
+            if (renderer) renderer.setClearColor(_fogColorObj);
+            if (scene.fog) {
+                scene.fog.color.copy(_fogColorObj);
+                if (!scene.fog.isFogExp2) {
+                    scene.fog.near = fogNear;
+                    scene.fog.far = fogFar;
+                }
+            }
+            if (sharedSkyUniform) sharedSkyUniform.value = dimCfg.skyLightFloor;
+            return dimCfg.skyLightFloor;
+        }
 
         // 日またぎを自動検知して月齢(0..7)を進める
         if (lastObservedTime >= 0 && (lastObservedTime - renderTime) > 12000) {
@@ -624,6 +681,12 @@ export function createSkySystem(deps) {
         const player = typeof getPlayer === "function" ? getPlayer() : null;
         if (!starGroup || !starMaterial || !player) return;
 
+        const dimCfg = getDimensionConfig(typeof getDimension === "function" ? getDimension() : "overworld");
+        if (!dimCfg.hasCelestials) {
+            starGroup.visible = false;
+            return;
+        }
+
         const timeOfDay = getJavaTimeOfDay(renderTime);
         const sunAngle = timeOfDay * TWO_PI;
         const weather = (typeof getWeatherState === "function") ? getWeatherState() : null;
@@ -640,6 +703,8 @@ export function createSkySystem(deps) {
     }
 
     function getCurrentSkyLightFactor(renderTime) {
+        const dimCfg = getDimensionConfig(typeof getDimension === "function" ? getDimension() : "overworld");
+        if (!dimCfg.hasSkyLight) return dimCfg.skyLightFloor;
         const baseSkyLight = getSkyLightFactor(renderTime);
         const weather = (typeof getWeatherState === "function") ? getWeatherState() : null;
         if (!weather) return baseSkyLight;
@@ -664,6 +729,9 @@ export function createSkySystem(deps) {
         getCurrentSkyLightFactor,
         getCloudColor() {
             return _cloudColorObj;
+        },
+        snapBiomeColor() {
+            snapNextBiomeColor = true;
         },
         updateSunMoonPosition,
         updateStars

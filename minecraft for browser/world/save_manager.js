@@ -14,6 +14,7 @@ const DB_CONFIG = { name: "MinecraftJS_Save", version: 2 };
 const SAVE_FORMAT_VERSION = 2;
 const TOTAL_CELLS = 16 * 256 * 16; // 65536
 const DEFAULT_DIMENSION = "overworld";
+const DEFAULT_WORLD_TYPE = "default";
 
 let _cachedDBPromise = null;
 let _legacyMigratePromise = null;
@@ -375,6 +376,7 @@ export async function listWorlds() {
                     w.worldEntitiesState?.playerData?.gameMode
                 ),
                 dimension: w.dimension || DEFAULT_DIMENSION,
+                worldType: w.worldType || DEFAULT_WORLD_TYPE,
                 gameTime: w.gameTime ?? 0,
                 chunkCount: w.chunkCount ?? 0,
                 createdAt: w.createdAt || w.savedAt || 0,
@@ -453,6 +455,8 @@ export async function saveWorldData({
     worldName = null,
     gameMode = null,
     dimension = DEFAULT_DIMENSION,
+    worldType = null,
+    dimensionStates = null,
     playerPos,
     chunkManager,
     gameTime,
@@ -505,6 +509,8 @@ export async function saveWorldData({
             existingRecord?.gameMode
         ),
         dimension: dimension || DEFAULT_DIMENSION,
+        worldType: worldType || existingRecord?.worldType || DEFAULT_WORLD_TYPE,
+        dimensionStates: dimensionStates ?? existingRecord?.dimensionStates ?? null,
         pos: playerPos,
         gameTime,
         playerState: playerState ?? existingRecord?.playerState ?? null,
@@ -603,6 +609,8 @@ export async function loadWorldData(worldUid, dimension = DEFAULT_DIMENSION) {
                     world.worldEntitiesState?.playerData?.gameMode
                 ),
                 dimension: world.dimension || DEFAULT_DIMENSION,
+                worldType: world.worldType || DEFAULT_WORLD_TYPE,
+                dimensionStates: world.dimensionStates ?? null,
                 pos: world.pos ?? null,
                 gameTime: world.gameTime ?? 6000,
                 playerState: world.playerState ?? null,
@@ -620,6 +628,33 @@ export async function loadWorldData(worldUid, dimension = DEFAULT_DIMENSION) {
 /**
  * 後方互換ヘルパー：最後に遊んだワールドを読み込む
  */
+export async function loadDimensionChunks(worldUid, dimension = DEFAULT_DIMENSION) {
+    const chunks = new Map();
+    if (!worldUid) return chunks;
+    const db = await getDB();
+    const targetDim = dimension || DEFAULT_DIMENSION;
+
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(["world_chunks"], "readonly");
+        const chunkStore = tx.objectStore("world_chunks");
+        const reqChunks = chunkStore.index("by_world").getAll(IDBKeyRange.only(worldUid));
+
+        tx.oncomplete = () => {
+            const records = reqChunks.result || [];
+            for (let i = 0; i < records.length; i++) {
+                const rec = records[i];
+                if (!rec || (rec.dimension || DEFAULT_DIMENSION) !== targetDim) continue;
+                const chunkKey = Number(rec.chunkKey);
+                if (!Number.isFinite(chunkKey)) continue;
+                const decoded = decodeChunkPayload(rec.payload);
+                if (decoded) chunks.set(chunkKey, decoded);
+            }
+            resolve(chunks);
+        };
+        tx.onerror = () => reject(tx.error || new Error("ディメンションチャンクの読み込みに失敗しました"));
+    });
+}
+
 export async function loadFullSaveData() {
     const worlds = await listWorlds();
     if (worlds.length === 0) return null;
