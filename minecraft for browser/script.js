@@ -1597,6 +1597,7 @@ function initCanvas() {
     // three.js r128 最適化: 初回シェーダーコンパイル時の同期 gl.getProgramParameter ストールを回避
     renderer.debug.checkShaderErrors = false;
     renderer.setClearColor(fogColor);
+    initDebugGlInfo(renderer);
 
     // 2. HTMLのbodyに Canvas を追加してから実表示領域へ同期（ノッチ裏まで隙間ゼロ）
     document.body.appendChild(renderer.domElement);
@@ -5452,11 +5453,13 @@ function setSelectionLineAt(index, worldX, worldY, worldZ, box3) {
 }
 
 let currentTargetBlockText = "None";
+let currentTargetHit = null;
 function updateBlockInfo(precomputedHit = undefined) {
     const hit = (precomputedHit !== undefined) ? precomputedHit : getTargetBlockByDDA(BLOCK_INTERACT_RANGE);
 
     if (!hit || hit.blockId === BLOCK_TYPES.SKY) {
         currentTargetBlockText = "None";
+        currentTargetHit = null;
         return;
     }
 
@@ -5465,6 +5468,15 @@ function updateBlockInfo(precomputedHit = undefined) {
     const config = _blockConfigFastArray[blockId];
     const stateStr = formatBlockStateString(blockId, hit.metadata);
 
+    currentTargetHit = {
+        x: hit.x | 0,
+        y: hit.y | 0,
+        z: hit.z | 0,
+        blockId,
+        metadata: hit.metadata | 0,
+        regName: (config && config.name) ? config.name : blockName.toLowerCase(),
+        stateStr
+    };
     currentTargetBlockText = `${blockName}${stateStr} (ID: ${blockId}) [${hit.x}, ${hit.y}, ${hit.z}]` +
         (config ? `<br>Type: ${config.geometryType}` : "");
 }
@@ -5523,6 +5535,7 @@ let worldTickCount = 0;
 let isInsideWorldTick = false;
 let isHandlingScheduledTicks = false;
 let ticksInSecond = 0;
+let measuredFps = 0;
 let measuredTps = WORLD_TPS;
 let chunkUpdatesInSecond = 0;
 let measuredChunkUpdates = 0;
@@ -5530,6 +5543,272 @@ let measuredChunkUpdates = 0;
 // タイマー管理用
 let chunkCacheEvictTimer = 0;
 let blockInfoTimer = 0;
+let debugHudRefreshTimer = 0;
+
+// ======================================================
+// 【Java Edition 1.10 準拠 F3 デバッグ画面 (GuiOverlayDebug)】
+// ======================================================
+const _debugGlInfo = {
+    vendor: "WebGL",
+    renderer: "Unknown GPU",
+    version: "WebGL"
+};
+let _f3LeftCol = null;
+let _f3RightCol = null;
+
+function initDebugGlInfo(targetRenderer) {
+    try {
+        const gl = targetRenderer && typeof targetRenderer.getContext === "function"
+            ? targetRenderer.getContext()
+            : null;
+        if (!gl) return;
+        const dbgExt = gl.getExtension("WEBGL_debug_renderer_info");
+        const rawVendor = dbgExt
+            ? gl.getParameter(dbgExt.UNMASKED_VENDOR_WEBGL)
+            : gl.getParameter(gl.VENDOR);
+        const rawRenderer = dbgExt
+            ? gl.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL)
+            : gl.getParameter(gl.RENDERER);
+        const rawVersion = gl.getParameter(gl.VERSION);
+        if (rawVendor) _debugGlInfo.vendor = String(rawVendor);
+        if (rawRenderer) _debugGlInfo.renderer = String(rawRenderer);
+        if (rawVersion) _debugGlInfo.version = String(rawVersion);
+    } catch (_) {
+        // WebGL情報取得不可時はデフォルト維持
+    }
+}
+
+function escapeDebugHtml(str) {
+    return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+}
+
+function ensureJavaDebugHudDOM() {
+    if (!fpsCounter) return false;
+    if (_f3LeftCol && _f3RightCol && _f3LeftCol.parentNode === fpsCounter) return true;
+
+    if (!document.getElementById("java-f3-debug-style")) {
+        const styleEl = document.createElement("style");
+        styleEl.id = "java-f3-debug-style";
+        styleEl.textContent = `
+            #fpsCounter {
+                position: fixed !important;
+                top: 2px !important;
+                left: 2px !important;
+                right: 2px !important;
+                width: auto !important;
+                max-width: none !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                background: transparent !important;
+                border: none !important;
+                box-shadow: none !important;
+                pointer-events: none !important;
+                justify-content: space-between !important;
+                align-items: flex-start !important;
+                font-family: 'Minecraft', 'Consolas', 'Courier New', monospace !important;
+                font-size: 13px !important;
+                line-height: 1.28 !important;
+                color: #e0e0e0 !important;
+                text-shadow: none !important;
+                z-index: 20 !important;
+            }
+            #fpsCounter .f3-col {
+                display: flex;
+                flex-direction: column;
+                gap: 0;
+                min-width: 0;
+            }
+            #fpsCounter .f3-left {
+                align-items: flex-start;
+                text-align: left;
+            }
+            #fpsCounter .f3-right {
+                align-items: flex-end;
+                text-align: right;
+            }
+            #fpsCounter .f3-line {
+                background: rgba(80, 80, 80, 0.56);
+                color: #e0e0e0;
+                padding: 0 3px;
+                white-space: pre;
+                line-height: 1.28;
+            }
+            #fpsCounter .f3-spacer {
+                height: 1.28em;
+            }
+        `;
+        document.head.appendChild(styleEl);
+    }
+
+    fpsCounter.innerHTML = "";
+    _f3LeftCol = document.createElement("div");
+    _f3LeftCol.className = "f3-col f3-left";
+    _f3RightCol = document.createElement("div");
+    _f3RightCol.className = "f3-col f3-right";
+    fpsCounter.appendChild(_f3LeftCol);
+    fpsCounter.appendChild(_f3RightCol);
+    if (fpsCounter.style.display !== "none") {
+        fpsCounter.style.display = "flex";
+    }
+    return true;
+}
+
+function renderF3LinesHtml(lines) {
+    let html = "";
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (line === null || line === "") {
+            html += '<div class="f3-spacer"></div>';
+        } else {
+            html += `<div class="f3-line">${line}</div>`;
+        }
+    }
+    return html;
+}
+
+function getJavaFacingDebugInfo(radYaw, radPitch) {
+    // 視線方向ベクトル: lx = -sin(yaw), lz = -cos(yaw)
+    const lx = -Math.sin(radYaw);
+    const lz = -Math.cos(radYaw);
+    // Java Edition: South(+Z)=0, West(-X)=+90, North(-Z)=±180, East(+X)=-90
+    let javaYaw = Math.atan2(-lx, lz) * (180 / Math.PI);
+    if (javaYaw > 180) javaYaw -= 360;
+    else if (javaYaw <= -180) javaYaw += 360;
+    const javaPitch = -radPitch * (180 / Math.PI);
+
+    let dirName, axisDesc;
+    if (Math.abs(lz) >= Math.abs(lx)) {
+        if (lz >= 0) {
+            dirName = "south";
+            axisDesc = "Towards positive Z";
+        } else {
+            dirName = "north";
+            axisDesc = "Towards negative Z";
+        }
+    } else if (lx >= 0) {
+        dirName = "east";
+        axisDesc = "Towards positive X";
+    } else {
+        dirName = "west";
+        axisDesc = "Towards negative X";
+    }
+    return `${dirName} (${axisDesc}) (${javaYaw.toFixed(1)} / ${javaPitch.toFixed(1)})`;
+}
+
+function updateJavaDebugHud() {
+    if (!fpsCounter || fpsCounter.style.display === "none") return;
+    if (!ensureJavaDebugHudDOM()) return;
+
+    const px = player.position.x;
+    const py = player.position.y;
+    const pz = player.position.z;
+    const bx = Math.floor(px);
+    const by = Math.floor(py);
+    const bz = Math.floor(pz);
+    const cx = bx >> 4;
+    const cy = by >> 4;
+    const cz = bz >> 4;
+
+    const biome = _getBiomeAt(bx, bz);
+    const biomeName = biome ? biome.name : "Unknown";
+
+    const clampedBy = Math.max(0, Math.min(CHUNK_HEIGHT - 1, by));
+    const lightCell = _getWorldLightCell(bx, clampedBy, bz);
+    const skyLight = lightCell >= 0 ? ((lightCell >> 4) & 15) : (getDimensionConfig(currentDimension).hasSkyLight ? 15 : 0);
+    const blockLight = lightCell >= 0 ? (lightCell & 15) : 0;
+    const totalLight = skyLight > blockLight ? skyLight : blockLight;
+
+    const fpsCapLabel = maxFpsCap > 0 ? String(maxFpsCap) : "inf";
+    const effCloudMode = getDimensionConfig(currentDimension).hasClouds
+        ? (savedCloudMode ?? SettingsManager?.values?.cloudMode ?? "fancy")
+        : "off";
+    const cloudTag = effCloudMode === "off"
+        ? ""
+        : (effCloudMode === "fast" ? " fast-clouds" : " fancy-clouds");
+
+    const queuedBuild = chunkQueue.length + priorityBuildQueue.length + TerrainWorkerPool.pendingCount + DecorationWorkerPool.pendingCount + MeshWorkerPool.pendingCount;
+    const queuedLight = LightWorkerPool.pendingCount;
+    const updateQ = chunkUpdateLookup.size + pendingChunkUpdates.size;
+    const pCStr = String(queuedBuild).padStart(3, "0");
+
+    const cartCount = (MinecartManager && Array.isArray(MinecartManager.carts)) ? MinecartManager.carts.length : 0;
+    const totalEntities = EntityManager.count + ItemEntityManager.count + cartCount;
+    const dayCount = Math.floor(worldTickCount / TICKS_PER_DAY);
+
+    // --- 左カラム (Java Edition 1.10 GuiOverlayDebug#call 完全準拠) ---
+    const leftLines = [
+        escapeDebugHtml(`Minecraft 1.10 (test 0.0.1/vanilla)`),
+        escapeDebugHtml(`${measuredFps} fps (${measuredChunkUpdates} chunk updates) T: ${fpsCapLabel}${cloudTag}`),
+        escapeDebugHtml(`C: ${OcclusionCuller.stats.renderedSections}/${OcclusionCuller.stats.totalSections} (s) D: ${CHUNK_VISIBLE_DISTANCE}, L: ${queuedLight}, pC: ${pCStr}, pU: ${updateQ}, aB: ${loadedChunks.size}`),
+        escapeDebugHtml(`E: ${EntityManager.count}/${totalEntities}, B: 0`),
+        escapeDebugHtml(`P: 0. T: All: ${totalEntities}`),
+        escapeDebugHtml(`MultiplayerChunkCache: ${loadedChunks.size}, ${loadedChunks.size}`),
+        "",
+        escapeDebugHtml(`XYZ: ${px.toFixed(3)} / ${py.toFixed(5)} / ${pz.toFixed(3)}`),
+        escapeDebugHtml(`Block: ${bx} ${by} ${bz}`),
+        escapeDebugHtml(`Chunk: ${bx & 15} ${by & 15} ${bz & 15} in ${cx} ${cy} ${cz}`),
+        escapeDebugHtml(`Facing: ${getJavaFacingDebugInfo(yaw, pitch)}`),
+        escapeDebugHtml(`Biome: ${biomeName}`),
+        escapeDebugHtml(`Light: ${totalLight} (${skyLight} sky, ${blockLight} block)`),
+        escapeDebugHtml(`Local Difficulty: 1.50 // 0.00 (Day ${dayCount})`)
+    ];
+    if (currentTargetHit) {
+        leftLines.push(escapeDebugHtml(`Looking at: ${currentTargetHit.x} ${currentTargetHit.y} ${currentTargetHit.z}`));
+    }
+
+    // --- 右カラム (Java Edition 1.10 GuiOverlayDebug#getDebugInfoRight 完全準拠) ---
+    const mem = performance && performance.memory ? performance.memory : null;
+    const usedMB = mem ? Math.round(mem.usedJSHeapSize / 1048576) : 0;
+    const totalMB = mem ? Math.round(mem.totalJSHeapSize / 1048576) : 0;
+    const limitMB = mem ? Math.round(mem.jsHeapSizeLimit / 1048576) : 0;
+    const memPct = limitMB > 0 ? Math.min(100, Math.round((usedMB / limitMB) * 100)) : 0;
+    const allocPct = limitMB > 0 ? Math.min(100, Math.round((totalMB / limitMB) * 100)) : 0;
+    const cpuCores = navigator.hardwareConcurrency || 4;
+    const dispW = renderer && renderer.domElement ? renderer.domElement.width : window.innerWidth;
+    const dispH = renderer && renderer.domElement ? renderer.domElement.height : window.innerHeight;
+
+    const rightLines = [
+        escapeDebugHtml(`Java: JS 64bit`),
+        escapeDebugHtml(mem ? `Mem: ${String(memPct).padStart(2, " ")}% ${usedMB}/${limitMB}MB` : `Mem: --% 0/0MB`),
+        escapeDebugHtml(mem ? `Allocated: ${String(allocPct).padStart(2, " ")}% ${totalMB}MB` : `Allocated: --% 0MB`),
+        "",
+        escapeDebugHtml(`CPU: ${cpuCores}x CPU`),
+        "",
+        escapeDebugHtml(`Display: ${dispW}x${dispH} (${_debugGlInfo.vendor})`),
+        escapeDebugHtml(_debugGlInfo.renderer),
+        escapeDebugHtml(_debugGlInfo.version)
+    ];
+
+    if (currentTargetHit) {
+        rightLines.push("");
+        rightLines.push(escapeDebugHtml(`minecraft:${currentTargetHit.regName}`));
+        const rawState = currentTargetHit.stateStr || "";
+        if (rawState.startsWith("[") && rawState.endsWith("]")) {
+            const pairs = rawState.slice(1, -1).split(",");
+            for (let i = 0; i < pairs.length; i++) {
+                const eqIdx = pairs[i].indexOf("=");
+                if (eqIdx <= 0) continue;
+                const k = pairs[i].slice(0, eqIdx).trim();
+                const v = pairs[i].slice(eqIdx + 1).trim();
+                let valHtml;
+                if (v === "true") {
+                    valHtml = '<span style="color:#55ff55;">true</span>';
+                } else if (v === "false") {
+                    valHtml = '<span style="color:#ff5555;">false</span>';
+                } else {
+                    valHtml = escapeDebugHtml(v);
+                }
+                rightLines.push(`${escapeDebugHtml(k)}: ${valHtml}`);
+            }
+        }
+    }
+
+    _f3LeftCol.innerHTML = renderF3LinesHtml(leftLines);
+    _f3RightCol.innerHTML = renderF3LinesHtml(rightLines);
+}
 
 // 最適化：再利用するベクトル・マップ群（ゼロGC）
 const _interpPlayerPos = new THREE.Vector3();
@@ -8062,65 +8341,22 @@ function animate() {
     const curPCx = getChunkCoord(player.position.x);
     const curPCz = getChunkCoord(player.position.z);
 
-    // 3. -------- HUD（デバッグ情報）の更新（1秒ごと・非表示時はDOM生成をスキップ） --------
+    // 3. -------- HUD（Java Edition 1.10 準拠 F3 デバッグ情報）の更新 --------
     if (now - lastFpsTime > 1000) {
         const elapsedSec = (now - lastFpsTime) * 0.001;
-        const fps = Math.round(frameCount / elapsedSec);
+        measuredFps = Math.round(frameCount / elapsedSec);
         measuredTps = isPaused ? 0 : Math.min(WORLD_TPS, Math.round((ticksInSecond / elapsedSec) * 10) / 10);
         measuredChunkUpdates = chunkUpdatesInSecond;
-
-        if (fpsCounter && fpsCounter.style.display !== "none") {
-            const queuedUpdates = pendingChunkUpdates.size + chunkQueue.length + priorityBuildQueue.length + chunkUpdateLookup.size + TerrainWorkerPool.pendingCount + DecorationWorkerPool.pendingCount + LightWorkerPool.pendingCount + MeshWorkerPool.pendingCount;
-            const editedCount = ChunkSaveManager.playerModifiedKeys.size;
-            const unsavedCount = ChunkSaveManager.dirtySaveKeys.size;
-            const cachedChunkCount = ChunkSaveManager.modifiedChunks.size;
-            const sparseChunkCount = ChunkSaveManager.sparseVoxelArchive.size;
-
-            const drawCalls = renderer.info.render.calls;
-            const triangles = renderer.info.render.triangles;
-
-            const targetText = (typeof currentTargetBlockText !== 'undefined') ? currentTargetBlockText : "None";
-            const moveMode = flightMode ? "Flight" : (wasUnderwater ? "Swimming" : (wasInLava ? "In Lava" : "Walking"));
-
-            const pxInt = Math.floor(player.position.x);
-            const py = player.position.y;
-            const pzInt = Math.floor(player.position.z);
-            const biome = _getBiomeAt(pxInt, pzInt);
-            const biomeName = biome ? biome.name : "Unknown";
-            const currentTemp = getBiomeTemperatureAt(biome, Math.floor(py), pxInt, pzInt);
-            const tempStateLabel = isSnowyTemperature(currentTemp)
-                ? "Snow"
-                : (biome && biome.hasPrecipitation === false ? "Dry" : "Rain");
-
-            const safeWorldName = String(currentWorldName || "新しい世界")
-                .replace(/&/g, "&amp;")
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;");
-
-            fpsCounter.innerHTML = `
-        <b>Minecraft test 0.0.1</b> - ${safeWorldName}<br>
-        Seed: ${currentSeed}<br>
-        Time: ${getGameClock(gameTime)} (${Math.floor(gameTime)} ticks) / Weather: ${WeatherSystem.getWeatherLabel()}<br>
-        ${fps} fps, ${measuredTps.toFixed(1)} tps, ${measuredChunkUpdates} chunk updates (${queuedUpdates} queued)<br>
-        <b>Draw calls: ${drawCalls}</b> (Tri: ${triangles.toLocaleString()})<br>
-        ${editedCount} edited chunks (${unsavedCount} unsaved / ${cachedChunkCount} flat, ${sparseChunkCount} sparse)<br>
-        C: ${OcclusionCuller.stats.renderedSections}/${OcclusionCuller.stats.totalSections} sections (${loadedChunks.size} chunks, Quality: ${CHUNK_VISIBLE_DISTANCE})<br>
-        Dimension: ${getDimensionConfig(currentDimension).displayName} (${currentWorldType})<br>
-        <b>Biome: ${biomeName}</b> (Temp: ${currentTemp.toFixed(2)} / ${tempStateLabel})<br>
-        x: ${pxInt} (C: ${curPCx})<br>
-        y: ${Math.round(py)} (feet)<br>
-        z: ${pzInt} (C: ${curPCz})<br>
-        E: ${EntityManager.count} mobs, ${ItemEntityManager.count} items, BE: ${BlockEntityManager.count}<br>
-        Mode: ${moveMode} (${PlayerData.data.gameMode === GAME_MODES.SURVIVAL ? "Survival" : (PlayerData.data.gameMode === GAME_MODES.SPECTATOR ? "Spectator" : "Creative")}) / Dash: ${dashActive ? "ON" : "OFF"}<br>
-        --------------------------<br>
-        TargetBlock: ${targetText}
-    `;
-        }
 
         frameCount = 0;
         ticksInSecond = 0;
         chunkUpdatesInSecond = 0;
         lastFpsTime = now;
+    }
+    debugHudRefreshTimer += delta;
+    if (debugHudRefreshTimer >= 0.05) {
+        debugHudRefreshTimer = 0;
+        updateJavaDebugHud();
     }
 
     // 4. -------- チャンク生成・アンロード & メッシュ再構築（60Hz/120Hz 自動時間予算管理） --------
@@ -9302,7 +9538,8 @@ function applyFpsCapSetting(cap) {
 
 function applyShowDebugHudSetting(show) {
     if (fpsCounter) {
-        fpsCounter.style.display = show ? "block" : "none";
+        fpsCounter.style.display = show ? "flex" : "none";
+        if (show && renderer) updateJavaDebugHud();
     }
 }
 
