@@ -171,6 +171,7 @@ export function createInputController(deps) {
     }
 
     const interactIntervalIds = { left: null, right: null, touch: null };
+    const interactTokens = { left: 0, right: 0, touch: 0, default: 0 };
 
     // モバイル・タッチUI統合管理
     const touchHudRoot = document.getElementById("touch-hud-root");
@@ -506,6 +507,7 @@ export function createInputController(deps) {
     }
 
     function stopInteraction(key = "default", cancelled = false) {
+        interactTokens[key] = ((interactTokens[key] || 0) + 1) | 0;
         if (interactIntervalIds[key] != null) {
             clearInterval(interactIntervalIds[key]);
             interactIntervalIds[key] = null;
@@ -527,6 +529,8 @@ export function createInputController(deps) {
             clearInterval(interactIntervalIds[key]);
             interactIntervalIds[key] = null;
         }
+        const token = ((interactTokens[key] || 0) + 1) | 0;
+        interactTokens[key] = token;
 
         // サバイバル採掘時は長押しホールド状態として硬度ベース採掘へ委譲（空振りでもクリック直後に1回腕を振る）
         if (action === "destroy" && typeof isHoldMiningMode === "function" && isHoldMiningMode()) {
@@ -551,8 +555,11 @@ export function createInputController(deps) {
         if (action === "destroy" && typeof onSwingHand === "function") {
             onSwingHand();
         }
+        if (interactTokens[key] !== token || !isGameplayInputActive()) {
+            return;
+        }
         interactIntervalIds[key] = setInterval(() => {
-            if (!isGameplayInputActive()) {
+            if (interactTokens[key] !== token || !isGameplayInputActive()) {
                 stopInteraction(key, true);
                 return;
             }

@@ -33,10 +33,18 @@ let _deps = {
     getEngine: null,
     getCurrentTick: null,
     isHandlingScheduledTicks: null,
+    canActivateChunk: null,
     onBreakBlock: null,
     idToKey: null,
     keyToId: null
 };
+
+function isPistonAreaReady(x, z) {
+    if (typeof _deps.canActivateChunk === "function") {
+        return !!_deps.canActivateChunk((x | 0) >> 4, (z | 0) >> 4);
+    }
+    return true;
+}
 
 const _movingBlocks = new Map();
 const _pendingBlockEvents = [];
@@ -666,7 +674,7 @@ export const PistonEngine = {
             readIdx += 6;
             _pendingEventKeys.delete(evKey);
 
-            if (getRaw && getRaw(x, y, z) < 0) {
+            if ((getRaw && getRaw(x, y, z) < 0) || !isPistonAreaReady(x, z)) {
                 deferred.push(x, y, z, action, facingIdx, evKey);
                 continue;
             }
@@ -694,7 +702,7 @@ export const PistonEngine = {
         const dueKeys = [];
         for (const mb of _movingBlocks.values()) {
             if (mb.finished) continue;
-            if (getRaw && getRaw(mb.x, mb.y, mb.z) < 0) continue;
+            if ((getRaw && getRaw(mb.x, mb.y, mb.z) < 0) || !isPistonAreaReady(mb.x, mb.z)) continue;
 
             mb.lastTicked = currentTick;
             mb.progressO = mb.progress;

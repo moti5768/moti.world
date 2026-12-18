@@ -1,5 +1,6 @@
 "use strict";
 import { getBlockStateProp, hasBlockStateProp } from '../blockstate.js';
+import { getEnchantmentLevel, applyFortuneOreCount } from './enchantment_engine.js';
 
 /* ======================================================
    【ルートテーブル（ドロップ定義）エンジン】(world/loot_table_engine.js)
@@ -125,9 +126,11 @@ const ITEM_NAME_ALIASES = Object.freeze({
     diamond: "DIAMOND",
     redstone_ore: "REDSTONE_ORE",
     lapis_ore: "LAPIS_ORE",
-    lapis_lazuli: "LAPIS_ORE",
+    lapis_lazuli: "LAPIS_LAZULI",
     emerald_ore: "EMERALD_ORE",
-    emerald: "EMERALD_ORE",
+    emerald: "EMERALD",
+    quartz: "QUARTZ",
+    nether_quartz: "QUARTZ",
     redstone: "REDSTONE_WIRE",
     redstone_dust: "REDSTONE_WIRE",
     redstone_wire: "REDSTONE_WIRE",
@@ -281,7 +284,25 @@ const ITEM_NAME_ALIASES = Object.freeze({
     tripwire: "TRIPWIRE",
     nether_portal: "NETHER_PORTAL",
     portal: "NETHER_PORTAL",
-    end_portal: "END_PORTAL"
+    end_portal: "END_PORTAL",
+    ender_pearl: "ENDER_PEARL",
+    ender_eye: "ENDER_EYE",
+    eye_of_ender: "ENDER_EYE",
+    snowball: "SNOWBALL",
+    egg: "EGG",
+    fishing_rod: "FISHING_ROD",
+    fish: "RAW_FISH",
+    cod: "RAW_FISH",
+    cooked_fish: "COOKED_FISH",
+    cooked_cod: "COOKED_FISH",
+    salmon: "RAW_SALMON",
+    cooked_salmon: "COOKED_SALMON",
+    clownfish: "CLOWNFISH",
+    pufferfish: "PUFFERFISH",
+    boat: "OAK_BOAT",
+    oak_boat: "OAK_BOAT",
+    birch_boat: "BIRCH_BOAT",
+    spruce_boat: "SPRUCE_BOAT"
 });
 
 function stripNamespace(str) {
@@ -521,9 +542,11 @@ export function createLootTableEngine(deps) {
     /**
      * JSON 未配置時の Java Edition 準拠デフォルトドロップ解決
      */
-    function resolveFallbackDrops(blockId, meta, heldCfg = null) {
+    function resolveFallbackDrops(blockId, meta, heldCfg = null, heldEnchantments = null) {
         const bid = blockId | 0;
         const withShears = !!(heldCfg && heldCfg.isShears === true);
+        const silkTouch = getEnchantmentLevel(heldEnchantments, "silk_touch") > 0;
+        const fortune = getEnchantmentLevel(heldEnchantments, "fortune");
         if (bid <= 0 || bid === BLOCK_TYPES.SKY) return [];
         if (
             bid === BLOCK_TYPES.BEDROCK ||
@@ -531,15 +554,39 @@ export function createLootTableEngine(deps) {
             bid === BLOCK_TYPES.LAVA ||
             bid === BLOCK_TYPES.FIRE ||
             bid === BLOCK_TYPES.PISTON_HEAD ||
-            bid === BLOCK_TYPES.GLASS ||
-            bid === BLOCK_TYPES.GLASS_PANE ||
             (BLOCK_TYPES.NETHER_PORTAL && bid === BLOCK_TYPES.NETHER_PORTAL) ||
             (BLOCK_TYPES.END_PORTAL && bid === BLOCK_TYPES.END_PORTAL)
         ) {
             return [];
         }
-        if (bid === BLOCK_TYPES.TALLGRASS) {
+        if (bid === BLOCK_TYPES.GLASS || bid === BLOCK_TYPES.GLASS_PANE) {
+            return silkTouch ? [{ blockId: bid, key: idToKey(bid), count: 1 }] : [];
+        }
+        const cfg = getBlockConfiguration(bid);
+        if (!cfg) return [];
+
+        // ドア・2マス植物は上半分破壊時の二重ドロップを防止
+        if (hasBlockStateProp(bid, "half") && getBlockStateProp(bid, meta, "half") === "upper") {
+            return [];
+        }
+
+        if (bid === BLOCK_TYPES.TALLGRASS || (BLOCK_TYPES.FERN && bid === BLOCK_TYPES.FERN)) {
             if (withShears) return [{ blockId: bid, key: idToKey(bid), count: 1 }];
+            if (BLOCK_TYPES.WHEAT_SEEDS && Math.random() < 0.125) {
+                return [{ blockId: BLOCK_TYPES.WHEAT_SEEDS, key: "WHEAT_SEEDS", count: 1 }];
+            }
+            return [];
+        }
+        if (
+            (BLOCK_TYPES.DOUBLE_TALLGRASS && bid === BLOCK_TYPES.DOUBLE_TALLGRASS) ||
+            (BLOCK_TYPES.LARGE_FERN && bid === BLOCK_TYPES.LARGE_FERN)
+        ) {
+            if (withShears) {
+                const shearDropId = (bid === BLOCK_TYPES.LARGE_FERN && BLOCK_TYPES.FERN)
+                    ? BLOCK_TYPES.FERN
+                    : BLOCK_TYPES.TALLGRASS;
+                return shearDropId ? [{ blockId: shearDropId, key: idToKey(shearDropId), count: 2 }] : [];
+            }
             if (BLOCK_TYPES.WHEAT_SEEDS && Math.random() < 0.125) {
                 return [{ blockId: BLOCK_TYPES.WHEAT_SEEDS, key: "WHEAT_SEEDS", count: 1 }];
             }
@@ -547,16 +594,6 @@ export function createLootTableEngine(deps) {
         }
         if (bid === BLOCK_TYPES.DEADBUSH || (BLOCK_TYPES.VINE && bid === BLOCK_TYPES.VINE)) {
             return withShears ? [{ blockId: bid, key: idToKey(bid), count: 1 }] : [];
-        }
-
-        const cfg = getBlockConfiguration(bid);
-        if (!cfg) return [];
-
-        // ドアは上半分破壊時の二重ドロップを防止
-        if (cfg.redstoneRole === "door" && hasBlockStateProp(bid, "half")) {
-            if (getBlockStateProp(bid, meta, "half") === "upper") {
-                return [];
-            }
         }
 
         // ベッドは頭側破壊時の二重ドロップを防止（常に足側から1個だけドロップ）
@@ -572,6 +609,30 @@ export function createLootTableEngine(deps) {
             return [{ blockId: bid, key: idToKey(bid), count }];
         }
 
+        if (silkTouch) {
+            const isSilkTarget = (
+                bid === BLOCK_TYPES.STONE ||
+                bid === BLOCK_TYPES.GRASS ||
+                bid === BLOCK_TYPES.GRAVEL ||
+                bid === BLOCK_TYPES.SNOW ||
+                (BLOCK_TYPES.ICE && bid === BLOCK_TYPES.ICE) ||
+                (BLOCK_TYPES.BOOKSHELF && bid === BLOCK_TYPES.BOOKSHELF) ||
+                bid === BLOCK_TYPES.GLOWSTONE ||
+                bid === BLOCK_TYPES.COAL_ORE ||
+                bid === BLOCK_TYPES.REDSTONE_ORE ||
+                (BLOCK_TYPES.DIAMOND_ORE && bid === BLOCK_TYPES.DIAMOND_ORE) ||
+                (BLOCK_TYPES.EMERALD_ORE && bid === BLOCK_TYPES.EMERALD_ORE) ||
+                (BLOCK_TYPES.LAPIS_ORE && bid === BLOCK_TYPES.LAPIS_ORE) ||
+                bid === BLOCK_TYPES.MUSHROOM_BLOCK_RED ||
+                bid === BLOCK_TYPES.MUSHROOM_BLOCK_BROWN ||
+                bid === BLOCK_TYPES.MUSHROOM_STEM ||
+                cfg.geometryType === "leaves"
+            );
+            if (isSilkTarget) {
+                return [{ blockId: bid, key: idToKey(bid), count: 1 }];
+            }
+        }
+
         if (bid === BLOCK_TYPES.STONE) {
             const cobble = BLOCK_TYPES.COBBLE_STONE;
             return [{ blockId: cobble, key: idToKey(cobble), count: 1 }];
@@ -581,9 +642,19 @@ export function createLootTableEngine(deps) {
             return [{ blockId: dirt, key: idToKey(dirt), count: 1 }];
         }
         if (bid === BLOCK_TYPES.GRAVEL && BLOCK_TYPES.FLINT) {
-            // Java Edition 準拠: 砂利破壊時は 10% の確率で火打石、90% で砂利をドロップ
-            const dropId = (Math.random() < 0.1) ? BLOCK_TYPES.FLINT : BLOCK_TYPES.GRAVEL;
+            // Java Edition 1.10 準拠: 幸運により火打石確率上昇 (0:10%, 1:14%, 2:25%, 3+:100%)
+            const flintChance = fortune >= 3 ? 1.0 : (fortune === 2 ? 0.25 : (fortune === 1 ? 0.14 : 0.10));
+            const dropId = (Math.random() < flintChance) ? BLOCK_TYPES.FLINT : BLOCK_TYPES.GRAVEL;
             return [{ blockId: dropId, key: idToKey(dropId), count: 1 }];
+        }
+        if (bid === BLOCK_TYPES.SNOW && BLOCK_TYPES.SNOWBALL) {
+            return [{ blockId: BLOCK_TYPES.SNOWBALL, key: "SNOWBALL", count: 4 }];
+        }
+        if (BLOCK_TYPES.SNOW_LAYER && bid === BLOCK_TYPES.SNOW_LAYER && BLOCK_TYPES.SNOWBALL) {
+            const layers = hasBlockStateProp(bid, "layers")
+                ? Math.max(1, getBlockStateProp(bid, meta, "layers") | 0)
+                : 1;
+            return [{ blockId: BLOCK_TYPES.SNOWBALL, key: "SNOWBALL", count: layers }];
         }
         if (
             bid === BLOCK_TYPES.LEAVES_OAK ||
@@ -689,22 +760,24 @@ export function createLootTableEngine(deps) {
         }
         if (bid === BLOCK_TYPES.COAL_ORE && BLOCK_TYPES.COAL) {
             const coal = BLOCK_TYPES.COAL;
-            return [{ blockId: coal, key: idToKey(coal), count: 1 }];
+            return [{ blockId: coal, key: idToKey(coal), count: applyFortuneOreCount(1, fortune) }];
         }
         if (bid === BLOCK_TYPES.REDSTONE_ORE) {
             const dust = BLOCK_TYPES.REDSTONE_WIRE;
-            const count = 4 + ((Math.random() * 2) | 0); // 4〜5個
+            const count = 4 + ((Math.random() * (2 + fortune)) | 0); // Java 1.10: 4..(5+fortune)
             return [{ blockId: dust, key: idToKey(dust), count }];
         }
         if (BLOCK_TYPES.DIAMOND_ORE && bid === BLOCK_TYPES.DIAMOND_ORE && BLOCK_TYPES.DIAMOND) {
-            return [{ blockId: BLOCK_TYPES.DIAMOND, key: "DIAMOND", count: 1 }];
+            return [{ blockId: BLOCK_TYPES.DIAMOND, key: "DIAMOND", count: applyFortuneOreCount(1, fortune) }];
         }
         if (BLOCK_TYPES.EMERALD_ORE && bid === BLOCK_TYPES.EMERALD_ORE && BLOCK_TYPES.EMERALD) {
-            return [{ blockId: BLOCK_TYPES.EMERALD, key: "EMERALD", count: 1 }];
+            return [{ blockId: BLOCK_TYPES.EMERALD, key: "EMERALD", count: applyFortuneOreCount(1, fortune) }];
         }
-        if (BLOCK_TYPES.LAPIS_ORE && bid === BLOCK_TYPES.LAPIS_ORE && BLOCK_TYPES.BLUE_DYE) {
-            const count = 4 + ((Math.random() * 6) | 0); // Java Edition 準拠: 4〜9個
-            return [{ blockId: BLOCK_TYPES.BLUE_DYE, key: "BLUE_DYE", count }];
+        if (BLOCK_TYPES.LAPIS_ORE && bid === BLOCK_TYPES.LAPIS_ORE && (BLOCK_TYPES.LAPIS_LAZULI || BLOCK_TYPES.BLUE_DYE)) {
+            const dropId = BLOCK_TYPES.LAPIS_LAZULI || BLOCK_TYPES.BLUE_DYE;
+            const dropKey = BLOCK_TYPES.LAPIS_LAZULI ? "LAPIS_LAZULI" : "BLUE_DYE";
+            const baseCount = 4 + ((Math.random() * 6) | 0); // Java 1.10: 4..9 * fortune乗数
+            return [{ blockId: dropId, key: dropKey, count: applyFortuneOreCount(baseCount, fortune) }];
         }
 
         return [{ blockId: bid, key: idToKey(bid), count: 1 }];
@@ -714,29 +787,48 @@ export function createLootTableEngine(deps) {
      * ブロック破壊時のドロップ一覧を同期解決する
      * @returns {Array<{ blockId: number, key: string, count: number }>}
      */
-    function resolveBlockDrops(blockId, meta = 0, heldCfg = null) {
+    function resolveBlockDrops(blockId, meta = 0, heldCfg = null, heldEnchantments = null) {
         const bid = blockId | 0;
         const cfg = getBlockConfiguration(bid);
         if (!cfg || bid === BLOCK_TYPES.SKY) return [];
 
-        // ドア上半分・ベッド頭側は JSON 有無に関わらず二重ドロップ防止
-        if (cfg.redstoneRole === "door" && hasBlockStateProp(bid, "half")) {
-            if (getBlockStateProp(bid, meta, "half") === "upper") return [];
+        // ドア・2マス植物の上半分・ベッド頭側は JSON 有無に関わらず二重ドロップ防止
+        if (hasBlockStateProp(bid, "half") && getBlockStateProp(bid, meta, "half") === "upper") {
+            return [];
         }
         if (cfg.geometryType === "bed" && hasBlockStateProp(bid, "part")) {
             if (getBlockStateProp(bid, meta, "part") === "head") return [];
         }
 
-        // ハサミでの葉・草・ツタ回収は JSON 定義より優先して本体ドロップ
+        // ハサミでの葉・草・シダ・ツタ回収は JSON 定義より優先してドロップ
         if (heldCfg && heldCfg.isShears === true) {
             if (
                 cfg.geometryType === "leaves" ||
                 bid === BLOCK_TYPES.TALLGRASS ||
+                (BLOCK_TYPES.FERN && bid === BLOCK_TYPES.FERN) ||
                 bid === BLOCK_TYPES.DEADBUSH ||
                 (BLOCK_TYPES.VINE && bid === BLOCK_TYPES.VINE)
             ) {
                 return [{ blockId: bid, key: idToKey(bid), count: 1 }];
             }
+            if (
+                (BLOCK_TYPES.DOUBLE_TALLGRASS && bid === BLOCK_TYPES.DOUBLE_TALLGRASS) ||
+                (BLOCK_TYPES.LARGE_FERN && bid === BLOCK_TYPES.LARGE_FERN)
+            ) {
+                const shearDropId = (bid === BLOCK_TYPES.LARGE_FERN && BLOCK_TYPES.FERN)
+                    ? BLOCK_TYPES.FERN
+                    : BLOCK_TYPES.TALLGRASS;
+                return shearDropId ? [{ blockId: shearDropId, key: idToKey(shearDropId), count: 2 }] : [];
+            }
+        }
+
+        // シルクタッチ／幸運が有効な場合はフォールバックのエンチャント分岐を優先適用
+        const hasDropEnchant = (
+            getEnchantmentLevel(heldEnchantments, "silk_touch") > 0 ||
+            getEnchantmentLevel(heldEnchantments, "fortune") > 0
+        );
+        if (hasDropEnchant) {
+            return resolveFallbackDrops(bid, meta, heldCfg, heldEnchantments);
         }
 
         const blockName = (cfg.name || "").toLowerCase();
@@ -751,7 +843,7 @@ export function createLootTableEngine(deps) {
             return drops.filter((d) => d && d.blockId > 0 && d.count > 0);
         }
 
-        return resolveFallbackDrops(bid, meta, heldCfg);
+        return resolveFallbackDrops(bid, meta, heldCfg, heldEnchantments);
     }
 
     /**

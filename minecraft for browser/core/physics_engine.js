@@ -54,6 +54,7 @@ const JAVA_LAVA_DRAG = 0.5;             // 溶岩特有の強い粘性ドラッ�
 const JAVA_FLUID_JUMP_THRESHOLD = 0.4;  // Entity#getFluidJumpThreshold (目線>0.4のプレイヤーは0.4)
 const JAVA_WATER_PUSH_SCALE = 0.014;    // Entity#updateFluidHeightAndDoFluidPushing (水流押し流し)
 const JAVA_LAVA_PUSH_SCALE = 0.0023333333; // Overworld 溶岩押し流し (0.007 / 3)
+const JAVA_NETHER_LAVA_PUSH_SCALE = 0.007; // Nether 溶岩押し流し (Overworld の 3 倍)
 const JAVA_LADDER_MAX_XZ = 0.15;
 const JAVA_LADDER_MAX_DOWN = -0.15;     // 降下 3.00 blocks/s
 const JAVA_LADDER_CLIMB_Y = 0.2;        // 重力後 0.1176 -> 登り 2.35 blocks/s
@@ -86,6 +87,7 @@ export function createPhysicsEngine(deps) {
         getFlightMode,
         getWasUnderwater,
         getWasInLava = () => false,
+        getDimension = () => "overworld",
         getJumpRequest,
         setJumpRequest,
         collectExtraCollisionBoxes = null,
@@ -100,6 +102,7 @@ export function createPhysicsEngine(deps) {
     let pendingGroundFriction = JAVA_AIR_DRAG_XZ;
     let pendingOnLadder = false;
     let pendingOnSlime = false;
+    let pendingOnSoulSand = false;
     let pendingWaterSprint = false;
     let stepStartY = 0;
     let stepStartVelY = 0;
@@ -833,6 +836,7 @@ export function createPhysicsEngine(deps) {
         const wasOnGround = player.onGround;
         let floorFriction = JAVA_BLOCK_FRICTION;
         let floorIsSlime = false;
+        let floorIsSoulSand = false;
         if (wasOnGround) {
             const fx = Math.floor(player.position.x);
             const fy = Math.floor(player.position.y - 0.05);
@@ -843,8 +847,10 @@ export function createPhysicsEngine(deps) {
                 floorFriction = Math.max(0.4, Math.min(0.99, floorCfg.slipperiness));
             }
             floorIsSlime = !!(floorCfg && floorCfg.isSlimeBlock === true);
+            floorIsSoulSand = !!(BLOCK_TYPES.SOUL_SAND && floorId === BLOCK_TYPES.SOUL_SAND);
         }
         pendingOnSlime = floorIsSlime;
+        pendingOnSoulSand = floorIsSoulSand;
         pendingGroundFriction = wasOnGround ? (floorFriction * JAVA_AIR_DRAG_XZ) : JAVA_AIR_DRAG_XZ;
 
         let accel;
@@ -1102,7 +1108,8 @@ export function createPhysicsEngine(deps) {
     }
 
     function isPlayerInLava() {
-        lavaFluidHeight = updateFluidHeightAndPush(BLOCK_TYPES.LAVA, JAVA_LAVA_PUSH_SCALE);
+        const pushScale = (getDimension() === "nether") ? JAVA_NETHER_LAVA_PUSH_SCALE : JAVA_LAVA_PUSH_SCALE;
+        lavaFluidHeight = updateFluidHeightAndPush(BLOCK_TYPES.LAVA, pushScale);
         return lavaFluidHeight > 0;
     }
 
@@ -1242,6 +1249,11 @@ export function createPhysicsEngine(deps) {
                 const slimeSlow = 0.55 + Math.abs(vel.y) * 0.2;
                 vel.x *= slimeSlow;
                 vel.z *= slimeSlow;
+            }
+            // Java Edition BlockSoulSand#onEntityCollidedWithBlock 準拠: ソウルサンド上の歩行を0.4倍減速
+            if (pendingOnSoulSand) {
+                vel.x *= 0.4;
+                vel.z *= 0.4;
             }
         }
 
@@ -1499,6 +1511,7 @@ export function createPhysicsEngine(deps) {
             pendingGroundFriction = JAVA_AIR_DRAG_XZ;
             pendingOnLadder = false;
             pendingOnSlime = false;
+            pendingOnSoulSand = false;
             pendingWaterSprint = false;
             stepStartY = 0;
             stepStartVelY = 0;

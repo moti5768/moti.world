@@ -161,10 +161,13 @@ export function createFlameEngine(deps) {
             } else if (key.endsWith("_WOOL")) {
                 registerFlammable(id, 30, 60);
             } else if (
-                key.startsWith("PLANKS_") &&
-                !key.includes("DOOR") &&
-                !key.includes("BUTTON") &&
-                !key.includes("PRESSURE_PLATE")
+                key.endsWith("_FENCE_GATE") ||
+                (
+                    key.startsWith("PLANKS_") &&
+                    !key.includes("DOOR") &&
+                    !key.includes("BUTTON") &&
+                    !key.includes("PRESSURE_PLATE")
+                )
             ) {
                 registerFlammable(id, 5, 20);
             } else if (key.startsWith("FLOWER")) {

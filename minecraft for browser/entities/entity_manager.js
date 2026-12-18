@@ -143,6 +143,8 @@ export function createEntityManager(deps) {
         onPickupArrow = null,
         onSheepEatGrass = null,
         onProjectileTouchBlock = null,
+        onTeleportPlayer = null,
+        getStrongholdTarget = null,
         getFireAnimationTexture = null,
         spawnEffectParticle = null,
         getSpawners = null
@@ -420,8 +422,10 @@ export function createEntityManager(deps) {
         if (pr && pr.mesh) {
             if (pr.mesh.parent) pr.mesh.parent.remove(pr.mesh);
             const mat = pr.mesh.userData && pr.mesh.userData.material;
+            const texEntry = pr.mesh.userData && pr.mesh.userData.texEntry;
             if (mat) {
                 _arrowMaterials.delete(mat);
+                if (texEntry && texEntry.mats) texEntry.mats.delete(mat);
                 mat.dispose();
             }
         }
@@ -566,7 +570,7 @@ export function createEntityManager(deps) {
      * Java Edition BowItem#releaseUsing / AbstractArrow 準拠のプレイヤー矢発射
      * @param {number} chargeRatio - 0.1〜1.0 のチャージ率（1.0で最大初速3.0＆クリティカル）
      */
-    function spawnPlayerArrow(ox, oy, oz, dirX, dirY, dirZ, chargeRatio = 1.0) {
+    function spawnPlayerArrow(ox, oy, oz, dirX, dirY, dirZ, chargeRatio = 1.0, enchantOpts = null) {
         if (projectiles.length >= 64) {
             removeProjectileAt(0);
         }
@@ -592,12 +596,19 @@ export function createEntityManager(deps) {
         mesh.rotation.x = -Math.atan2(vy, Math.hypot(vx, vz));
         scene.add(mesh);
 
+        const powerLv = (enchantOpts && enchantOpts.powerLevel > 0) ? (enchantOpts.powerLevel | 0) : 0;
+        const punchLv = (enchantOpts && enchantOpts.punchLevel > 0) ? (enchantOpts.punchLevel | 0) : 0;
+        const flameLv = (enchantOpts && enchantOpts.flameLevel > 0) ? (enchantOpts.flameLevel | 0) : 0;
+        const canPickup = (!enchantOpts || enchantOpts.canPickup !== false);
+
         projectiles.push({
             ownerUuid: "__player__",
             ownerName: "Player",
             isPlayerArrow: true,
-            canPickup: true,
+            canPickup,
             isCrit: power >= 0.98,
+            punchLevel: punchLv,
+            flameLevel: flameLv,
             x: sx, y: sy, z: sz,
             prevX: sx, prevY: sy, prevZ: sz,
             vx, vy, vz,
@@ -607,7 +618,7 @@ export function createEntityManager(deps) {
             prevShakeTime: 0,
             age: 0,
             groundTicks: 0,
-            baseDamage: 2.0,
+            baseDamage: 2.0 + (powerLv > 0 ? (powerLv * 0.5 + 0.5) : 0),
             _lastLightCell: -2,
             _lastSkyQ: -1,
             mesh
@@ -660,6 +671,161 @@ export function createEntityManager(deps) {
         return true;
     }
 
+    // --- 雪玉・卵・エンダーパール・エンダーアイ 投擲スプライト＆テクスチャキャッシュ ---
+    const _throwableTexCache = new Map();
+    const _throwableTexLoader = new THREE.TextureLoader();
+
+    function createFallbackThrowableTexture(kind) {
+        const c = document.createElement("canvas");
+        c.width = 16;
+        c.height = 16;
+        const ctx = c.getContext("2d");
+        ctx.imageSmoothingEnabled = false;
+        ctx.clearRect(0, 0, 16, 16);
+
+        const pal = {
+            snowball: { rim: "#b8d6df", mid: "#e8f6fa", hi: "#ffffff" },
+            egg: { rim: "#b7a278", mid: "#dfd0aa", hi: "#f3ead0" },
+            ender_pearl: { rim: "#0c3730", mid: "#1b7a6b", hi: "#7cf2dc" },
+            ender_eye: { rim: "#174b38", mid: "#4ec95b", hi: "#c7ff70" }
+        }[kind] || { rim: "#999", mid: "#ccc", hi: "#fff" };
+
+        ctx.fillStyle = pal.rim;
+        ctx.fillRect(5, 3, 6, 10);
+        ctx.fillRect(3, 5, 10, 6);
+        ctx.fillRect(4, 4, 8, 8);
+        ctx.fillStyle = pal.mid;
+        ctx.fillRect(5, 4, 6, 8);
+        ctx.fillRect(4, 5, 8, 6);
+        ctx.fillStyle = pal.hi;
+        ctx.fillRect(5, 5, 3, 3);
+        if (kind === "ender_eye") {
+            ctx.fillStyle = "#111111";
+            ctx.fillRect(7, 6, 2, 4);
+        }
+
+        const tex = new THREE.CanvasTexture(c);
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+        tex.needsUpdate = true;
+        return tex;
+    }
+
+    function getThrowableTexture(kind) {
+        let entry = _throwableTexCache.get(kind);
+        if (entry) return entry;
+        entry = { tex: createFallbackThrowableTexture(kind), mats: new Set() };
+        _throwableTexCache.set(kind, entry);
+        _throwableTexLoader.load(
+            `textures/items/${kind}.png`,
+            (loadedTex) => {
+                loadedTex.magFilter = THREE.NearestFilter;
+                loadedTex.minFilter = THREE.NearestFilter;
+                loadedTex.generateMipmaps = false;
+                loadedTex.needsUpdate = true;
+                entry.tex = loadedTex;
+                for (const m of entry.mats) {
+                    m.map = loadedTex;
+                    m.needsUpdate = true;
+                }
+            },
+            undefined,
+            () => { }
+        );
+        return entry;
+    }
+
+    function createThrowableSprite(kind) {
+        const entry = getThrowableTexture(kind);
+        const mat = new THREE.SpriteMaterial({
+            map: entry.tex,
+            color: 0xffffff,
+            transparent: true,
+            alphaTest: 0.1
+        });
+        entry.mats.add(mat);
+        const sprite = new THREE.Sprite(mat);
+        sprite.scale.set(0.45, 0.45, 1);
+        sprite.userData.material = mat;
+        sprite.userData.texEntry = entry;
+        return sprite;
+    }
+
+    /**
+     * Java Edition 1.10 準拠の投擲エンティティ生成 (snowball / egg / ender_pearl / ender_eye)
+     */
+    function spawnThrowable(kind, ox, oy, oz, dirX, dirY, dirZ, options = null) {
+        if (kind !== "snowball" && kind !== "egg" && kind !== "ender_pearl" && kind !== "ender_eye") {
+            return false;
+        }
+        if (projectiles.length >= 64) {
+            removeProjectileAt(0);
+        }
+
+        const len = Math.hypot(dirX, dirY, dirZ);
+        if (len < 1e-5) return false;
+        const nx = dirX / len, ny = dirY / len, nz = dirZ / len;
+        const fromDispenser = !!(options && options.fromDispenser);
+
+        const sx = ox + nx * 0.35;
+        const sy = oy - (fromDispenser ? 0.0 : 0.1) + ny * 0.35;
+        const sz = oz + nz * 0.35;
+
+        const mesh = createThrowableSprite(kind);
+        mesh.position.set(sx, sy, sz);
+        scene.add(mesh);
+
+        if (kind === "ender_eye") {
+            const target = (typeof getStrongholdTarget === "function")
+                ? getStrongholdTarget(sx, sz)
+                : { x: 0, z: 0 };
+            projectiles.push({
+                kind: "ender_eye",
+                isSprite: true,
+                ownerUuid: "__player__",
+                isPlayerThrown: true,
+                x: sx, y: sy, z: sz,
+                prevX: sx, prevY: sy, prevZ: sz,
+                startY: sy,
+                targetX: Number.isFinite(target?.x) ? target.x : 0,
+                targetZ: Number.isFinite(target?.z) ? target.z : 0,
+                vx: nx * 0.2,
+                vy: 0.14,
+                vz: nz * 0.2,
+                surviveDrop: Math.random() < 0.8, // Java 1.10: 80%回収 / 20%破損
+                inGround: false,
+                shakeTime: 0,
+                prevShakeTime: 0,
+                age: 0,
+                groundTicks: 0,
+                mesh
+            });
+            return true;
+        }
+
+        const speed = (options && Number.isFinite(options.speed)) ? options.speed : 1.5;
+        const spread = (options && Number.isFinite(options.spread)) ? options.spread : 0.017;
+        projectiles.push({
+            kind,
+            isSprite: true,
+            ownerUuid: fromDispenser ? "__dispenser__" : "__player__",
+            isPlayerThrown: !fromDispenser,
+            x: sx, y: sy, z: sz,
+            prevX: sx, prevY: sy, prevZ: sz,
+            vx: nx * speed + (Math.random() - 0.5) * spread,
+            vy: ny * speed + (Math.random() - 0.5) * spread,
+            vz: nz * speed + (Math.random() - 0.5) * spread,
+            inGround: false,
+            shakeTime: 0,
+            prevShakeTime: 0,
+            age: 0,
+            groundTicks: 0,
+            mesh
+        });
+        return true;
+    }
+
     function hasLineOfSight(x0, y0, z0, x1, y1, z1) {
         const dx = x1 - x0;
         const dy = y1 - y0;
@@ -686,6 +852,204 @@ export function createEntityManager(deps) {
             pr.prevShakeTime = pr.shakeTime;
             if (pr.shakeTime > 0) pr.shakeTime--;
             pr.age++;
+
+            // 0-A. エンダーアイの要塞誘導飛行 (Java Edition 1.10 EntityEnderEye 準拠)
+            if (pr.kind === "ender_eye") {
+                const edx = pr.targetX - pr.x;
+                const edz = pr.targetZ - pr.z;
+                const distXZ = Math.hypot(edx, edz);
+                if (distXZ > 1.0) {
+                    const ang = Math.atan2(edz, edx);
+                    const curSpd = Math.hypot(pr.vx, pr.vz);
+                    const nextSpd = curSpd + (0.35 - curSpd) * 0.05;
+                    pr.vx = Math.cos(ang) * nextSpd;
+                    pr.vz = Math.sin(ang) * nextSpd;
+                    pr.vy = (pr.y < pr.startY + 4.0)
+                        ? (pr.vy + (0.14 - pr.vy) * 0.15)
+                        : (pr.vy * 0.85);
+                } else {
+                    pr.vx *= 0.8;
+                    pr.vz *= 0.8;
+                    pr.vy = (pr.y > pr.startY - 2.0) ? -0.08 : 0.0;
+                }
+                pr.x += pr.vx;
+                pr.y += pr.vy;
+                pr.z += pr.vz;
+
+                if (typeof spawnEffectParticle === "function" && (pr.age & 1) === 0) {
+                    spawnEffectParticle("redstone", pr.x, pr.y, pr.z, 0, 0.01, 0, 0.9);
+                    spawnEffectParticle("smoke", pr.x, pr.y, pr.z, 0, 0.02, 0, 0.6);
+                }
+                if (pr.age >= 80) {
+                    if (typeof spawnEffectParticle === "function") {
+                        for (let p = 0; p < 10; p++) {
+                            spawnEffectParticle(
+                                "smoke",
+                                pr.x + (Math.random() - 0.5) * 0.5,
+                                pr.y + (Math.random() - 0.5) * 0.5,
+                                pr.z + (Math.random() - 0.5) * 0.5,
+                                (Math.random() - 0.5) * 0.08,
+                                0.04 + Math.random() * 0.06,
+                                (Math.random() - 0.5) * 0.08,
+                                0.95
+                            );
+                        }
+                    }
+                    if (pr.surviveDrop && typeof onMobDrop === "function") {
+                        onMobDrop("ENDER_EYE", Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z), 1);
+                    }
+                    removeProjectileAt(i);
+                }
+                continue;
+            }
+
+            // 0-B. 雪玉・卵・エンダーパールの投擲物理＆着弾効果 (Java Edition 1.10 EntityThrowable 準拠)
+            if (pr.kind === "snowball" || pr.kind === "egg" || pr.kind === "ender_pearl") {
+                if (pr.age >= 200 || pr.y < -32) {
+                    removeProjectileAt(i);
+                    continue;
+                }
+
+                const curSpeed = Math.hypot(pr.vx, pr.vy, pr.vz);
+                const steps = Math.max(3, Math.min(10, Math.ceil(curSpeed * 3.0)));
+                const sdx = pr.vx / steps, sdy = pr.vy / steps, sdz = pr.vz / steps;
+                let impacted = false;
+                let impactX = pr.x, impactY = pr.y, impactZ = pr.z;
+
+                for (let s = 0; s < steps; s++) {
+                    const nx = pr.x + sdx;
+                    const ny = pr.y + sdy;
+                    const nz = pr.z + sdz;
+
+                    if (isSolidBlockAt(Math.floor(nx), Math.floor(ny), Math.floor(nz))) {
+                        impactX = pr.x;
+                        impactY = pr.y;
+                        impactZ = pr.z;
+                        impacted = true;
+                        break;
+                    }
+
+                    // モブ命中判定（0ダメージ＋ノックバック＋赤フラッシュ＋パニック/敵対反応）
+                    const reach = MAX_MOB_HALF_WIDTH + 0.18;
+                    const minCx = Math.floor(nx - reach) >> 4, maxCx = Math.floor(nx + reach) >> 4;
+                    const minCz = Math.floor(nz - reach) >> 4, maxCz = Math.floor(nz + reach) >> 4;
+                    throwHitSearch: for (let cx = minCx; cx <= maxCx; cx++) {
+                        for (let cz = minCz; cz <= maxCz; cz++) {
+                            const bucket = entitiesByChunk.get(encodeEntityChunkKey(cx, cz));
+                            if (!bucket) continue;
+                            for (let eIdx = 0; eIdx < bucket.length; eIdx++) {
+                                const ent = bucket[eIdx];
+                                if (!ent.chunkActive || ent.deathTime > 0) continue;
+                                const hw = ent.def.width * 0.5 + 0.14;
+                                if (
+                                    nx >= ent.x - hw && nx <= ent.x + hw &&
+                                    ny >= ent.y && ny <= ent.y + ent.def.height &&
+                                    nz >= ent.z - hw && nz <= ent.z + hw
+                                ) {
+                                    ent.hurtTime = ENTITY_HURT_INVULN_TICKS;
+                                    const kLen = Math.hypot(pr.vx, pr.vz);
+                                    if (!ent.ridingMinecart && kLen > 1e-5) {
+                                        ent.vx = ent.vx * 0.5 + (pr.vx / kLen) * 0.35;
+                                        ent.vz = ent.vz * 0.5 + (pr.vz / kLen) * 0.35;
+                                        if (ent.onGround || ent.inWater) {
+                                            ent.vy = Math.min(0.36, ent.vy * 0.5 + 0.28);
+                                            ent.onGround = false;
+                                        }
+                                    }
+                                    if (ent.def.fleeOnHurt) {
+                                        ent.panicTicks = 60 + ((Math.random() * 40) | 0);
+                                        ent.path = null;
+                                    } else if (ent.def.neutralInDaylight) {
+                                        ent.hostileTicks = 600;
+                                    }
+                                    impactX = nx;
+                                    impactY = ny;
+                                    impactZ = nz;
+                                    impacted = true;
+                                    break throwHitSearch;
+                                }
+                            }
+                        }
+                    }
+                    if (impacted) break;
+
+                    pr.x = nx;
+                    pr.y = ny;
+                    pr.z = nz;
+                }
+
+                if (impacted) {
+                    if (typeof spawnEffectParticle === "function") {
+                        const pCount = (pr.kind === "ender_pearl") ? 14 : 7;
+                        const pType = (pr.kind === "ender_pearl") ? "redstone" : "smoke";
+                        for (let p = 0; p < pCount; p++) {
+                            spawnEffectParticle(
+                                pType,
+                                impactX + (Math.random() - 0.5) * 0.5,
+                                impactY + (Math.random() - 0.5) * 0.5,
+                                impactZ + (Math.random() - 0.5) * 0.5,
+                                (Math.random() - 0.5) * 0.1,
+                                0.04 + Math.random() * 0.08,
+                                (Math.random() - 0.5) * 0.1,
+                                0.9
+                            );
+                        }
+                    }
+                    if (pr.kind === "egg" && Math.random() < 0.125) {
+                        const chickCount = (Math.random() < (1 / 32)) ? 4 : 1;
+                        for (let c = 0; c < chickCount; c++) {
+                            spawn(MOB_TYPES.CHICKEN, impactX, Math.max(1, impactY), impactZ, {
+                                isBaby: true,
+                                babyAgeTicks: 24000
+                            });
+                        }
+                    } else if (pr.kind === "ender_pearl" && pr.isPlayerThrown && typeof onTeleportPlayer === "function") {
+                        let safeX = impactX;
+                        let safeY = impactY;
+                        let safeZ = impactZ;
+                        const bx = Math.floor(safeX), bz = Math.floor(safeZ);
+                        if (isSolidBlockAt(bx, Math.floor(safeY), bz)) safeY = Math.floor(safeY) + 1.05;
+                        else if (isSolidBlockAt(bx, Math.floor(safeY + 1.0), bz)) safeY = Math.floor(safeY) - 1.0;
+                        const fy = Math.floor(safeY);
+                        const hy = Math.floor(safeY + 1.0);
+                        // プレイヤー半径(0.3m)ぶん横壁から逃がして着地時のめり込み・窒息を防止
+                        const pad = 0.34;
+                        if (isSolidBlockAt(Math.floor(safeX + pad), fy, bz) || isSolidBlockAt(Math.floor(safeX + pad), hy, bz)) {
+                            safeX = Math.min(safeX, Math.floor(safeX + pad) - pad);
+                        }
+                        if (isSolidBlockAt(Math.floor(safeX - pad), fy, bz) || isSolidBlockAt(Math.floor(safeX - pad), hy, bz)) {
+                            safeX = Math.max(safeX, Math.floor(safeX - pad) + 1.0 + pad);
+                        }
+                        if (isSolidBlockAt(bx, fy, Math.floor(safeZ + pad)) || isSolidBlockAt(bx, hy, Math.floor(safeZ + pad))) {
+                            safeZ = Math.min(safeZ, Math.floor(safeZ + pad) - pad);
+                        }
+                        if (isSolidBlockAt(bx, fy, Math.floor(safeZ - pad)) || isSolidBlockAt(bx, hy, Math.floor(safeZ - pad))) {
+                            safeZ = Math.max(safeZ, Math.floor(safeZ - pad) + 1.0 + pad);
+                        }
+                        onTeleportPlayer(safeX, Math.max(1, Math.min(chunkHeight - 2, safeY)), safeZ, 5);
+                    }
+                    removeProjectileAt(i);
+                    continue;
+                }
+
+                const curBid = getWorldBlockIdLoaded(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
+                const drag = (blockTypes && curBid === blockTypes.WATER) ? 0.8 : 0.99;
+                pr.vx *= drag;
+                pr.vy = pr.vy * drag - 0.03;
+                pr.vz *= drag;
+
+                const sMat = pr.mesh.userData && pr.mesh.userData.material;
+                if (sMat) {
+                    const lrgb = sampleEntityLightRgb(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
+                    const minLit = (pr.kind === "ender_pearl") ? 0.45 : 0.0;
+                    sMat.color.setRGB(
+                        Math.max(minLit, Math.min(1.0, lrgb.r / 0.85)),
+                        Math.max(minLit, Math.min(1.0, lrgb.g / 0.85)),
+                        Math.max(minLit, Math.min(1.0, lrgb.b / 0.85))
+                    );
+                }
+                continue;
+            }
 
             if (pr.inGround) {
                 pr.groundTicks++;
@@ -737,8 +1101,9 @@ export function createEntityManager(deps) {
                 continue;
             }
 
-            if (pr.isCrit && typeof spawnEffectParticle === "function" && (pr.age & 1) === 0) {
-                spawnEffectParticle("smoke", pr.x, pr.y, pr.z, 0, 0, 0, 0.55);
+            if (typeof spawnEffectParticle === "function" && (pr.age & 1) === 0) {
+                if (pr.isCrit) spawnEffectParticle("smoke", pr.x, pr.y, pr.z, 0, 0, 0, 0.55);
+                if (pr.flameLevel > 0) spawnEffectParticle("flame", pr.x, pr.y, pr.z, 0, 0, 0, 0.85);
             }
 
             // 速度に応じたサブステップ判定（初速3.0でも薄い壁やモブをすり抜けない）
@@ -799,7 +1164,10 @@ export function createEntityManager(deps) {
                     ) {
                         const dmg = Math.max(1, Math.ceil(curSpeed * pr.baseDamage));
                         if (typeof onDamagePlayer === "function") {
-                            onDamagePlayer(dmg, pr.vx, pr.vz, `${pr.ownerName} の矢`);
+                            onDamagePlayer(dmg, pr.vx, pr.vz, `${pr.ownerName} の矢`, {
+                                damageType: "projectile",
+                                fireTicks: pr.flameLevel > 0 ? 100 : 0
+                            });
                         }
                         removeProjectileAt(i);
                         hitSomething = true;
@@ -807,7 +1175,7 @@ export function createEntityManager(deps) {
                     }
                 }
 
-                // 3. モブ命中判定（プレイヤー矢は即時、敵矢は2 ticks後から同士討ち対応・チャンク限定 $O(1)$）
+                // 3. モブ命中判定（プレイヤー矢は即時、敵矢は2 ticks後から同士討ち対応・チャンク限定 O(1)）
                 if (pr.isPlayerArrow || pr.age >= 2) {
                     let hitMob = false;
                     const arrowReach = MAX_MOB_HALF_WIDTH + 0.16;
@@ -840,7 +1208,8 @@ export function createEntityManager(deps) {
                                         attackerUuid: (!pr.isPlayerArrow && pr.ownerUuid && !pr.ownerUuid.startsWith("__")) ? pr.ownerUuid : null,
                                         knockbackX: pr.vx,
                                         knockbackZ: pr.vz,
-                                        knockback: 0.45 + Math.min(0.35, curSpeed * 0.12)
+                                        knockback: 0.45 + Math.min(0.35, curSpeed * 0.12) + (pr.punchLevel || 0) * 0.45,
+                                        fireTicks: pr.flameLevel > 0 ? 100 : 0
                                     });
                                     removeProjectileAt(i);
                                     hitMob = true;
@@ -1130,11 +1499,12 @@ export function createEntityManager(deps) {
             swelling: false,
             ignited: false,
             pendingExplode: false,
-            // ニワトリ羽ばたき状態 (Java Edition Chicken#flap / flapSpeed)
+            // ニワトリ羽ばたき＆産卵状態 (Java Edition Chicken#flap / eggTime)
             flap: 0,
             prevFlap: 0,
             flapSpeed: 0,
             prevFlapSpeed: 0,
+            eggLayTimer: (typeId === MOB_TYPES.CHICKEN) ? (6000 + ((Math.random() * 6000) | 0)) : 0,
             // スケルトン弓AI＆クモ敵対/飛びかかり状態
             rangedCooldown: 20,
             strafeDir: Math.random() < 0.5 ? 1 : -1,
@@ -1325,6 +1695,10 @@ export function createEntityManager(deps) {
         ent.hurtTime = ENTITY_HURT_INVULN_TICKS;
         if (options && options.fromPlayer) {
             ent.lastHurtByPlayerTicks = 100; // Java Edition 準拠: 5秒以内の死亡でXPドロップ
+            ent.lastLootingLevel = (options.lootingLevel > 0) ? (options.lootingLevel | 0) : 0;
+        }
+        if (options && options.fireTicks > 0 && ent.fireTicks < options.fireTicks) {
+            ent.fireTicks = options.fireTicks | 0;
         }
         ent.noActionTime = 0;
 
@@ -1591,7 +1965,10 @@ export function createEntityManager(deps) {
                 if (ent.type === MOB_TYPES.SHEEP && d.key === "WHITE_WOOL" && ent.sheared) continue;
                 const minC = d.min ?? 1;
                 const maxC = d.max ?? minC;
-                const count = minC + ((Math.random() * (maxC - minC + 1)) | 0);
+                let count = minC + ((Math.random() * (maxC - minC + 1)) | 0);
+                if (ent.lastHurtByPlayerTicks > 0 && ent.lastLootingLevel > 0 && d.key !== "WHITE_WOOL") {
+                    count += ((Math.random() * (ent.lastLootingLevel + 1)) | 0);
+                }
                 if (count > 0) {
                     let dropKey = (ent.diedOnFire && d.cookedKey) ? d.cookedKey : d.key;
                     if (ent.type === MOB_TYPES.SHEEP && d.key === "WHITE_WOOL") {
@@ -4158,10 +4535,19 @@ export function createEntityManager(deps) {
                 ent.swell = 0;
             }
 
-            // ニワトリ羽ばたき位相更新 (Java Edition Chicken#aiStep 準拠)
+            // ニワトリ羽ばたき位相＆産卵更新 (Java Edition Chicken#aiStep 準拠: 5〜10分ごとに卵を産む)
             if (ent.def.modelType === "chicken") {
                 ent.flapSpeed = Math.max(0.0, Math.min(1.0, ent.flapSpeed + (ent.onGround ? -1.0 : 4.0) * 0.3));
                 ent.flap += (ent.onGround ? 0.0 : 1.0) * 2.0 * 0.9;
+                if (!ent.isBaby && ent.deathTime === 0) {
+                    ent.eggLayTimer--;
+                    if (ent.eggLayTimer <= 0) {
+                        ent.eggLayTimer = 6000 + ((Math.random() * 6000) | 0);
+                        if (typeof onMobDrop === "function") {
+                            onMobDrop("EGG", Math.floor(ent.x), Math.floor(ent.y), Math.floor(ent.z), 1);
+                        }
+                    }
+                }
             }
 
             // Minecraft Java Edition LivingEntity#calculateEntityAnimation 完全準拠
@@ -4560,7 +4946,7 @@ export function createEntityManager(deps) {
             }
             pr.mesh.visible = true;
             pr.mesh.position.set(rx, ry, rz);
-            if (!pr.inGround) {
+            if (!pr.isSprite && !pr.inGround) {
                 const spdXZ = Math.hypot(pr.vx, pr.vz);
                 if (spdXZ > 1e-4 || Math.abs(pr.vy) > 1e-4) {
                     pr.mesh.rotation.y = Math.atan2(pr.vx, pr.vz);
@@ -4838,6 +5224,7 @@ export function createEntityManager(deps) {
         strikeEntitiesWithLightning,
         spawnPlayerArrow,
         spawnDispenserArrow,
+        spawnThrowable,
         tick,
         updateRenderInterpolation,
         isAnyEntityInBox,

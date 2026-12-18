@@ -25,6 +25,11 @@ import {
     spawnEffectParticle
 } from '../particles.js';
 import { addChatMessage } from './input_controller.js';
+import {
+    getEnchantmentLevel,
+    getEfficiencySpeedBonus,
+    getMeleeEnchantBonusDamage
+} from '../world/enchantment_engine.js';
 
 /* ======================================================
    【ブロック設置・破壊・採掘・戦闘・バケツ/火打石操作エンジン】(core/block_interaction.js)
@@ -90,6 +95,8 @@ export function createBlockInteraction(deps) {
         getFluidEngine,
         getFlameEngine,
         getMinecartManager = null,
+        getBoatManager = null,
+        getFishingManager = null,
         onSpawnXpOrbs = null,
         growFeature = null,
         tryLightNetherPortal = null,
@@ -174,8 +181,9 @@ export function createBlockInteraction(deps) {
         getLightOpacity: getBlockLightOpacity
     };
 
-    // 連続設置ガード＆サバイバル採掘ステートマシン
+    // 連続設置ガード＆投擲クールダウン＆サバイバル採掘ステートマシン
     let lastPlacedKey = null;
+    let lastThrowTimeMs = 0;
     let isMiningHeld = false;
     let miningCooldown = 0;
     const miningState = {
@@ -220,6 +228,42 @@ export function createBlockInteraction(deps) {
         isMiningHeld = false;
         miningCooldown = 0;
         lastPlacedKey = null;
+        lastThrowTimeMs = 0;
+    }
+
+    function tryThrowHeldItem(heldCfg) {
+        if (!heldCfg || heldCfg.isThrowable !== true || !heldCfg.throwType) return false;
+        const nowMs = performance.now();
+        const cdMs = heldCfg.throwCooldownMs ?? 150;
+        if ((nowMs - lastThrowTimeMs) < cdMs) return true;
+
+        const PlayerData = getPlayerData();
+        const invUI = getInventoryUI();
+        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+            const heldSlot = invUI.getSelectedSlotItem();
+            if (!heldSlot || heldSlot.count <= 0) return false;
+        }
+
+        camera.getWorldDirection(_camDir);
+        const entMgr = getEntityManager();
+        if (!entMgr || typeof entMgr.spawnThrowable !== "function") return false;
+        const thrown = entMgr.spawnThrowable(
+            heldCfg.throwType,
+            camera.position.x,
+            camera.position.y,
+            camera.position.z,
+            _camDir.x,
+            _camDir.y,
+            _camDir.z
+        );
+        if (!thrown) return false;
+
+        lastThrowTimeMs = nowMs;
+        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+            invUI.consumeSelectedSlot(1);
+        }
+        getFirstPersonHand().triggerSwing();
+        return true;
     }
 
     function blockIntersectsPlayer(blockPos, playerAABB, tolerance = 0.01, blockId = null, meta = 0) {
@@ -439,18 +483,21 @@ export function createBlockInteraction(deps) {
 
         const activeBlockType = getActiveBlockType();
         const heldCfg = blockConfigFastArray[activeBlockType];
+        const heldSlot = getInventoryUI()?.getSelectedSlotItem?.() || null;
+        const heldEnch = heldSlot?.enchantments || null;
+        const hasSilkTouch = getEnchantmentLevel(heldEnch, "silk_touch") > 0;
         const isSurvival = (PlayerData.data.gameMode === GAME_MODES.SURVIVAL);
         if (isSurvival) {
             addPlayerExhaustion(0.005);
             const canHarvest = canHarvestBlockWithTool(cfg, heldCfg);
             if (cfg?.noDrop !== true && canHarvest) {
-                const drops = getLootTableEngine().resolveBlockDrops(voxelIdOnly, voxelMeta, heldCfg);
+                const drops = getLootTableEngine().resolveBlockDrops(voxelIdOnly, voxelMeta, heldCfg, heldEnch);
                 const itemMgr = getItemEntityManager();
                 for (let i = 0; i < drops.length; i++) {
                     itemMgr.spawnBlockDrop(drops[i].blockId, bx, by, bz, drops[i].count);
                 }
             }
-            if (canHarvest && typeof onSpawnXpOrbs === "function") {
+            if (canHarvest && !hasSilkTouch && typeof onSpawnXpOrbs === "function") {
                 const xp = getLootTableEngine().resolveBlockXp(voxelIdOnly);
                 if (xp > 0) onSpawnXpOrbs(bx + 0.5, by + 0.5, bz + 0.5, xp);
             }
@@ -573,6 +620,8 @@ export function createBlockInteraction(deps) {
         const rule = getBlockHarvestRule(cfg);
         const canHarvest = canHarvestBlockWithTool(cfg, heldCfg);
 
+        const heldSlot = getInventoryUI()?.getSelectedSlotItem?.() || null;
+        const heldEnch = heldSlot?.enchantments || null;
         let speedMult = 1.0;
         if (heldCfg && heldCfg.isShears === true) {
             if (cfg.geometryType === "leaves") speedMult = 15.0;
@@ -584,8 +633,15 @@ export function createBlockInteraction(deps) {
             speedMult = 1.5;
         }
 
+        if (speedMult > 1.0) {
+            const effLv = getEnchantmentLevel(heldEnch, "efficiency");
+            if (effLv > 0) speedMult += getEfficiencySpeedBonus(effLv);
+        }
+
         if (!player.onGround) speedMult *= 0.2;
-        if (getWasUnderwater()) speedMult *= 0.2;
+        const helmet = PlayerData && typeof PlayerData.getArmorSlot === "function" ? PlayerData.getArmorSlot(0) : null;
+        const hasAquaAffinity = getEnchantmentLevel(helmet, "aqua_affinity") > 0;
+        if (getWasUnderwater() && !hasAquaAffinity) speedMult *= 0.2;
 
         const baseFactor = canHarvest ? 1.5 : 5.0;
         const breakSeconds = Math.max(0.05, (hardness * baseFactor) / speedMult);
@@ -664,24 +720,41 @@ export function createBlockInteraction(deps) {
                 return true;
             }
         }
+        const boatMgr = (typeof getBoatManager === "function") ? getBoatManager() : null;
+        if (boatMgr) {
+            const boatHit = boatMgr.raycastBoat(camera.position, _camDir, maxDist);
+            if (boatHit && boatHit.boat) {
+                boatMgr.damageBoat(boatHit.boat, 20);
+                getFirstPersonHand().triggerSwing();
+                return true;
+            }
+        }
         const entMgr = getEntityManager();
         const entHit = entMgr.raycastEntity(camera.position, _camDir, maxDist);
         if (!entHit || !entHit.entity) return false;
 
         const ent = entHit.entity;
+        const heldSlot = getInventoryUI()?.getSelectedSlotItem?.() || null;
+        const heldEnch = heldSlot?.enchantments || null;
         let damage = getHeldAttackDamage();
 
         const isCritical = !player.onGround && !getFlightMode() && !getWasUnderwater() && !getWasInLava() && player.velocity.y < -0.05;
         if (isCritical) {
             damage = Math.floor(damage * 1.5) + 1;
         }
+        damage += getMeleeEnchantBonusDamage(heldEnch, ent.type);
 
-        const kbMult = getDashActive() ? 0.65 : 0.42;
+        const kbEnchLv = getEnchantmentLevel(heldEnch, "knockback");
+        const fireAspectLv = getEnchantmentLevel(heldEnch, "fire_aspect");
+        const lootingLv = getEnchantmentLevel(heldEnch, "looting");
+        const kbMult = (getDashActive() ? 0.65 : 0.42) + kbEnchLv * 0.45;
         const hitApplied = entMgr.damageEntity(ent, damage, {
             fromPlayer: true,
             knockbackX: _camDir.x,
             knockbackZ: _camDir.z,
-            knockback: kbMult
+            knockback: kbMult,
+            fireTicks: fireAspectLv > 0 ? fireAspectLv * 80 : 0,
+            lootingLevel: lootingLv
         });
 
         getFirstPersonHand().triggerSwing();
@@ -740,6 +813,15 @@ export function createBlockInteraction(deps) {
             const cartHit = mcMgr.raycastMinecart(camera.position, _camDir, maxDist);
             if (cartHit && cartHit.cart) {
                 mcMgr.interactMinecart(cartHit.cart);
+                getFirstPersonHand().triggerSwing();
+                return true;
+            }
+        }
+        const boatMgr = (typeof getBoatManager === "function") ? getBoatManager() : null;
+        if (boatMgr) {
+            const boatHit = boatMgr.raycastBoat(camera.position, _camDir, maxDist);
+            if (boatHit && boatHit.boat) {
+                boatMgr.interactBoat(boatHit.boat);
                 getFirstPersonHand().triggerSwing();
                 return true;
             }
@@ -863,6 +945,44 @@ export function createBlockInteraction(deps) {
                     return;
                 }
             }
+            const boatMgr = (typeof getBoatManager === "function") ? getBoatManager() : null;
+            if (boatMgr) {
+                const boatHit = boatMgr.raycastBoat(camera.position, _camDir, maxEntityDist);
+                if (boatHit && boatHit.boat) {
+                    boatMgr.interactBoat(boatHit.boat);
+                    getFirstPersonHand().triggerSwing();
+                    stopPlaceInteractions();
+                    return;
+                }
+            }
+            // ボートアイテム: 水面を含むレイキャストで水面・陸上どちらにも設置可能
+            if (heldCfgForPlace && heldCfgForPlace.isBoatItem === true && boatMgr) {
+                const waterHit = raycastVoxel(camera.position, _camDir, blockInteractRange, true);
+                if (waterHit) {
+                    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                        const heldSlot = getInventoryUI().getSelectedSlotItem();
+                        if (!heldSlot || heldSlot.count <= 0) {
+                            stopPlaceInteractions();
+                            return;
+                        }
+                    }
+                    const isWater = (waterHit.blockId === blockTypes.WATER);
+                    const sx = waterHit.point.x + (isWater ? 0 : waterHit.normal.x * 0.5);
+                    const sy = isWater ? (waterHit.y + 0.65) : (waterHit.y + (waterHit.normal.y > 0 ? 1.02 : 0.05));
+                    const sz = waterHit.point.z + (isWater ? 0 : waterHit.normal.z * 0.5);
+                    const initYaw = Math.atan2(-_camDir.x, -_camDir.z);
+                    boatMgr.spawn(sx, sy, sz, {
+                        woodType: heldCfgForPlace.boatWoodType || "oak",
+                        yaw: initYaw
+                    });
+                    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                        getInventoryUI().consumeSelectedSlot(1);
+                    }
+                    getFirstPersonHand().triggerSwing();
+                }
+                stopPlaceInteractions();
+                return;
+            }
             if (tryInteractHeldItemWithMob(heldCfgForPlace, maxEntityDist)) {
                 stopPlaceInteractions();
                 return;
@@ -877,7 +997,20 @@ export function createBlockInteraction(deps) {
 
         const EPS = 1e-6;
         const TOP_FACE_THRESHOLD = 0.9;
-        if (!hit) return;
+        if (!hit) {
+            if (action === "place" && heldCfgForPlace && heldCfgForPlace.isFishingRod === true) {
+                const fishMgr = (typeof getFishingManager === "function") ? getFishingManager() : null;
+                if (fishMgr && fishMgr.toggleCast() !== "none") {
+                    getFirstPersonHand().triggerSwing();
+                }
+                stopPlaceInteractions();
+                return;
+            }
+            if (action === "place" && tryThrowHeldItem(heldCfgForPlace)) {
+                stopPlaceInteractions();
+            }
+            return;
+        }
 
         const rawNormal = hit.normal;
         _interactBaseVec.set(hit.x, hit.y, hit.z);
@@ -1029,6 +1162,12 @@ export function createBlockInteraction(deps) {
                         invUI.openCraftingTable();
                     }
                 },
+                openEnchantingTable: (tablePos) => {
+                    const cUI = getContainerUI();
+                    if (cUI && typeof cUI.openEnchantingTable === "function") {
+                        cUI.openEnchantingTable(tablePos);
+                    }
+                },
                 trySleepAtBed,
                 consumeHeldItem: (count = 1) => {
                     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
@@ -1071,6 +1210,22 @@ export function createBlockInteraction(deps) {
                 stopPlaceInteractions();
                 return;
             }
+        }
+
+        if (heldCfgForPlace && heldCfgForPlace.isFishingRod === true) {
+            const fishMgr = (typeof getFishingManager === "function") ? getFishingManager() : null;
+            if (fishMgr && fishMgr.toggleCast() !== "none") {
+                hand.triggerSwing();
+            }
+            stopPlaceInteractions();
+            return;
+        }
+
+        if (heldCfgForPlace && heldCfgForPlace.isThrowable === true) {
+            if (tryThrowHeldItem(heldCfgForPlace)) {
+                stopPlaceInteractions();
+            }
+            return;
         }
 
         let placeBlockId = activeBlockType;
@@ -1184,7 +1339,7 @@ export function createBlockInteraction(deps) {
             return;
         }
 
-        // 火打石と打ち金: TNT直接着火 または ブロック面への着火
+        // 火打石と打ち金: TNT直接着火 または 炎ブロック設置（炎の配置側で黒曜石枠があればゲート起動）
         if (newBlockCfg.isFlintAndSteel === true) {
             if (blockTypes.TNT && hit.blockId === blockTypes.TNT) {
                 if (igniteTntBlock(hit.x, hit.y, hit.z, 80)) {
@@ -1200,17 +1355,20 @@ export function createBlockInteraction(deps) {
                 const targetCfg = blockConfigFastArray[targetId];
                 const canPlaceFireHere = (targetId === blockTypes.SKY) || (targetCfg && targetCfg.overwrite === true);
                 if (canPlaceFireHere) {
-                    if (typeof tryLightNetherPortal === "function" && tryLightNetherPortal(bx, by, bz)) {
-                        hand.triggerSwing();
-                        applySelectedToolWear(1, "flint_and_steel");
-                        stopPlaceInteractions();
-                        return;
-                    }
                     const prevRawForFire = getWorldRawLoaded(bx, by, bz);
                     if (targetId !== blockTypes.SKY) {
                         setWorldBlock(bx, by, bz, blockTypes.SKY);
                     }
-                    if (flame.tryIgniteBlock(bx, by, bz, 0)) {
+                    let lit = flame.tryIgniteBlock(bx, by, bz, 0);
+                    // 枠の側面クリックなど空中でも、炎を置いた瞬間にゲートが起動すれば成立させる
+                    if (!lit && setWorldBlock(bx, by, bz, blockTypes.FIRE)) {
+                        if (getWorldBlockIdLoaded(bx, by, bz) === blockTypes.FIRE && !flame.canSurviveAt(bx, by, bz)) {
+                            setWorldBlock(bx, by, bz, blockTypes.SKY);
+                        } else {
+                            lit = true;
+                        }
+                    }
+                    if (lit) {
                         hand.triggerSwing();
                         applySelectedToolWear(1, "flint_and_steel");
                     } else if (targetId !== blockTypes.SKY && prevRawForFire > 0) {
@@ -1222,17 +1380,21 @@ export function createBlockInteraction(deps) {
             return;
         }
 
-        // 水バケツ・溶岩バケツ: 水源・溶岩源の設置（ネザーでは水が蒸発）
+        // 水バケツ・溶岩バケツ: 水源・溶岩源の設置（ネザーでは水が蒸発・ネザーポータル直接クリックで破壊）
         if (newBlockCfg.isBucket === true && newBlockCfg.bucketFluid) {
             const fluidId = blockTypes[newBlockCfg.bucketFluid];
-            if (fluidId && by >= 0 && by < chunkHeight) {
+            const isHitPortal = !!(blockTypes.NETHER_PORTAL && hit.blockId === blockTypes.NETHER_PORTAL);
+            const fx = isHitPortal ? hit.x : bx;
+            const fy = isHitPortal ? hit.y : by;
+            const fz = isHitPortal ? hit.z : bz;
+            if (fluidId && fy >= 0 && fy < chunkHeight) {
                 if (fluidId === blockTypes.WATER && typeof isWaterVaporized === "function" && isWaterVaporized()) {
                     for (let p = 0; p < 8; p++) {
                         spawnEffectParticle(
                             "smoke",
-                            bx + 0.15 + Math.random() * 0.7,
-                            by + 0.15 + Math.random() * 0.7,
-                            bz + 0.15 + Math.random() * 0.7,
+                            fx + 0.15 + Math.random() * 0.7,
+                            fy + 0.15 + Math.random() * 0.7,
+                            fz + 0.15 + Math.random() * 0.7,
                             (Math.random() - 0.5) * 0.04,
                             0.05 + Math.random() * 0.04,
                             (Math.random() - 0.5) * 0.04,
@@ -1247,26 +1409,28 @@ export function createBlockInteraction(deps) {
                     stopPlaceInteractions();
                     return;
                 }
-                const curId = getWorldBlockIdLoaded(bx, by, bz);
+                const curId = getWorldBlockIdLoaded(fx, fy, fz);
                 const curCfg = blockConfigFastArray[curId];
                 const canReplace = (
-                    curId === blockTypes.SKY ||
-                    curId === blockTypes.WATER ||
-                    curId === blockTypes.LAVA ||
-                    (curCfg && (curCfg.overwrite === true || curCfg.collision === false))
+                    (!blockTypes.END_PORTAL || curId !== blockTypes.END_PORTAL) && (
+                        curId === blockTypes.SKY ||
+                        curId === blockTypes.WATER ||
+                        curId === blockTypes.LAVA ||
+                        (curCfg && (curCfg.overwrite === true || curCfg.collision === false))
+                    )
                 );
                 if (canReplace) {
                     if (curId !== blockTypes.SKY && curId !== blockTypes.WATER && curId !== blockTypes.LAVA) {
                         if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-                            const curMeta = getRawLocalState(getWorldRawLoaded(bx, by, bz));
+                            const curMeta = getRawLocalState(getWorldRawLoaded(fx, fy, fz));
                             const drops = getLootTableEngine().resolveBlockDrops(curId, curMeta);
                             const itemMgr = getItemEntityManager();
                             for (let d = 0; d < drops.length; d++) {
-                                itemMgr.spawnBlockDrop(drops[d].blockId, bx, by, bz, drops[d].count);
+                                itemMgr.spawnBlockDrop(drops[d].blockId, fx, fy, fz, drops[d].count);
                             }
                         }
                     }
-                    if (setWorldBlock(bx, by, bz, packRawBlock(fluidId, 0))) {
+                    if (setWorldBlock(fx, fy, fz, packRawBlock(fluidId, 0))) {
                         hand.triggerSwing();
                         if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
                             PlayerData.setSlot(getSelectedHotbarIndex(), "BUCKET", 1);
@@ -1437,6 +1601,20 @@ export function createBlockInteraction(deps) {
             beMgr.remove(bx, by, bz);
         }
         ChunkSaveManager.setBlock(cx, cz, lx, by, lz, blockDataToSave);
+        if (
+            blockTypes.FIRE &&
+            placeBlockId === blockTypes.FIRE &&
+            typeof tryLightNetherPortal === "function" &&
+            tryLightNetherPortal(bx, by, bz)
+        ) {
+            if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
+                invUI.consumeSelectedSlot(1);
+            }
+            hand.triggerSwing();
+            lastPlacedKey = candidateHash;
+            updateTargetBlockDisplay(true);
+            return;
+        }
         if (newBlockCfg.blockEntityType) {
             beMgr.create(bx, by, bz, newBlockCfg.blockEntityType);
         }

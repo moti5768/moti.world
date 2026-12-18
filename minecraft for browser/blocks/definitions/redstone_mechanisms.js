@@ -277,6 +277,10 @@ function canNeighborRailConnectFrom(rx, ry, rz, fromDirBit, getRawFn) {
 
 const _poweredNormalRails = new Set();
 
+export function clearPoweredNormalRails() {
+    _poweredNormalRails.clear();
+}
+
 function railPosKey(x, y, z) {
     return `${x | 0},${y | 0},${z | 0}`;
 }

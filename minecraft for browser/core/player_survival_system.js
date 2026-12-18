@@ -1,5 +1,6 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
+import { getEnchantmentLevel } from '../world/enchantment_engine.js';
 
 /* ======================================================
    【プレイヤーサバイバル行動システム】(core/player_survival_system.js)
@@ -34,6 +35,10 @@ export function createPlayerSurvivalSystem(deps) {
         syncSkySystem,
         isThundering = () => false,
         onWakeClearWeather = null,
+        getDimension = () => "overworld",
+        isBedExplosive = () => false,
+        onBedExplode = null,
+        onRespawnToOverworld = null,
         getPlayerData,
         getFirstPersonHand,
         getInventoryUI,
@@ -170,8 +175,19 @@ export function createPlayerSurvivalSystem(deps) {
         const power = computeJavaBowPower(heldSeconds);
         if (power < 0.1) return;
 
+        const heldSlot = invUI ? invUI.getSelectedSlotItem() : null;
+        const heldEnch = heldSlot ? heldSlot.enchantments : null;
+        const infinityLv = getEnchantmentLevel(heldEnch, "infinity");
+        const powerLv = getEnchantmentLevel(heldEnch, "power");
+        const punchLv = getEnchantmentLevel(heldEnch, "punch");
+        const flameLv = getEnchantmentLevel(heldEnch, "flame");
+
         if (pd.data.gameMode === survivalMode) {
-            if (!invUI || !invUI.consumeItemKey("ARROW", 1)) return;
+            if (infinityLv > 0) {
+                if (!invUI || !invUI.hasItemKey("ARROW", 1)) return;
+            } else {
+                if (!invUI || !invUI.consumeItemKey("ARROW", 1)) return;
+            }
         }
 
         camera.getWorldDirection(_camDir);
@@ -183,7 +199,13 @@ export function createPlayerSurvivalSystem(deps) {
             _camDir.x,
             _camDir.y,
             _camDir.z,
-            power
+            power,
+            {
+                powerLevel: powerLv,
+                punchLevel: punchLv,
+                flameLevel: flameLv,
+                canPickup: infinityLv <= 0
+            }
         );
         if (fired) {
             if (pd.data.gameMode === survivalMode && invUI) {
@@ -512,6 +534,13 @@ export function createPlayerSurvivalSystem(deps) {
     function trySleepAtBed(bedInfo) {
         if (!bedInfo || sleepState.active) return;
 
+        if (typeof isBedExplosive === "function" && isBedExplosive()) {
+            if (typeof onBedExplode === "function") {
+                onBedExplode(bedInfo);
+            }
+            return;
+        }
+
         const t = ((getGameTime() % ticksPerDay) + ticksPerDay) % ticksPerDay;
         const thunderingNow = (typeof isThundering === "function") && !!isThundering();
         if (!thunderingNow && (t < 12542 || t > 23460)) {
@@ -636,6 +665,22 @@ export function createPlayerSurvivalSystem(deps) {
             pd.clearSlot(i);
         }
 
+        // 防具4スロットのドロップ漏れ防止
+        if (typeof pd.getArmorSlot === "function" && typeof pd.setArmorSlot === "function") {
+            for (let a = 0; a < 4; a++) {
+                const arm = pd.getArmorSlot(a);
+                if (!arm || !arm.key) continue;
+                let aBid = typeof keyToId === "function" ? keyToId(arm.key) : 0;
+                if (aBid <= 0 && typeof resolveItemNameToBlockId === "function") {
+                    aBid = resolveItemNameToBlockId(arm.key);
+                }
+                if (aBid > 0 && itemMgr) {
+                    itemMgr.spawnBlockDrop(aBid, bx, by, bz, 1);
+                }
+                pd.setArmorSlot(a, null, null);
+            }
+        }
+
         const invUI = getInventoryUI();
         if (invUI && typeof invUI.syncFromPlayerData === "function") {
             invUI.syncFromPlayerData();
@@ -706,6 +751,10 @@ export function createPlayerSurvivalSystem(deps) {
         if (cUI) cUI.updateSurvivalHUD(pd.data, false);
 
         const sp = pd.data.spawnPoint;
+        if (getDimension() !== "overworld" && typeof onRespawnToOverworld === "function") {
+            onRespawnToOverworld(sp);
+            return;
+        }
         if (sp && blockTypes.RED_BED) {
             const bedId = getVoxelAtWorld(sp.x, sp.y, sp.z, false);
             if (bedId === blockTypes.RED_BED) {

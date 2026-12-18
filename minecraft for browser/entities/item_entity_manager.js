@@ -635,7 +635,7 @@ export function createItemEntityManager(deps) {
                     ent.y <= playerPos.y + pHeight + PICKUP_Y_RANGE
                 ) {
                     const accepted = (typeof onPickupItem === "function")
-                        ? onPickupItem(ent.blockId, ent.count)
+                        ? onPickupItem(ent.blockId, ent.count, ent)
                         : true;
                     if (accepted) {
                         removeAtIndex(i);

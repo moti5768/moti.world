@@ -1,6 +1,7 @@
 "use strict";
 import { getBlockStateProp, getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
 import { encodeWorldBlockKey as encodeBlockKey } from '../world/tick_scheduler.js';
+import { cloneEnchantments, hasEnchantments } from '../world/enchantment_engine.js';
 
 /* ======================================================
    【BlockEntity (旧 TileEntity) 管理エンジン】(blocks/block_entity.js)
@@ -40,6 +41,10 @@ function sanitizeSlotItem(raw) {
     const item = { key: raw.key, count: Math.min(64, count) };
     if (Number.isInteger(raw.durability) && raw.durability >= 0) {
         item.durability = raw.durability;
+    }
+    const ench = cloneEnchantments(raw.enchantments);
+    if (ench) {
+        item.enchantments = ench;
     }
     return item;
 }
@@ -194,7 +199,7 @@ registerBlockEntityType("minecraft:hopper", {
             for (let i = 0; i < slots.length; i++) {
                 const s = slots[i];
                 if (!s || !s.key || s.count <= 0) continue;
-                let moved = ctx.insertItem(tx, ty, tz, s.key, 1, s.durability ?? null, dir.targetSide);
+                let moved = ctx.insertItem(tx, ty, tz, s.key, 1, s.durability ?? null, dir.targetSide, s.enchantments ?? null);
                 if (moved < 0 && typeof ctx.insertIntoMinecart === "function") {
                     moved = ctx.insertIntoMinecart(tx, ty, tz, s.key, 1, s.durability ?? null);
                 }
@@ -219,7 +224,7 @@ registerBlockEntityType("minecraft:hopper", {
                     "down"
                 );
                 if (extracted) {
-                    ctx.insertItem(be.x, be.y, be.z, extracted.key, extracted.count, extracted.durability ?? null, "up");
+                    ctx.insertItem(be.x, be.y, be.z, extracted.key, extracted.count, extracted.durability ?? null, "up", extracted.enchantments ?? null);
                     changed = true;
                 }
             } else {
@@ -502,6 +507,109 @@ registerBlockEntityType("minecraft:mob_spawner", {
     }
 });
 
+registerBlockEntityType("minecraft:enchanting_table", {
+    createData: () => ({
+        tickCount: 0,
+        open: 0,
+        openPrev: 0,
+        rot: 0,
+        rotPrev: 0,
+        targetRot: 0,
+        pageFlip: 0,
+        pageFlipPrev: 0,
+        flipTarget: 0,
+        flipSpeed: 0
+    }),
+    serialize: () => ({}),
+    deserialize: () => ({
+        tickCount: 0,
+        open: 0,
+        openPrev: 0,
+        rot: 0,
+        rotPrev: 0,
+        targetRot: 0,
+        pageFlip: 0,
+        pageFlipPrev: 0,
+        flipTarget: 0,
+        flipSpeed: 0
+    }),
+    tick: (be, ctx) => {
+        const d = be.data;
+        if (!d) return;
+
+        d.tickCount = (d.tickCount + 1) | 0;
+        d.openPrev = d.open;
+        d.rotPrev = d.rot;
+        d.pageFlipPrev = d.pageFlip;
+
+        const pPos = (typeof ctx.getPlayerPosition === "function") ? ctx.getPlayerPosition() : null;
+        let nearPlayer = false;
+        if (pPos) {
+            const dx = pPos.x - (be.x + 0.5);
+            const dy = pPos.y - (be.y + 0.5);
+            const dz = pPos.z - (be.z + 0.5);
+            if ((dx * dx + dy * dy + dz * dz) <= 9.0) {
+                nearPlayer = true;
+                d.targetRot = Math.atan2(dz, dx);
+                d.open += 0.1;
+                if (d.open < 0.5 || Math.floor(Math.random() * 40) === 0) {
+                    const prevTarget = d.flipTarget;
+                    do {
+                        d.flipTarget += (Math.floor(Math.random() * 4) - Math.floor(Math.random() * 4));
+                    } while (prevTarget === d.flipTarget);
+                }
+            }
+        }
+
+        if (!nearPlayer) {
+            d.targetRot += 0.02;
+            d.open -= 0.1;
+        }
+
+        while (d.rot >= Math.PI) d.rot -= Math.PI * 2;
+        while (d.rot < -Math.PI) d.rot += Math.PI * 2;
+        while (d.targetRot >= Math.PI) d.targetRot -= Math.PI * 2;
+        while (d.targetRot < -Math.PI) d.targetRot += Math.PI * 2;
+
+        let diff = d.targetRot - d.rot;
+        while (diff >= Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        d.rot += diff * 0.4;
+
+        if (d.open < 0.0) d.open = 0.0;
+        else if (d.open > 1.0) d.open = 1.0;
+
+        let f = (d.flipTarget - d.pageFlip) * 0.4;
+        if (f < -0.2) f = -0.2;
+        else if (f > 0.2) f = 0.2;
+        d.flipSpeed += (f - d.flipSpeed) * 0.9;
+        d.pageFlip += d.flipSpeed;
+
+        // 周囲の本棚からエンチャント台へ吸い込まれる紫のルーン粒子演出
+        if (nearPlayer && typeof ctx.spawnEffectParticle === "function" && Math.random() < 0.25) {
+            const ox = (Math.random() < 0.5 ? -2 : 2);
+            const oz = ((Math.random() * 5) | 0) - 2;
+            const swap = Math.random() < 0.5;
+            const sx = be.x + (swap ? ox : oz);
+            const sz = be.z + (swap ? oz : ox);
+            const sy = be.y + (Math.random() < 0.5 ? 0 : 1);
+            const raw = ctx.getRaw(sx, sy, sz);
+            if (raw > 0) {
+                ctx.spawnEffectParticle(
+                    "redstone",
+                    sx + 0.5,
+                    sy + 0.8,
+                    sz + 0.5,
+                    (be.x + 0.5 - (sx + 0.5)) * 0.05,
+                    (be.y + 1.15 - (sy + 0.8)) * 0.05,
+                    (be.z + 0.5 - (sz + 0.5)) * 0.05,
+                    0.85
+                );
+            }
+        }
+    }
+});
+
 export function createBlockEntityManager(deps) {
     const {
         isChunkLoaded,
@@ -532,6 +640,7 @@ export function createBlockEntityManager(deps) {
     const entitiesByChunk = new Map(); // Map<chunkKey, Set<BlockEntity>>
     const tickingSet = new Set();
     const spawnerSet = new Set();
+    const enchantingTableSet = new Set();
 
     function encodeChunkKeyLocal(cx, cz) {
         return ((cx & 0xFFFF) << 16) | (cz & 0xFFFF);
@@ -610,7 +719,8 @@ export function createBlockEntityManager(deps) {
         },
         getEntity: (wx, wy, wz) => get(wx, wy, wz),
         markTouched: (be) => markTouched(be),
-        insertItem: (wx, wy, wz, key, count, durability, fromSide) => insertItem(wx, wy, wz, key, count, durability, fromSide),
+        insertItem: (wx, wy, wz, key, count, durability, fromSide, enchantments = null) =>
+            insertItem(wx, wy, wz, key, count, durability, fromSide, enchantments),
         extractMatchingItem: (wx, wy, wz, canAcceptFn, fromSide) => extractMatchingItem(wx, wy, wz, canAcceptFn, fromSide),
         canAcceptInSlots: (slots, key, durability) => canAcceptInSlots(slots, key, durability)
     };
@@ -651,15 +761,16 @@ export function createBlockEntityManager(deps) {
         return false;
     }
 
-    function insertIntoSlotList(slots, key, count, durability = null) {
+    function insertIntoSlotList(slots, key, count, durability = null, enchantments = null) {
         const maxStack = getMaxStack(key);
         let rem = count | 0;
-        const canMerge = !(Number.isInteger(durability) && durability >= 0);
+        const clonedEnch = cloneEnchantments(enchantments);
+        const canMerge = !(Number.isInteger(durability) && durability >= 0) && !clonedEnch;
 
         if (canMerge && maxStack > 1) {
             for (let i = 0; i < slots.length && rem > 0; i++) {
                 const dst = slots[i];
-                if (dst && dst.key === key && dst.count < maxStack) {
+                if (dst && dst.key === key && dst.count < maxStack && !hasEnchantments(dst)) {
                     const put = Math.min(maxStack - dst.count, rem);
                     dst.count += put;
                     rem -= put;
@@ -671,6 +782,7 @@ export function createBlockEntityManager(deps) {
                 const put = Math.min(maxStack, rem);
                 const item = { key, count: put };
                 if (Number.isInteger(durability) && durability >= 0) item.durability = durability;
+                if (clonedEnch) item.enchantments = cloneEnchantments(clonedEnch);
                 slots[i] = item;
                 rem -= put;
             }
@@ -683,7 +795,7 @@ export function createBlockEntityManager(deps) {
      * @param {string} fromSide - 搬入元の面 ("up"|"down"|"north"|"south"|"east"|"west")
      * @returns {number} 実際に搬入できた個数（コンテナでない場合は -1）
      */
-    function insertItem(wx, wy, wz, key, count = 1, durability = null, fromSide = "side") {
+    function insertItem(wx, wy, wz, key, count = 1, durability = null, fromSide = "side", enchantments = null) {
         if (!key || count <= 0) return 0;
         const be = get(wx, wy, wz);
         if (!be || !be.data) return -1;
@@ -726,12 +838,12 @@ export function createBlockEntityManager(deps) {
                 }
             }
 
-            let moved = insertIntoSlotList(be.data.slots, key, count, durability);
+            let moved = insertIntoSlotList(be.data.slots, key, count, durability, enchantments);
             let partner = null;
             if (moved < count && be.type === "minecraft:chest") {
                 partner = getLargeChestPartner(be);
                 if (partner && Array.isArray(partner.data.slots)) {
-                    moved += insertIntoSlotList(partner.data.slots, key, count - moved, durability);
+                    moved += insertIntoSlotList(partner.data.slots, key, count - moved, durability, enchantments);
                 }
             }
             if (moved > 0) {
@@ -847,6 +959,8 @@ export function createBlockEntityManager(deps) {
                     if (typeof canAcceptFn === "function" && !canAcceptFn(src.key, src.durability ?? null)) continue;
                     const out = { key: src.key, count: 1 };
                     if (Number.isInteger(src.durability) && src.durability >= 0) out.durability = src.durability;
+                    const srcEnch = cloneEnchantments(src.enchantments);
+                    if (srcEnch) out.enchantments = srcEnch;
                     src.count -= 1;
                     if (src.count <= 0) slots[i] = null;
                     markTouched(target);
@@ -919,6 +1033,7 @@ export function createBlockEntityManager(deps) {
         addToChunkIndex(be);
         if (spec.tick) tickingSet.add(be);
         if (typeId === "minecraft:mob_spawner") spawnerSet.add(be);
+        if (typeId === "minecraft:enchanting_table") enchantingTableSet.add(be);
         return be;
     }
 
@@ -938,6 +1053,7 @@ export function createBlockEntityManager(deps) {
             entitiesByKey.delete(be.key);
             tickingSet.delete(be);
             spawnerSet.delete(be);
+            enchantingTableSet.delete(be);
             removed++;
         }
         if (bucket.size === 0) {
@@ -959,6 +1075,7 @@ export function createBlockEntityManager(deps) {
         removeFromChunkIndex(be);
         tickingSet.delete(be);
         spawnerSet.delete(be);
+        enchantingTableSet.delete(be);
         if (be.spec.onRemoved) {
             be.spec.onRemoved(be, tickCtx);
         }
@@ -983,6 +1100,7 @@ export function createBlockEntityManager(deps) {
         entitiesByChunk.clear();
         tickingSet.clear();
         spawnerSet.clear();
+        enchantingTableSet.clear();
     }
 
     function exportState() {
@@ -1027,6 +1145,7 @@ export function createBlockEntityManager(deps) {
     return {
         get count() { return entitiesByKey.size; },
         getSpawners: () => spawnerSet,
+        getEnchantingTables: () => enchantingTableSet,
         create,
         get,
         remove,

@@ -1,6 +1,8 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { FALLBACK_2D_ITEM_GEO, loadExtruded2DItem } from '../blocks/item_2d_mesh.js';
+import { applyJavaGamma } from '../world/lighting_engine.js';
+import { SHARED_GAMMA_UNIFORM } from '../blocks/materials.js';
 
 /* ======================================================
    【一人称 手持ちアイテム＆素手レンダラー】(ui/first_person_hand.js)
@@ -304,6 +306,7 @@ export function createFirstPersonHand(deps) {
     let bowPullElapsed = 0.0;
     let bowPullStage = -1;
     let appliedBowTexPath = "";
+    let fishingCastActive = false;
     let eatActive = false;
     let eatElapsed = 0.0;
     let eatDurationSec = 1.6;
@@ -471,6 +474,9 @@ export function createFirstPersonHand(deps) {
                 loadExtruded2DItem(cfg.pullTextures[i], null);
             }
         }
+        if (cfg.isFishingRod === true && typeof cfg.castTexture === "string") {
+            loadExtruded2DItem(cfg.castTexture, null);
+        }
 
         loadExtruded2DItem(iconSpec, (entry) => {
             if (token !== buildToken) return;
@@ -579,6 +585,28 @@ export function createFirstPersonHand(deps) {
         eatActive = !!active;
         eatElapsed = eatActive ? Math.max(0, elapsedSec || 0) : 0;
         eatDurationSec = (Number.isFinite(durationSec) && durationSec > 0.1) ? durationSec : 1.6;
+    }
+
+    function setFishingCastState(active) {
+        fishingCastActive = !!active;
+        if (activeMode !== "item2d" || !activeMesh || !active2DMaterial || !activeItemConfig || activeItemConfig.isFishingRod !== true) {
+            return;
+        }
+        const standbyPath = (typeof activeItemConfig.itemIcon === "string")
+            ? activeItemConfig.itemIcon
+            : (activeItemConfig.itemIcon && activeItemConfig.itemIcon.texture) || "";
+        const targetPath = (fishingCastActive && activeItemConfig.castTexture) ? activeItemConfig.castTexture : standbyPath;
+        if (!targetPath || targetPath === appliedBowTexPath) return;
+        appliedBowTexPath = targetPath;
+        const token = buildToken;
+        loadExtruded2DItem(targetPath, (entry) => {
+            if (token !== buildToken || appliedBowTexPath !== targetPath) return;
+            if (!entry.failed && entry.texture && activeMesh && active2DMaterial) {
+                activeMesh.geometry = entry.geometry;
+                active2DMaterial.map = entry.texture;
+                active2DMaterial.needsUpdate = true;
+            }
+        });
     }
 
     /**
@@ -754,24 +782,31 @@ export function createFirstPersonHand(deps) {
             return;
         }
 
-        let lit = 1.0;
+        let lr = 1.0;
+        let lg = 1.0;
+        let lb = 1.0;
         if (!activeIsLightSource) {
-            const sky = lightLevelFactors[(lightCell >> 4) & 15] * skyFactor;
-            const blk = lightLevelFactors[lightCell & 15];
-            lit = Math.max(0.08, Math.min(1.0, Math.max(sky, blk) * brightness));
+            const gamma = SHARED_GAMMA_UNIFORM ? SHARED_GAMMA_UNIFORM.value : 0.5;
+            const skyVal = lightLevelFactors[(lightCell >> 4) & 15] * skyFactor;
+            const blkVal = lightLevelFactors[lightCell & 15];
+            const skyTintR = 0.76 + (1.0 - 0.76) * skyFactor;
+            const skyTintG = 0.84 + (1.0 - 0.84) * skyFactor;
+            lr = applyJavaGamma(Math.max(skyTintR * skyVal, blkVal), gamma);
+            lg = applyJavaGamma(Math.max(skyTintG * skyVal, 0.93 * blkVal), gamma);
+            lb = applyJavaGamma(Math.max(skyVal, 0.82 * blkVal), gamma);
         }
 
         if (activeMode === "item2d" && active2DMaterial) {
             active2DMaterial.color.setRGB(
-                active2DTintColor.r * lit,
-                active2DTintColor.g * lit,
-                active2DTintColor.b * lit
+                active2DTintColor.r * lr,
+                active2DTintColor.g * lg,
+                active2DTintColor.b * lb
             );
         } else if (activeMode === "arm") {
             const mats = bareArm.userData.partMaterials;
             for (let i = 0; i < mats.length; i++) {
                 const bc = mats[i].userData.baseColor;
-                mats[i].color.setRGB(bc.r * lit, bc.g * lit, bc.b * lit);
+                mats[i].color.setRGB(bc.r * lr, bc.g * lg, bc.b * lb);
             }
         }
     }
@@ -863,6 +898,7 @@ export function createFirstPersonHand(deps) {
         bowPullElapsed = 0.0;
         bowPullStage = -1;
         appliedBowTexPath = "";
+        fishingCastActive = false;
         eatActive = false;
         eatElapsed = 0.0;
         fireOverlayGroup.visible = false;
@@ -872,6 +908,7 @@ export function createFirstPersonHand(deps) {
         setHeldBlock,
         setBowPullState,
         setEatState,
+        setFishingCastState,
         triggerSwing,
         getSwingProgress: () => getInterpolatedSwingProgress(tickAccum / TICK_DT),
         getUseActionState: () => {

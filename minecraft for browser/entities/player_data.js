@@ -1,4 +1,9 @@
 "use strict";
+import {
+    cloneEnchantments,
+    getEnchantmentLevel,
+    rollUnbreakingConsumesDurability
+} from '../world/enchantment_engine.js';
 
 /* ======================================================
    【プレイヤーデータモデル】(entities/player_data.js)
@@ -49,6 +54,7 @@ export function createPlayerData(options = null) {
         xpLevel: 0,
         xpProgress: 0.0,
         xpTotal: 0,
+        enchantSeed: ((Math.random() * 0x7fffffff) | 0) || 1,
         score: 0,
         fireTicks: 0,
         fallDistance: 0.0,
@@ -85,6 +91,7 @@ export function createPlayerData(options = null) {
         data.xpLevel = 0;
         data.xpProgress = 0.0;
         data.xpTotal = 0;
+        data.enchantSeed = ((Math.random() * 0x7fffffff) | 0) || 1;
         data.score = 0;
         data.fireTicks = 0;
         data.fallDistance = 0.0;
@@ -153,6 +160,8 @@ export function createPlayerData(options = null) {
                 if (Number.isInteger(item.durability) && item.durability >= 0) {
                     entry.durability = item.durability;
                 }
+                const clonedEnch = cloneEnchantments(item.enchantments);
+                if (clonedEnch) entry.enchantments = clonedEnch;
                 compactInv.push(entry);
             }
         }
@@ -170,6 +179,7 @@ export function createPlayerData(options = null) {
             XpLevel: data.xpLevel,
             XpP: data.xpProgress,
             XpTotal: data.xpTotal,
+            EnchantSeed: data.enchantSeed | 0,
             Score: data.score,
             Pos: [...data.pos],
             Motion: [...data.motion],
@@ -185,6 +195,8 @@ export function createPlayerData(options = null) {
                 if (Number.isInteger(item.durability) && item.durability >= 0) {
                     rec.durability = item.durability;
                 }
+                const clonedEnch = cloneEnchantments(item.enchantments);
+                if (clonedEnch) rec.enchantments = clonedEnch;
                 return rec;
             })
         };
@@ -208,6 +220,7 @@ export function createPlayerData(options = null) {
         if (Number.isFinite(nbt.XpLevel)) data.xpLevel = nbt.XpLevel;
         if (Number.isFinite(nbt.XpP)) data.xpProgress = nbt.XpP;
         if (Number.isFinite(nbt.XpTotal)) data.xpTotal = nbt.XpTotal;
+        if (Number.isInteger(nbt.EnchantSeed)) data.enchantSeed = nbt.EnchantSeed;
         if (Number.isFinite(nbt.Score)) data.score = nbt.Score;
         if (Array.isArray(nbt.Pos) && nbt.Pos.length === 3) data.pos = [...nbt.Pos];
         if (Array.isArray(nbt.Motion) && nbt.Motion.length === 3) data.motion = [...nbt.Motion];
@@ -251,6 +264,8 @@ export function createPlayerData(options = null) {
                     if (Number.isInteger(it.durability) && it.durability >= 0) {
                         rec.durability = it.durability;
                     }
+                    const ench = cloneEnchantments(it.enchantments);
+                    if (ench) rec.enchantments = ench;
                     data.inventory[it.Slot] = rec;
                     if (rawCount > keepCount) {
                         overflowItems.push({ key: strKey, count: rawCount - keepCount });
@@ -275,6 +290,8 @@ export function createPlayerData(options = null) {
                 if (Number.isInteger(ar.durability) && ar.durability >= 0) {
                     rec.durability = ar.durability;
                 }
+                const arEnch = cloneEnchantments(ar.enchantments);
+                if (arEnch) rec.enchantments = arEnch;
                 data.armor[i] = rec;
             }
         }
@@ -286,7 +303,7 @@ export function createPlayerData(options = null) {
         return (item && item.key && item.count > 0) ? item : null;
     }
 
-    function setSlot(slotIdx, key, count = 1, durability = null) {
+    function setSlot(slotIdx, key, count = 1, durability = null, enchantments = null) {
         if (slotIdx < 0 || slotIdx >= data.inventory.length) return null;
         const n = count | 0;
         if (!key || n <= 0) {
@@ -299,6 +316,10 @@ export function createPlayerData(options = null) {
         if (Number.isInteger(durability) && durability >= 0) {
             rec.durability = durability;
         }
+        const clonedEnch = cloneEnchantments(enchantments);
+        if (clonedEnch) {
+            rec.enchantments = clonedEnch;
+        }
         data.inventory[slotIdx] = rec;
         return rec;
     }
@@ -309,10 +330,10 @@ export function createPlayerData(options = null) {
     }
 
     /**
-     * アイテムをインベントリへ追加（Java Edition 準拠: maxStackSize を厳守し、ツール等は1スロット1個ずつ格納）
+     * アイテムをインベントリへ追加（Java Edition 準拠: maxStackSize を厳守し、ツール・エンチャント品は個別格納）
      * @returns {{ added: number, remaining: number }}
      */
-    function addItem(key, count = 1, durability = null) {
+    function addItem(key, count = 1, durability = null, enchantments = null) {
         if (!key) return { added: 0, remaining: Math.max(0, count | 0) };
         const strKey = String(key);
         const maxStack = getMaxStackForKey(strKey);
@@ -321,12 +342,13 @@ export function createPlayerData(options = null) {
         if (remaining <= 0) return { added: 0, remaining: 0 };
 
         const hasCustomDurability = Number.isInteger(durability) && durability >= 0;
+        const clonedEnch = cloneEnchantments(enchantments);
 
-        // 1. スタック可能アイテム (maxStack > 1) のみ既存スタックへ合体 (0..8 ホットバー優先 -> 9..35 メイン)
-        if (maxStack > 1 && !hasCustomDurability) {
+        // 1. スタック可能かつ非エンチャント品のみ既存スタックへ合体 (0..8 ホットバー優先 -> 9..35 メイン)
+        if (maxStack > 1 && !hasCustomDurability && !clonedEnch) {
             for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
                 const cur = data.inventory[i];
-                if (cur && cur.key === strKey && cur.count < maxStack) {
+                if (cur && cur.key === strKey && cur.count < maxStack && !cur.enchantments) {
                     const space = maxStack - cur.count;
                     const put = Math.min(space, remaining);
                     cur.count += put;
@@ -335,11 +357,11 @@ export function createPlayerData(options = null) {
             }
         }
 
-        // 2. 空きスロットへ新規格納 (maxStack=1 のツール等は1スロット1個ずつ配置)
+        // 2. 空きスロットへ新規格納 (maxStack=1 のツール・エンチャント品は1スロット1個ずつ配置)
         for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
             if (!data.inventory[i]) {
                 const put = Math.min(maxStack, remaining);
-                setSlot(i, strKey, put, hasCustomDurability ? durability : null);
+                setSlot(i, strKey, put, hasCustomDurability ? durability : null, clonedEnch);
                 remaining -= put;
             }
         }
@@ -401,7 +423,7 @@ export function createPlayerData(options = null) {
         return (item && item.key && item.count > 0) ? item : null;
     }
 
-    function setArmorSlot(armorIdx, key, durability = null) {
+    function setArmorSlot(armorIdx, key, durability = null, enchantments = null) {
         if (armorIdx < 0 || armorIdx >= 4) return null;
         if (!key) {
             data.armor[armorIdx] = null;
@@ -411,6 +433,10 @@ export function createPlayerData(options = null) {
         const rec = { id: `minecraft:${strKey.toLowerCase()}`, key: strKey, count: 1 };
         if (Number.isInteger(durability) && durability >= 0) {
             rec.durability = durability;
+        }
+        const clonedEnch = cloneEnchantments(enchantments);
+        if (clonedEnch) {
+            rec.enchantments = clonedEnch;
         }
         data.armor[armorIdx] = rec;
         return rec;
@@ -442,12 +468,12 @@ export function createPlayerData(options = null) {
 
     /**
      * Java Edition Inventory#hurtArmor 準拠:
-     * 被弾時に装備中の全防具へ Math.max(1, Math.floor(rawDamage / 4)) の耐久ダメージを与える
+     * 被弾時に装備中の全防具へ耐久ダメージを与える（耐久力エンチャント軽減対応）
      * @returns {string[]} 耐久0で壊れた防具キーの配列
      */
     function damageArmor(rawDamage) {
         if (data.gameMode !== GAME_MODES.SURVIVAL || rawDamage <= 0) return [];
-        const wear = Math.max(1, Math.floor(rawDamage / 4));
+        const baseWear = Math.max(1, Math.floor(rawDamage / 4));
         const brokenKeys = [];
         for (let i = 0; i < 4; i++) {
             const item = getArmorSlot(i);
@@ -455,8 +481,16 @@ export function createPlayerData(options = null) {
             const info = getArmorInfoForKey(item.key);
             const maxDur = (info && info.maxDurability > 0) ? info.maxDurability : 0;
             if (maxDur <= 0) continue;
+
+            const unbreakingLv = getEnchantmentLevel(item, "unbreaking");
+            let actualWear = 0;
+            for (let w = 0; w < baseWear; w++) {
+                if (rollUnbreakingConsumesDurability(unbreakingLv, true)) actualWear++;
+            }
+            if (actualWear <= 0) continue;
+
             const curDur = Number.isInteger(item.durability) ? item.durability : maxDur;
-            const nextDur = curDur - wear;
+            const nextDur = curDur - actualWear;
             if (nextDur <= 0) {
                 brokenKeys.push(item.key);
                 data.armor[i] = null;
@@ -468,7 +502,7 @@ export function createPlayerData(options = null) {
     }
 
     /**
-     * ホットバー選択スロットの防具を対応部位へ装着（既に装着中なら交換・Java Edition 1.19.4+ 準拠）
+     * ホットバー選択スロットの防具を対応部位へ装着（既に装着中なら交換・エンチャント保持）
      */
     function equipArmorFromSlot(slotIdx, fallbackKey = null) {
         const isCreative = (data.gameMode === GAME_MODES.CREATIVE);
@@ -482,11 +516,18 @@ export function createPlayerData(options = null) {
         const targetSlot = info.slot;
         const prevEquipped = getArmorSlot(targetSlot);
         const nextDur = (held && Number.isInteger(held.durability)) ? held.durability : info.maxDurability;
+        const nextEnch = (held && held.enchantments) ? held.enchantments : null;
 
-        setArmorSlot(targetSlot, keyToEquip, nextDur);
+        setArmorSlot(targetSlot, keyToEquip, nextDur, nextEnch);
         if (!isCreative) {
             if (prevEquipped) {
-                setSlot(slotIdx, prevEquipped.key, 1, Number.isInteger(prevEquipped.durability) ? prevEquipped.durability : null);
+                setSlot(
+                    slotIdx,
+                    prevEquipped.key,
+                    1,
+                    Number.isInteger(prevEquipped.durability) ? prevEquipped.durability : null,
+                    prevEquipped.enchantments || null
+                );
             } else {
                 clearSlot(slotIdx);
             }
@@ -537,6 +578,21 @@ export function createPlayerData(options = null) {
         return { gained: add, leveledUp: level > prevLevel, level };
     }
 
+    function spendExperienceLevels(levels) {
+        const cost = Math.max(0, levels | 0);
+        if (cost <= 0) return true;
+        if (data.gameMode === GAME_MODES.CREATIVE) return true;
+        const curLv = Math.max(0, data.xpLevel | 0);
+        if (curLv < cost) return false;
+        data.xpLevel = curLv - cost;
+        return true;
+    }
+
+    function rerollEnchantSeed() {
+        data.enchantSeed = ((Math.random() * 0x7fffffff) | 0) || 1;
+        return data.enchantSeed;
+    }
+
     function resetExperience() {
         data.xpLevel = 0;
         data.xpProgress = 0.0;
@@ -551,6 +607,8 @@ export function createPlayerData(options = null) {
         importNBT,
         getXpNeededForNextLevel,
         addExperience,
+        spendExperienceLevels,
+        rerollEnchantSeed,
         resetExperience,
         getSlot,
         setSlot,

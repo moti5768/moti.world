@@ -1,6 +1,13 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { isTgaPath, decodeTgaToCanvas } from '../blocks/materials.js';
+import {
+    cloneEnchantments,
+    hasEnchantments,
+    formatEnchantmentsTooltip,
+    getEnchantmentLevel,
+    rollUnbreakingConsumesDurability
+} from '../world/enchantment_engine.js';
 
 /* ======================================================
    【インベントリ・36スロット持ち物・クラフト・ホットバー統合UI】(ui/inventory_ui.js)
@@ -291,6 +298,21 @@ export function createInventoryUI(deps) {
     let touchMode = isTouchPrimary ? "swap" : "normal"; // "normal" | "swap" | "one" | "half" | "quick"
     let selectedSlot = null; // { el, kind, getFn, setFn, slotIdx }
     let lastTouchTapTime = 0;
+
+    const slotRegistry = new WeakMap();
+    const dragState = {
+        active: false,
+        isTouch: false,
+        mode: "one",          // "one" | "even"
+        sourceSlot: null,
+        originItem: null,
+        distributableCount: 0,
+        keepInSource: 0,
+        slots: [],
+        slotSet: new Set()
+    };
+    let lastLeftClickTime = 0;
+    let lastLeftClickEl = null;
 
     const inventoryEntries = [];
     const imageCache = new Map();
@@ -867,7 +889,7 @@ export function createInventoryUI(deps) {
                 e.stopPropagation();
                 if (touchMode === id) return;
                 if (cursorItem && cursorItem.key && cursorItem.count > 0) {
-                    returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null);
+                    returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null, cursorItem.enchantments ?? null);
                     cursorItem = null;
                     renderCursorItem();
                     syncAllInventoryViews();
@@ -933,6 +955,28 @@ export function createInventoryUI(deps) {
         tooltipEl.style.top = y + "px";
     }
 
+    function setTooltipContent(name, enchText = "") {
+        if (!tooltipEl) return;
+        tooltipEl.innerHTML = "";
+        const titleEl = document.createElement("div");
+        titleEl.textContent = name || "Unknown";
+        titleEl.style.color = enchText ? "#55ffff" : "#ffffff";
+        titleEl.style.fontWeight = "bold";
+        tooltipEl.appendChild(titleEl);
+
+        if (enchText) {
+            const lines = enchText.split("\n");
+            for (let i = 0; i < lines.length; i++) {
+                if (!lines[i]) continue;
+                const lineEl = document.createElement("div");
+                lineEl.textContent = lines[i];
+                lineEl.style.color = "#c7a3ff";
+                lineEl.style.fontSize = "11px";
+                tooltipEl.appendChild(lineEl);
+            }
+        }
+    }
+
     function updateTooltipInstant() {
         if (!tooltipEl || !isOpen) return;
 
@@ -943,7 +987,7 @@ export function createInventoryUI(deps) {
             const blockId = Number(itemEl.dataset.blocktype);
             const cfg = getBlockConfiguration(blockId);
             if (cfg) {
-                tooltipEl.textContent = cfg.name || "Unknown";
+                setTooltipContent(cfg.name || "Unknown", itemEl.dataset.enchText || "");
                 tooltipEl.style.display = "block";
                 updateTooltipPosition(lastMouseX, lastMouseY);
                 return;
@@ -961,7 +1005,7 @@ export function createInventoryUI(deps) {
                 return;
             }
             const cfg = getBlockConfiguration(bid);
-            tooltipEl.textContent = cfg?.name || "Unknown";
+            setTooltipContent(cfg?.name || "Unknown", element.dataset.enchText || "");
             tooltipEl.style.display = "block";
         });
 
@@ -973,19 +1017,53 @@ export function createInventoryUI(deps) {
 
     function ensureTooltip() {
         if (tooltipEl) return;
+        if (!document.getElementById("mc-inv-enchant-style")) {
+            const est = document.createElement("style");
+            est.id = "mc-inv-enchant-style";
+            est.textContent = `
+                .inv-slot.is-enchanted,
+                .hotbar-item.is-enchanted {
+                    box-shadow: inset 0 0 10px rgba(178, 92, 255, 0.78);
+                }
+                .inv-slot.is-enchanted::after,
+                .hotbar-item.is-enchanted::after {
+                    content: "";
+                    position: absolute;
+                    inset: 2px;
+                    background: linear-gradient(135deg, rgba(196, 110, 255, 0.34) 0%, rgba(120, 40, 220, 0.08) 50%, rgba(215, 130, 255, 0.36) 100%);
+                    pointer-events: none;
+                }
+            `;
+            document.head.appendChild(est);
+        }
         tooltipEl = document.createElement("div");
         tooltipEl.style.position = "fixed";
         tooltipEl.style.pointerEvents = "none";
-        tooltipEl.style.padding = "4px 8px";
-        tooltipEl.style.background = "rgba(0,0,0,0.85)";
+        tooltipEl.style.padding = "5px 8px";
+        tooltipEl.style.background = "rgba(16, 0, 24, 0.92)";
         tooltipEl.style.color = "#fff";
         tooltipEl.style.fontSize = "12px";
         tooltipEl.style.borderRadius = "4px";
         tooltipEl.style.whiteSpace = "nowrap";
         tooltipEl.style.zIndex = "9999";
         tooltipEl.style.display = "none";
-        tooltipEl.style.border = "1px solid #555";
+        tooltipEl.style.border = "1px solid #6b38b5";
         document.body.appendChild(tooltipEl);
+
+        if (!document.getElementById("mc-inv-drag-style")) {
+            const st = document.createElement("style");
+            st.id = "mc-inv-drag-style";
+            st.textContent = `
+                .inv-slot.drag-distribute-slot,
+                .hotbar-item.drag-distribute-slot {
+                    background: #9f9860 !important;
+                    outline: 2px solid #ffee66 !important;
+                    outline-offset: -2px;
+                    z-index: 3;
+                }
+            `;
+            document.head.appendChild(st);
+        }
 
         document.addEventListener("mousemove", (e) => {
             lastMouseX = e.clientX;
@@ -994,8 +1072,21 @@ export function createInventoryUI(deps) {
                 cursorItemEl.style.left = `${e.clientX}px`;
                 cursorItemEl.style.top = `${e.clientY}px`;
             }
+            if (isOpen && dragState.active && !dragState.isTouch) {
+                const hitEl = document.elementFromPoint(e.clientX, e.clientY)?.closest(".inv-slot, .hotbar-item");
+                if (hitEl) {
+                    const meta = slotRegistry.get(hitEl);
+                    if (meta) addSlotToDrag(meta);
+                }
+            }
             if (!tooltipEl || tooltipEl.style.display === "none") return;
             updateTooltipPosition(e.clientX, e.clientY);
+        });
+
+        document.addEventListener("mouseup", () => {
+            if (dragState.active && !dragState.isTouch) {
+                finishDragDistribution();
+            }
         });
     }
 
@@ -1058,6 +1149,10 @@ export function createInventoryUI(deps) {
         if (Number.isInteger(src.durability) && src.durability >= 0) {
             out.durability = src.durability;
         }
+        const clonedEnch = cloneEnchantments(src.enchantments);
+        if (clonedEnch) {
+            out.enchantments = clonedEnch;
+        }
         return out;
     }
 
@@ -1066,10 +1161,14 @@ export function createInventoryUI(deps) {
             store.clearSlot(slotIdx);
             return;
         }
-        store.setSlot(slotIdx, item.key, item.count);
+        const dur = (Number.isInteger(item.durability) && item.durability >= 0) ? item.durability : null;
+        const ench = cloneEnchantments(item.enchantments);
+        store.setSlot(slotIdx, item.key, item.count, dur, ench);
         const stored = store.getSlot(slotIdx);
-        if (stored && Number.isInteger(item.durability) && item.durability >= 0) {
-            stored.durability = item.durability;
+        if (stored) {
+            if (dur !== null) stored.durability = dur;
+            if (ench) stored.enchantments = ench;
+            else delete stored.enchantments;
         }
     }
 
@@ -1088,8 +1187,11 @@ export function createInventoryUI(deps) {
         const count = key ? (item.count | 0) : 0;
         const maxStack = getMaxStackForKey(key);
         const durability = (item && Number.isInteger(item.durability)) ? item.durability : null;
+        const enchanted = !!(key && hasEnchantments(item));
 
         slotEl.dataset.blocktype = bid > 0 ? String(bid) : "";
+        slotEl.dataset.enchText = enchanted ? formatEnchantmentsTooltip(item) : "";
+        slotEl.classList.toggle("is-enchanted", enchanted);
 
         // 同一アイテムなら数値バッジと耐久値バーだけ即更新してキャンバス再生成を回避
         const prevKey = slotEl.dataset.renderedKey || "";
@@ -1152,27 +1254,95 @@ export function createInventoryUI(deps) {
             item.dataset.slotIndex = String(i);
             hotbarEl.appendChild(item);
             hotbarSlotEls[i] = item;
+            const hbMeta = {
+                el: item,
+                kind: "hotbar",
+                getFn: () => store.getSlot(i),
+                setFn: (next) => writeStoreSlot(i, next),
+                slotIdx: i,
+                armorFilterIdx: -1
+            };
+            slotRegistry.set(item, hbMeta);
 
             let hbStartX = 0;
             let hbStartY = 0;
             let hbMoved = false;
+            let hbHoldTimer = null;
+            let hbDragStarted = false;
+            const clearHbHold = () => {
+                if (hbHoldTimer !== null) {
+                    clearTimeout(hbHoldTimer);
+                    hbHoldTimer = null;
+                }
+            };
 
             item.addEventListener("touchstart", (e) => {
                 if (e.touches.length !== 1) return;
                 hbStartX = e.touches[0].clientX;
                 hbStartY = e.touches[0].clientY;
                 hbMoved = false;
+                hbDragStarted = false;
+                clearHbHold();
+                if (isOpen && !selectedSlot) {
+                    const cur = store.getSlot(i);
+                    if (cur && cur.key && cur.count > 0) {
+                        hbHoldTimer = setTimeout(() => {
+                            hbHoldTimer = null;
+                            if (hbMoved || dragState.active) return;
+                            if (touchMode === "normal") touchMode = "one";
+                            selectedSlot = hbMeta;
+                            item.classList.add("touch-selected");
+                            hbDragStarted = startTouchDragDistribution(hbMeta, null);
+                        }, 220);
+                    }
+                }
             }, { passive: true });
 
             item.addEventListener("touchmove", (e) => {
-                if (hbMoved || e.touches.length !== 1) return;
-                const dx = e.touches[0].clientX - hbStartX;
-                const dy = e.touches[0].clientY - hbStartY;
-                if ((dx * dx + dy * dy) > 144) hbMoved = true;
-            }, { passive: true });
+                if (e.touches.length !== 1) return;
+                const t = e.touches[0];
+                const dx = t.clientX - hbStartX;
+                const dy = t.clientY - hbStartY;
+                const distSq = dx * dx + dy * dy;
 
-            item.addEventListener("touchend", (e) => {
-                if (hbMoved) return;
+                if (isOpen && !hbDragStarted && selectedSlot && selectedSlot.el !== item && distSq > 64) {
+                    const srcMeta = slotRegistry.get(selectedSlot.el);
+                    if (srcMeta && canAcceptDragItem(hbMeta, srcMeta.getFn()?.key)) {
+                        clearHbHold();
+                        hbMoved = true;
+                        if (touchMode === "normal") touchMode = "one";
+                        hbDragStarted = startTouchDragDistribution(srcMeta, hbMeta);
+                    }
+                }
+
+                if (hbDragStarted && dragState.active && dragState.isTouch) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const hitEl = document.elementFromPoint(t.clientX, t.clientY)?.closest(".inv-slot, .hotbar-item");
+                    if (hitEl) {
+                        const hitMeta = slotRegistry.get(hitEl);
+                        if (hitMeta) addSlotToDrag(hitMeta);
+                    }
+                    return;
+                }
+
+                if (!hbMoved && distSq > 144) {
+                    hbMoved = true;
+                    clearHbHold();
+                }
+            }, { passive: false });
+
+            const onHbTouchFinish = (e, isCancel) => {
+                clearHbHold();
+                if (hbDragStarted || (dragState.active && dragState.isTouch)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    lastTouchTapTime = performance.now();
+                    hbDragStarted = false;
+                    finishDragDistribution();
+                    return;
+                }
+                if (isCancel || hbMoved) return;
                 e.preventDefault();
                 e.stopPropagation();
                 lastTouchTapTime = performance.now();
@@ -1185,15 +1355,12 @@ export function createInventoryUI(deps) {
                 if (inCatalog) {
                     handleCreativeHotbarTap(item, i);
                 } else {
-                    handlePocketInvSlotTap(
-                        item,
-                        "hotbar",
-                        () => store.getSlot(i),
-                        (next) => writeStoreSlot(i, next),
-                        i
-                    );
+                    handlePocketInvSlotTap(item, "hotbar", hbMeta.getFn, hbMeta.setFn, i);
                 }
-            }, { passive: false });
+            };
+
+            item.addEventListener("touchend", (e) => onHbTouchFinish(e, false), { passive: false });
+            item.addEventListener("touchcancel", (e) => onHbTouchFinish(e, true), { passive: false });
 
             item.addEventListener("mousedown", (e) => {
                 if ((performance.now() - lastTouchTapTime) < 500) {
@@ -1213,28 +1380,15 @@ export function createInventoryUI(deps) {
                     if (inCatalog) {
                         handleCreativeHotbarTap(item, i);
                     } else {
-                        handlePocketInvSlotTap(
-                            item,
-                            "hotbar",
-                            () => store.getSlot(i),
-                            (next) => writeStoreSlot(i, next),
-                            i
-                        );
+                        handlePocketInvSlotTap(item, "hotbar", hbMeta.getFn, hbMeta.setFn, i);
                     }
                     return;
                 }
-                // PC通常モード: インベントリ開放中はホットバー上でも直接アイテム移動・入替可能
                 if (e.button === 0 && !cursorItem && !store.getSlot(i)) {
                     selectSlot(i);
                     return;
                 }
-                handleSlotClick(
-                    () => store.getSlot(i),
-                    (next) => writeStoreSlot(i, next),
-                    e.button === 2,
-                    !!e.shiftKey,
-                    i
-                );
+                handleMouseSlotPress(e, hbMeta);
             });
         }
     }
@@ -1262,7 +1416,12 @@ export function createInventoryUI(deps) {
             store.clearArmorSlot(armorIdx);
             return;
         }
-        store.setArmorSlot(armorIdx, item.key, Number.isInteger(item.durability) ? item.durability : null);
+        store.setArmorSlot(
+            armorIdx,
+            item.key,
+            Number.isInteger(item.durability) ? item.durability : null,
+            cloneEnchantments(item.enchantments)
+        );
     }
 
     function renderArmorSlots() {
@@ -1381,7 +1540,7 @@ export function createInventoryUI(deps) {
         // 防具スロットで Shift + 左クリック: 持ち物へ外す
         if (isShiftClick && !isRightClick && armorFilterIdx >= 0) {
             if (!cur) return;
-            const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null);
+            const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null, cur.enchantments ?? null);
             setSlotFn(remaining > 0 ? cloneItemWithDurability(cur, remaining) : null);
             syncAllInventoryViews();
             return;
@@ -1648,38 +1807,315 @@ export function createInventoryUI(deps) {
         syncAllInventoryViews();
     }
 
+    function collectMatchingToCursor() {
+        if (!cursorItem || !cursorItem.key) return false;
+        const maxStack = getMaxStackForKey(cursorItem.key);
+        if (maxStack <= 1 || cursorItem.count >= maxStack) return false;
+
+        const targetKey = cursorItem.key;
+        const targets = [];
+        const craftTotal = craftingGridSize * craftingGridSize;
+        for (let i = 0; i < craftTotal; i++) {
+            const it = craftingSlots[i];
+            if (it && it.key === targetKey && it.count > 0) {
+                const cIdx = i;
+                targets.push({ get: () => craftingSlots[cIdx], set: (v) => { craftingSlots[cIdx] = v; }, count: it.count });
+            }
+        }
+        for (let i = 0; i < 36; i++) {
+            const it = store.getSlot(i);
+            if (it && it.key === targetKey && it.count > 0) {
+                const sIdx = i;
+                targets.push({ get: () => store.getSlot(sIdx), set: (v) => writeStoreSlot(sIdx, v), count: it.count });
+            }
+        }
+        targets.sort((a, b) => a.count - b.count);
+
+        let collected = false;
+        for (let i = 0; i < targets.length && cursorItem.count < maxStack; i++) {
+            const cur = targets[i].get();
+            if (!cur || cur.key !== targetKey || cur.count <= 0) continue;
+            const take = Math.min(maxStack - cursorItem.count, cur.count);
+            if (take <= 0) continue;
+            cursorItem.count += take;
+            const left = cur.count - take;
+            targets[i].set(left > 0 ? cloneItemWithDurability(cur, left) : null);
+            collected = true;
+        }
+        if (collected) {
+            renderCursorItem();
+            refreshCraftingOutput();
+            syncAllInventoryViews();
+        }
+        return collected;
+    }
+
+    function canAcceptDragItem(slotMeta, itemKey) {
+        if (!slotMeta || !itemKey) return false;
+        if (slotMeta.armorFilterIdx >= 0 && getArmorSlotIndexForKey(itemKey) !== slotMeta.armorFilterIdx) {
+            return false;
+        }
+        const cur = slotMeta.getFn();
+        if (!cur) return true;
+        const maxStack = getMaxStackForKey(itemKey);
+        return cur.key === itemKey && cur.count < maxStack;
+    }
+
+    function applyDragDistribution() {
+        if (!dragState.active || !dragState.originItem) return;
+        const origin = dragState.originItem;
+        const maxStack = getMaxStackForKey(origin.key);
+        const slotCount = dragState.slots.length;
+        const perSlot = (slotCount === 0)
+            ? 0
+            : (dragState.mode === "one"
+                ? 1
+                : Math.max(1, Math.floor(dragState.distributableCount / slotCount)));
+
+        let rem = dragState.distributableCount;
+        for (let i = 0; i < slotCount; i++) {
+            const s = dragState.slots[i];
+            const baseCount = s.baseItem ? s.baseItem.count : 0;
+            const canAdd = Math.max(0, maxStack - baseCount);
+            const put = Math.min(perSlot, canAdd, rem);
+            const nextCount = baseCount + put;
+            s.meta.setFn(nextCount > 0 ? cloneItemWithDurability(origin, nextCount) : null);
+            rem -= put;
+        }
+
+        if (dragState.isTouch && dragState.sourceSlot) {
+            const srcLeft = dragState.keepInSource + rem;
+            dragState.sourceSlot.setFn(srcLeft > 0 ? cloneItemWithDurability(origin, srcLeft) : null);
+        } else {
+            cursorItem = rem > 0 ? cloneItemWithDurability(origin, rem) : null;
+            renderCursorItem();
+        }
+        refreshCraftingOutput();
+        syncAllInventoryViews();
+    }
+
+    function addSlotToDrag(slotMeta) {
+        if (!dragState.active || !dragState.originItem || !slotMeta) return false;
+        if (dragState.slotSet.has(slotMeta.el)) return false;
+        if (dragState.sourceSlot && slotMeta.el === dragState.sourceSlot.el) return false;
+        if (dragState.slots.length >= dragState.distributableCount) return false;
+        if (!canAcceptDragItem(slotMeta, dragState.originItem.key)) return false;
+
+        const cur = slotMeta.getFn();
+        const baseItem = cur ? cloneItemWithDurability(cur, cur.count) : null;
+        dragState.slotSet.add(slotMeta.el);
+        dragState.slots.push({ meta: slotMeta, baseItem });
+        slotMeta.el.classList.add("drag-distribute-slot");
+        applyDragDistribution();
+        return true;
+    }
+
+    function startMouseDragDistribution(slotMeta, isRightClick) {
+        if (!cursorItem || !cursorItem.key || cursorItem.count <= 0) return false;
+        if (!canAcceptDragItem(slotMeta, cursorItem.key)) return false;
+
+        dragState.active = true;
+        dragState.isTouch = false;
+        dragState.mode = isRightClick ? "one" : "even";
+        dragState.sourceSlot = null;
+        dragState.originItem = cloneItemWithDurability(cursorItem, cursorItem.count);
+        dragState.distributableCount = cursorItem.count;
+        dragState.keepInSource = 0;
+        dragState.slots.length = 0;
+        dragState.slotSet.clear();
+
+        addSlotToDrag(slotMeta);
+        return true;
+    }
+
+    function startTouchDragDistribution(sourceMeta, firstDestMeta = null) {
+        if (!sourceMeta) return false;
+        const src = sourceMeta.getFn();
+        if (!src || !src.key || src.count <= 0) return false;
+
+        const mode = (touchMode === "one") ? "one" : "even";
+        const distCount = (touchMode === "half") ? Math.ceil(src.count / 2) : src.count;
+
+        dragState.active = true;
+        dragState.isTouch = true;
+        dragState.mode = mode;
+        dragState.sourceSlot = sourceMeta;
+        dragState.originItem = cloneItemWithDurability(src, src.count);
+        dragState.distributableCount = distCount;
+        dragState.keepInSource = src.count - distCount;
+        dragState.slots.length = 0;
+        dragState.slotSet.clear();
+
+        if (firstDestMeta) {
+            addSlotToDrag(firstDestMeta);
+        }
+        return true;
+    }
+
+    function finishDragDistribution() {
+        if (!dragState.active) return;
+        const wasTouch = dragState.isTouch;
+        const srcMeta = dragState.sourceSlot;
+        const draggedCount = dragState.slots.length;
+        for (let i = 0; i < dragState.slots.length; i++) {
+            dragState.slots[i].meta.el.classList.remove("drag-distribute-slot");
+        }
+        dragState.active = false;
+        dragState.isTouch = false;
+        dragState.sourceSlot = null;
+        dragState.originItem = null;
+        dragState.distributableCount = 0;
+        dragState.keepInSource = 0;
+        dragState.slots.length = 0;
+        dragState.slotSet.clear();
+
+        if (wasTouch) {
+            const remain = srcMeta ? srcMeta.getFn() : null;
+            const keepSelected = (draggedCount === 0) || (touchMode === "one" && remain && remain.count > 0);
+            if (!keepSelected) clearTouchSelection();
+        }
+    }
+
+    function handleMouseSlotPress(e, slotMeta) {
+        const isRight = (e.button === 2);
+        const isShift = !!e.shiftKey;
+        const now = performance.now();
+
+        // PC 左ダブルクリック: 開いている画面内の同種アイテムを最大スタックまで一括回収
+        if (
+            !isRight &&
+            !isShift &&
+            cursorItem &&
+            lastLeftClickEl === slotMeta.el &&
+            (now - lastLeftClickTime) < 320 &&
+            cursorItem.count < getMaxStackForKey(cursorItem.key)
+        ) {
+            lastLeftClickTime = 0;
+            lastLeftClickEl = null;
+            if (collectMatchingToCursor()) return;
+        }
+
+        // PC カーソル保持中の左/右ドラッグ分配（1スロットのみなら通常クリックと完全同一動作）
+        if (!isShift && cursorItem && (e.button === 0 || e.button === 2)) {
+            if (startMouseDragDistribution(slotMeta, isRight)) {
+                lastLeftClickTime = 0;
+                lastLeftClickEl = null;
+                return;
+            }
+        }
+
+        const hadCursorBefore = !!cursorItem;
+        handleSlotClick(slotMeta.getFn, slotMeta.setFn, isRight, isShift, slotMeta.slotIdx, slotMeta.armorFilterIdx);
+        if (!isRight && !isShift && !hadCursorBefore && cursorItem) {
+            lastLeftClickTime = now;
+            lastLeftClickEl = slotMeta.el;
+        } else {
+            lastLeftClickTime = 0;
+            lastLeftClickEl = null;
+        }
+    }
+
     /**
-     * PC マウス操作とスマホタッチ操作（スクロール誤爆防止つき）を統一バインド
+     * PC マウス操作（左均等ドラッグ・右1個ずつドラッグ・ダブルクリック回収）と
+     * スマホタッチ操作（選択後ドラッグ・220ms長押しドラッグ・スクロール両立）を統一バインド
      */
     function bindInvSlotEvents(slotEl, kind, getFn, setFn, slotIdx = -1, armorFilterIdx = -1) {
+        const slotMeta = { el: slotEl, kind, getFn, setFn, slotIdx, armorFilterIdx };
+        slotRegistry.set(slotEl, slotMeta);
         slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
 
         let startX = 0;
         let startY = 0;
         let moved = false;
+        let holdTimer = null;
+        let touchDragStarted = false;
+
+        const clearHoldTimer = () => {
+            if (holdTimer !== null) {
+                clearTimeout(holdTimer);
+                holdTimer = null;
+            }
+        };
 
         slotEl.addEventListener("touchstart", (e) => {
             if (e.touches.length !== 1) return;
             startX = e.touches[0].clientX;
             startY = e.touches[0].clientY;
             moved = false;
+            touchDragStarted = false;
+            clearHoldTimer();
+
+            // 未選択時にアイテム入りスロットを 220ms 長押しすると、そのままなぞり分配モードへ移行
+            if (!selectedSlot) {
+                const cur = getFn();
+                if (cur && cur.key && cur.count > 0) {
+                    holdTimer = setTimeout(() => {
+                        holdTimer = null;
+                        if (moved || dragState.active) return;
+                        if (touchMode === "normal") touchMode = "one";
+                        selectedSlot = slotMeta;
+                        slotEl.classList.add("touch-selected");
+                        touchDragStarted = startTouchDragDistribution(slotMeta, null);
+                    }, 220);
+                }
+            }
         }, { passive: true });
 
         slotEl.addEventListener("touchmove", (e) => {
-            if (moved || e.touches.length !== 1) return;
-            const dx = e.touches[0].clientX - startX;
-            const dy = e.touches[0].clientY - startY;
-            if ((dx * dx + dy * dy) > 144) moved = true;
-        }, { passive: true });
+            if (e.touches.length !== 1) return;
+            const t = e.touches[0];
+            const dx = t.clientX - startX;
+            const dy = t.clientY - startY;
+            const distSq = dx * dx + dy * dy;
 
-        slotEl.addEventListener("touchend", (e) => {
-            if (moved) return;
+            // 選択済みスロットがある状態で別スロット上を 8px 以上なぞるとドラッグ分配開始
+            if (!touchDragStarted && selectedSlot && selectedSlot.el !== slotEl && distSq > 64) {
+                const srcMeta = slotRegistry.get(selectedSlot.el);
+                if (srcMeta && canAcceptDragItem(slotMeta, srcMeta.getFn()?.key)) {
+                    clearHoldTimer();
+                    moved = true;
+                    if (touchMode === "normal") touchMode = "one";
+                    touchDragStarted = startTouchDragDistribution(srcMeta, slotMeta);
+                }
+            }
+
+            if (touchDragStarted && dragState.active && dragState.isTouch) {
+                e.preventDefault();
+                e.stopPropagation();
+                const hitEl = document.elementFromPoint(t.clientX, t.clientY)?.closest(".inv-slot, .hotbar-item");
+                if (hitEl) {
+                    const hitMeta = slotRegistry.get(hitEl);
+                    if (hitMeta) addSlotToDrag(hitMeta);
+                }
+                return;
+            }
+
+            if (!moved && distSq > 144) {
+                moved = true;
+                clearHoldTimer();
+            }
+        }, { passive: false });
+
+        const onTouchFinish = (e, isCancel) => {
+            clearHoldTimer();
+            if (touchDragStarted || (dragState.active && dragState.isTouch)) {
+                e.preventDefault();
+                e.stopPropagation();
+                lastTouchTapTime = performance.now();
+                touchDragStarted = false;
+                finishDragDistribution();
+                return;
+            }
+            if (isCancel || moved) return;
             e.preventDefault();
             e.stopPropagation();
             lastTouchTapTime = performance.now();
             if (touchMode === "normal") touchMode = "swap";
             handlePocketInvSlotTap(slotEl, kind, getFn, setFn, slotIdx, armorFilterIdx);
-        }, { passive: false });
+        };
+
+        slotEl.addEventListener("touchend", (e) => onTouchFinish(e, false), { passive: false });
+        slotEl.addEventListener("touchcancel", (e) => onTouchFinish(e, true), { passive: false });
 
         slotEl.addEventListener("mousedown", (e) => {
             if ((performance.now() - lastTouchTapTime) < 500) {
@@ -1694,13 +2130,13 @@ export function createInventoryUI(deps) {
                 handlePocketInvSlotTap(slotEl, kind, getFn, setFn, slotIdx, armorFilterIdx);
                 return;
             }
-            handleSlotClick(getFn, setFn, e.button === 2, !!e.shiftKey, slotIdx, armorFilterIdx);
+            handleMouseSlotPress(e, slotMeta);
         });
     }
 
-    function returnItemToInventoryOrDrop(key, count, durability = null) {
+    function returnItemToInventoryOrDrop(key, count, durability = null, enchantments = null) {
         if (!key || count <= 0) return;
-        const { remaining } = store.addItem(key, count, durability);
+        const { remaining } = store.addItem(key, count, durability, enchantments);
         if (remaining > 0 && typeof onDropOverflow === "function") {
             const bid = keyToId(key);
             if (bid > 0) onDropOverflow(bid, remaining);
@@ -1711,7 +2147,7 @@ export function createInventoryUI(deps) {
         for (let i = 0; i < craftingSlots.length; i++) {
             const item = craftingSlots[i];
             if (item && item.key && item.count > 0) {
-                returnItemToInventoryOrDrop(item.key, item.count, item.durability ?? null);
+                returnItemToInventoryOrDrop(item.key, item.count, item.durability ?? null, item.enchantments ?? null);
                 craftingSlots[i] = null;
             }
         }
@@ -2287,13 +2723,14 @@ export function createInventoryUI(deps) {
 
     function close() {
         if (!isOpen) return;
+        finishDragDistribution();
         clearTouchSelection();
         isOpen = false;
         isCraftingTableSession = false;
 
         // カーソル保持中・クラフト枠残置中のアイテムを紛失せず持ち物へ自動返却
         if (cursorItem && cursorItem.key && cursorItem.count > 0) {
-            returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null);
+            returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null, cursorItem.enchantments ?? null);
             cursorItem = null;
             renderCursorItem();
         }
@@ -2397,8 +2834,19 @@ export function createInventoryUI(deps) {
         const maxDur = getMaxDurabilityForKey(cur.key);
         if (maxDur <= 0) return { damaged: false, broken: false };
 
+        // Java Edition 1.10 準拠: 耐久力 (Unbreaking) による耐久消費の確率軽減
+        const unbreakingLv = getEnchantmentLevel(cur, "unbreaking");
+        let actualDmg = 0;
+        for (let i = 0; i < dmg; i++) {
+            if (rollUnbreakingConsumesDurability(unbreakingLv, false)) actualDmg++;
+        }
+        if (actualDmg <= 0) {
+            const curDurKeep = Number.isInteger(cur.durability) ? cur.durability : maxDur;
+            return { damaged: false, broken: false, key: cur.key, durability: curDurKeep, maxDurability: maxDur };
+        }
+
         const curDur = Number.isInteger(cur.durability) ? cur.durability : maxDur;
-        const nextDur = curDur - dmg;
+        const nextDur = curDur - actualDmg;
 
         if (nextDur <= 0) {
             const brokenKey = cur.key;

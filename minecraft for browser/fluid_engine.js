@@ -50,6 +50,7 @@ export function createFluidEngine(deps) {
         getWorldRawLoaded,
         setBlockFromWorldTick,
         tickScheduler,
+        isUltraWarm = () => false,
         onFluidReplacedBlock = null,
         onFluidReaction = null
     } = deps;
@@ -58,6 +59,23 @@ export function createFluidEngine(deps) {
     const fluidFastMask = new Uint8Array(1024);
     const activatedChunks = new Set();
     const reactions = [];
+
+    // Java Edition 1.10 準拠: ネザー(isUltraWarm)の溶岩は 10 ticks / levelDrop=1(最大7マス) / 段差探索4
+    const netherLavaConfig = {
+        id: BLOCK_TYPES.LAVA & 0xFFF,
+        tickDelay: 10,
+        levelDrop: 1,
+        slopeFindDistance: 4,
+        infiniteSource: false
+    };
+
+    function getFluidConfig(id) {
+        const cleanId = id & 0xFFF;
+        if (cleanId === (BLOCK_TYPES.LAVA & 0xFFF) && isUltraWarm()) {
+            return netherLavaConfig;
+        }
+        return fluidConfigs.get(cleanId) || null;
+    }
 
     function registerFluid(blockId, options) {
         const id = blockId & 0xFFF;
@@ -188,6 +206,7 @@ export function createFluidEngine(deps) {
         if (id === BLOCK_TYPES.SKY) return true;
         if (id === fluidId) return true;
         if (fluidConfigs.has(id)) return true; // 他種流体は接触反応側で処理
+        if (BLOCK_TYPES.END_PORTAL && id === BLOCK_TYPES.END_PORTAL) return false;
 
         const cfg = blockConfigFastArray[id];
         if (!cfg) return false;
@@ -243,14 +262,14 @@ export function createFluidEngine(deps) {
             const nz = wz + DIR6_DZ[i];
             const raw = getRaw(nx, ny, nz);
             if (raw < 0) continue;
-            const fCfg = fluidConfigs.get(getRawBlockId(raw));
+            const fCfg = getFluidConfig(getRawBlockId(raw));
             if (fCfg) {
                 tickScheduler.schedule(nx, ny, nz, fCfg.tickDelay, "fluid_flow", 1, fCfg.id);
             }
         }
         const selfRaw = getRaw(wx, wy, wz);
         if (selfRaw >= 0) {
-            const selfCfg = fluidConfigs.get(getRawBlockId(selfRaw));
+            const selfCfg = getFluidConfig(getRawBlockId(selfRaw));
             if (selfCfg) {
                 tickScheduler.schedule(wx, wy, wz, selfCfg.tickDelay, "fluid_flow", 1, selfCfg.id);
             }
@@ -384,7 +403,7 @@ export function createFluidEngine(deps) {
         if (raw < 0) return;
 
         const id = getRawBlockId(raw);
-        const fCfg = fluidConfigs.get(id);
+        const fCfg = getFluidConfig(id);
         if (!fCfg) return;
 
         let meta = getRawLocalState(raw);
@@ -501,7 +520,7 @@ export function createFluidEngine(deps) {
         const id = getRawBlockId(raw);
         if (id >= fluidFastMask.length || fluidFastMask[id] === 0) return;
 
-        const fCfg = fluidConfigs.get(id);
+        const fCfg = getFluidConfig(id);
         if (!fCfg) return;
 
         const meta = getRawLocalState(raw);

@@ -94,6 +94,13 @@ const TOOL_AND_MATERIAL_DEFS = {
     IRON_INGOT: makeMaterialItem("iron_ingot", "textures/items/iron_ingot.png"),
     GOLD_INGOT: makeMaterialItem("gold_ingot", "textures/items/gold_ingot.png"),
     DIAMOND: makeMaterialItem("diamond", "textures/items/diamond.png"),
+    EMERALD: makeMaterialItem("emerald", "textures/items/emerald.png"),
+    QUARTZ: makeMaterialItem("quartz", "textures/items/quartz.png"),
+    LAPIS_LAZULI: makeMaterialItem("lapis_lazuli", "textures/items/dye_powder_blue.png", {
+        isDye: true,
+        dyeColor: 11,
+        isLapis: true
+    }),
     ARROW: makeMaterialItem("arrow", "textures/items/arrow.png"),
     BOW: makeMaterialItem("bow", "textures/items/bow_standby.png", {
         isTool: true,
@@ -116,6 +123,30 @@ const TOOL_AND_MATERIAL_DEFS = {
     BONE_MEAL: makeMaterialItem("bone_meal", "textures/items/dye_powder_white.png", { isBoneMeal: true }),
     GUNPOWDER: makeMaterialItem("gunpowder", "textures/items/gunpowder.png"),
     SLIME_BALL: makeMaterialItem("slime_ball", "textures/items/slimeball.png"),
+    ENDER_PEARL: makeMaterialItem("ender_pearl", "textures/items/ender_pearl.png", {
+        isThrowable: true,
+        throwType: "ender_pearl",
+        throwCooldownMs: 1000,
+        maxStackSize: 16
+    }),
+    ENDER_EYE: makeMaterialItem("ender_eye", "textures/items/ender_eye.png", {
+        isThrowable: true,
+        throwType: "ender_eye",
+        throwCooldownMs: 250,
+        maxStackSize: 64
+    }),
+    SNOWBALL: makeMaterialItem("snowball", "textures/items/snowball.png", {
+        isThrowable: true,
+        throwType: "snowball",
+        throwCooldownMs: 300,
+        maxStackSize: 16
+    }),
+    EGG: makeMaterialItem("egg", "textures/items/egg.png", {
+        isThrowable: true,
+        throwType: "egg",
+        throwCooldownMs: 300,
+        maxStackSize: 16
+    }),
     BOWL: makeMaterialItem("bowl", "textures/items/bowl.png"),
     SUGAR: makeMaterialItem("sugar", "textures/items/sugar.png"),
     PAPER: makeMaterialItem("paper", "textures/items/paper.png"),
@@ -137,6 +168,36 @@ const TOOL_AND_MATERIAL_DEFS = {
     RAW_CHICKEN: makeFoodItem("chicken", "textures/items/chicken_raw.png", 2, 0.3, { hungerEffectChance: 0.3 }),
     COOKED_CHICKEN: makeFoodItem("cooked_chicken", "textures/items/chicken_cooked.png", 6, 0.6),
     ROTTEN_FLESH: makeFoodItem("rotten_flesh", "textures/items/rotten_flesh.png", 4, 0.1, { hungerEffectChance: 0.8 }),
+    RAW_FISH: makeFoodItem("fish", "textures/items/fish_cod_raw.png", 2, 0.1),
+    COOKED_FISH: makeFoodItem("cooked_fish", "textures/items/fish_cod_cooked.png", 5, 0.6),
+    RAW_SALMON: makeFoodItem("salmon", "textures/items/fish_salmon_raw.png", 2, 0.1),
+    COOKED_SALMON: makeFoodItem("cooked_salmon", "textures/items/fish_salmon_cooked.png", 6, 0.8),
+    CLOWNFISH: makeFoodItem("clownfish", "textures/items/fish_clownfish_raw.png", 1, 0.1),
+    PUFFERFISH: makeFoodItem("pufferfish", "textures/items/fish_pufferfish_raw.png", 1, 0.1, { hungerEffectChance: 1.0 }),
+    FISHING_ROD: makeMaterialItem("fishing_rod", "textures/items/fishing_rod_uncast.png", {
+        isTool: true,
+        isHandheld: true,
+        isFishingRod: true,
+        castTexture: "textures/items/fishing_rod_cast.png",
+        toolType: "fishing_rod",
+        maxDurability: 64,
+        maxStackSize: 1
+    }),
+    OAK_BOAT: makeMaterialItem("oak_boat", "textures/items/oak_boat.png", {
+        isBoatItem: true,
+        boatWoodType: "oak",
+        maxStackSize: 1
+    }),
+    BIRCH_BOAT: makeMaterialItem("birch_boat", "textures/items/birch_boat.png", {
+        isBoatItem: true,
+        boatWoodType: "birch",
+        maxStackSize: 1
+    }),
+    SPRUCE_BOAT: makeMaterialItem("spruce_boat", "textures/items/spruce_boat.png", {
+        isBoatItem: true,
+        boatWoodType: "spruce",
+        maxStackSize: 1
+    }),
     SHEARS: makeMaterialItem("shears", "textures/items/shears.png", {
         isTool: true,
         isHandheld: true,

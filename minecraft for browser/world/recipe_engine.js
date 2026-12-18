@@ -351,11 +351,42 @@ export function createRecipeEngine(deps) {
             result: { key: "SHEARS", count: 1 }
         })) added++;
 
-        // 4. 生肉 → 焼き肉のかまど精錬 (200 ticks = 10秒, exp 0.35)
+        // 3.6. 釣り竿 (3x3: 棒×3 + 糸×2 / 左右反転自動対応)
+        if (registerRecipe({
+            id: "builtin_fishing_rod",
+            type: "crafting_shaped",
+            pattern: ["  S", " ST", "S T"],
+            key: { S: "STICK", T: "STRING" },
+            result: { key: "FISHING_ROD", count: 1 }
+        })) added++;
+
+        // 3.7. ボート3種 (板材×5 U字配置 / 最新Java版準拠 ＆ 燃料400 ticks)
+        const boatSpecs = [
+            ["oak", "PLANKS_OAK", "OAK_BOAT"],
+            ["birch", "PLANKS_BIRCH", "BIRCH_BOAT"],
+            ["spruce", "PLANKS_SPRUCE", "SPRUCE_BOAT"]
+        ];
+        for (let i = 0; i < boatSpecs.length; i++) {
+            const [wood, plankKey, boatKey] = boatSpecs[i];
+            if (registerRecipe({
+                id: `builtin_${wood}_boat`,
+                type: "crafting_shaped",
+                pattern: ["P P", "PPP"],
+                key: { P: plankKey },
+                result: { key: boatKey, count: 1 }
+            })) added++;
+            if (!fuelBurnTicks.has(boatKey)) {
+                registerFuel(boatKey, 400);
+            }
+        }
+
+        // 4. 生肉・生魚 → 焼き肉・焼き魚のかまど精錬 (200 ticks = 10秒, exp 0.35)
         const meatSmelts = [
             { id: "builtin_smelt_porkchop", ingredient: "PORKCHOP", result: "COOKED_PORKCHOP" },
             { id: "builtin_smelt_beef", ingredient: "BEEF", result: "COOKED_BEEF" },
-            { id: "builtin_smelt_chicken", ingredient: "RAW_CHICKEN", result: "COOKED_CHICKEN" }
+            { id: "builtin_smelt_chicken", ingredient: "RAW_CHICKEN", result: "COOKED_CHICKEN" },
+            { id: "builtin_smelt_fish", ingredient: "RAW_FISH", result: "COOKED_FISH" },
+            { id: "builtin_smelt_salmon", ingredient: "RAW_SALMON", result: "COOKED_SALMON" }
         ];
         for (let i = 0; i < meatSmelts.length; i++) {
             const m = meatSmelts[i];
@@ -370,9 +401,12 @@ export function createRecipeEngine(deps) {
             }
         }
 
-        // 5. 弓の燃料登録 (Java Edition 準拠: 300 ticks = 1.5個分)
+        // 5. 弓・釣り竿の燃料登録 (Java Edition 準拠: 300 ticks = 1.5個分)
         if (!fuelBurnTicks.has("BOW")) {
             registerFuel("BOW", 300);
+        }
+        if (!fuelBurnTicks.has("FISHING_ROD")) {
+            registerFuel("FISHING_ROD", 300);
         }
 
         // 6. 染料生成（花・骨・サボテン精錬・ラピス精錬）＆ 混色レシピ
@@ -391,6 +425,7 @@ export function createRecipeEngine(deps) {
             { id: "builtin_dye_pink_from_peony", ingredients: ["PEONY"], result: { key: "PINK_DYE", count: 2 } },
             { id: "builtin_bone_meal_from_bone", ingredients: ["BONE"], result: { key: "BONE_MEAL", count: 3 } },
             { id: "builtin_dye_white_from_bone_meal", ingredients: ["BONE_MEAL"], result: { key: "WHITE_DYE", count: 1 } },
+            { id: "builtin_dye_blue_from_lapis", ingredients: ["LAPIS_LAZULI"], result: { key: "BLUE_DYE", count: 1 } },
             { id: "builtin_dye_orange", ingredients: ["RED_DYE", "YELLOW_DYE"], result: { key: "ORANGE_DYE", count: 2 } },
             { id: "builtin_dye_pink", ingredients: ["RED_DYE", "WHITE_DYE"], result: { key: "PINK_DYE", count: 2 } },
             { id: "builtin_dye_lime", ingredients: ["GREEN_DYE", "WHITE_DYE"], result: { key: "LIME_DYE", count: 2 } },
@@ -425,7 +460,7 @@ export function createRecipeEngine(deps) {
             if (registerSmeltingRecipe({
                 id: "builtin_smelt_lapis_blue",
                 ingredient: "LAPIS_ORE",
-                result: "BLUE_DYE",
+                result: "LAPIS_LAZULI",
                 experience: 0.2,
                 cookingTime: 200
             })) added++;
@@ -538,13 +573,20 @@ export function createRecipeEngine(deps) {
             result: { key: "BREAD", count: 1 }
         })) added++;
 
-        // 16.5. 雪の層 (雪ブロック×3 横一列 -> 雪の層×6 / Java Edition 準拠)
+        // 16.5. 雪の層 (雪ブロック×3 横一列 -> 雪の層×6 / Java Edition 準拠) ＆ 雪玉2x2 -> 雪ブロック
         if (registerRecipe({
             id: "builtin_snow_layer",
             type: "crafting_shaped",
             pattern: ["SSS"],
             key: { S: "SNOW" },
             result: { key: "SNOW_LAYER", count: 6 }
+        })) added++;
+        if (registerRecipe({
+            id: "builtin_snow_block_from_snowball",
+            type: "crafting_shaped",
+            pattern: ["SS", "SS"],
+            key: { S: "SNOWBALL" },
+            result: { key: "SNOW", count: 1 }
         })) added++;
 
         // 16.6. 磨かれた花崗岩・閃緑岩・安山岩 (2x2 -> ×4) ＆ 石種合成レシピ (Java Edition 1.8〜1.12.2 準拠)

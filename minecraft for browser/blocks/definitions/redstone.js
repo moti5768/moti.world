@@ -384,7 +384,8 @@ function calculateTripwireHookState(hx, hy, hz, hookId, hookMeta, opts = null) {
             continue;
         }
         const raw = getRaw(wx, hy, wz);
-        if (raw <= 0) {
+        if (raw < 0) return;
+        if (raw === 0) {
             canAttach = false;
             break;
         }

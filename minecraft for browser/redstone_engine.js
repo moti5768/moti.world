@@ -84,6 +84,7 @@ export function createRedstoneEngine(deps) {
         setWorldBlock = null,
         notifyWorldBlockChanged = null,
         isCoordInTransit = null,
+        canActivateChunk = null,
         tickScheduler,
         getCurrentTick = () => 0,
         onTorchBurnout = null,
@@ -959,6 +960,10 @@ export function createRedstoneEngine(deps) {
 
     function handleScheduledDeviceTick(task, currentTick = getCurrentTick()) {
         const { x, y, z, payload } = task;
+        if (typeof canActivateChunk === "function" && !canActivateChunk((x | 0) >> 4, (z | 0) >> 4)) {
+            tickScheduler.schedule(x, y, z, 1, task.type || "redstone_device", task.priority | 0, payload | 0);
+            return;
+        }
         const raw = getRaw(x, y, z);
         const id = getRawBlockId(raw);
         const meta = getRawLocalState(raw);

@@ -11,6 +11,16 @@
    ====================================================== */
 
 import { GAME_MODES } from '../entities/player_data.js';
+import {
+    cloneEnchantments,
+    hasEnchantments,
+    formatEnchantmentLabel,
+    formatEnchantmentsTooltip,
+    serializeEnchantmentsSig,
+    countBookshelvesAround,
+    canEnchantItem,
+    generateEnchantOffers
+} from '../world/enchantment_engine.js';
 
 function injectContainerStyles() {
     if (document.getElementById("mc-container-ui-style")) return;
@@ -165,6 +175,12 @@ function injectContainerStyles() {
             outline-offset: -2px;
             z-index: 2;
         }
+        .mc-slot.drag-distribute-slot {
+            background: #9f9860 !important;
+            outline: 2px solid #ffee66 !important;
+            outline-offset: -2px;
+            z-index: 3;
+        }
         .mc-slot canvas {
             width: 80% !important;
             height: 80% !important;
@@ -249,6 +265,102 @@ function injectContainerStyles() {
             left: 0;
             width: 0%;
             background: #ffffff;
+        }
+        .mc-slot.is-enchanted {
+            box-shadow: inset 0 0 10px rgba(178, 92, 255, 0.78);
+        }
+        .mc-slot.is-enchanted::after {
+            content: "";
+            position: absolute;
+            inset: 2px;
+            background: linear-gradient(135deg, rgba(196, 110, 255, 0.34) 0%, rgba(120, 40, 220, 0.08) 50%, rgba(215, 130, 255, 0.36) 100%);
+            pointer-events: none;
+        }
+        .mc-enchant-layout {
+            display: flex;
+            align-items: stretch;
+            gap: 10px;
+            margin: 4px 0 6px;
+            padding: 8px;
+            background: rgba(24, 12, 38, 0.12);
+            border: 2px solid #8b8b8b;
+        }
+        .mc-enchant-left {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            min-width: 96px;
+        }
+        .mc-enchant-slots {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .mc-enchant-meta {
+            font-size: 11px;
+            font-weight: bold;
+            color: #3a235a;
+            text-align: center;
+            line-height: 1.3;
+        }
+        .mc-enchant-offers {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            min-width: 0;
+        }
+        .mc-enchant-offer-btn {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            width: 100%;
+            min-height: 36px;
+            padding: 5px 9px;
+            background: #6c5b4c;
+            border-top: 2px solid #9e8a78;
+            border-left: 2px solid #9e8a78;
+            border-right: 2px solid #3c3027;
+            border-bottom: 2px solid #3c3027;
+            color: #f4e6c8;
+            font-family: monospace, sans-serif;
+            font-size: 12px;
+            font-weight: bold;
+            text-align: left;
+            cursor: pointer;
+            box-sizing: border-box;
+            touch-action: manipulation;
+        }
+        .mc-enchant-offer-btn:hover:not(:disabled) {
+            background: #7f6a96;
+            border-top-color: #c2a5e0;
+            border-left-color: #c2a5e0;
+            color: #ffff80;
+        }
+        .mc-enchant-offer-btn:disabled {
+            background: #57524d;
+            border-color: #3a3734;
+            color: #a59d93;
+            cursor: not-allowed;
+            opacity: 0.78;
+        }
+        .mc-enchant-clue {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .mc-enchant-cost {
+            flex-shrink: 0;
+            color: #80ff20;
+            text-shadow: 1px 1px 0 #1e330a;
+            font-size: 12px;
+        }
+        .mc-enchant-offer-btn:disabled .mc-enchant-cost {
+            color: #c96868;
+            text-shadow: 1px 1px 0 #260d0d;
         }
         .mc-ui-hint {
             font-size: 10px;
@@ -458,6 +570,8 @@ export function createContainerUI(deps) {
         createPreview,
         playerData = null,
         recipeEngine = null,
+        getWorldBlockId = null,
+        onEnchantApplied = null,
         onSyncInventoryUI = null,
         onDropOverflow = null,
         onOpenChanged = null,
@@ -530,7 +644,24 @@ export function createContainerUI(deps) {
     let chestRefs = null;
     let furnaceRefs = null;
     let gridRefs = null;
+    let enchantState = null;
+    let enchantRefs = null;
     let playerSlotEls = [];
+
+    const slotRegistry = new WeakMap();
+    const dragState = {
+        active: false,
+        isTouch: false,
+        mode: "one",
+        sourceSlot: null,
+        originItem: null,
+        distributableCount: 0,
+        keepInSource: 0,
+        slots: [],
+        slotSet: new Set()
+    };
+    let lastLeftClickTime = 0;
+    let lastLeftClickEl = null;
 
     document.addEventListener("mousemove", (e) => {
         lastMouseX = e.clientX;
@@ -538,6 +669,19 @@ export function createContainerUI(deps) {
         if (isOpen && cursorItem) {
             cursorEl.style.left = `${lastMouseX}px`;
             cursorEl.style.top = `${lastMouseY}px`;
+        }
+        if (isOpen && dragState.active && !dragState.isTouch) {
+            const hitEl = document.elementFromPoint(e.clientX, e.clientY)?.closest(".mc-slot");
+            if (hitEl) {
+                const meta = slotRegistry.get(hitEl);
+                if (meta) addSlotToDrag(meta);
+            }
+        }
+    });
+
+    document.addEventListener("mouseup", () => {
+        if (dragState.active && !dragState.isTouch) {
+            finishDragDistribution();
         }
     });
 
@@ -632,7 +776,7 @@ export function createContainerUI(deps) {
                 const nextMode = btn.dataset.mcMode;
                 if (!nextMode || nextMode === touchMode) return;
                 if (cursorItem && cursorItem.key && cursorItem.count > 0) {
-                    const rem = insertIntoPlayerInventory(cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null);
+                    const rem = insertIntoPlayerInventory(cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null, cursorItem.enchantments ?? null);
                     if (rem > 0 && typeof onDropOverflow === "function") {
                         const bid = keyToId(cursorItem.key);
                         if (bid > 0) onDropOverflow(bid, rem);
@@ -689,6 +833,10 @@ export function createContainerUI(deps) {
         if (Number.isInteger(src.durability) && src.durability >= 0) {
             out.durability = src.durability;
         }
+        const clonedEnch = cloneEnchantments(src.enchantments);
+        if (clonedEnch) {
+            out.enchantments = clonedEnch;
+        }
         return out;
     }
 
@@ -701,10 +849,14 @@ export function createContainerUI(deps) {
     function setPlayerSlot(i, item) {
         if (!playerData) return;
         if (item && item.key && item.count > 0) {
-            playerData.setSlot(i, item.key, Math.min(getMaxStackForKey(item.key), item.count | 0));
+            const dur = (Number.isInteger(item.durability) && item.durability >= 0) ? item.durability : null;
+            const ench = cloneEnchantments(item.enchantments);
+            playerData.setSlot(i, item.key, Math.min(getMaxStackForKey(item.key), item.count | 0), dur, ench);
             const stored = playerData.getSlot(i);
-            if (stored && Number.isInteger(item.durability) && item.durability >= 0) {
-                stored.durability = item.durability;
+            if (stored) {
+                if (dur !== null) stored.durability = dur;
+                if (ench) stored.enchantments = ench;
+                else delete stored.enchantments;
             }
         } else {
             playerData.clearSlot(i);
@@ -715,21 +867,24 @@ export function createContainerUI(deps) {
      * プレイヤー36スロット（優先順: ホットバー0..8 → メイン9..35、または逆順）へ maxStackSize を守って格納
      * @returns {number} 入りきらなかった残数
      */
-    function insertIntoPlayerInventory(key, count, hotbarFirst = true, durability = null) {
+    function insertIntoPlayerInventory(key, count, hotbarFirst = true, durability = null, enchantments = null) {
         if (!playerData || !key || count <= 0) return count;
         const maxStack = getMaxStackForKey(key);
+        const clonedEnch = cloneEnchantments(enchantments);
         let rem = count | 0;
         const ranges = hotbarFirst ? [[0, 9], [9, 36]] : [[9, 36], [0, 9]];
 
-        // Pass 1: 既存の同種スタックへ合体
-        for (let r = 0; r < ranges.length && rem > 0; r++) {
-            const [s, e] = ranges[r];
-            for (let i = s; i < e && rem > 0; i++) {
-                const dst = getPlayerSlot(i);
-                if (dst && dst.key === key && dst.count < maxStack) {
-                    const put = Math.min(maxStack - dst.count, rem);
-                    setPlayerSlot(i, { key, count: dst.count + put });
-                    rem -= put;
+        // Pass 1: 非エンチャント品のみ既存の同種スタックへ合体
+        if (!clonedEnch) {
+            for (let r = 0; r < ranges.length && rem > 0; r++) {
+                const [s, e] = ranges[r];
+                for (let i = s; i < e && rem > 0; i++) {
+                    const dst = getPlayerSlot(i);
+                    if (dst && dst.key === key && dst.count < maxStack && !hasEnchantments(dst)) {
+                        const put = Math.min(maxStack - dst.count, rem);
+                        setPlayerSlot(i, { key, count: dst.count + put });
+                        rem -= put;
+                    }
                 }
             }
         }
@@ -741,6 +896,7 @@ export function createContainerUI(deps) {
                     const put = Math.min(maxStack, rem);
                     const next = { key, count: put };
                     if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
+                    if (clonedEnch) next.enchantments = cloneEnchantments(clonedEnch);
                     setPlayerSlot(i, next);
                     rem -= put;
                 }
@@ -749,15 +905,18 @@ export function createContainerUI(deps) {
         return rem;
     }
 
-    function insertIntoSlotArray(slots, key, count, durability = null) {
+    function insertIntoSlotArray(slots, key, count, durability = null, enchantments = null) {
         const maxStack = getMaxStackForKey(key);
+        const clonedEnch = cloneEnchantments(enchantments);
         let rem = count | 0;
-        for (let i = 0; i < slots.length && rem > 0; i++) {
-            const dst = slots[i];
-            if (dst && dst.key === key && dst.count < maxStack) {
-                const put = Math.min(maxStack - dst.count, rem);
-                dst.count += put;
-                rem -= put;
+        if (!clonedEnch) {
+            for (let i = 0; i < slots.length && rem > 0; i++) {
+                const dst = slots[i];
+                if (dst && dst.key === key && dst.count < maxStack && !hasEnchantments(dst)) {
+                    const put = Math.min(maxStack - dst.count, rem);
+                    dst.count += put;
+                    rem -= put;
+                }
             }
         }
         for (let i = 0; i < slots.length && rem > 0; i++) {
@@ -765,6 +924,7 @@ export function createContainerUI(deps) {
                 const put = Math.min(maxStack, rem);
                 const next = { key, count: put };
                 if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
+                if (clonedEnch) next.enchantments = cloneEnchantments(clonedEnch);
                 slots[i] = next;
                 rem -= put;
             }
@@ -772,17 +932,19 @@ export function createContainerUI(deps) {
         return rem;
     }
 
-    function insertIntoSingleSlot(getFn, setFn, key, count, durability = null) {
+    function insertIntoSingleSlot(getFn, setFn, key, count, durability = null, enchantments = null) {
         const maxStack = getMaxStackForKey(key);
+        const clonedEnch = cloneEnchantments(enchantments);
         let rem = count | 0;
         const cur = getFn();
         if (!cur) {
             const put = Math.min(maxStack, rem);
             const next = { key, count: put };
             if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
+            if (clonedEnch) next.enchantments = cloneEnchantments(clonedEnch);
             setFn(next);
             rem -= put;
-        } else if (cur.key === key && cur.count < maxStack) {
+        } else if (!clonedEnch && !hasEnchantments(cur) && cur.key === key && cur.count < maxStack) {
             const put = Math.min(maxStack - cur.count, rem);
             setFn({ key, count: cur.count + put });
             rem -= put;
@@ -790,13 +952,17 @@ export function createContainerUI(deps) {
         return rem;
     }
 
-    async function renderSlotIcon(slotEl, blockKey, count, forceHideSingle = true, durability = null) {
+    async function renderSlotIcon(slotEl, blockKey, count, forceHideSingle = true, durability = null, enchantments = null) {
         const maxStack = getMaxStackForKey(blockKey);
         const maxDur = getMaxDurabilityForKey(blockKey);
         const hasDurBar = maxDur > 0 && Number.isInteger(durability) && durability < maxDur;
         const showCount = count > 1 || (!forceHideSingle && maxStack > 1 && count === 1);
+        const enchSig = serializeEnchantmentsSig(enchantments);
+        const enchanted = !!(blockKey && count > 0 && enchSig.length > 0);
+        slotEl.classList.toggle("is-enchanted", enchanted);
+
         const sig = (blockKey && count > 0)
-            ? `${blockKey}:${count}:${showCount ? 1 : 0}:${hasDurBar ? durability : -1}`
+            ? `${blockKey}:${count}:${showCount ? 1 : 0}:${hasDurBar ? durability : -1}:${enchSig}`
             : "";
         if (slotEl.dataset.renderSig === sig) return;
         slotEl.dataset.renderSig = sig;
@@ -821,9 +987,13 @@ export function createContainerUI(deps) {
         if (Number(slotEl.dataset.renderTok) !== token) return;
 
         const baseName = cfg ? cfg.name : blockKey;
-        slotEl.title = maxDur > 0
+        let titleText = maxDur > 0
             ? `${baseName} (${Number.isInteger(durability) ? durability : maxDur}/${maxDur})`
             : `${baseName} ×${count}`;
+        if (enchanted) {
+            titleText += `\n${formatEnchantmentsTooltip(enchantments)}`;
+        }
+        slotEl.title = titleText;
         slotEl.innerHTML = "";
         if (canvas) slotEl.appendChild(canvas);
         if (showCount) {
@@ -850,12 +1020,13 @@ export function createContainerUI(deps) {
             cursorEl.style.display = "none";
             cursorEl.innerHTML = "";
             cursorEl.dataset.renderSig = "";
+            cursorEl.classList.remove("is-enchanted");
             return;
         }
         cursorEl.style.display = "flex";
         cursorEl.style.left = `${lastMouseX}px`;
         cursorEl.style.top = `${lastMouseY}px`;
-        renderSlotIcon(cursorEl, cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null);
+        renderSlotIcon(cursorEl, cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null, cursorItem.enchantments ?? null);
     }
 
     /**
@@ -1030,38 +1201,291 @@ export function createContainerUI(deps) {
         }
     }
 
+    function collectMatchingToCursor() {
+        if (!cursorItem || !cursorItem.key || (!activeBE && !enchantState)) return false;
+        const maxStack = getMaxStackForKey(cursorItem.key);
+        if (maxStack <= 1 || cursorItem.count >= maxStack) return false;
+
+        const targetKey = cursorItem.key;
+        const targets = [];
+
+        if (activeBE && activeBE.type === "minecraft:furnace") {
+            const d = activeBE.data;
+            if (d.input && d.input.key === targetKey && d.input.count > 0) {
+                targets.push({ get: () => d.input, set: (v) => { d.input = v; }, count: d.input.count });
+            }
+            if (d.fuel && d.fuel.key === targetKey && d.fuel.count > 0) {
+                targets.push({ get: () => d.fuel, set: (v) => { d.fuel = v; }, count: d.fuel.count });
+            }
+        } else if (activeBE && Array.isArray(activeBE.data?.slots)) {
+            const arrA = activeBE.data.slots;
+            for (let i = 0; i < arrA.length; i++) {
+                const it = arrA[i];
+                if (it && it.key === targetKey && it.count > 0) {
+                    const idx = i;
+                    targets.push({ get: () => arrA[idx], set: (v) => { arrA[idx] = v; }, count: it.count });
+                }
+            }
+            if (activePartnerBE && Array.isArray(activePartnerBE.data?.slots)) {
+                const arrB = activePartnerBE.data.slots;
+                for (let i = 0; i < arrB.length; i++) {
+                    const it = arrB[i];
+                    if (it && it.key === targetKey && it.count > 0) {
+                        const idx = i;
+                        targets.push({ get: () => arrB[idx], set: (v) => { arrB[idx] = v; }, count: it.count });
+                    }
+                }
+            }
+        }
+
+        for (let i = 0; i < 36; i++) {
+            const it = getPlayerSlot(i);
+            if (it && it.key === targetKey && it.count > 0) {
+                const idx = i;
+                targets.push({ get: () => getPlayerSlot(idx), set: (v) => setPlayerSlot(idx, v), count: it.count });
+            }
+        }
+
+        targets.sort((a, b) => a.count - b.count);
+        let collected = false;
+        for (let i = 0; i < targets.length && cursorItem.count < maxStack; i++) {
+            const cur = targets[i].get();
+            if (!cur || cur.key !== targetKey || cur.count <= 0) continue;
+            const take = Math.min(maxStack - cursorItem.count, cur.count);
+            if (take <= 0) continue;
+            cursorItem.count += take;
+            const left = cur.count - take;
+            targets[i].set(left > 0 ? cloneItemWithDurability(cur, left) : null);
+            collected = true;
+        }
+        if (collected) afterInteraction();
+        return collected;
+    }
+
+    function canAcceptDragItem(slotMeta, itemKey) {
+        if (!slotMeta || !itemKey) return false;
+        if (slotMeta.options && slotMeta.options.outputOnly) return false;
+        if (slotMeta.options && typeof slotMeta.options.canPlace === "function" && !slotMeta.options.canPlace(itemKey)) {
+            return false;
+        }
+        const cur = slotMeta.getFn();
+        if (!cur) return true;
+        const maxStack = getMaxStackForKey(itemKey);
+        return cur.key === itemKey && cur.count < maxStack;
+    }
+
+    function applyDragDistribution() {
+        if (!dragState.active || !dragState.originItem) return;
+        const origin = dragState.originItem;
+        const maxStack = getMaxStackForKey(origin.key);
+        const slotCount = dragState.slots.length;
+        const perSlot = (slotCount === 0)
+            ? 0
+            : (dragState.mode === "one"
+                ? 1
+                : Math.max(1, Math.floor(dragState.distributableCount / slotCount)));
+
+        let rem = dragState.distributableCount;
+        for (let i = 0; i < slotCount; i++) {
+            const s = dragState.slots[i];
+            const baseCount = s.baseItem ? s.baseItem.count : 0;
+            const canAdd = Math.max(0, maxStack - baseCount);
+            const put = Math.min(perSlot, canAdd, rem);
+            const nextCount = baseCount + put;
+            s.meta.setFn(nextCount > 0 ? cloneItemWithDurability(origin, nextCount) : null);
+            rem -= put;
+        }
+
+        if (dragState.isTouch && dragState.sourceSlot) {
+            const srcLeft = dragState.keepInSource + rem;
+            dragState.sourceSlot.setFn(srcLeft > 0 ? cloneItemWithDurability(origin, srcLeft) : null);
+        } else {
+            cursorItem = rem > 0 ? cloneItemWithDurability(origin, rem) : null;
+        }
+        afterInteraction();
+    }
+
+    function addSlotToDrag(slotMeta) {
+        if (!dragState.active || !dragState.originItem || !slotMeta) return false;
+        if (dragState.slotSet.has(slotMeta.el)) return false;
+        if (dragState.sourceSlot && slotMeta.el === dragState.sourceSlot.el) return false;
+        if (dragState.slots.length >= dragState.distributableCount) return false;
+        if (!canAcceptDragItem(slotMeta, dragState.originItem.key)) return false;
+
+        const cur = slotMeta.getFn();
+        const baseItem = cur ? cloneItemWithDurability(cur, cur.count) : null;
+        dragState.slotSet.add(slotMeta.el);
+        dragState.slots.push({ meta: slotMeta, baseItem });
+        slotMeta.el.classList.add("drag-distribute-slot");
+        applyDragDistribution();
+        return true;
+    }
+
+    function startMouseDragDistribution(slotMeta, isRightClick) {
+        if (!cursorItem || !cursorItem.key || cursorItem.count <= 0) return false;
+        if (!canAcceptDragItem(slotMeta, cursorItem.key)) return false;
+
+        dragState.active = true;
+        dragState.isTouch = false;
+        dragState.mode = isRightClick ? "one" : "even";
+        dragState.sourceSlot = null;
+        dragState.originItem = cloneItemWithDurability(cursorItem, cursorItem.count);
+        dragState.distributableCount = cursorItem.count;
+        dragState.keepInSource = 0;
+        dragState.slots.length = 0;
+        dragState.slotSet.clear();
+
+        addSlotToDrag(slotMeta);
+        return true;
+    }
+
+    function startTouchDragDistribution(sourceMeta, firstDestMeta = null) {
+        if (!sourceMeta) return false;
+        const src = sourceMeta.getFn();
+        if (!src || !src.key || src.count <= 0) return false;
+
+        const mode = (touchMode === "one") ? "one" : "even";
+        const distCount = (touchMode === "half") ? Math.ceil(src.count / 2) : src.count;
+
+        dragState.active = true;
+        dragState.isTouch = true;
+        dragState.mode = mode;
+        dragState.sourceSlot = sourceMeta;
+        dragState.originItem = cloneItemWithDurability(src, src.count);
+        dragState.distributableCount = distCount;
+        dragState.keepInSource = src.count - distCount;
+        dragState.slots.length = 0;
+        dragState.slotSet.clear();
+
+        if (firstDestMeta) {
+            addSlotToDrag(firstDestMeta);
+        }
+        return true;
+    }
+
+    function finishDragDistribution() {
+        if (!dragState.active) return;
+        const wasTouch = dragState.isTouch;
+        const srcMeta = dragState.sourceSlot;
+        const draggedCount = dragState.slots.length;
+        for (let i = 0; i < dragState.slots.length; i++) {
+            dragState.slots[i].meta.el.classList.remove("drag-distribute-slot");
+        }
+        dragState.active = false;
+        dragState.isTouch = false;
+        dragState.sourceSlot = null;
+        dragState.originItem = null;
+        dragState.distributableCount = 0;
+        dragState.keepInSource = 0;
+        dragState.slots.length = 0;
+        dragState.slotSet.clear();
+
+        if (wasTouch) {
+            const remain = srcMeta ? srcMeta.getFn() : null;
+            const keepSelected = (draggedCount === 0) || (touchMode === "one" && remain && remain.count > 0);
+            if (!keepSelected) clearTouchSelection();
+        }
+    }
+
     /**
-     * PC マウス操作とスマホタッチ操作（スクロール誤爆防止つき）を統一バインド
+     * PC マウス操作（左均等ドラッグ・右1個ずつドラッグ・ダブルクリック回収）と
+     * スマホタッチ操作（選択後ドラッグ・220ms長押しドラッグ・スクロール両立）を統一バインド
      */
     function bindSlotEvents(slotEl, getFn, setFn, options = null) {
+        const slotMeta = { el: slotEl, getFn, setFn, options };
+        slotRegistry.set(slotEl, slotMeta);
         slotEl.addEventListener("contextmenu", (e) => e.preventDefault());
 
         let touchStartX = 0;
         let touchStartY = 0;
         let touchMoved = false;
+        let holdTimer = null;
+        let touchDragStarted = false;
+
+        const clearHoldTimer = () => {
+            if (holdTimer !== null) {
+                clearTimeout(holdTimer);
+                holdTimer = null;
+            }
+        };
 
         slotEl.addEventListener("touchstart", (e) => {
             if (e.touches.length !== 1) return;
             touchStartX = e.touches[0].clientX;
             touchStartY = e.touches[0].clientY;
             touchMoved = false;
+            touchDragStarted = false;
+            clearHoldTimer();
+
+            if (!selectedSlot) {
+                const cur = getFn();
+                if (cur && cur.key && cur.count > 0) {
+                    holdTimer = setTimeout(() => {
+                        holdTimer = null;
+                        if (touchMoved || dragState.active) return;
+                        if (touchMode === "normal" || touchMode === "quick") touchMode = "one";
+                        selectedSlot = slotMeta;
+                        slotEl.classList.add("touch-selected");
+                        touchDragStarted = startTouchDragDistribution(slotMeta, null);
+                    }, 220);
+                }
+            }
         }, { passive: true });
 
         slotEl.addEventListener("touchmove", (e) => {
-            if (touchMoved || e.touches.length !== 1) return;
-            const dx = e.touches[0].clientX - touchStartX;
-            const dy = e.touches[0].clientY - touchStartY;
-            if ((dx * dx + dy * dy) > 144) touchMoved = true; // 12px超はスクロール扱い
-        }, { passive: true });
+            if (e.touches.length !== 1) return;
+            const t = e.touches[0];
+            const dx = t.clientX - touchStartX;
+            const dy = t.clientY - touchStartY;
+            const distSq = dx * dx + dy * dy;
 
-        slotEl.addEventListener("touchend", (e) => {
-            if (touchMoved) return;
+            if (!touchDragStarted && selectedSlot && selectedSlot.el !== slotEl && distSq > 64) {
+                const srcMeta = slotRegistry.get(selectedSlot.el);
+                if (srcMeta && canAcceptDragItem(slotMeta, srcMeta.getFn()?.key)) {
+                    clearHoldTimer();
+                    touchMoved = true;
+                    if (touchMode === "normal" || touchMode === "quick") touchMode = "one";
+                    touchDragStarted = startTouchDragDistribution(srcMeta, slotMeta);
+                }
+            }
+
+            if (touchDragStarted && dragState.active && dragState.isTouch) {
+                e.preventDefault();
+                e.stopPropagation();
+                const hitEl = document.elementFromPoint(t.clientX, t.clientY)?.closest(".mc-slot");
+                if (hitEl) {
+                    const hitMeta = slotRegistry.get(hitEl);
+                    if (hitMeta) addSlotToDrag(hitMeta);
+                }
+                return;
+            }
+
+            if (!touchMoved && distSq > 144) {
+                touchMoved = true;
+                clearHoldTimer();
+            }
+        }, { passive: false });
+
+        const onTouchFinish = (e, isCancel) => {
+            clearHoldTimer();
+            if (touchDragStarted || (dragState.active && dragState.isTouch)) {
+                e.preventDefault();
+                e.stopPropagation();
+                lastTouchTapTime = performance.now();
+                touchDragStarted = false;
+                finishDragDistribution();
+                return;
+            }
+            if (isCancel || touchMoved) return;
             e.preventDefault();
             e.stopPropagation();
             lastTouchTapTime = performance.now();
             if (touchMode === "normal") touchMode = "quick";
             handlePocketSlotTap(slotEl, getFn, setFn, options);
-        }, { passive: false });
+        };
+
+        slotEl.addEventListener("touchend", (e) => onTouchFinish(e, false), { passive: false });
+        slotEl.addEventListener("touchcancel", (e) => onTouchFinish(e, true), { passive: false });
 
         slotEl.addEventListener("mousedown", (e) => {
             // タッチ直後のブラウザ疑似 mousedown を完全抑止
@@ -1075,7 +1499,44 @@ export function createContainerUI(deps) {
                 handlePocketSlotTap(slotEl, getFn, setFn, options);
                 return;
             }
+            const isRight = (e.button === 2);
+            const isShift = !!e.shiftKey;
+            const now = performance.now();
+
+            if (
+                !isRight &&
+                !isShift &&
+                cursorItem &&
+                lastLeftClickEl === slotEl &&
+                (now - lastLeftClickTime) < 320 &&
+                cursorItem.count < getMaxStackForKey(cursorItem.key)
+            ) {
+                e.preventDefault();
+                e.stopPropagation();
+                lastLeftClickTime = 0;
+                lastLeftClickEl = null;
+                if (collectMatchingToCursor()) return;
+            }
+
+            if (!isShift && cursorItem && (e.button === 0 || e.button === 2)) {
+                if (startMouseDragDistribution(slotMeta, isRight)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    lastLeftClickTime = 0;
+                    lastLeftClickEl = null;
+                    return;
+                }
+            }
+
+            const hadCursorBefore = !!cursorItem;
             handleSlotMouseDown(e, getFn, setFn, options);
+            if (!isRight && !isShift && !hadCursorBefore && cursorItem) {
+                lastLeftClickTime = now;
+                lastLeftClickEl = slotEl;
+            } else {
+                lastLeftClickTime = 0;
+                lastLeftClickEl = null;
+            }
         });
     }
 
@@ -1109,7 +1570,7 @@ export function createContainerUI(deps) {
         let s = "";
         for (let i = 0; i < 36; i++) {
             const it = playerData.getSlot(i);
-            s += it ? `${it.key}:${it.count}:${it.durability ?? -1},` : ",";
+            s += it ? `${it.key}:${it.count}:${it.durability ?? -1}:${serializeEnchantmentsSig(it.enchantments)},` : ",";
         }
         return s;
     }
@@ -1121,8 +1582,8 @@ export function createContainerUI(deps) {
         lastPlayerInvHash = sig;
         for (let i = 0; i < 36; i++) {
             const it = getPlayerSlot(i);
-            if (it) renderSlotIcon(playerSlotEls[i], it.key, it.count, true, it.durability ?? null);
-            else renderSlotIcon(playerSlotEls[i], "", 0, true, null);
+            if (it) renderSlotIcon(playerSlotEls[i], it.key, it.count, true, it.durability ?? null, it.enchantments ?? null);
+            else renderSlotIcon(playerSlotEls[i], "", 0, true, null, null);
         }
     }
 
@@ -1134,26 +1595,29 @@ export function createContainerUI(deps) {
 
         for (let i = 0; i < total; i++) {
             const item = (i < 27) ? slotsA[i] : slotsB[i - 27];
-            if (item && item.key && item.count > 0) renderSlotIcon(chestRefs.slotEls[i], item.key, item.count, true, item.durability ?? null);
-            else renderSlotIcon(chestRefs.slotEls[i], "", 0, true, null);
+            if (item && item.key && item.count > 0) renderSlotIcon(chestRefs.slotEls[i], item.key, item.count, true, item.durability ?? null, item.enchantments ?? null);
+            else renderSlotIcon(chestRefs.slotEls[i], "", 0, true, null, null);
         }
         syncPlayerSlotsDOM();
     }
 
-    function insertIntoChestSlots(slotsA, slotsB, key, count, durability = null) {
+    function insertIntoChestSlots(slotsA, slotsB, key, count, durability = null, enchantments = null) {
         const maxStack = getMaxStackForKey(key);
+        const clonedEnch = cloneEnchantments(enchantments);
         let rem = count | 0;
         const lists = slotsB ? [slotsA, slotsB] : [slotsA];
 
-        // Pass 1: 既存の同種スタックへ優先合体
-        for (let l = 0; l < lists.length && rem > 0; l++) {
-            const arr = lists[l];
-            for (let i = 0; i < arr.length && rem > 0; i++) {
-                const dst = arr[i];
-                if (dst && dst.key === key && dst.count < maxStack) {
-                    const put = Math.min(maxStack - dst.count, rem);
-                    dst.count += put;
-                    rem -= put;
+        // Pass 1: 非エンチャント品のみ既存の同種スタックへ優先合体
+        if (!clonedEnch) {
+            for (let l = 0; l < lists.length && rem > 0; l++) {
+                const arr = lists[l];
+                for (let i = 0; i < arr.length && rem > 0; i++) {
+                    const dst = arr[i];
+                    if (dst && dst.key === key && dst.count < maxStack && !hasEnchantments(dst)) {
+                        const put = Math.min(maxStack - dst.count, rem);
+                        dst.count += put;
+                        rem -= put;
+                    }
                 }
             }
         }
@@ -1165,6 +1629,7 @@ export function createContainerUI(deps) {
                     const put = Math.min(maxStack, rem);
                     const next = { key, count: put };
                     if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
+                    if (clonedEnch) next.enchantments = cloneEnchantments(clonedEnch);
                     arr[i] = next;
                     rem -= put;
                 }
@@ -1217,7 +1682,7 @@ export function createContainerUI(deps) {
             const slotEl = document.createElement("div");
             slotEl.className = "mc-slot";
             const transferToPlayer = (cur, moveCount) => {
-                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null);
+                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null);
                 const left = (cur.count - moveCount) + rem;
                 targetArr[localIdx] = left > 0 ? cloneItemWithDurability(cur, left) : null;
             };
@@ -1235,7 +1700,7 @@ export function createContainerUI(deps) {
         }
 
         buildPlayerInventorySection((idx, cur, moveCount) => {
-            const rem = insertIntoChestSlots(slotsA, slotsB, cur.key, moveCount, cur.durability ?? null);
+            const rem = insertIntoChestSlots(slotsA, slotsB, cur.key, moveCount, cur.durability ?? null, cur.enchantments ?? null);
             const left = (cur.count - moveCount) + rem;
             setPlayerSlot(idx, left > 0 ? cloneItemWithDurability(cur, left) : null);
         });
@@ -1277,8 +1742,8 @@ export function createContainerUI(deps) {
         const slots = be.data.slots;
         for (let i = 0; i < gridRefs.slotEls.length; i++) {
             const item = slots[i];
-            if (item && item.key && item.count > 0) renderSlotIcon(gridRefs.slotEls[i], item.key, item.count, true, item.durability ?? null);
-            else renderSlotIcon(gridRefs.slotEls[i], "", 0, true, null);
+            if (item && item.key && item.count > 0) renderSlotIcon(gridRefs.slotEls[i], item.key, item.count, true, item.durability ?? null, item.enchantments ?? null);
+            else renderSlotIcon(gridRefs.slotEls[i], "", 0, true, null, null);
         }
         syncPlayerSlotsDOM();
     }
@@ -1325,7 +1790,7 @@ export function createContainerUI(deps) {
             const slotEl = document.createElement("div");
             slotEl.className = "mc-slot fixed-slot";
             const transferToPlayer = (cur, moveCount) => {
-                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null);
+                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null);
                 const left = (cur.count - moveCount) + rem;
                 slots[slotIdx] = left > 0 ? cloneItemWithDurability(cur, left) : null;
             };
@@ -1343,7 +1808,7 @@ export function createContainerUI(deps) {
         }
 
         buildPlayerInventorySection((idx, cur, moveCount) => {
-            const rem = insertIntoSlotArray(slots, cur.key, moveCount, cur.durability ?? null);
+            const rem = insertIntoSlotArray(slots, cur.key, moveCount, cur.durability ?? null, cur.enchantments ?? null);
             const left = (cur.count - moveCount) + rem;
             setPlayerSlot(idx, left > 0 ? cloneItemWithDurability(cur, left) : null);
         });
@@ -1492,12 +1957,296 @@ export function createContainerUI(deps) {
         syncFurnaceProgressDOM(be);
     }
 
+    function isLapisKey(key) {
+        return key === "BLUE_DYE" || key === "LAPIS_LAZULI";
+    }
+
+    function refreshEnchantOffers() {
+        if (!enchantState) return;
+        const bookshelfId = keyToId("BOOKSHELF");
+        const skyId = keyToId("SKY");
+        enchantState.bookshelfCount = (typeof getWorldBlockId === "function" && bookshelfId > 0)
+            ? countBookshelvesAround(enchantState.x, enchantState.y, enchantState.z, getWorldBlockId, bookshelfId, skyId)
+            : 0;
+
+        const target = enchantState.targetItem;
+        if (!target || !target.key || target.count <= 0) {
+            enchantState.offers = [null, null, null];
+            return;
+        }
+        const cfg = getBlockConfiguration(keyToId(target.key));
+        const seed = (playerData && playerData.data && Number.isInteger(playerData.data.enchantSeed))
+            ? playerData.data.enchantSeed
+            : 1;
+        enchantState.offers = generateEnchantOffers(cfg, enchantState.bookshelfCount, seed, target.enchantments || null);
+    }
+
+    function syncEnchantUI() {
+        if (!enchantState || !enchantRefs) return;
+        const tItem = enchantState.targetItem;
+        const lItem = enchantState.lapisItem;
+
+        if (tItem && tItem.count > 0) {
+            renderSlotIcon(enchantRefs.targetSlot, tItem.key, tItem.count, true, tItem.durability ?? null, tItem.enchantments ?? null);
+        } else {
+            renderSlotIcon(enchantRefs.targetSlot, "", 0, true, null, null);
+        }
+        if (lItem && lItem.count > 0) {
+            renderSlotIcon(enchantRefs.lapisSlot, lItem.key, lItem.count, true, lItem.durability ?? null, null);
+        } else {
+            renderSlotIcon(enchantRefs.lapisSlot, "", 0, true, null, null);
+        }
+
+        const isCreative = !!(playerData && playerData.data && playerData.data.gameMode === GAME_MODES.CREATIVE);
+        const curXpLv = (playerData && playerData.data) ? Math.max(0, playerData.data.xpLevel | 0) : 0;
+        const lapisCount = (lItem && isLapisKey(lItem.key)) ? (lItem.count | 0) : 0;
+        enchantRefs.metaLabel.textContent = `本棚: ${enchantState.bookshelfCount}/15\n所持Lv: ${isCreative ? "∞" : curXpLv}`;
+
+        for (let i = 0; i < 3; i++) {
+            const btn = enchantRefs.offerBtns[i];
+            const offer = enchantState.offers[i];
+            if (!offer) {
+                btn.disabled = true;
+                btn.innerHTML = `<span class="mc-enchant-clue">---</span><span class="mc-enchant-cost"></span>`;
+                btn.title = "";
+                continue;
+            }
+            const enoughLv = isCreative || curXpLv >= offer.requiredLevel;
+            const enoughLapis = isCreative || lapisCount >= offer.lapisCost;
+            btn.disabled = !(enoughLv && enoughLapis);
+
+            const clueText = `${formatEnchantmentLabel(offer.clue)} ...?`;
+            const costText = `Lv.${offer.requiredLevel}`;
+            btn.innerHTML = `<span class="mc-enchant-clue">${clueText}</span><span class="mc-enchant-cost">${costText}</span>`;
+            btn.title = isCreative
+                ? `クリックで付与（クリエイティブ無料）: ${clueText}`
+                : `必要Lv: ${offer.requiredLevel} / 消費: ${offer.levelCost}Lv + ラピス×${offer.lapisCost}`;
+        }
+        syncPlayerSlotsDOM();
+    }
+
+    function applyEnchantOffer(slotIdx) {
+        if (!enchantState) return;
+        const offer = enchantState.offers[slotIdx];
+        const target = enchantState.targetItem;
+        if (!offer || !target || !target.key || target.count <= 0) return;
+        if (hasEnchantments(target)) return;
+
+        const isCreative = !!(playerData && playerData.data && playerData.data.gameMode === GAME_MODES.CREATIVE);
+        if (!isCreative) {
+            const curLv = (playerData && playerData.data) ? (playerData.data.xpLevel | 0) : 0;
+            const lItem = enchantState.lapisItem;
+            if (curLv < offer.requiredLevel || !lItem || !isLapisKey(lItem.key) || lItem.count < offer.lapisCost) {
+                return;
+            }
+            if (playerData && typeof playerData.spendExperienceLevels === "function") {
+                if (!playerData.spendExperienceLevels(offer.levelCost)) return;
+            }
+            lItem.count -= offer.lapisCost;
+            if (lItem.count <= 0) enchantState.lapisItem = null;
+        }
+
+        target.enchantments = cloneEnchantments(offer.enchantments);
+        if (playerData && typeof playerData.rerollEnchantSeed === "function") {
+            playerData.rerollEnchantSeed();
+        }
+        if (typeof onEnchantApplied === "function") {
+            onEnchantApplied({
+                x: enchantState.x,
+                y: enchantState.y,
+                z: enchantState.z,
+                item: cloneItemWithDurability(target, target.count),
+                offer
+            });
+        }
+        refreshEnchantOffers();
+        syncEnchantUI();
+        renderCursor();
+        if (typeof onSyncInventoryUI === "function") onSyncInventoryUI();
+    }
+
+    function buildEnchantingUI() {
+        clearTouchSelection();
+        chestRefs = null;
+        furnaceRefs = null;
+        gridRefs = null;
+        lastPlayerInvHash = "";
+
+        panel.innerHTML = `
+            <div class="mc-ui-header">
+                <span>エンチャントテーブル</span>
+                <div class="mc-ui-header-right">
+                    ${buildTouchModeBarHTML()}
+                    <button class="mc-ui-close" id="mc-ui-close-btn">✕</button>
+                </div>
+            </div>
+            <div class="mc-container-body mc-body-furnace">
+                <div class="mc-pane">
+                    <div class="mc-enchant-layout">
+                        <div class="mc-enchant-left">
+                            <div class="mc-slot-label">装備 / ラピス</div>
+                            <div class="mc-enchant-slots">
+                                <div class="mc-slot fixed-slot" id="mc-enchant-target"></div>
+                                <div class="mc-slot fixed-slot" id="mc-enchant-lapis"></div>
+                            </div>
+                            <div class="mc-enchant-meta" id="mc-enchant-meta">本棚: 0/15</div>
+                        </div>
+                        <div class="mc-enchant-offers">
+                            <button type="button" class="mc-enchant-offer-btn" id="mc-enchant-offer-0" disabled></button>
+                            <button type="button" class="mc-enchant-offer-btn" id="mc-enchant-offer-1" disabled></button>
+                            <button type="button" class="mc-enchant-offer-btn" id="mc-enchant-offer-2" disabled></button>
+                        </div>
+                    </div>
+                </div>
+                <div class="mc-pane">
+                    <div class="mc-slot-label">持ち物</div>
+                    <div class="mc-slot-grid" id="mc-player-main-grid"></div>
+                    <div class="mc-slot-grid" id="mc-player-hotbar-grid"></div>
+                </div>
+            </div>
+            <div class="mc-ui-hint">装備とラピスラズリを入れて3枠から選択（本棚最大15個でLv.30解放）</div>
+        `;
+        panel.querySelector("#mc-ui-close-btn").onclick = close;
+        bindTouchModeButtons();
+
+        const targetSlot = panel.querySelector("#mc-enchant-target");
+        const lapisSlot = panel.querySelector("#mc-enchant-lapis");
+        const metaLabel = panel.querySelector("#mc-enchant-meta");
+        const offerBtns = [
+            panel.querySelector("#mc-enchant-offer-0"),
+            panel.querySelector("#mc-enchant-offer-1"),
+            panel.querySelector("#mc-enchant-offer-2")
+        ];
+        for (let i = 0; i < 3; i++) {
+            const idx = i;
+            offerBtns[i].addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                applyEnchantOffer(idx);
+            });
+        }
+
+        const transferTargetToPlayer = (cur, moveCount) => {
+            const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null);
+            const left = (cur.count - moveCount) + rem;
+            enchantState.targetItem = left > 0 ? cloneItemWithDurability(cur, left) : null;
+        };
+        bindSlotEvents(targetSlot, () => enchantState?.targetItem || null, (next) => {
+            if (enchantState) enchantState.targetItem = next;
+        }, {
+            canPlace: (key) => {
+                const cfg = getBlockConfiguration(keyToId(key));
+                return canEnchantItem(cfg, null);
+            },
+            onShiftClick: (cur) => transferTargetToPlayer(cur, cur.count),
+            onQuickTransfer: transferTargetToPlayer
+        });
+
+        const transferLapisToPlayer = (cur, moveCount) => {
+            const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, null);
+            const left = (cur.count - moveCount) + rem;
+            enchantState.lapisItem = left > 0 ? cloneItemWithDurability(cur, left) : null;
+        };
+        bindSlotEvents(lapisSlot, () => enchantState?.lapisItem || null, (next) => {
+            if (enchantState) enchantState.lapisItem = next;
+        }, {
+            canPlace: (key) => isLapisKey(key),
+            onShiftClick: (cur) => transferLapisToPlayer(cur, cur.count),
+            onQuickTransfer: transferLapisToPlayer
+        });
+
+        buildPlayerInventorySection((idx, cur, moveCount) => {
+            let rem = moveCount;
+            if (isLapisKey(cur.key)) {
+                rem = insertIntoSingleSlot(
+                    () => enchantState.lapisItem,
+                    (n) => { enchantState.lapisItem = n; },
+                    cur.key,
+                    rem,
+                    cur.durability ?? null,
+                    null
+                );
+            } else {
+                const cfg = getBlockConfiguration(keyToId(cur.key));
+                if (!enchantState.targetItem && canEnchantItem(cfg, cur.enchantments || null)) {
+                    enchantState.targetItem = cloneItemWithDurability(cur, 1);
+                    rem -= 1;
+                } else {
+                    const inHotbar = idx < 9;
+                    const s = inHotbar ? 9 : 0;
+                    const e = inHotbar ? 36 : 9;
+                    const maxStack = getMaxStackForKey(cur.key);
+                    if (!hasEnchantments(cur)) {
+                        for (let i = s; i < e && rem > 0; i++) {
+                            const dst = getPlayerSlot(i);
+                            if (dst && dst.key === cur.key && dst.count < maxStack && !hasEnchantments(dst)) {
+                                const put = Math.min(maxStack - dst.count, rem);
+                                setPlayerSlot(i, { key: cur.key, count: dst.count + put });
+                                rem -= put;
+                            }
+                        }
+                    }
+                    for (let i = s; i < e && rem > 0; i++) {
+                        if (!getPlayerSlot(i)) {
+                            const put = Math.min(maxStack, rem);
+                            setPlayerSlot(i, cloneItemWithDurability(cur, put));
+                            rem -= put;
+                        }
+                    }
+                }
+            }
+            const left = (cur.count - moveCount) + rem;
+            setPlayerSlot(idx, left > 0 ? cloneItemWithDurability(cur, left) : null);
+        });
+
+        enchantRefs = { targetSlot, lapisSlot, metaLabel, offerBtns };
+        refreshEnchantOffers();
+        syncEnchantUI();
+    }
+
+    function returnEnchantSlotsToInventory() {
+        if (!enchantState) return;
+        const itemsToReturn = [enchantState.targetItem, enchantState.lapisItem];
+        enchantState.targetItem = null;
+        enchantState.lapisItem = null;
+        for (let i = 0; i < itemsToReturn.length; i++) {
+            const it = itemsToReturn[i];
+            if (!it || !it.key || it.count <= 0) continue;
+            const rem = insertIntoPlayerInventory(it.key, it.count, true, it.durability ?? null, it.enchantments ?? null);
+            if (rem > 0 && typeof onDropOverflow === "function") {
+                const bid = keyToId(it.key);
+                if (bid > 0) onDropOverflow(bid, rem);
+            }
+        }
+    }
+
+    function openEnchantingTable(tablePos) {
+        if (!tablePos) return;
+        if (isOpen) close();
+        activeBE = null;
+        activePartnerBE = null;
+        enchantState = {
+            x: tablePos.x | 0,
+            y: tablePos.y | 0,
+            z: tablePos.z | 0,
+            targetItem: null,
+            lapisItem: null,
+            bookshelfCount: 0,
+            offers: [null, null, null]
+        };
+        isOpen = true;
+        backdrop.style.display = "flex";
+        buildEnchantingUI();
+        renderCursor();
+        if (typeof onOpenChanged === "function") onOpenChanged(true, null, null);
+    }
+
     function serializeSlotsHash(slots) {
         let out = "";
         for (let i = 0; i < slots.length; i++) {
             const s = slots[i];
             if (s) {
-                out += `${s.key}:${s.count}:${s.durability ?? -1},`;
+                out += `${s.key}:${s.count}:${s.durability ?? -1}:${serializeEnchantmentsSig(s.enchantments)},`;
             } else {
                 out += ",";
             }
@@ -1524,7 +2273,14 @@ export function createContainerUI(deps) {
     }
 
     function afterInteraction() {
-        if (!isOpen || !activeBE) return;
+        if (!isOpen || (!activeBE && !enchantState)) return;
+        if (enchantState) {
+            refreshEnchantOffers();
+            syncEnchantUI();
+            renderCursor();
+            if (typeof onSyncInventoryUI === "function") onSyncInventoryUI();
+            return;
+        }
         const nextItemsHash = computeItemsHash(activeBE, activePartnerBE);
         const changed = nextItemsHash !== lastItemsHash;
         lastItemsHash = nextItemsHash;
@@ -1545,9 +2301,7 @@ export function createContainerUI(deps) {
 
     function open(be, partnerBE = null) {
         if (!be) return;
-        if (isOpen && activeBE && typeof onOpenChanged === "function") {
-            onOpenChanged(false, activeBE, activePartnerBE);
-        }
+        if (isOpen) close();
         activeBE = be;
         activePartnerBE = (partnerBE && partnerBE !== be) ? partnerBE : null;
         isOpen = true;
@@ -1566,10 +2320,12 @@ export function createContainerUI(deps) {
 
     function close() {
         if (!isOpen) return;
+        finishDragDistribution();
         clearTouchSelection();
+        returnEnchantSlotsToInventory();
         // カーソルにアイテムを持ったまま閉じたら紛失せず持ち物へ返却（溢れたらドロップ）
         if (cursorItem && cursorItem.key && cursorItem.count > 0) {
-            const rem = insertIntoPlayerInventory(cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null);
+            const rem = insertIntoPlayerInventory(cursorItem.key, cursorItem.count, true, cursorItem.durability ?? null, cursorItem.enchantments ?? null);
             if (rem > 0 && typeof onDropOverflow === "function") {
                 const bid = keyToId(cursorItem.key);
                 if (bid > 0) onDropOverflow(bid, rem);
@@ -1583,6 +2339,8 @@ export function createContainerUI(deps) {
         isOpen = false;
         activeBE = null;
         activePartnerBE = null;
+        enchantState = null;
+        enchantRefs = null;
         chestRefs = null;
         furnaceRefs = null;
         gridRefs = null;
@@ -1597,7 +2355,12 @@ export function createContainerUI(deps) {
     }
 
     function refreshIfOpen() {
-        if (!isOpen || !activeBE) return;
+        if (!isOpen) return;
+        if (enchantState) {
+            syncEnchantUI();
+            return;
+        }
+        if (!activeBE) return;
 
         if (activeBE.type === "minecraft:furnace") {
             const pHash = computeProgressHash(activeBE);
@@ -1689,6 +2452,7 @@ export function createContainerUI(deps) {
         get activeBlockEntity() { return activeBE; },
         get activePartnerBlockEntity() { return activePartnerBE; },
         open,
+        openEnchantingTable,
         close,
         refreshIfOpen,
         updateSurvivalHUD

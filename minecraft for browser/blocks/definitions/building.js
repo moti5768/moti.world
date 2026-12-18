@@ -490,6 +490,7 @@ defineBlocks({
     ENCHANTING_TABLE: {
         name: "enchanting_table",
         creativeTab: "functional",
+        blockEntityType: "minecraft:enchanting_table",
         hardness: 5.0,
         harvestTool: "pickaxe",
         requiresTool: true,
@@ -507,7 +508,14 @@ defineBlocks({
             bottom: "textures/blocks/enchanting_table_bottom.png",
             side: "textures/blocks/enchanting_table_side.png"
         },
-        fallbackTexture: "textures/blocks/obsidian.png"
+        fallbackTexture: "textures/blocks/obsidian.png",
+        onInteract: ({ x, y, z, openEnchantingTable }) => {
+            if (typeof openEnchantingTable === "function") {
+                openEnchantingTable({ x, y, z });
+                return "consumed";
+            }
+            return null;
+        }
     },
     END_PORTAL_FRAME: {
         name: "end_portal_frame",
@@ -538,10 +546,17 @@ defineBlocks({
             back: "textures/blocks/endframe_eye.png"
         },
         fallbackTexture: "textures/blocks/end_stone.png",
-        onInteract: ({ x, y, z, blockId, state, getRaw, setBlock }) => {
-            const nextEye = !getBlockStateProp(blockId, state, "eye");
-            activateOrClearEndPortal(x, y, z, blockId, nextEye, getRaw, setBlock, BLOCK_TYPES);
-            return setBlockStateProp(blockId, state, "eye", nextEye);
+        onInteract: ({ x, y, z, blockId, state, activeBlockType, consumeHeldItem, getRaw, setBlock }) => {
+            const hasEye = !!getBlockStateProp(blockId, state, "eye");
+            if (hasEye) {
+                return (BLOCK_TYPES.ENDER_EYE && activeBlockType === BLOCK_TYPES.ENDER_EYE) ? "consumed" : null;
+            }
+            if (!BLOCK_TYPES.ENDER_EYE || activeBlockType !== BLOCK_TYPES.ENDER_EYE) {
+                return null;
+            }
+            if (typeof consumeHeldItem === "function") consumeHeldItem(1);
+            activateOrClearEndPortal(x, y, z, blockId, true, getRaw, setBlock, BLOCK_TYPES);
+            return setBlockStateProp(blockId, state, "eye", true);
         },
         onDestroy: ({ x, y, z, blockId, getRaw, setBlock }) => {
             activateOrClearEndPortal(x, y, z, blockId, false, getRaw, setBlock, BLOCK_TYPES);
@@ -641,6 +656,7 @@ defineBlocks({
         hardness: -1,
         noDrop: true,
         pistonPushReaction: "block",
+        fluidPassable: false,
         lightLevel: 15,
         isLightSource: true,
         geometryType: "end_portal",
