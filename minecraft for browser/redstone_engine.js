@@ -639,8 +639,8 @@ export function createRedstoneEngine(deps) {
             const powered = getTotalPowerAt(wx, wy, wz) > 0;
             if (getBlockStateProp(id, meta, "lit") !== powered) {
                 if (powered) {
+                    // Java Edition 1.10.2 BlockRedstoneLight 準拠: 点灯はフラグ2（周囲ピストン等へのNC更新なし）
                     setBlockFromWorldTick(wx, wy, wz, packRawBlock(id, setBlockStateProp(id, meta, "lit", true)));
-                    resolveFromOrigin(wx, wy, wz, raw);
                 } else if (!isDeviceScheduled(wx, wy, wz)) {
                     tickScheduler.schedule(wx, wy, wz, 4, "redstone_device", 0, 0);
                 }
@@ -764,10 +764,20 @@ export function createRedstoneEngine(deps) {
             evaluateDevice(x, y, z);
         };
 
-        const evalPistonsAround = (cx, cy, cz, includeCenter = true, visitedSet = _pistonWaveVisited) => {
-            if (includeCenter) evalPistonAt(cx, cy, cz, visitedSet);
+        const evalPistonsAround = (cx, cy, cz, includeCenter = true, visitedSet = _pistonWaveVisited, triggerRisingWires = null) => {
+            if (includeCenter) {
+                if (triggerRisingWires && isRisingWireAt(cx, cy, cz)) triggerRisingWires();
+                else evalPistonAt(cx, cy, cz, visitedSet);
+            }
             for (let i = 0; i < 6; i++) {
-                evalPistonAt(cx + DIR6_DX[i], cy + DIR6_DY[i], cz + DIR6_DZ[i], visitedSet);
+                const nx = cx + DIR6_DX[i];
+                const ny = cy + DIR6_DY[i];
+                const nz = cz + DIR6_DZ[i];
+                if (triggerRisingWires && isRisingWireAt(nx, ny, nz)) {
+                    triggerRisingWires();
+                } else {
+                    evalPistonAt(nx, ny, nz, visitedSet);
+                }
             }
         };
 
@@ -886,37 +896,37 @@ export function createRedstoneEngine(deps) {
             }
 
             if (role === "lever" || role === "button") {
-                evalPistonsAround(bx, by, bz, false);
+                evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
                 const mount = Math.min(getBlockStateRawProp(activeId, activeMeta, "mount"), 5);
-                evalPistonsAround(bx + MOUNT_SUPPORT_DX[mount], by + MOUNT_SUPPORT_DY[mount], bz + MOUNT_SUPPORT_DZ[mount], false);
+                evalPistonsAround(bx + MOUNT_SUPPORT_DX[mount], by + MOUNT_SUPPORT_DY[mount], bz + MOUNT_SUPPORT_DZ[mount], false, _pistonWaveVisited, triggerRisingWires);
                 return;
             }
 
             if (role === "pressure_plate" || role === "detector_rail") {
-                evalPistonsAround(bx, by, bz, false);
-                evalPistonsAround(bx, by - 1, bz, false);
+                evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
+                evalPistonsAround(bx, by - 1, bz, false, _pistonWaveVisited, triggerRisingWires);
                 return;
             }
 
             if (role === "powered_rail" || role === "activator_rail") {
-                evalPistonsAround(bx, by, bz, false);
-                evalPistonsAround(bx, by - 1, bz, false);
+                evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
+                evalPistonsAround(bx, by - 1, bz, false, _pistonWaveVisited, triggerRisingWires);
                 const shape = getBlockStateProp(activeId, activeMeta, "shape");
                 if (typeof shape === "string" && shape.startsWith("ascending_")) {
-                    evalPistonsAround(bx, by + 1, bz, false);
+                    evalPistonsAround(bx, by + 1, bz, false, _pistonWaveVisited, triggerRisingWires);
                 }
                 return;
             }
 
             if (role === "tripwire_hook") {
-                evalPistonsAround(bx, by, bz, false);
+                evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
                 const fIdx = getBlockStateRawProp(activeId, activeMeta, "facing") & 3;
-                evalPistonsAround(bx + HOOK_BACK_DX[fIdx], by, bz + HOOK_BACK_DZ[fIdx], false);
+                evalPistonsAround(bx + HOOK_BACK_DX[fIdx], by, bz + HOOK_BACK_DZ[fIdx], false, _pistonWaveVisited, triggerRisingWires);
                 return;
             }
 
             // 通常ブロック・レッドストーンブロック・ピストン等: 直接周囲6マス (W-E-D-U-N-S) のみ
-            evalPistonsAround(bx, by, bz, false);
+            evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
         };
 
         const addWire = (x, y, z) => {
@@ -1137,8 +1147,8 @@ export function createRedstoneEngine(deps) {
         const role = cfg.redstoneRole;
         if (role === "lamp") {
             if (getBlockStateProp(id, meta, "lit") && getTotalPowerAt(x, y, z) === 0) {
+                // Java Edition 1.10.2 BlockRedstoneLight 準拠: 消灯はフラグ2（周囲ピストン等へのNC更新なし）
                 setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "lit", false)));
-                resolveFromOrigin(x, y, z, raw);
             }
             return;
         }

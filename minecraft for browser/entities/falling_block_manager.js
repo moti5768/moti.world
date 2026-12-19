@@ -30,6 +30,7 @@ export function createFallingBlockManager(deps) {
         blockConfigFastArray,
         getWorldRawLoaded,
         setWorldBlock,
+        isCoordInTransit = null,
         getBlockMaterialsFast,
         getBlockGeometry = null,
         getTransformMeta = null,
@@ -140,8 +141,13 @@ export function createFallingBlockManager(deps) {
         return id === blockTypes.SAND || id === blockTypes.GRAVEL;
     }
 
+    function isTransitCell(wx, wy, wz) {
+        return typeof isCoordInTransit === "function" && isCoordInTransit(wx, wy, wz);
+    }
+
     /**
-     * 下のブロックが落下通過可能か判定（Java Edition FallingBlock.isFree 準拠）
+     * ブロック状態の砂等が落下開始できる直下セルか判定（Java Edition 1.10.2 BlockFalling#canFallThrough 準拠）
+     * 空気・水・溶岩・炎のみ通過可（松明・粉・感圧板・草花の上からは静止状態から落ちない）
      */
     function canFallThrough(blockId) {
         if (blockId === blockTypes.SKY) return true;
@@ -151,9 +157,37 @@ export function createFallingBlockManager(deps) {
         const cfg = blockConfigFastArray[blockId];
         if (!cfg) return true;
         if (cfg.geometryType === "water" || cfg.geometryType === "fire") return true;
+        return false;
+    }
+
+    /**
+     * 落下中エンティティ（砂・TNT）が衝突せず通過できるブロックか判定
+     * （松明・レール・粉・感圧板・草花等の当たり判定なしブロックを通過し、下の床で着地・アイテム化する）
+     */
+    function isPassableForFallingEntity(blockId) {
+        if (canFallThrough(blockId)) return true;
+        const cfg = blockConfigFastArray[blockId];
+        if (!cfg) return true;
         if (cfg.overwrite === true) return true;
         if (cfg.collision === false) return true;
         return false;
+    }
+
+    /**
+     * 衝突ブロックの上面高さ（下付きスラブ・リピーター・コンパレーターへ上から落ちた際のアイテム化用）
+     */
+    function getLandingSurfaceHeight(cellRaw) {
+        const id = getRawBlockId(cellRaw);
+        const cfg = blockConfigFastArray[id];
+        if (!cfg) return 1.0;
+        if (cfg.isSlab === true) {
+            const type = getBlockStateProp(id, getRawLocalState(cellRaw), "type");
+            return type === "bottom" ? 0.5 : 1.0;
+        }
+        if (cfg.redstoneRole === "repeater" || cfg.redstoneRole === "comparator") {
+            return 0.125;
+        }
+        return 1.0;
     }
 
     /**
@@ -179,6 +213,8 @@ export function createFallingBlockManager(deps) {
         const y = wy | 0;
         const z = wz | 0;
         if (y <= 0 || y >= chunkHeight) return false;
+        // Java Edition 1.10.2 準拠: ピストン移動中(B36)の砂は到着確定(2gt後)まで落下予約しない
+        if (isTransitCell(x, y, z)) return false;
 
         const raw = getWorldRawLoaded(x, y, z);
         if (raw <= 0) return false;
@@ -186,10 +222,15 @@ export function createFallingBlockManager(deps) {
         const cfg = blockConfigFastArray[id];
         if (!isFallingBlockId(id, cfg)) return false;
 
+        // 直下が移動中ブロック(B36 = Material.PISTON)の場合は落下不可
+        if (isTransitCell(x, y - 1, z)) return false;
         const belowRaw = getWorldRawLoaded(x, y - 1, z);
         if (belowRaw < 0) return false;
         if (!canFallThrough(getRawBlockId(belowRaw))) return false;
 
+        if (typeof tickScheduler.hasScheduled === "function" && tickScheduler.hasScheduled(x, y, z, "falling_block")) {
+            return false;
+        }
         tickScheduler.schedule(x, y, z, 2, "falling_block", 0, 0);
         return true;
     }
@@ -286,10 +327,10 @@ export function createFallingBlockManager(deps) {
             const existingRaw = getWorldRawLoaded(bx, landY, bz);
             if (existingRaw >= 0) {
                 const existingId = getRawBlockId(existingRaw);
-                if (canReplaceOnLand(existingId)) {
+                if (!isTransitCell(bx, landY, bz) && canReplaceOnLand(existingId)) {
                     setWorldBlock(bx, landY, bz, finalRaw);
                 } else {
-                    // 松明・スラブ・感圧板等の上へ着地した場合は本家同様に砕けてアイテム化
+                    // 松明・スラブ・リピーター・B36等の上へ着地した場合は本家同様に砕けてアイテム化
                     _particlePos.set(bx + 0.5, landY + 0.5, bz + 0.5);
                     createBreakParticles(_particlePos, ent.blockId, 0.9, getRawLocalState(finalRaw));
                     if (typeof onBreakDrop === "function") {
@@ -307,6 +348,7 @@ export function createFallingBlockManager(deps) {
         const y = task.y | 0;
         const z = task.z | 0;
         if (y <= 0 || y >= chunkHeight) return;
+        if (isTransitCell(x, y, z) || isTransitCell(x, y - 1, z)) return;
 
         const raw = getWorldRawLoaded(x, y, z);
         if (raw <= 0) return;
@@ -340,9 +382,10 @@ export function createFallingBlockManager(deps) {
     function isSolidTntCollider(bx, by, bz) {
         if (by < 0) return true;
         if (by >= chunkHeight) return false;
+        if (isTransitCell(bx, by, bz)) return true;
         const raw = getWorldRawLoaded(bx, by, bz);
         if (raw <= 0) return false;
-        return !canFallThrough(getRawBlockId(raw));
+        return !isPassableForFallingEntity(getRawBlockId(raw));
     }
 
     function tntCollidesAt(cx, botY, cz) {
@@ -538,14 +581,24 @@ export function createFallingBlockManager(deps) {
                 if (cy < 0) break;
                 if (cy >= chunkHeight) continue;
 
+                if (isTransitCell(bx, cy, bz)) {
+                    landEntity(i, bx, cy + 1, bz);
+                    landed = true;
+                    break;
+                }
+
                 const cellRaw = getWorldRawLoaded(bx, cy, bz);
                 if (cellRaw < 0) continue;
 
                 const cellId = getRawBlockId(cellRaw);
-                if (!canFallThrough(cellId)) {
-                    landEntity(i, bx, cy + 1, bz);
-                    landed = true;
-                    break;
+                if (!isPassableForFallingEntity(cellId)) {
+                    const surfH = getLandingSurfaceHeight(cellRaw);
+                    if (ent.y <= cy + surfH) {
+                        const landY = surfH < 1.0 ? cy : (cy + 1);
+                        landEntity(i, bx, landY, bz);
+                        landed = true;
+                        break;
+                    }
                 }
             }
 

@@ -49,6 +49,7 @@ function isPistonAreaReady(x, z) {
 const _movingBlocks = new Map();
 const _pendingBlockEvents = [];
 const _pendingEventKeys = new Set();
+const _pendingContractKeys = new Set();
 let _pistonAnimatorCallback = null;
 
 export function registerPistonAnimator(fn) {
@@ -155,10 +156,12 @@ function breaksWhenPushed(id) {
     return !cfg || cfg.pistonPushReaction === "destroy";
 }
 
-function cannotPushBlock(id, meta) {
+function cannotPushBlock(id, meta, coordKey = null) {
     const cfg = getBlockConfiguration(id);
     if (!cfg || cfg.pistonPushReaction === "block") return true;
-    return isPistonId(id) && getBlockStateProp(id, meta, "extended");
+    if (!isPistonId(id) || !getBlockStateProp(id, meta, "extended")) return false;
+    // 収縮予約中のピストンは Java 1.10.2 の extended=false 先行書き込みと同じく移動可能とみなす
+    return !(coordKey !== null && _pendingContractKeys.has(coordKey));
 }
 
 function isStickyBlockId(id) {
@@ -217,7 +220,7 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
         }
         return { toMove, toDestroy };
     }
-    if (cannotPushBlock(startId, getRawLocalState(startRaw))) {
+    if (cannotPushBlock(startId, getRawLocalState(startRaw), startKey)) {
         return extending ? null : { toMove, toDestroy };
     }
 
@@ -238,7 +241,7 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
             }
             return true;
         }
-        if (cannotPushBlock(oId, getRawLocalState(oRaw))) return false;
+        if (cannotPushBlock(oId, getRawLocalState(oRaw), oKey)) return false;
 
         // 1. 粘着ブロックの移動逆方向にある連結ブロック列を遡って収集（黒曜石等の不動ブロックは引っ張らず停止）
         const backChain = [{ x: ox, y: oy, z: oz, raw: oRaw, id: oId, key: oKey }];
@@ -258,7 +261,7 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
             const bId = getRawBlockId(bRaw);
             if (bId === BLOCK_TYPES.SKY || breaksWhenPushed(bId)) break;
             if (!canStickToEachOther(prevId, bId)) break;
-            if (cannotPushBlock(bId, getRawLocalState(bRaw))) break;
+            if (cannotPushBlock(bId, getRawLocalState(bRaw), bKey)) break;
 
             backChain.push({ x: bx, y: by, z: bz, raw: bRaw, id: bId, key: bKey });
             if (toMove.length + backChain.length > MAX_PUSH_BLOCKS) return false;
@@ -300,7 +303,7 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
                 }
                 return true;
             }
-            if (cannotPushBlock(fId, getRawLocalState(fRaw))) return false;
+            if (cannotPushBlock(fId, getRawLocalState(fRaw), fKey)) return false;
             if (toMove.length >= MAX_PUSH_BLOCKS) return false;
 
             toMoveSet.add(fKey);
@@ -323,7 +326,7 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
             if (nRaw <= 0) continue;
             const nId = getRawBlockId(nRaw);
             if (nId === BLOCK_TYPES.SKY || breaksWhenPushed(nId)) continue;
-            if (cannotPushBlock(nId, getRawLocalState(nRaw))) continue;
+            if (cannotPushBlock(nId, getRawLocalState(nRaw), nKey)) continue;
             if (!canStickToEachOther(node.id, nId)) continue;
 
             if (!addBlockLine(nx, ny, nz)) return false;
@@ -391,11 +394,18 @@ function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRa
     for (let i = plan.toMove.length - 1; i >= 0; i--) {
         const b = plan.toMove[i];
         const snap = targetSnapshots[i];
-        setBlock(snap.tx, snap.ty, snap.tz, b.raw, SILENT_WRITE);
-        // 0gt 時点で oldTargetRaw -> B36(SKY) を通知するため、2gt 到着時は B36(SKY) -> b.raw で通知
+        let movedRaw = b.raw;
+        if (_pendingContractKeys.delete(b.key)) {
+            const bId = getRawBlockId(b.raw);
+            if (isPistonId(bId)) {
+                movedRaw = packRawBlock(bId, setBlockStateProp(bId, getRawLocalState(b.raw), "extended", false));
+            }
+        }
+        setBlock(snap.tx, snap.ty, snap.tz, movedRaw, SILENT_WRITE);
+        // 0gt 時点で oldTargetRaw -> B36(SKY) を通知するため、2gt 到着時は B36(SKY) -> movedRaw で通知
         registerMovingBlock(
             snap.tx, snap.ty, snap.tz,
-            b.raw, BLOCK_TYPES.SKY,
+            movedRaw, BLOCK_TYPES.SKY,
             pushDx, pushDy, pushDz,
             extending, false, false, null, sourcePistonKey
         );
@@ -408,7 +418,7 @@ function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRa
         animatedBlocks.push({
             fromX: b.x, fromY: b.y, fromZ: b.z,
             toX: snap.tx, toY: snap.ty, toZ: snap.tz,
-            raw: b.raw
+            raw: movedRaw
         });
     }
 
@@ -439,8 +449,8 @@ function checkPistonIfExtend(x, y, z) {
             queueBlockEvent(bx, by, bz, ACTION_EXTEND, facingIdx);
         }
     } else if (!powered && extended) {
-        // Java Edition 1.10.2 BlockPistonBase#checkForMove 準拠:
-        // 収縮イベント(ACTION_CONTRACT)を一律予約し、短パルス吐き出しか通常引き戻しかは実行時に2マス先B36の有無で判定
+        // チャンク描画をチラつかせずに Java 1.10.2 と同じく移動可能扱いにするため、内部集合で収縮予約を管理する
+        _pendingContractKeys.add(pistonCoordKey(bx, by, bz));
         queueBlockEvent(bx, by, bz, ACTION_CONTRACT, facingIdx);
     }
 }
@@ -503,12 +513,13 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
     const hx = x + dx, hy = y + dy, hz = z + dz;
     const px = x + dx * 2, py = y + dy * 2, pz = z + dz * 2;
     const selfKey = pistonCoordKey(x, y, z);
+    _pendingContractKeys.delete(selfKey);
     const headKey = pistonCoordKey(hx, hy, hz);
 
     const headMb = _movingBlocks.get(headKey);
     if (headMb && !headMb.finished && headMb.isHead) finishMovingBlock(headKey, true);
 
-    const oldBaseRaw = packRawBlock(id, meta);
+    const oldBaseRaw = packRawBlock(id, setBlockStateProp(id, meta, "extended", true));
     const retBaseRaw = packRawBlock(id, setBlockStateProp(id, meta, "extended", false));
     const oldHeadRaw = getRaw(hx, hy, hz);
     const hasOwnHead = (
@@ -622,13 +633,14 @@ function executeBlockEvent(x, y, z, action, expectedFacingIdx) {
     const extended = getBlockStateProp(id, meta, "extended");
 
     if (action === ACTION_EXTEND && !extended) {
-        // Java Edition 1.10 BlockPistonBase#eventReceived 準拠: 伸長実行直前に非通電なら伸長をキャンセル
+        // Java Edition 1.10.2 BlockPistonBase#eventReceived(id=0) 準拠: 伸長実行直前に非通電なら伸長をキャンセル
         const engine = getEngine ? getEngine() : null;
         if (engine && engine.getPistonSignalAt(x, y, z, dx, dy, dz) <= 0) return;
         executeExtend(x, y, z, id, meta, facingIdx, dx, dy, dz, getRaw, setBlock, notifyBlock);
     } else if ((action === ACTION_CONTRACT || action === ACTION_DROP) && extended) {
-        // Java Edition 1.10 BlockPistonBase#eventReceived 準拠:
-        // 収縮実行直前に再通電（同Tick内の別リピーター点灯やQC給電等）されていれば収縮をキャンセルし伸びっぱなしにする
+        _pendingContractKeys.delete(pistonCoordKey(x, y, z));
+        // Java Edition 1.10.2 BlockPistonBase#eventReceived(id=1) 準拠:
+        // 収縮実行直前に再通電されていれば収縮をキャンセルし伸びっぱなしにする
         const engine = getEngine ? getEngine() : null;
         if (engine && engine.getPistonSignalAt(x, y, z, dx, dy, dz) > 0) return;
         executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw, setBlock, notifyBlock);
@@ -821,6 +833,7 @@ export const PistonEngine = {
         _movingBlocks.clear();
         _pendingBlockEvents.length = 0;
         _pendingEventKeys.clear();
+        _pendingContractKeys.clear();
     }
 };
 
@@ -849,6 +862,7 @@ function pistonBlock(name, fallbackTexture, isSticky) {
         onRedstoneUpdate: recheck,
         onBlockUpdate: recheck,
         onDestroy: ({ x, y, z, blockId, state, getRaw, setBlock }) => {
+            _pendingContractKeys.delete(pistonCoordKey(x, y, z));
             PistonEngine.cancelAt(x, y, z);
             if (!getBlockStateProp(blockId, state, "extended")) return;
             const facingName = getBlockStateProp(blockId, state, "facing");
@@ -873,8 +887,32 @@ function pistonBlock(name, fallbackTexture, isSticky) {
 
 function forwardHeadUpdateToBase(x, y, z, blockId, state) {
     if (isCoordInTransit(x, y, z)) return;
-    const base = getExtendedBaseBehindHead(x, y, z, blockId, state, _deps.getRaw);
-    if (base) checkPistonIfExtend(base.x, base.y, base.z);
+    const getRaw = _deps.getRaw;
+    const setBlock = _deps.setBlock;
+    if (!getRaw) return;
+
+    const facingName = getBlockStateProp(blockId, state, "facing");
+    const facingIdx = PISTON_FACINGS.indexOf(facingName);
+    if (facingIdx < 0) return;
+
+    const bx = x - PISTON_DX[facingIdx];
+    const by = y - PISTON_DY[facingIdx];
+    const bz = z - PISTON_DZ[facingIdx];
+    const baseMb = _movingBlocks.get(pistonCoordKey(bx, by, bz));
+    // 後ろがまさに自分自身を収縮中のピストン本体(B36)なら executeRetract 側で処理するため自壊させない
+    if (baseMb && !baseMb.finished && baseMb.isSourcePiston) return;
+    const bRaw = (baseMb && !baseMb.finished) ? 0 : getRaw(bx, by, bz);
+    if (bRaw < 0) return;
+
+    const bId = bRaw > 0 ? getRawBlockId(bRaw) : 0;
+    const bMeta = bRaw > 0 ? getRawLocalState(bRaw) : 0;
+    if (isPistonId(bId) && getBlockStateProp(bId, bMeta, "facing") === facingName) {
+        checkPistonIfExtend(bx, by, bz);
+    } else if (typeof setBlock === "function") {
+        // Java Edition 1.10.2 BlockPistonExtension#neighborChanged 準拠:
+        // 後ろのピストン本体が移動・B36化・破壊で消えていればヘッドを即座に空気化する
+        setBlock(x, y, z, BLOCK_TYPES.SKY);
+    }
 }
 
 defineBlocks({

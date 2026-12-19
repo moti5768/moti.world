@@ -4774,6 +4774,7 @@ const FallingBlockManager = createFallingBlockManager({
     blockConfigFastArray: _blockConfigFastArray,
     getWorldRawLoaded: _getWorldRawLoaded,
     setWorldBlock: setWorldBlockNatural,
+    isCoordInTransit: PistonEngine.isCoordInTransit,
     getBlockMaterialsFast,
     getBlockGeometry,
     getTransformMeta,
@@ -6590,9 +6591,9 @@ function runWorldTick(pCx, pCz) {
         BoatManager.tick();
         FishingManager.tick();
         processEntityBlockSteps();
-        // Phase 5: TileEntity 更新（移動中ブロック2gt到着確定 -> ホッパー・かまど・スポナー）
-        PistonEngine.tickMovingBlocks(worldTickCount);
+        // Phase 5: TileEntity 更新（Java 1.10.2 準拠: 既存のホッパー・かまど等 -> 新規生成された移動中ブロック2gt到着確定）
         BlockEntityManager.tick();
+        PistonEngine.tickMovingBlocks(worldTickCount);
 
         stepPlayerHungerAndRegen();
         spawnAmbientBlockParticles();
