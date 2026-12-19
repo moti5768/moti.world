@@ -76,7 +76,8 @@ export function createPistonAnimator(deps) {
      * 静止チャンクと同じ 8bit 正規化カラー（天空光R・ブロック光G・面陰影）を付与して
      * 共有マテリアル直結の軽量メッシュを 1 個生成する
      */
-    const AO_LEVELS = [1.0, 0.80, 0.62, 0.45];
+    // chunk_mesher.js の AO_CURVE ([0.58, 0.72, 0.86, 1.0]) と完全一致 (occ: 0..3)
+    const AO_LEVELS = [1.0, 0.86, 0.72, 0.58];
 
     function isOpaqueWorldCell(wx, wy, wz) {
         if (!isOpaqueBlock || typeof getWorldBlockIdLoaded !== "function") return false;
@@ -187,8 +188,7 @@ export function createPistonAnimator(deps) {
                     }
                 }
             }
-            const ao = AO_LEVELS[occ];
-            return { sky: (sumSky / cnt) * ao, blk: (sumBlk / cnt) * ao };
+            return { sky: sumSky / cnt, blk: sumBlk / cnt, ao: AO_LEVELS[occ] };
         };
 
         for (let i = 0; i < vertCount; i++) {
@@ -201,6 +201,7 @@ export function createPistonAnimator(deps) {
             const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
 
             let skyVal, blkVal, fw;
+            let aoVal = 1.0;
             if (ax >= ay && ax >= az) {
                 const wdx = nx > 0 ? 1 : -1;
                 fw = 0.8;
@@ -209,11 +210,12 @@ export function createPistonAnimator(deps) {
                     const sy = vy >= 0.5 ? 1 : -1;
                     const sz = vz >= 0.5 ? 1 : -1;
                     const lit = sampleSmoothVertex(lightSampleX + wdx, lightSampleY, lightSampleZ, 0, sy, 0, 0, 0, sz);
-                    skyVal = lit.sky; blkVal = lit.blk;
+                    skyVal = lit.sky; blkVal = lit.blk; aoVal = lit.ao;
                 } else {
-                    const c = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
+                    const nc = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
                         ? fallbackCell
-                        : Math.max(0, getWorldLightCell(lightSampleX + wdx, lightSampleY, lightSampleZ));
+                        : getWorldLightCell(lightSampleX + wdx, lightSampleY, lightSampleZ);
+                    const c = nc >= 0 ? nc : fallbackCell;
                     skyVal = lightLevelFactors[(c >> 4) & 15];
                     blkVal = lightLevelFactors[c & 15];
                 }
@@ -225,11 +227,12 @@ export function createPistonAnimator(deps) {
                     const sx = vx >= 0.5 ? 1 : -1;
                     const sz = vz >= 0.5 ? 1 : -1;
                     const lit = sampleSmoothVertex(lightSampleX, lightSampleY + wdy, lightSampleZ, sx, 0, 0, 0, 0, sz);
-                    skyVal = lit.sky; blkVal = lit.blk;
+                    skyVal = lit.sky; blkVal = lit.blk; aoVal = lit.ao;
                 } else {
-                    const c = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
+                    const nc = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
                         ? fallbackCell
-                        : Math.max(0, getWorldLightCell(lightSampleX, lightSampleY + wdy, lightSampleZ));
+                        : getWorldLightCell(lightSampleX, lightSampleY + wdy, lightSampleZ);
+                    const c = nc >= 0 ? nc : fallbackCell;
                     skyVal = lightLevelFactors[(c >> 4) & 15];
                     blkVal = lightLevelFactors[c & 15];
                 }
@@ -241,26 +244,30 @@ export function createPistonAnimator(deps) {
                     const sx = vx >= 0.5 ? 1 : -1;
                     const sy = vy >= 0.5 ? 1 : -1;
                     const lit = sampleSmoothVertex(lightSampleX, lightSampleY, lightSampleZ + wdz, sx, 0, 0, 0, sy, 0);
-                    skyVal = lit.sky; blkVal = lit.blk;
+                    skyVal = lit.sky; blkVal = lit.blk; aoVal = lit.ao;
                 } else {
-                    const c = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
+                    const nc = (selfCell > 0 || !isOpaqueWorldCell(lightSampleX, lightSampleY, lightSampleZ))
                         ? fallbackCell
-                        : Math.max(0, getWorldLightCell(lightSampleX, lightSampleY, lightSampleZ + wdz));
+                        : getWorldLightCell(lightSampleX, lightSampleY, lightSampleZ + wdz);
+                    const c = nc >= 0 ? nc : fallbackCell;
                     skyVal = lightLevelFactors[(c >> 4) & 15];
                     blkVal = lightLevelFactors[c & 15];
                 }
             }
 
-            const fw255 = fw * 255.0;
-            let sByte = (skyVal * fw255 + 0.5) | 0;
-            let bByte = (blkVal * fw255 + 0.5) | 0;
+            // materials.js シェーダー新形式と完全一致: R=天空光, G=ブロック光, B=方向シェード×AO
+            let sByte = (skyVal * 255.0 + 0.5) | 0;
+            let bByte = (blkVal * 255.0 + 0.5) | 0;
+            let shByte = (fw * aoVal * 255.0 + 0.5) | 0;
             if (sByte > 255) sByte = 255;
             if (bByte > 255) bByte = 255;
+            if (shByte < 2) shByte = 2;
+            else if (shByte > 255) shByte = 255;
 
             const p3 = i * 3;
             colArr[p3] = sByte;
             colArr[p3 + 1] = bByte;
-            colArr[p3 + 2] = 0;
+            colArr[p3 + 2] = shByte;
         }
         geom.setAttribute('color', new THREE.BufferAttribute(colArr, 3, true));
         geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(biomeArr, 3, true));

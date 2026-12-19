@@ -79,6 +79,26 @@ export function createTickScheduler(deps) {
         list.push({ x, y, z, delay: delay > 1 ? (delay | 0) : 1, type, priority: priority | 0, payload: payload | 0 });
     }
 
+    function enqueueActiveTask(x, y, z, targetTick, type, priority, payload) {
+        const coordKey = encodeWorldBlockKey(x, y, z);
+        let coordList = activeByCoord.get(coordKey);
+        if (!coordList) {
+            coordList = [];
+            activeByCoord.set(coordKey, coordList);
+        }
+
+        const task = allocTask(x, y, z, targetTick, type, priority, payload, coordKey);
+        coordList.push(task);
+
+        let bucket = buckets.get(targetTick);
+        if (!bucket) {
+            bucket = [];
+            buckets.set(targetTick, bucket);
+        }
+        bucket.push(task);
+        pendingCount++;
+    }
+
     const scheduler = {
         get pendingCount() {
             return pendingCount;
@@ -89,13 +109,24 @@ export function createTickScheduler(deps) {
         },
 
         hasScheduled(wx, wy, wz, type = null) {
-            const coordKey = encodeWorldBlockKey(wx | 0, wy | 0, wz | 0);
+            const x = wx | 0, y = wy | 0, z = wz | 0;
+            const coordKey = encodeWorldBlockKey(x, y, z);
             const coordList = activeByCoord.get(coordKey);
-            if (!coordList) return false;
-            for (let i = 0; i < coordList.length; i++) {
-                const existing = coordList[i];
-                if (!existing.cancelled && (type === null || existing.type === type)) {
-                    return true;
+            if (coordList) {
+                for (let i = 0; i < coordList.length; i++) {
+                    const existing = coordList[i];
+                    if (!existing.cancelled && (type === null || existing.type === type)) {
+                        return true;
+                    }
+                }
+            }
+            const defList = deferredByChunk.get(encodeChunkKey(x >> 4, z >> 4));
+            if (defList) {
+                for (let i = 0; i < defList.length; i++) {
+                    const item = defList[i];
+                    if (item.x === x && item.y === y && item.z === z && (type === null || item.type === type)) {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -109,39 +140,17 @@ export function createTickScheduler(deps) {
             const cx = x >> 4;
             const cz = z >> 4;
             const chunkKey = encodeChunkKey(cx, cz);
-            if (!isChunkKeyLoaded(chunkKey)) {
+
+            if (scheduler.hasScheduled(x, y, z, type)) return;
+
+            if (!isChunkReady(cx, cz)) {
                 deferTaskForChunk(chunkKey, x, y, z, delay, type, priority, payload);
                 return;
             }
 
             const worldTickCount = getWorldTickCount();
             const baseTick = getIsInsideWorldTick() ? worldTickCount : (worldTickCount + 1);
-            const targetTick = baseTick + delay;
-            const coordKey = encodeWorldBlockKey(x, y, z);
-
-            let coordList = activeByCoord.get(coordKey);
-            if (coordList) {
-                for (let i = 0; i < coordList.length; i++) {
-                    const existing = coordList[i];
-                    if (!existing.cancelled && existing.type === type) {
-                        return;
-                    }
-                }
-            } else {
-                coordList = [];
-                activeByCoord.set(coordKey, coordList);
-            }
-
-            const task = allocTask(x, y, z, targetTick, type, priority, payload, coordKey);
-            coordList.push(task);
-
-            let bucket = buckets.get(targetTick);
-            if (!bucket) {
-                bucket = [];
-                buckets.set(targetTick, bucket);
-            }
-            bucket.push(task);
-            pendingCount++;
+            enqueueActiveTask(x, y, z, baseTick + delay, type, priority, payload);
         },
 
         cancelAt(wx, wy, wz, type = null) {
@@ -176,23 +185,8 @@ export function createTickScheduler(deps) {
             }
         },
 
-        onChunkLoaded(cx, cz) {
-            const tryActivate = (tcx, tcz) => {
-                const key = encodeChunkKey(tcx, tcz);
-                const list = deferredByChunk.get(key);
-                if (!list || !isChunkReady(tcx, tcz)) return;
-                deferredByChunk.delete(key);
-                for (let i = 0; i < list.length; i++) {
-                    const item = list[i];
-                    scheduler.schedule(item.x, item.y, item.z, item.delay, item.type, item.priority, item.payload);
-                }
-            };
-            tryActivate(cx, cz);
-            tryActivate(cx + 1, cz);
-            tryActivate(cx - 1, cz);
-            tryActivate(cx, cz + 1);
-            tryActivate(cx, cz - 1);
-        },
+        // 解凍は processTick 先頭(isInsideWorldTick=true)へ一本化し、Tick内外の1gtズレと片側先行発火を防止
+        onChunkLoaded() { },
 
         exportState() {
             const worldTickCount = getWorldTickCount();
@@ -250,6 +244,85 @@ export function createTickScheduler(deps) {
         },
 
         processTick(currentTick) {
+            // 保留中のTickを連結チャンク単位で一斉解凍（境界跨ぎ回路の片側先行起動と1gtズレを根絶）
+            if (deferredByChunk.size > 0) {
+                const readyKeys = new Set();
+                const coordsByKey = new Map();
+                for (const [chunkKey, list] of deferredByChunk.entries()) {
+                    if (!list || list.length === 0) {
+                        deferredByChunk.delete(chunkKey);
+                        continue;
+                    }
+                    const sample = list[0];
+                    const cx = sample.x >> 4;
+                    const cz = sample.z >> 4;
+                    coordsByKey.set(chunkKey, [cx, cz]);
+                    if (isChunkReady(cx, cz)) {
+                        readyKeys.add(chunkKey);
+                    }
+                }
+
+                if (readyKeys.size > 0) {
+                    const visited = new Set();
+                    const toRelease = [];
+
+                    for (const startKey of readyKeys) {
+                        if (visited.has(startKey)) continue;
+                        const group = [startKey];
+                        visited.add(startKey);
+                        let allReady = true;
+
+                        for (let g = 0; g < group.length; g++) {
+                            const curKey = group[g];
+                            if (!readyKeys.has(curKey)) allReady = false;
+                            const coord = coordsByKey.get(curKey);
+                            if (!coord) continue;
+                            const cx = coord[0];
+                            const cz = coord[1];
+
+                            for (let dx = -1; dx <= 1; dx++) {
+                                for (let dz = -1; dz <= 1; dz++) {
+                                    if (dx === 0 && dz === 0) continue;
+                                    const nKey = encodeChunkKey(cx + dx, cz + dz);
+                                    if (visited.has(nKey) || !deferredByChunk.has(nKey)) continue;
+                                    // 描画距離外の未ロードチャンクには引きずられず、ロード済み連結チャンク同士のみ足並みを揃える
+                                    if (!isChunkKeyLoaded(nKey)) continue;
+                                    visited.add(nKey);
+                                    group.push(nKey);
+                                }
+                            }
+                        }
+
+                        if (allReady) {
+                            for (let g = 0; g < group.length; g++) {
+                                toRelease.push(group[g]);
+                            }
+                        }
+                    }
+
+                    if (toRelease.length > 0) {
+                        const releasedLists = [];
+                        for (let i = 0; i < toRelease.length; i++) {
+                            const k = toRelease[i];
+                            const list = deferredByChunk.get(k);
+                            deferredByChunk.delete(k);
+                            if (list) releasedLists.push(list);
+                        }
+                        for (let r = 0; r < releasedLists.length; r++) {
+                            const list = releasedLists[r];
+                            for (let i = 0; i < list.length; i++) {
+                                const item = list[i];
+                                if (item.y < 0 || item.y >= chunkHeight) continue;
+                                if (scheduler.hasScheduled(item.x, item.y, item.z, item.type)) continue;
+                                // delay=1 は今この currentTick で即実行し、PistonEngine の残Tickと 0gt 同期させる
+                                const delay = item.delay > 1 ? (item.delay | 0) : 1;
+                                enqueueActiveTask(item.x, item.y, item.z, currentTick + delay - 1, item.type, item.priority, item.payload);
+                            }
+                        }
+                    }
+                }
+            }
+
             const bucket = buckets.get(currentTick);
             if (!bucket) return;
             buckets.delete(currentTick);
@@ -270,8 +343,10 @@ export function createTickScheduler(deps) {
                         if (coordList.length === 0) activeByCoord.delete(task.coordKey);
                     }
 
-                    const chunkKey = encodeChunkKey(task.x >> 4, task.z >> 4);
-                    if (!isChunkKeyLoaded(chunkKey)) {
+                    const cx = task.x >> 4;
+                    const cz = task.z >> 4;
+                    const chunkKey = encodeChunkKey(cx, cz);
+                    if (!isChunkReady(cx, cz)) {
                         deferTaskForChunk(chunkKey, task.x, task.y, task.z, 1, task.type, task.priority, task.payload);
                     } else {
                         const handler = handlers.get(task.type);

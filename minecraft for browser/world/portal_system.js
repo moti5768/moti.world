@@ -289,3 +289,85 @@ export function activateOrClearEndPortal(fx, fy, fz, frameId, nextEye, getRaw, s
         return;
     }
 }
+
+/**
+ * 読み込み済み・保存済みチャンク群から指定座標付近の既存ネザーポータルを探索する
+ */
+export function findExistingNetherPortal(cx, cz, modifiedChunks, blockTypes, radius = 64) {
+    const portalId = blockTypes.NETHER_PORTAL;
+    if (!portalId || !modifiedChunks) return null;
+
+    let best = null;
+    let bestDistSq = Infinity;
+    const minChunkX = (cx - radius) >> 4;
+    const maxChunkX = (cx + radius) >> 4;
+    const minChunkZ = (cz - radius) >> 4;
+    const maxChunkZ = (cz + radius) >> 4;
+
+    for (const [k, data] of modifiedChunks.entries()) {
+        const chX = k >> 16;
+        const chZ = (k << 16) >> 16;
+        if (chX < minChunkX || chX > maxChunkX || chZ < minChunkZ || chZ > maxChunkZ) continue;
+        const baseX = chX << 4;
+        const baseZ = chZ << 4;
+
+        for (let lx = 0; lx < 16; lx++) {
+            const wx = baseX + lx;
+            if (Math.abs(wx - cx) > radius) continue;
+            const xOff = lx << 12;
+            for (let lz = 0; lz < 16; lz++) {
+                const wz = baseZ + lz;
+                if (Math.abs(wz - cz) > radius) continue;
+                const col = xOff | (lz << 8);
+                for (let y = 2; y < 250; y++) {
+                    const raw = data[col | y];
+                    if (raw === 0 || getRawBlockId(raw) !== portalId) continue;
+                    const dx = wx - cx;
+                    const dz = wz - cz;
+                    const d2 = dx * dx + dz * dz;
+                    if (d2 < bestDistSq) {
+                        bestDistSq = d2;
+                        best = { x: wx, y, z: wz };
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+/**
+ * 移動先に既存ポータルが無い場合の 4x5 黒曜石帰還ポータル＋安全足場を生成する
+ */
+export function buildNetherReturnPortal(bx, baseY, bz, chunkSaveManager, blockTypes, chunkHeight = 256) {
+    const obsidian = blockTypes.OBSIDIAN;
+    const portalId = blockTypes.NETHER_PORTAL;
+    if (!obsidian || !portalId || !chunkSaveManager) return;
+
+    const portalRaw = packRawBlock(portalId, setBlockStateProp(portalId, 0, "axis", "x"));
+    const write = (wx, wy, wz, raw) => {
+        if (wy < 1 || wy >= chunkHeight - 1) return;
+        chunkSaveManager.setBlock(wx >> 4, wz >> 4, wx & 15, wy, wz & 15, raw);
+    };
+
+    for (let dx = -1; dx <= 2; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+            write(bx + dx, baseY - 1, bz + dz, obsidian);
+            for (let dy = 0; dy <= 2; dy++) {
+                write(bx + dx, baseY + dy, bz + dz, blockTypes.SKY);
+            }
+        }
+    }
+
+    for (let dx = -1; dx <= 2; dx++) {
+        write(bx + dx, baseY - 1, bz, obsidian);
+        write(bx + dx, baseY + 3, bz, obsidian);
+    }
+    for (let dy = 0; dy <= 2; dy++) {
+        write(bx - 1, baseY + dy, bz, obsidian);
+        write(bx + 2, baseY + dy, bz, obsidian);
+        write(bx, baseY + dy, bz, portalRaw);
+        write(bx + 1, baseY + dy, bz, portalRaw);
+    }
+}

@@ -46,9 +46,22 @@ export function createFallingBlockManager(deps) {
     function acquireBoxGeometry() {
         if (geomPool.length > 0) return geomPool.pop();
         const geom = new THREE.BoxGeometry(1, 1, 1);
+        const normAttr = geom.attributes.normal;
         const vertCount = geom.attributes.position.count;
         const colors = new Float32Array(vertCount * 3);
-        colors.fill(1.0);
+        // 静止チャンクと同一の面陰影を B チャンネルへ事前焼き込み (+Y:1.0, -Y:0.5, ±X:0.8, ±Z:0.65)
+        for (let i = 0; i < vertCount; i++) {
+            const ny = normAttr.getY(i);
+            const nz = normAttr.getZ(i);
+            let fw = 0.8;
+            if (ny > 0.5) fw = 1.0;
+            else if (ny < -0.5) fw = 0.5;
+            else if (Math.abs(nz) > 0.5) fw = 0.65;
+            const p3 = i * 3;
+            colors[p3] = 1.0;
+            colors[p3 + 1] = 0.0;
+            colors[p3 + 2] = fw;
+        }
         geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
         return geom;
     }
@@ -72,10 +85,10 @@ export function createFallingBlockManager(deps) {
         const colorAttr = geom.attributes.color;
         const arr = colorAttr.array;
 
+        // R=天空光, G=ブロック光のみ更新し、Bチャンネルの面陰影(fw)を保持する
         for (let i = 0; i < arr.length; i += 3) {
             arr[i] = sky;
             arr[i + 1] = blk;
-            arr[i + 2] = 0;
         }
         colorAttr.needsUpdate = true;
         return resolvedCell;

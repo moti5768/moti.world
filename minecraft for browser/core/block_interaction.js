@@ -143,8 +143,8 @@ export function createBlockInteraction(deps) {
         tickSched.cancelAt(bx, by, bz);
         const extraCoords = updateNeighborBlockStates(bx, by, bz);
         notifyNeighborsPP(bx, by, bz, oldRaw, newRaw);
-        notifyNeighborsNC(bx, by, bz);
         redstone.onBlockChanged(bx, by, bz, oldRaw);
+        notifyNeighborsNC(bx, by, bz);
         fluid.onBlockChanged(bx, by, bz);
         flame.onBlockChanged(bx, by, bz);
         checkFallingBlocksNear(bx, by, bz);
@@ -157,8 +157,8 @@ export function createBlockInteraction(deps) {
         for (let i = 0; i < extraCoords.length; i++) {
             const pos = extraCoords[i];
             tickSched.cancelAt(pos.x, pos.y, pos.z);
-            notifyNeighborsNC(pos.x, pos.y, pos.z);
             redstone.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
+            notifyNeighborsNC(pos.x, pos.y, pos.z);
             fluid.onBlockChanged(pos.x, pos.y, pos.z);
             flame.onBlockChanged(pos.x, pos.y, pos.z);
             checkFallingBlocksNear(pos.x, pos.y, pos.z);
@@ -1200,8 +1200,8 @@ export function createBlockInteraction(deps) {
                 updateLightAtBlockChange(hit.x, hit.y, hit.z, hitRaw, updatedRaw, lightDirtySet);
                 updateNeighborBlockStates(hit.x, hit.y, hit.z);
                 notifyNeighborsPP(hit.x, hit.y, hit.z, hitRaw, updatedRaw);
+                redstone.onBlockChanged(hit.x, hit.y, hit.z, hitRaw);
                 notifyNeighborsNC(hit.x, hit.y, hit.z);
-                redstone.onBlockChanged(hit.x, hit.y, hit.z);
                 checkFallingBlocksNear(hit.x, hit.y, hit.z);
                 _editPosTmp.x = hit.x; _editPosTmp.y = hit.y; _editPosTmp.z = hit.z;
                 updateAffectedChunks(_editPosTmp, false, lightDirtySet);

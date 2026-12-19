@@ -117,10 +117,18 @@ function finishMovingBlockBatch(blocks, skipNotify = false) {
     const notifyBlock = _deps.notifyBlock;
     for (let i = 0; i < finalized.length; i++) {
         const mb = finalized[i];
+        const isPiston = mb.isSourcePiston || isPistonId(getRawBlockId(mb.movedRaw));
+        // Java Edition 1.10 TileEntityPiston#update() 完全準拠:
+        // 1. setBlockState 内の BlockPistonBase#onBlockAdded 相当（到着したピストン自身を周囲通知より先に評価）
+        if (isPiston) {
+            checkPistonIfExtend(mb.x, mb.y, mb.z);
+        }
+        // 2. setBlockState 内の notifyNeighborsRespectDebug 相当（周囲6マスへ通知）
         if (typeof notifyBlock === "function") {
             notifyBlock(mb.x, mb.y, mb.z, mb.oldRaw, mb.movedRaw);
         }
-        if (mb.isSourcePiston || isPistonId(getRawBlockId(mb.movedRaw))) {
+        // 3. TileEntityPiston#update() 末尾の notifyBlockOfStateChange(pos) 相当（周囲更新後の再確認）
+        if (isPiston) {
             checkPistonIfExtend(mb.x, mb.y, mb.z);
         }
     }
@@ -617,6 +625,10 @@ function executeBlockEvent(x, y, z, action, expectedFacingIdx) {
         if (engine && engine.getPistonSignalAt(x, y, z, dx, dy, dz) <= 0) return;
         executeExtend(x, y, z, id, meta, facingIdx, dx, dy, dz, getRaw, setBlock, notifyBlock);
     } else if ((action === ACTION_CONTRACT || action === ACTION_DROP) && extended) {
+        // Java Edition 1.10 BlockPistonBase#eventReceived 準拠:
+        // 収縮実行直前に再通電（同Tick内の別リピーター点灯やQC給電等）されていれば収縮をキャンセルし伸びっぱなしにする
+        const engine = getEngine ? getEngine() : null;
+        if (engine && engine.getPistonSignalAt(x, y, z, dx, dy, dz) > 0) return;
         executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw, setBlock, notifyBlock);
     }
 }
@@ -886,3 +898,171 @@ defineBlocks({
         }
     }
 });
+
+/**
+ * Java Edition PistonMovingBlockEntity#moveCollidedEntities 準拠:
+ * ピストン移動セルと交差するプレイヤー・モブ・アイテム・投射物の押し出し＆スライム射出処理
+ */
+export function createPistonEntityPusher(deps) {
+    const {
+        blockConfigFastArray,
+        getWorldBlockIdLoaded,
+        getPlayer,
+        isPlayerPushable,
+        getPlayerAABB,
+        pushPlayerByPiston,
+        resetPlayerFallDistance,
+        getEntityManager,
+        getItemEntityManager
+    } = deps;
+
+    function pushEntitiesOutOfPistonCell(bx, by, bz, dx, dy, dz, isSlimeBlock = false) {
+        if (dx === 0 && dy === 0 && dz === 0) return;
+
+        const eps = 1e-4;
+        const minX = bx + eps, maxX = bx + 1.0 - eps;
+        const minY = by + eps, maxY = by + 1.0 - eps;
+        const minZ = bz + eps, maxZ = bz + 1.0 - eps;
+        const pad = (dy > 0) ? 0.001 : 0.01;
+
+        const computePushAmount = (eMinX, eMinY, eMinZ, eMaxX, eMaxY, eMaxZ) => {
+            if (eMaxX <= minX || eMinX >= maxX || eMaxY <= minY || eMinY >= maxY || eMaxZ <= minZ || eMinZ >= maxZ) {
+                return 0;
+            }
+            let dist = 0;
+            if (dx > 0) dist = (bx + 1.0 - eMinX) + pad;
+            else if (dx < 0) dist = (eMaxX - bx) + pad;
+            else if (dy > 0) dist = (by + 1.0 - eMinY) + pad;
+            else if (dy < 0) dist = (eMaxY - by) + pad;
+            else if (dz > 0) dist = (bz + 1.0 - eMinZ) + pad;
+            else if (dz < 0) dist = (eMaxZ - bz) + pad;
+            if (dist <= 0) return 0;
+            const maxPush = (dy !== 0) ? 1.01 : 1.62;
+            return Math.min(maxPush, dist);
+        };
+
+        // 1. プレイヤー
+        const pl = getPlayer();
+        if (pl && isPlayerPushable()) {
+            const aabb = getPlayerAABB(pl.position);
+            const push = computePushAmount(aabb.min.x, aabb.min.y, aabb.min.z, aabb.max.x, aabb.max.y, aabb.max.z);
+            if (push > 0) {
+                pushPlayerByPiston(dx * push, dy * push, dz * push, bx, by, bz);
+                if (isSlimeBlock) {
+                    if (dx !== 0) pl.velocity.x = dx * 1.0;
+                    if (dy !== 0) {
+                        pl.velocity.y = dy * 1.0;
+                        if (dy > 0) pl.onGround = false;
+                    }
+                    if (dz !== 0) pl.velocity.z = dz * 1.0;
+                    resetPlayerFallDistance();
+                }
+            }
+        }
+
+        // 2. 近傍モブ
+        const entMgr = getEntityManager();
+        if (entMgr) {
+            entMgr.forEachEntityInBox(minX, minY, minZ, maxX, maxY, maxZ, (e) => {
+                const hw = (e.def && e.def.width ? e.def.width : 0.6) * 0.5;
+                const eh = (e.def && e.def.height ? e.def.height : 1.0);
+                const push = computePushAmount(e.x - hw, e.y, e.z - hw, e.x + hw, e.y + eh, e.z + hw);
+                if (push <= 0) return;
+
+                const nx = e.x + dx * push;
+                const ny = e.y + dy * push;
+                const nz = e.z + dz * push;
+                const footId = getWorldBlockIdLoaded(Math.floor(nx), Math.floor(ny + 0.1), Math.floor(nz));
+                const headId = getWorldBlockIdLoaded(Math.floor(nx), Math.floor(ny + Math.max(0.2, eh - 0.1)), Math.floor(nz));
+                const footCfg = footId > 0 ? blockConfigFastArray[footId] : null;
+                const headCfg = headId > 0 ? blockConfigFastArray[headId] : null;
+                const blocked = (footCfg && footCfg.isOpaqueCube === true) || (headCfg && headCfg.isOpaqueCube === true);
+
+                if (!blocked) {
+                    e.x = nx;
+                    e.y = ny;
+                    e.z = nz;
+                    if (isSlimeBlock) {
+                        if (dx !== 0) e.vx = dx * 1.0;
+                        if (dy !== 0) {
+                            e.vy = dy * 1.0;
+                            if (dy > 0) e.onGround = false;
+                        }
+                        if (dz !== 0) e.vz = dz * 1.0;
+                        e.fallDistance = 0;
+                    } else if (dy > 0) {
+                        if (Number.isFinite(e.vy) && e.vy < 0) e.vy = 0;
+                        e.onGround = true;
+                    }
+                }
+            });
+        }
+
+        // 3. ドロップアイテム
+        const itemMgr = getItemEntityManager();
+        const items = itemMgr ? itemMgr.items : null;
+        if (items) {
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                if (!it) continue;
+                const push = computePushAmount(it.x - 0.125, it.y, it.z - 0.125, it.x + 0.125, it.y + 0.25, it.z + 0.125);
+                if (push <= 0) continue;
+                it.x += dx * push;
+                it.y += dy * push;
+                it.z += dz * push;
+                if (isSlimeBlock) {
+                    if (dx !== 0) it.vx = dx * 0.85;
+                    if (dy !== 0) it.vy = dy * 0.85;
+                    if (dz !== 0) it.vz = dz * 0.85;
+                } else if (dy > 0 && Number.isFinite(it.vy) && it.vy < 0) {
+                    it.vy = 0;
+                }
+            }
+        }
+
+        // 4. 矢などの投射物
+        const projectiles = entMgr ? entMgr.projectiles : null;
+        if (projectiles) {
+            for (let i = 0; i < projectiles.length; i++) {
+                const pr = projectiles[i];
+                if (!pr) continue;
+                const push = computePushAmount(pr.x - 0.15, pr.y - 0.15, pr.z - 0.15, pr.x + 0.15, pr.y + 0.15, pr.z + 0.15);
+                if (push <= 0) continue;
+                pr.x += dx * push;
+                pr.y += dy * push;
+                pr.z += dz * push;
+                if ("inGround" in pr) pr.inGround = false;
+                if (isSlimeBlock) {
+                    if (dx !== 0) pr.vx = dx * 1.0;
+                    if (dy !== 0) pr.vy = dy * 1.0;
+                    if (dz !== 0) pr.vz = dz * 1.0;
+                } else if (dy > 0 && Number.isFinite(pr.vy) && pr.vy < 0) {
+                    pr.vy = 0;
+                }
+            }
+        }
+    }
+
+    return function pushEntitiesFromPistonAction(action) {
+        if (!action) return;
+        const isExtend = (action.type === "extend");
+        const mdx = isExtend ? action.dx : -action.dx;
+        const mdy = isExtend ? action.dy : -action.dy;
+        const mdz = isExtend ? action.dz : -action.dz;
+        if (mdx === 0 && mdy === 0 && mdz === 0) return;
+
+        if (Array.isArray(action.movedBlocks)) {
+            for (let i = 0; i < action.movedBlocks.length; i++) {
+                const b = action.movedBlocks[i];
+                if (!b) continue;
+                const bId = getRawBlockId(b.raw);
+                const isSlime = !!(blockConfigFastArray[bId] && blockConfigFastArray[bId].isSlimeBlock === true);
+                pushEntitiesOutOfPistonCell(b.toX, b.toY, b.toZ, mdx, mdy, mdz, isSlime);
+            }
+        }
+
+        if (isExtend) {
+            pushEntitiesOutOfPistonCell(action.x + action.dx, action.y + action.dy, action.z + action.dz, mdx, mdy, mdz);
+        }
+    };
+}

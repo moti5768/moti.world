@@ -50,8 +50,10 @@ export function createChestAnimator(deps) {
 
         const cell = getWorldLightCell(wx, wy, wz);
         const light = cell >= 0 ? cell : 0xF0;
-        const sBase = lightLevelFactors[(light >> 4) & 15];
-        const bBase = lightLevelFactors[light & 15];
+        let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+        let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
+        if (sByte > 255) sByte = 255;
+        if (bByte > 255) bByte = 255;
 
         const rotY = ROT_Y_TABLE[rotIdx & 3];
         const cosY = Math.cos(rotY);
@@ -69,16 +71,14 @@ export function createChestAnimator(deps) {
             else if (ny < -0.5) fw = 0.5;
             else if (Math.abs(wnz) > Math.abs(wnx)) fw = 0.65;
 
-            const fw255 = fw * 255.0;
-            let sByte = (sBase * fw255 + 0.5) | 0;
-            let bByte = (bBase * fw255 + 0.5) | 0;
-            if (sByte > 255) sByte = 255;
-            if (bByte > 255) bByte = 255;
+            let shByte = (fw * 255.0 + 0.5) | 0;
+            if (shByte < 2) shByte = 2;
+            else if (shByte > 255) shByte = 255;
 
             const p3 = i * 3;
             colArr[p3] = sByte;
             colArr[p3 + 1] = bByte;
-            colArr[p3 + 2] = 0;
+            colArr[p3 + 2] = shByte;
         }
         geom.setAttribute('color', new THREE.BufferAttribute(colArr, 3, true));
 

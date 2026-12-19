@@ -22,6 +22,7 @@ import {
     openBlockContainer,
     syncRedstoneOpenable
 } from './shared.js';
+import { cloneEnchantments } from '../../world/enchantment_engine.js';
 
 // ======================================================
 // フェンスゲート・鉄ドア/トラップドア
@@ -509,3 +510,518 @@ defineBlocks({
     CHEST_MINECART: minecartItem("chest_minecart", "chest", "textures/items/minecart_chest.png", "textures/blocks/planks_oak.png"),
     HOPPER_MINECART: minecartItem("hopper_minecart", "hopper", "textures/items/minecart_hopper.png", "textures/blocks/hopper_outside.png")
 });
+
+// ======================================================
+// パワードレール・アクティベーターレール・ディテクターレール RedstoneEngine 登録
+// ======================================================
+function getRailStepDirs(shape) {
+    if (shape === "east_west" || shape === "ascending_east" || shape === "ascending_west") {
+        return { dxA: 1, dzA: 0, dxB: -1, dzB: 0, axis: "ew" };
+    }
+    return { dxA: 0, dzA: 1, dxB: 0, dzB: -1, axis: "ns" };
+}
+
+function findNextSameAxisRail(x, y, z, dx, dz, targetId, axis, getRaw) {
+    const ys = [y, y + 1, y - 1];
+    for (let i = 0; i < 3; i++) {
+        const ny = ys[i];
+        if (ny < 0 || ny >= WORLD_HEIGHT) continue;
+        const r = getRaw(x + dx, ny, z + dz);
+        if (r <= 0 || getRawBlockId(r) !== targetId) continue;
+        const nMeta = getRawLocalState(r);
+        const nShape = getBlockStateProp(targetId, nMeta, "shape") || "north_south";
+        if (getRailStepDirs(nShape).axis === axis) {
+            return { x: x + dx, y: ny, z: z + dz, meta: nMeta };
+        }
+    }
+    return null;
+}
+
+function syncPoweredRailChain(originX, originY, originZ, targetId, engine, setBlock, getRaw) {
+    const originRaw = getRaw(originX, originY, originZ);
+    if (originRaw <= 0 || getRawBlockId(originRaw) !== targetId) return;
+
+    const originMeta = getRawLocalState(originRaw);
+    const originShape = getBlockStateProp(targetId, originMeta, "shape") || "north_south";
+    const { dxA, dzA, dxB, dzB, axis } = getRailStepDirs(originShape);
+
+    const sideB = [];
+    let cx = originX, cy = originY, cz = originZ;
+    for (let step = 0; step < 16; step++) {
+        const next = findNextSameAxisRail(cx, cy, cz, dxB, dzB, targetId, axis, getRaw);
+        if (!next) break;
+        sideB.push(next);
+        cx = next.x; cy = next.y; cz = next.z;
+    }
+
+    const chain = [];
+    for (let i = sideB.length - 1; i >= 0; i--) chain.push(sideB[i]);
+    chain.push({ x: originX, y: originY, z: originZ, meta: originMeta });
+
+    cx = originX; cy = originY; cz = originZ;
+    for (let step = 0; step < 16; step++) {
+        const next = findNextSameAxisRail(cx, cy, cz, dxA, dzA, targetId, axis, getRaw);
+        if (!next) break;
+        chain.push(next);
+        cx = next.x; cy = next.y; cz = next.z;
+    }
+
+    const len = chain.length;
+    const dist = new Int8Array(len);
+    for (let i = 0; i < len; i++) {
+        const node = chain[i];
+        dist[i] = engine.getTotalPowerAt(node.x, node.y, node.z) > 0 ? 0 : 99;
+    }
+    for (let i = 1; i < len; i++) {
+        if (dist[i - 1] + 1 < dist[i]) dist[i] = dist[i - 1] + 1;
+    }
+    for (let i = len - 2; i >= 0; i--) {
+        if (dist[i + 1] + 1 < dist[i]) dist[i] = dist[i + 1] + 1;
+    }
+
+    for (let i = 0; i < len; i++) {
+        const node = chain[i];
+        const shouldPower = dist[i] <= 8;
+        const curPower = !!getBlockStateProp(targetId, node.meta, "powered");
+        if (curPower !== shouldPower) {
+            const nextMeta = setBlockStateProp(targetId, node.meta, "powered", shouldPower);
+            setBlock(node.x, node.y, node.z, packRawBlock(targetId, nextMeta));
+        }
+    }
+}
+
+export function registerRailRedstoneRoles(redstoneEngine, deps) {
+    const { getRaw, tickScheduler, isAnyMinecartInBox } = deps;
+    const poweredRailHandler = {
+        evaluate: ({ x, y, z, id, setBlock, engine }) => {
+            syncPoweredRailChain(x, y, z, id, engine, setBlock, getRaw);
+        }
+    };
+    redstoneEngine.registerRole("powered_rail", poweredRailHandler);
+    redstoneEngine.registerRole("activator_rail", poweredRailHandler);
+    redstoneEngine.registerRole("detector_rail", {
+        getStrongPowerTo: ({ sx, sy, sz, tx, ty, tz, id, meta, targetIsConductor }) => {
+            if (!getBlockStateProp(id, meta, "powered")) return 0;
+            if (targetIsConductor) {
+                return (tx === sx && ty === sy - 1 && tz === sz) ? 15 : 0;
+            }
+            return 15;
+        },
+        onScheduledTick: ({ x, y, z, id, meta, setBlock }) => {
+            if (!getBlockStateProp(id, meta, "powered")) return false;
+            if (isAnyMinecartInBox(x + 0.1, y, z + 0.1, x + 0.9, y + 0.8, z + 0.9)) {
+                tickScheduler.schedule(x, y, z, 20, "redstone_device", 0, 0);
+                return false;
+            }
+            const nextMeta = setBlockStateProp(id, meta, "powered", false);
+            setBlock(x, y, z, packRawBlock(id, nextMeta));
+            return true;
+        }
+    });
+}
+
+// ======================================================
+// ドロッパー＆ディスペンサー RedstoneEngine 登録
+// ======================================================
+const _DISP_FACINGS = ['north', 'east', 'south', 'west', 'up', 'down'];
+const _DISP_DX = [0, 1, 0, -1, 0, 0];
+const _DISP_DY = [0, 0, 0, 0, 1, -1];
+const _DISP_DZ = [-1, 0, 1, 0, 0, 0];
+const _DISP_OPP_SIDE = ['south', 'west', 'north', 'east', 'down', 'up'];
+
+function pickRandomDispenserSlot(slots) {
+    let picked = -1;
+    let seen = 0;
+    for (let i = 0; i < slots.length; i++) {
+        const s = slots[i];
+        if (!s || !s.key || s.count <= 0) continue;
+        seen++;
+        if (Math.floor(Math.random() * seen) === 0) {
+            picked = i;
+        }
+    }
+    return picked;
+}
+
+export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
+    const {
+        blockEntityManager,
+        chunkSaveManager,
+        encodeChunkKey,
+        tickScheduler,
+        itemEntityManager,
+        entityManager,
+        minecartManager,
+        boatManager,
+        flameEngine,
+        blockConfigFastArray,
+        getRaw,
+        getBlockId,
+        setWorldBlock,
+        setBlockFromWorldTick,
+        keyToId,
+        igniteTntBlock,
+        isWaterVaporized,
+        growFeatureFromSapling,
+        tryEquipArmorAt,
+        spawnEffectParticle
+    } = deps;
+
+    function ejectItemFromMachine(wx, wy, wz, dx, dy, dz, blockId, speed = 0.22, enchantments = null) {
+        const ox = wx + 0.5 + dx * 0.7;
+        const oy = wy + (dy < 0 ? 0.2 : 0.45) + dy * 0.7;
+        const oz = wz + 0.5 + dz * 0.7;
+        const spawned = itemEntityManager.spawn(blockId, ox, oy, oz, {
+            vx: dx * speed + (Math.random() - 0.5) * 0.04,
+            vy: dy * speed + (dy === 0 ? 0.12 : 0.0) + (Math.random() - 0.5) * 0.03,
+            vz: dz * speed + (Math.random() - 0.5) * 0.04,
+            count: 1,
+            pickupDelay: 10
+        });
+        if (spawned && enchantments) {
+            const cloned = cloneEnchantments(enchantments);
+            if (cloned) spawned.enchantments = cloned;
+        }
+        for (let p = 0; p < 5; p++) {
+            spawnEffectParticle(
+                "smoke",
+                ox + (Math.random() - 0.5) * 0.15,
+                oy + (Math.random() - 0.5) * 0.15,
+                oz + (Math.random() - 0.5) * 0.15,
+                dx * 0.04, dy * 0.04, dz * 0.04, 0.85
+            );
+        }
+    }
+
+    function executeDispenserOrDropper(wx, wy, wz, id, meta, isDispenser) {
+        const beType = isDispenser ? "minecraft:dispenser" : "minecraft:dropper";
+        const be = blockEntityManager.get(wx, wy, wz) || blockEntityManager.create(wx, wy, wz, beType);
+        if (!be || !be.data || !Array.isArray(be.data.slots)) return;
+
+        const slots = be.data.slots;
+        const slotIdx = pickRandomDispenserSlot(slots);
+        if (slotIdx < 0) return;
+
+        const item = slots[slotIdx];
+        const facing = getBlockStateProp(id, meta, "facing");
+        const fIdx = _DISP_FACINGS.indexOf(facing);
+        if (fIdx < 0) return;
+
+        const dx = _DISP_DX[fIdx];
+        const dy = _DISP_DY[fIdx];
+        const dz = _DISP_DZ[fIdx];
+        const tx = wx + dx;
+        const ty = wy + dy;
+        const tz = wz + dz;
+        if (ty < 0 || ty >= WORLD_HEIGHT) return;
+
+        const markDirty = () => {
+            blockEntityManager.markTouched(be);
+            const ck = encodeChunkKey(wx >> 4, wz >> 4);
+            chunkSaveManager.playerModifiedKeys.add(ck);
+            chunkSaveManager.dirtySaveKeys.add(ck);
+            redstoneEngine.onBlockChanged(wx, wy, wz);
+        };
+
+        const consumeOne = () => {
+            item.count -= 1;
+            if (item.count <= 0) slots[slotIdx] = null;
+            markDirty();
+        };
+
+        const replaceOneWith = (newKey) => {
+            if (item.count === 1) {
+                slots[slotIdx] = { key: newKey, count: 1 };
+            } else {
+                item.count -= 1;
+                const inserted = blockEntityManager.insertItem(wx, wy, wz, newKey, 1, null, "up");
+                if (inserted <= 0) {
+                    const newBid = keyToId(newKey);
+                    if (newBid > 0) ejectItemFromMachine(wx, wy, wz, dx, dy, dz, newBid, 0.22);
+                }
+            }
+            markDirty();
+        };
+
+        // 1. ドロッパー: 正面にコンテナまたはコンテナ付きトロッコがあれば 1 個転送（満杯時はドロップせず中止）
+        if (!isDispenser) {
+            let moved = blockEntityManager.insertItem(tx, ty, tz, item.key, 1, item.durability ?? null, _DISP_OPP_SIDE[fIdx], item.enchantments ?? null);
+            if (moved < 0) {
+                const cart = minecartManager.findContainerCartInBox(tx, ty, tz, tx + 1, ty + 1, tz + 1);
+                if (cart) {
+                    moved = minecartManager.insertItemIntoCart(cart, item.key, 1, item.durability ?? null, item.enchantments ?? null);
+                }
+            }
+            if (moved > 0) {
+                consumeOne();
+                return;
+            }
+            if (moved === 0) return;
+
+            const bid = keyToId(item.key);
+            if (bid > 0) {
+                ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.22, item.enchantments ?? null);
+                consumeOne();
+            }
+            return;
+        }
+
+        // 2. ディスペンサー特殊アクション
+        const bid = keyToId(item.key);
+        const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
+        const targetRaw = getRaw(tx, ty, tz);
+        const targetId = targetRaw >= 0 ? getRawBlockId(targetRaw) : -1;
+
+        if (BLOCK_TYPES.TNT && bid === BLOCK_TYPES.TNT && targetId === BLOCK_TYPES.SKY) {
+            setWorldBlock(tx, ty, tz, BLOCK_TYPES.TNT);
+            igniteTntBlock(tx, ty, tz, 80);
+            consumeOne();
+            return;
+        }
+
+        const targetCfg = targetId > 0 ? blockConfigFastArray[targetId] : null;
+
+        if (item.key === "WATER_BUCKET" || item.key === "LAVA_BUCKET") {
+            const fluidId = (item.key === "WATER_BUCKET") ? BLOCK_TYPES.WATER : BLOCK_TYPES.LAVA;
+            if (fluidId) {
+                if (fluidId === BLOCK_TYPES.WATER && isWaterVaporized()) {
+                    for (let p = 0; p < 8; p++) {
+                        spawnEffectParticle(
+                            "smoke",
+                            tx + 0.15 + Math.random() * 0.7,
+                            ty + 0.15 + Math.random() * 0.7,
+                            tz + 0.15 + Math.random() * 0.7,
+                            (Math.random() - 0.5) * 0.04,
+                            0.05 + Math.random() * 0.04,
+                            (Math.random() - 0.5) * 0.04,
+                            1.0
+                        );
+                    }
+                    replaceOneWith("BUCKET");
+                    return;
+                }
+                const isFlowingSameFluid = (targetId === fluidId && (getRawLocalState(targetRaw) & 15) !== 0);
+                const isOverwriteable = !!(
+                    targetCfg &&
+                    targetId !== fluidId &&
+                    (targetCfg.overwrite === true || (BLOCK_TYPES.NETHER_PORTAL && targetId === BLOCK_TYPES.NETHER_PORTAL))
+                );
+                if (targetId === BLOCK_TYPES.SKY || isOverwriteable || isFlowingSameFluid) {
+                    setWorldBlock(tx, ty, tz, packRawBlock(fluidId, 0));
+                    replaceOneWith("BUCKET");
+                }
+            }
+            return;
+        }
+
+        if (item.key === "BUCKET" && targetRaw > 0 && (getRawLocalState(targetRaw) & 15) === 0) {
+            if (targetId === BLOCK_TYPES.WATER && keyToId("WATER_BUCKET") > 0) {
+                setWorldBlock(tx, ty, tz, BLOCK_TYPES.SKY);
+                replaceOneWith("WATER_BUCKET");
+                return;
+            }
+            if (targetId === BLOCK_TYPES.LAVA && keyToId("LAVA_BUCKET") > 0) {
+                setWorldBlock(tx, ty, tz, BLOCK_TYPES.SKY);
+                replaceOneWith("LAVA_BUCKET");
+                return;
+            }
+        }
+
+        if (cfg && cfg.isFlintAndSteel === true) {
+            let used = false;
+            const canPlaceFire =
+                targetId === BLOCK_TYPES.SKY ||
+                !!(targetCfg && targetCfg.overwrite === true && targetId !== BLOCK_TYPES.WATER && targetId !== BLOCK_TYPES.LAVA && targetId !== BLOCK_TYPES.FIRE);
+            if (BLOCK_TYPES.TNT && targetId === BLOCK_TYPES.TNT) {
+                igniteTntBlock(tx, ty, tz, 80);
+                used = true;
+            } else if (BLOCK_TYPES.FIRE && canPlaceFire) {
+                if (flameEngine.canSurviveAt(tx, ty, tz)) {
+                    setWorldBlock(tx, ty, tz, BLOCK_TYPES.FIRE);
+                    used = true;
+                } else if (setWorldBlock(tx, ty, tz, BLOCK_TYPES.FIRE)) {
+                    if (getBlockId(tx, ty, tz) === BLOCK_TYPES.FIRE) {
+                        setWorldBlock(tx, ty, tz, BLOCK_TYPES.SKY);
+                    } else {
+                        used = true;
+                    }
+                }
+            }
+            if (used) {
+                const maxDur = cfg.maxDurability || 64;
+                const curDur = Number.isInteger(item.durability) ? item.durability : maxDur;
+                if (curDur <= 1) {
+                    consumeOne();
+                } else {
+                    item.durability = curDur - 1;
+                    blockEntityManager.markTouched(be);
+                }
+            }
+            return;
+        }
+
+        if (cfg && cfg.isBoneMeal === true) {
+            let applied = false;
+            if (targetRaw > 0 && targetCfg && typeof targetCfg.onBoneMeal === "function") {
+                applied = !!targetCfg.onBoneMeal({
+                    x: tx,
+                    y: ty,
+                    z: tz,
+                    blockId: targetId,
+                    state: getRawLocalState(targetRaw),
+                    chunkHeight: WORLD_HEIGHT,
+                    getBlockId,
+                    setBlock: setBlockFromWorldTick,
+                    setWorldBlock,
+                    growFeature: growFeatureFromSapling
+                });
+            }
+            if (applied) {
+                const pBaseY = (targetId === BLOCK_TYPES.GRASS) ? (ty + 1.05) : (ty + 0.25);
+                for (let p = 0; p < 6; p++) {
+                    spawnEffectParticle(
+                        "smoke",
+                        tx + 0.15 + Math.random() * 0.7,
+                        pBaseY + Math.random() * 0.6,
+                        tz + 0.15 + Math.random() * 0.7,
+                        0, 0.04, 0, 0.75
+                    );
+                }
+                consumeOne();
+            }
+            return;
+        }
+
+        if (cfg && cfg.spawnMobType && targetId === BLOCK_TYPES.SKY) {
+            if (entityManager.spawn(cfg.spawnMobType, tx + 0.5, ty, tz + 0.5)) {
+                consumeOne();
+                return;
+            }
+        }
+
+        if (BLOCK_TYPES.ARROW && bid === BLOCK_TYPES.ARROW) {
+            const ox = wx + 0.5 + dx * 0.7;
+            const oy = wy + 0.5 + dy * 0.7;
+            const oz = wz + 0.5 + dz * 0.7;
+            if (entityManager.spawnDispenserArrow(ox, oy, oz, dx, dy, dz)) {
+                consumeOne();
+                return;
+            }
+        }
+
+        if (cfg && (cfg.throwType === "snowball" || cfg.throwType === "egg")) {
+            const ox = wx + 0.5 + dx * 0.7;
+            const oy = wy + 0.5 + dy * 0.7;
+            const oz = wz + 0.5 + dz * 0.7;
+            if (entityManager.spawnThrowable(cfg.throwType, ox, oy, oz, dx, dy, dz, {
+                fromDispenser: true,
+                speed: 1.1,
+                spread: 0.06
+            })) {
+                consumeOne();
+                return;
+            }
+        }
+
+        if (cfg && cfg.isMinecartItem === true) {
+            let railY = -1;
+            let railRaw = 0;
+            if (targetRaw > 0 && blockConfigFastArray[targetId]?.isRail === true) {
+                railY = ty;
+                railRaw = targetRaw;
+            } else if (targetId === BLOCK_TYPES.SKY && ty > 0) {
+                const belowRaw = getRaw(tx, ty - 1, tz);
+                if (belowRaw > 0 && blockConfigFastArray[getRawBlockId(belowRaw)]?.isRail === true) {
+                    railY = ty - 1;
+                    railRaw = belowRaw;
+                }
+            }
+            if (railY >= 0) {
+                const rId = getRawBlockId(railRaw);
+                const shape = getBlockStateProp(rId, getRawLocalState(railRaw), "shape") || "north_south";
+                const isSlope = shape.startsWith("ascending_");
+                const initYaw = (shape === "east_west" || shape === "ascending_east" || shape === "ascending_west")
+                    ? (Math.PI * 0.5)
+                    : 0;
+                minecartManager.spawn(tx + 0.5, railY + (isSlope ? 0.625 : 0.0625), tz + 0.5, {
+                    yaw: initYaw,
+                    cartType: cfg.minecartType || "rideable"
+                });
+                consumeOne();
+                return;
+            }
+        }
+
+        if (cfg && cfg.isBoatItem === true && (targetId === BLOCK_TYPES.WATER || targetId === BLOCK_TYPES.SKY)) {
+            const initYaw = Math.atan2(dx, dz);
+            const sy = (targetId === BLOCK_TYPES.WATER) ? (ty + 0.65) : (ty + 0.1);
+            boatManager.spawn(tx + 0.5, sy, tz + 0.5, {
+                woodType: cfg.boatWoodType || "oak",
+                yaw: initYaw
+            });
+            consumeOne();
+            return;
+        }
+
+        if (cfg && cfg.isShears === true) {
+            if (entityManager.shearSheepInBox(tx, ty, tz, tx + 1, ty + 1, tz + 1)) {
+                const maxDur = cfg.maxDurability || 238;
+                const curDur = Number.isInteger(item.durability) ? item.durability : maxDur;
+                if (curDur <= 1) {
+                    consumeOne();
+                } else {
+                    item.durability = curDur - 1;
+                    markDirty();
+                }
+                for (let p = 0; p < 4; p++) {
+                    spawnEffectParticle(
+                        "smoke",
+                        tx + 0.2 + Math.random() * 0.6,
+                        ty + 0.3 + Math.random() * 0.5,
+                        tz + 0.2 + Math.random() * 0.6,
+                        0, 0.03, 0, 0.7
+                    );
+                }
+            }
+            return;
+        }
+
+        if (cfg && cfg.isArmor === true && Number.isInteger(cfg.armorSlot)) {
+            if (typeof tryEquipArmorAt === "function" && tryEquipArmorAt(tx, ty, tz, item, cfg)) {
+                consumeOne();
+                return;
+            }
+        }
+
+        if (bid > 0) {
+            ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.34, item.enchantments ?? null);
+            consumeOne();
+        }
+    }
+
+    function createDispenserRoleHandler(isDispenser) {
+        return {
+            evaluate: ({ x, y, z, id, meta, setBlock, scheduleTick, engine }) => {
+                const isPowered = engine.getPistonSignalAt(x, y, z) > 0;
+                const wasTriggered = !!getBlockStateProp(id, meta, "triggered");
+                if (isPowered && !wasTriggered) {
+                    const nextMeta = setBlockStateProp(id, meta, "triggered", true);
+                    setBlock(x, y, z, packRawBlock(id, nextMeta));
+                    if (typeof tickScheduler.hasScheduled !== "function" || !tickScheduler.hasScheduled(x, y, z, "redstone_device")) {
+                        scheduleTick(4, 0, 0);
+                    }
+                } else if (!isPowered && wasTriggered) {
+                    const nextMeta = setBlockStateProp(id, meta, "triggered", false);
+                    setBlock(x, y, z, packRawBlock(id, nextMeta));
+                }
+            },
+            onScheduledTick: ({ x, y, z, id, meta }) => {
+                executeDispenserOrDropper(x, y, z, id, meta, isDispenser);
+                return false;
+            }
+        };
+    }
+
+    redstoneEngine.registerRole("dropper", createDispenserRoleHandler(false));
+    redstoneEngine.registerRole("dispenser", createDispenserRoleHandler(true));
+}
