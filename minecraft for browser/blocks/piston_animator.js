@@ -31,9 +31,11 @@ export function createPistonAnimator(deps) {
         getBiomeTintColorAt = null,
         lightLevelFactors,
         requestChunkUpdate,
+        getMovingBlockProgress = null,
         blockTypes
     } = deps;
 
+    const _progressTmp = { progressO: 0, progress: 0 };
     const animGroup = new THREE.Group();
     animGroup.name = "PistonAnimations";
     animGroup.frustumCulled = false;
@@ -451,9 +453,16 @@ export function createPistonAnimator(deps) {
             return;
         }
 
+        const trackX = (type === "extend") ? (x + dx) : x;
+        const trackY = (type === "extend") ? (y + dy) : y;
+        const trackZ = (type === "extend") ? (z + dz) : z;
+
         activeByPiston.set(pistonKey, {
             elapsed: 0,
             duration: durationSec,
+            trackX,
+            trackY,
+            trackZ,
             items,
             hiddenCoords
         });
@@ -463,17 +472,33 @@ export function createPistonAnimator(deps) {
         }
     }
 
-    function update(deltaSec) {
+    function update(deltaSec, tickAlpha = 0) {
         if (activeByPiston.size === 0) return;
 
-        for (const [key, rec] of activeByPiston.entries()) {
-            rec.elapsed += deltaSec;
-            const t = rec.elapsed / rec.duration;
+        const alpha = tickAlpha < 0 ? 0 : (tickAlpha > 1 ? 1 : tickAlpha);
+        const useEngineSync = (typeof getMovingBlockProgress === "function");
 
-            if (t >= 1.0) {
-                disposeRecord(rec, true);
-                activeByPiston.delete(key);
-                continue;
+        for (const [key, rec] of activeByPiston.entries()) {
+            let t = 0;
+            if (useEngineSync) {
+                const prog = getMovingBlockProgress(rec.trackX, rec.trackY, rec.trackZ, _progressTmp);
+                // 論理側(PistonEngine)の2gt到着確定または破壊キャンセルと同時にアニメを終了して静止チャンクへ切替
+                if (!prog) {
+                    disposeRecord(rec, true);
+                    activeByPiston.delete(key);
+                    continue;
+                }
+                t = prog.progressO + (prog.progress - prog.progressO) * alpha;
+                if (t < 0) t = 0;
+                else if (t > 1) t = 1;
+            } else {
+                rec.elapsed += deltaSec;
+                t = rec.elapsed / rec.duration;
+                if (t >= 1.0) {
+                    disposeRecord(rec, true);
+                    activeByPiston.delete(key);
+                    continue;
+                }
             }
 
             for (let i = 0; i < rec.items.length; i++) {

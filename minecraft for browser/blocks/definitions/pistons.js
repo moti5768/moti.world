@@ -665,6 +665,16 @@ export const PistonEngine = {
     isCoordInTransit,
     isCoordMovingBlock,
 
+    getMovingBlockProgress(wx, wy, wz, out = null) {
+        if (_movingBlocks.size === 0) return null;
+        const mb = _movingBlocks.get(pistonCoordKey(wx, wy, wz));
+        if (!mb || mb.finished) return null;
+        const res = out || { progressO: 0, progress: 0 };
+        res.progressO = mb.progressO;
+        res.progress = mb.progress;
+        return res;
+    },
+
     cancelAt(x, y, z) {
         finishMovingBlock(pistonCoordKey(x, y, z), true);
     },

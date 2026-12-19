@@ -1,6 +1,12 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
-import { getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
+import {
+    getRawBlockId,
+    getRawLocalState,
+    packRawBlock,
+    getBlockStateProp,
+    setBlockStateProp
+} from '../blockstate.js';
 
 /* ======================================================
    【落下ブロックエンティティ管理】(entities/falling_block_manager.js)
@@ -25,10 +31,13 @@ export function createFallingBlockManager(deps) {
         getWorldRawLoaded,
         setWorldBlock,
         getBlockMaterialsFast,
+        getBlockGeometry = null,
+        getTransformMeta = null,
         getWorldLightCell,
         lightLevelFactors,
         createBreakParticles,
         onBreakDrop = null,
+        onAnvilLandDamage = null,
         onTntExplode = null,
         spawnEffectParticle = null,
         idToKey = null,
@@ -73,6 +82,38 @@ export function createFallingBlockManager(deps) {
         } else {
             geom.dispose();
         }
+    }
+
+    function createFallingCustomGeometry(blockId, meta, cfg) {
+        if (typeof getBlockGeometry !== "function") return null;
+        const baseGeom = getBlockGeometry(cfg.geometryType, cfg, meta);
+        if (!baseGeom) return null;
+        const geom = baseGeom.clone();
+        geom.translate(-0.5, -0.5, -0.5);
+        if (typeof getTransformMeta === "function") {
+            const tMeta = getTransformMeta(blockId, meta);
+            const rot = tMeta & 3;
+            if (rot !== 0) {
+                geom.rotateY(rot * (Math.PI * 0.5));
+            }
+        }
+        const normAttr = geom.attributes.normal;
+        const vertCount = geom.attributes.position.count;
+        const colors = new Float32Array(vertCount * 3);
+        for (let i = 0; i < vertCount; i++) {
+            const ny = normAttr ? normAttr.getY(i) : 1.0;
+            const nz = normAttr ? normAttr.getZ(i) : 0.0;
+            let fw = 0.8;
+            if (ny > 0.5) fw = 1.0;
+            else if (ny < -0.5) fw = 0.5;
+            else if (Math.abs(nz) > 0.5) fw = 0.65;
+            const p3 = i * 3;
+            colors[p3] = 1.0;
+            colors[p3 + 1] = 0.0;
+            colors[p3 + 2] = fw;
+        }
+        geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        return geom;
     }
 
     function applyLightToGeometry(geom, wx, wy, wz, lastLightCell) {
@@ -154,15 +195,22 @@ export function createFallingBlockManager(deps) {
     }
 
     /**
-     * 落下エンティティを1体スポーンさせる
-     */
+       * 落下エンティティを1体スポーンさせる
+       */
     function spawn(wx, wy, wz, rawVoxel) {
         const blockId = getRawBlockId(rawVoxel);
         const meta = getRawLocalState(rawVoxel);
+        const cfg = blockConfigFastArray[blockId];
         const mats = getBlockMaterialsFast(blockId, meta);
         if (!mats) return null;
 
-        const geom = acquireBoxGeometry();
+        let isCustomGeom = false;
+        let geom = null;
+        if (cfg && cfg.geometryType && cfg.geometryType !== "cube") {
+            geom = createFallingCustomGeometry(blockId, meta, cfg);
+            isCustomGeom = !!geom;
+        }
+        if (!geom) geom = acquireBoxGeometry();
         const lightCell = applyLightToGeometry(geom, wx, wy, wz, -1);
 
         const mesh = new THREE.Mesh(geom, mats);
@@ -174,11 +222,13 @@ export function createFallingBlockManager(deps) {
             x: wx + 0.5,
             y: wy,
             prevY: wy,
+            startY: wy,
             z: wz + 0.5,
             vy: 0,
             age: 0,
             rawVoxel: rawVoxel & 0xFFFF,
             blockId,
+            isCustomGeom,
             lastLightCell: lightCell,
             mesh
         };
@@ -191,7 +241,11 @@ export function createFallingBlockManager(deps) {
         if (!ent) return;
         if (ent.mesh) {
             scene.remove(ent.mesh);
-            releaseBoxGeometry(ent.mesh.geometry);
+            if (ent.isCustomGeom) {
+                if (ent.mesh.geometry) ent.mesh.geometry.dispose();
+            } else {
+                releaseBoxGeometry(ent.mesh.geometry);
+            }
             ent.mesh.geometry = null;
             ent.mesh.material = null;
             ent.mesh = null;
@@ -201,16 +255,43 @@ export function createFallingBlockManager(deps) {
 
     function landEntity(index, bx, landY, bz) {
         const ent = entities[index];
-        if (landY >= 0 && landY < chunkHeight) {
+        const cfg = blockConfigFastArray[ent.blockId];
+        const fallDist = Math.max(0, (ent.startY ?? ent.y) - landY);
+
+        // Java Edition 1.10 準拠: 金床の落下ダメージ＆着地時の段階破損
+        let finalRaw = ent.rawVoxel;
+        let shattered = false;
+        if (cfg && cfg.isAnvil === true && fallDist > 1) {
+            if (typeof onAnvilLandDamage === "function") {
+                onAnvilLandDamage(bx, landY, bz, fallDist);
+            }
+            const breakChance = 0.05 + fallDist * 0.05;
+            if (Math.random() < breakChance) {
+                const curMeta = getRawLocalState(finalRaw);
+                const curDmg = getBlockStateProp(ent.blockId, curMeta, "damage");
+                if (curDmg === "intact") {
+                    finalRaw = packRawBlock(ent.blockId, setBlockStateProp(ent.blockId, curMeta, "damage", "chipped"));
+                } else if (curDmg === "chipped") {
+                    finalRaw = packRawBlock(ent.blockId, setBlockStateProp(ent.blockId, curMeta, "damage", "damaged"));
+                } else {
+                    shattered = true;
+                }
+            }
+        }
+
+        if (shattered) {
+            _particlePos.set(bx + 0.5, landY + 0.5, bz + 0.5);
+            createBreakParticles(_particlePos, ent.blockId, 1.0, getRawLocalState(ent.rawVoxel));
+        } else if (landY >= 0 && landY < chunkHeight) {
             const existingRaw = getWorldRawLoaded(bx, landY, bz);
             if (existingRaw >= 0) {
                 const existingId = getRawBlockId(existingRaw);
                 if (canReplaceOnLand(existingId)) {
-                    setWorldBlock(bx, landY, bz, ent.rawVoxel);
+                    setWorldBlock(bx, landY, bz, finalRaw);
                 } else {
                     // 松明・スラブ・感圧板等の上へ着地した場合は本家同様に砕けてアイテム化
                     _particlePos.set(bx + 0.5, landY + 0.5, bz + 0.5);
-                    createBreakParticles(_particlePos, ent.blockId, 0.9);
+                    createBreakParticles(_particlePos, ent.blockId, 0.9, getRawLocalState(finalRaw));
                     if (typeof onBreakDrop === "function") {
                         onBreakDrop(ent.blockId, bx, landY, bz);
                     }
@@ -576,7 +657,14 @@ export function createFallingBlockManager(deps) {
                 const bx = Math.floor(s.x) | 0;
                 const by = Math.max(0, Math.min(chunkHeight - 1, Math.floor(s.y + 0.5)));
                 const bz = Math.floor(s.z) | 0;
-                const geom = acquireBoxGeometry();
+                const cfg = blockConfigFastArray[blockId];
+                let isCustomGeom = false;
+                let geom = null;
+                if (cfg && cfg.geometryType && cfg.geometryType !== "cube") {
+                    geom = createFallingCustomGeometry(blockId, meta, cfg);
+                    isCustomGeom = !!geom;
+                }
+                if (!geom) geom = acquireBoxGeometry();
                 const lightCell = applyLightToGeometry(geom, bx, by, bz, -1);
 
                 const mesh = new THREE.Mesh(geom, mats);
@@ -588,11 +676,13 @@ export function createFallingBlockManager(deps) {
                     x: s.x,
                     y: s.y,
                     prevY: s.y,
+                    startY: s.y,
                     z: s.z,
                     vy: Number.isFinite(s.vy) ? s.vy : 0,
                     age: Number.isFinite(s.age) ? Math.max(0, s.age | 0) : 0,
                     rawVoxel,
                     blockId,
+                    isCustomGeom,
                     lastLightCell: lightCell,
                     mesh
                 });

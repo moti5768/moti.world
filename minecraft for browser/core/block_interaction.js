@@ -1168,6 +1168,12 @@ export function createBlockInteraction(deps) {
                         cUI.openEnchantingTable(tablePos);
                     }
                 },
+                openAnvil: (anvilPos) => {
+                    const cUI = getContainerUI();
+                    if (cUI && typeof cUI.openAnvil === "function") {
+                        cUI.openAnvil(anvilPos);
+                    }
+                },
                 trySleepAtBed,
                 consumeHeldItem: (count = 1) => {
                     if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {

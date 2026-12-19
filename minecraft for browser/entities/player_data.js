@@ -2,7 +2,8 @@
 import {
     cloneEnchantments,
     getEnchantmentLevel,
-    rollUnbreakingConsumesDurability
+    rollUnbreakingConsumesDurability,
+    isItemStackableWith
 } from '../world/enchantment_engine.js';
 
 /* ======================================================
@@ -162,6 +163,12 @@ export function createPlayerData(options = null) {
                 }
                 const clonedEnch = cloneEnchantments(item.enchantments);
                 if (clonedEnch) entry.enchantments = clonedEnch;
+                if (typeof item.customName === "string" && item.customName.length > 0) {
+                    entry.customName = item.customName;
+                }
+                if (Number.isInteger(item.repairCost) && item.repairCost > 0) {
+                    entry.repairCost = item.repairCost;
+                }
                 compactInv.push(entry);
             }
         }
@@ -197,6 +204,12 @@ export function createPlayerData(options = null) {
                 }
                 const clonedEnch = cloneEnchantments(item.enchantments);
                 if (clonedEnch) rec.enchantments = clonedEnch;
+                if (typeof item.customName === "string" && item.customName.length > 0) {
+                    rec.customName = item.customName;
+                }
+                if (Number.isInteger(item.repairCost) && item.repairCost > 0) {
+                    rec.repairCost = item.repairCost;
+                }
                 return rec;
             })
         };
@@ -266,6 +279,12 @@ export function createPlayerData(options = null) {
                     }
                     const ench = cloneEnchantments(it.enchantments);
                     if (ench) rec.enchantments = ench;
+                    if (typeof it.customName === "string" && it.customName.length > 0) {
+                        rec.customName = it.customName;
+                    }
+                    if (Number.isInteger(it.repairCost) && it.repairCost > 0) {
+                        rec.repairCost = it.repairCost;
+                    }
                     data.inventory[it.Slot] = rec;
                     if (rawCount > keepCount) {
                         overflowItems.push({ key: strKey, count: rawCount - keepCount });
@@ -292,6 +311,12 @@ export function createPlayerData(options = null) {
                 }
                 const arEnch = cloneEnchantments(ar.enchantments);
                 if (arEnch) rec.enchantments = arEnch;
+                if (typeof ar.customName === "string" && ar.customName.length > 0) {
+                    rec.customName = ar.customName;
+                }
+                if (Number.isInteger(ar.repairCost) && ar.repairCost > 0) {
+                    rec.repairCost = ar.repairCost;
+                }
                 data.armor[i] = rec;
             }
         }
@@ -303,7 +328,17 @@ export function createPlayerData(options = null) {
         return (item && item.key && item.count > 0) ? item : null;
     }
 
-    function setSlot(slotIdx, key, count = 1, durability = null, enchantments = null) {
+    function applyExtraItemMeta(rec, extraMeta) {
+        if (!extraMeta || typeof extraMeta !== "object") return;
+        if (typeof extraMeta.customName === "string" && extraMeta.customName.length > 0) {
+            rec.customName = extraMeta.customName;
+        }
+        if (Number.isInteger(extraMeta.repairCost) && extraMeta.repairCost > 0) {
+            rec.repairCost = extraMeta.repairCost;
+        }
+    }
+
+    function setSlot(slotIdx, key, count = 1, durability = null, enchantments = null, extraMeta = null) {
         if (slotIdx < 0 || slotIdx >= data.inventory.length) return null;
         const n = count | 0;
         if (!key || n <= 0) {
@@ -320,6 +355,7 @@ export function createPlayerData(options = null) {
         if (clonedEnch) {
             rec.enchantments = clonedEnch;
         }
+        applyExtraItemMeta(rec, extraMeta);
         data.inventory[slotIdx] = rec;
         return rec;
     }
@@ -333,7 +369,7 @@ export function createPlayerData(options = null) {
      * アイテムをインベントリへ追加（Java Edition 準拠: maxStackSize を厳守し、ツール・エンチャント品は個別格納）
      * @returns {{ added: number, remaining: number }}
      */
-    function addItem(key, count = 1, durability = null, enchantments = null) {
+    function addItem(key, count = 1, durability = null, enchantments = null, extraMeta = null) {
         if (!key) return { added: 0, remaining: Math.max(0, count | 0) };
         const strKey = String(key);
         const maxStack = getMaxStackForKey(strKey);
@@ -343,12 +379,15 @@ export function createPlayerData(options = null) {
 
         const hasCustomDurability = Number.isInteger(durability) && durability >= 0;
         const clonedEnch = cloneEnchantments(enchantments);
+        const probe = { key: strKey };
+        if (clonedEnch) probe.enchantments = clonedEnch;
+        applyExtraItemMeta(probe, extraMeta);
 
-        // 1. スタック可能かつ非エンチャント品のみ既存スタックへ合体 (0..8 ホットバー優先 -> 9..35 メイン)
+        // 1. スタック可能かつ同一メタの既存スタックへ合体 (0..8 ホットバー優先 -> 9..35 メイン)
         if (maxStack > 1 && !hasCustomDurability && !clonedEnch) {
             for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
                 const cur = data.inventory[i];
-                if (cur && cur.key === strKey && cur.count < maxStack && !cur.enchantments) {
+                if (cur && cur.count < maxStack && isItemStackableWith(cur, probe)) {
                     const space = maxStack - cur.count;
                     const put = Math.min(space, remaining);
                     cur.count += put;
@@ -361,7 +400,7 @@ export function createPlayerData(options = null) {
         for (let i = 0; i < data.inventory.length && remaining > 0; i++) {
             if (!data.inventory[i]) {
                 const put = Math.min(maxStack, remaining);
-                setSlot(i, strKey, put, hasCustomDurability ? durability : null, clonedEnch);
+                setSlot(i, strKey, put, hasCustomDurability ? durability : null, clonedEnch, extraMeta);
                 remaining -= put;
             }
         }
@@ -423,7 +462,7 @@ export function createPlayerData(options = null) {
         return (item && item.key && item.count > 0) ? item : null;
     }
 
-    function setArmorSlot(armorIdx, key, durability = null, enchantments = null) {
+    function setArmorSlot(armorIdx, key, durability = null, enchantments = null, extraMeta = null) {
         if (armorIdx < 0 || armorIdx >= 4) return null;
         if (!key) {
             data.armor[armorIdx] = null;
@@ -438,6 +477,7 @@ export function createPlayerData(options = null) {
         if (clonedEnch) {
             rec.enchantments = clonedEnch;
         }
+        applyExtraItemMeta(rec, extraMeta);
         data.armor[armorIdx] = rec;
         return rec;
     }
@@ -518,7 +558,7 @@ export function createPlayerData(options = null) {
         const nextDur = (held && Number.isInteger(held.durability)) ? held.durability : info.maxDurability;
         const nextEnch = (held && held.enchantments) ? held.enchantments : null;
 
-        setArmorSlot(targetSlot, keyToEquip, nextDur, nextEnch);
+        setArmorSlot(targetSlot, keyToEquip, nextDur, nextEnch, held);
         if (!isCreative) {
             if (prevEquipped) {
                 setSlot(
@@ -526,7 +566,8 @@ export function createPlayerData(options = null) {
                     prevEquipped.key,
                     1,
                     Number.isInteger(prevEquipped.durability) ? prevEquipped.durability : null,
-                    prevEquipped.enchantments || null
+                    prevEquipped.enchantments || null,
+                    prevEquipped
                 );
             } else {
                 clearSlot(slotIdx);

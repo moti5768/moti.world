@@ -137,6 +137,11 @@ export function createWorldOverlays(deps) {
     let _lastSelY = 0x7FFFFFFF;
     let _lastSelZ = 0x7FFFFFFF;
     let _lastSelRawVoxel = -1;
+    let _lastInfoX = 0x7FFFFFFF;
+    let _lastInfoY = 0x7FFFFFFF;
+    let _lastInfoZ = 0x7FFFFFFF;
+    let _lastInfoRawVoxel = -1;
+    const _targetHitBuf = { x: 0, y: 0, z: 0, blockId: 0, metadata: 0, regName: "", stateStr: "" };
     let currentTargetHit = null;
 
     function clearSelection() {
@@ -206,23 +211,39 @@ export function createWorldOverlays(deps) {
     function updateBlockInfo(hit) {
         if (!hit || hit.blockId === blockTypes.SKY) {
             currentTargetHit = null;
+            _lastInfoRawVoxel = -1;
+            return;
+        }
+
+        const x = hit.x | 0;
+        const y = hit.y | 0;
+        const z = hit.z | 0;
+        const rawVoxel = hit.rawVoxel;
+        if (
+            currentTargetHit !== null &&
+            x === _lastInfoX && y === _lastInfoY && z === _lastInfoZ &&
+            rawVoxel === _lastInfoRawVoxel
+        ) {
             return;
         }
 
         const blockId = hit.blockId;
         const blockName = getBlockName(blockId);
         const config = blockConfigFastArray[blockId];
-        const stateStr = formatBlockStateString(blockId, hit.metadata);
 
-        currentTargetHit = {
-            x: hit.x | 0,
-            y: hit.y | 0,
-            z: hit.z | 0,
-            blockId,
-            metadata: hit.metadata | 0,
-            regName: (config && config.name) ? config.name : blockName.toLowerCase(),
-            stateStr
-        };
+        _targetHitBuf.x = x;
+        _targetHitBuf.y = y;
+        _targetHitBuf.z = z;
+        _targetHitBuf.blockId = blockId;
+        _targetHitBuf.metadata = hit.metadata | 0;
+        _targetHitBuf.regName = (config && config.name) ? config.name : blockName.toLowerCase();
+        _targetHitBuf.stateStr = formatBlockStateString(blockId, hit.metadata);
+        currentTargetHit = _targetHitBuf;
+
+        _lastInfoX = x;
+        _lastInfoY = y;
+        _lastInfoZ = z;
+        _lastInfoRawVoxel = rawVoxel;
     }
 
     function updateTargetBlockDisplay(forceRebuild = false) {

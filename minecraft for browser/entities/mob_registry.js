@@ -1,6 +1,7 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { FALLBACK_2D_ITEM_GEO, loadExtruded2DItem } from '../blocks/item_2d_mesh.js';
+import { getArmorGlintMaterial, getMaskedArmorGlintMaterial } from '../blocks/enchant_glint.js';
 import { MOB_TYPES, SHEEP_COLORS, rollNaturalSheepColor, ALL_MOB_DEFINITIONS } from '../mobs/index.js';
 
 /* ======================================================
@@ -1163,6 +1164,7 @@ export function createPlayerMesh(texturePath = "textures/entity/steve.png") {
         partMaterials.push(fbMat);
 
         const texturedMeshes = [];
+        const texturedGlints = [];
         for (let i = 0; i < slotSpec.textured.length; i++) {
             const p = slotSpec.textured[i];
             const parentGroup = parts[p.parent];
@@ -1171,11 +1173,19 @@ export function createPlayerMesh(texturePath = "textures/entity/steve.png") {
             const m = new THREE.Mesh(g, texMat);
             m.visible = false;
             m.userData.partDef = p;
+
+            const gm = new THREE.Mesh(g, getArmorGlintMaterial());
+            gm.visible = false;
+            gm.userData.sharedGeometry = true;
+            m.add(gm);
+
             parentGroup.add(m);
             texturedMeshes.push(m);
+            texturedGlints.push(gm);
         }
 
         const fallbackMeshes = [];
+        const fallbackGlints = [];
         for (let i = 0; i < slotSpec.fallback.length; i++) {
             const p = slotSpec.fallback[i];
             const parentGroup = parts[p.parent];
@@ -1183,8 +1193,15 @@ export function createPlayerMesh(texturePath = "textures/entity/steve.png") {
             const g = createMinecraftPartGeometry(p, 64, 32);
             const m = new THREE.Mesh(g, fbMat);
             m.visible = false;
+
+            const gm = new THREE.Mesh(g, getArmorGlintMaterial());
+            gm.visible = false;
+            gm.userData.sharedGeometry = true;
+            m.add(gm);
+
             parentGroup.add(m);
             fallbackMeshes.push(m);
+            fallbackGlints.push(gm);
         }
 
         armorSlots[s] = {
@@ -1192,10 +1209,23 @@ export function createPlayerMesh(texturePath = "textures/entity/steve.png") {
             texMat,
             fbMat,
             texturedMeshes,
+            texturedGlints,
             fallbackMeshes,
+            fallbackGlints,
+            enchanted: false,
             token: 0
         };
     }
+
+    const syncSlotGlints = (slotObj) => {
+        const show = !!slotObj.enchanted;
+        for (let i = 0; i < slotObj.texturedGlints.length; i++) {
+            slotObj.texturedGlints[i].visible = show;
+        }
+        for (let i = 0; i < slotObj.fallbackGlints.length; i++) {
+            slotObj.fallbackGlints[i].visible = show;
+        }
+    };
 
     const setSlotVisible = (slotObj, showTextured, showFallback) => {
         for (let i = 0; i < slotObj.texturedMeshes.length; i++) {
@@ -1204,16 +1234,24 @@ export function createPlayerMesh(texturePath = "textures/entity/steve.png") {
         for (let i = 0; i < slotObj.fallbackMeshes.length; i++) {
             slotObj.fallbackMeshes[i].visible = showFallback;
         }
+        syncSlotGlints(slotObj);
     };
 
-    const setArmorKeys = (keys4) => {
+    const setArmorKeys = (keys4, enchanted4 = null) => {
         if (!Array.isArray(keys4)) return;
         for (let s = 0; s < 4; s++) {
+            const slotObj = armorSlots[s];
             const nextKey = keys4[s] ? String(keys4[s]) : "";
+            const nextEnch = Array.isArray(enchanted4) ? !!enchanted4[s] : false;
+
+            if (slotObj.enchanted !== nextEnch) {
+                slotObj.enchanted = nextEnch;
+                syncSlotGlints(slotObj);
+            }
+
             if (nextKey === currentArmorKeys[s]) continue;
             currentArmorKeys[s] = nextKey;
 
-            const slotObj = armorSlots[s];
             slotObj.token++;
             const tok = slotObj.token;
 
@@ -1233,10 +1271,12 @@ export function createPlayerMesh(texturePath = "textures/entity/steve.png") {
                 if (mesh.userData.disposed || slotObj.token !== tok) return;
                 if (!tex) return;
 
+                const maskedGlintMat = getMaskedArmorGlintMaterial(tex);
                 for (let i = 0; i < slotObj.texturedMeshes.length; i++) {
                     const m = slotObj.texturedMeshes[i];
                     const p = m.userData.partDef;
                     applyMinecraftBoxUVs(m.geometry, p.pxSize[0], p.pxSize[1], p.pxSize[2], p.uv[0], p.uv[1], tw, th, p.mirror === true);
+                    slotObj.texturedGlints[i].material = maskedGlintMat;
                 }
                 slotObj.texMat.map = tex;
                 slotObj.texMat.userData.baseColor.setHex(tierSpec.tint);

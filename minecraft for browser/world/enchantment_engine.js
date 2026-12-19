@@ -332,6 +332,8 @@ export function serializeEnchantmentsSig(rawList) {
 // ======================================================
 export function getItemEnchantCategory(cfg) {
     if (!cfg) return null;
+    if (cfg.isBook === true || cfg.name === "book") return "book";
+    if (cfg.isEnchantedBook === true || cfg.name === "enchanted_book") return "enchanted_book";
     if (cfg.isArmor === true) {
         if (cfg.armorSlot === 0) return "helmet";
         if (cfg.armorSlot === 1) return "chestplate";
@@ -358,6 +360,7 @@ export function getItemEnchantCategory(cfg) {
 
 export function getItemEnchantability(cfg) {
     if (!cfg) return 0;
+    if (cfg.isBook === true || cfg.name === "book") return 1;
     const name = String(cfg.name || "").toLowerCase();
     if (cfg.isArmor === true) {
         if (name.startsWith("golden_")) return 25;
@@ -440,9 +443,10 @@ function areEnchantmentsCompatible(defA, defB) {
 
 function buildApplicableCandidates(category, modifiedLevel) {
     const out = [];
+    const isBook = (category === "book");
     for (let i = 0; i < ENCHANTMENT_LIST.length; i++) {
         const def = ENCHANTMENT_LIST[i];
-        if (!def.categories.includes(category)) continue;
+        if (!isBook && !def.categories.includes(category)) continue;
         for (let lv = def.maxLevel; lv >= 1; lv--) {
             if (modifiedLevel >= def.minCost(lv) && modifiedLevel <= def.maxCost(lv)) {
                 out.push({ def, level: lv, weight: def.weight });
@@ -490,6 +494,11 @@ function rollEnchantmentsForSlot(category, enchantability, baseCost, rng) {
         if (!extra) break;
         chosen.push(extra);
         remLevel = Math.floor(remLevel / 2);
+    }
+
+    // Java Edition 1.10 準拠: 本に複数エンチャントが付いた場合はランダムに1つ減らす
+    if (category === "book" && chosen.length > 1) {
+        chosen.splice(rng.nextInt(chosen.length), 1);
     }
 
     return chosen.map((c) => ({ id: c.def.id, level: c.level }));
@@ -610,4 +619,239 @@ export function applyFortuneOreCount(baseCount, fortuneLevel) {
     const roll = ((Math.random() * (lv + 2)) | 0) - 1;
     const mult = roll > 0 ? (roll + 1) : 1;
     return baseCount * mult;
+}
+
+// ======================================================
+// 金床 (Anvil) 合成・修繕・リネーム計算エンジン (Java Edition 1.10 ContainerRepair 準拠)
+// ======================================================
+
+/**
+ * 2つのアイテムが同じスタックへ合体可能か判定（エンチャント・カスタム名・作業ペナルティ不一致は合体不可）
+ */
+export function isItemStackableWith(itemA, itemB) {
+    if (!itemA || !itemB || itemA.key !== itemB.key) return false;
+    if (hasEnchantments(itemA) || hasEnchantments(itemB)) return false;
+    const nameA = (typeof itemA.customName === "string") ? itemA.customName : "";
+    const nameB = (typeof itemB.customName === "string") ? itemB.customName : "";
+    if (nameA !== nameB) return false;
+    const rcA = Number.isInteger(itemA.repairCost) ? itemA.repairCost : 0;
+    const rcB = Number.isInteger(itemB.repairCost) ? itemB.repairCost : 0;
+    return rcA === rcB;
+}
+
+/**
+ * 装備の材質名から金床修理に使用できる素材キー配列を返す
+ */
+export function getAnvilRepairMaterialKeys(cfg) {
+    if (!cfg || !cfg.name) return null;
+    const maxDur = Number.isInteger(cfg.maxDurability) ? cfg.maxDurability : 0;
+    if (maxDur <= 0) return null;
+    const n = String(cfg.name).toLowerCase();
+    if (n.startsWith("wooden_")) return ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"];
+    if (n.startsWith("stone_")) return ["COBBLE_STONE"];
+    if (n.startsWith("iron_")) return ["IRON_INGOT"];
+    if (n.startsWith("golden_")) return ["GOLD_INGOT"];
+    if (n.startsWith("diamond_")) return ["DIAMOND"];
+    if (n.startsWith("leather_")) return ["LEATHER"];
+    return null;
+}
+
+function getAnvilEnchantMultiplier(weight, isFromBook = false) {
+    let base = 8;               // Very Rare
+    if (weight >= 10) base = 1; // Common
+    else if (weight >= 5) base = 2; // Uncommon
+    else if (weight >= 2) base = 4; // Rare
+    return isFromBook ? Math.max(1, Math.floor(base / 2)) : base;
+}
+
+/**
+ * Java Edition 1.10 ContainerRepair#updateRepairOutput 準拠:
+ * 左スロット＋右スロット＋変更後の名前から、結果アイテム・必要経験値レベル・右スロット消費個数を算出する
+ */
+export function computeAnvilResult(leftItem, rightItem, rawRenameText, getCfgByKey, isCreative = false) {
+    if (!leftItem || !leftItem.key || leftItem.count <= 0) return null;
+    const leftCfg = typeof getCfgByKey === "function" ? getCfgByKey(leftItem.key) : null;
+    if (!leftCfg) return null;
+
+    const baseName = String(leftCfg.name || leftItem.key);
+    const curCustomName = (typeof leftItem.customName === "string") ? leftItem.customName : "";
+    const curDisplayName = curCustomName || baseName;
+    const trimmedRename = (typeof rawRenameText === "string") ? rawRenameText.trim().slice(0, 35) : "";
+    const isRenaming = (trimmedRename.length > 0 && trimmedRename !== curDisplayName) ||
+        (trimmedRename.length === 0 && curCustomName.length > 0);
+    const nextCustomName = isRenaming
+        ? ((trimmedRename.length > 0 && trimmedRename !== baseName) ? trimmedRename : "")
+        : curCustomName;
+
+    const leftMaxDur = Number.isInteger(leftCfg.maxDurability) ? leftCfg.maxDurability : 0;
+    let outDur = leftMaxDur > 0
+        ? (Number.isInteger(leftItem.durability) ? leftItem.durability : leftMaxDur)
+        : null;
+
+    const leftPriorCost = Number.isInteger(leftItem.repairCost) && leftItem.repairCost > 0 ? leftItem.repairCost : 0;
+    const rightPriorCost = (rightItem && Number.isInteger(rightItem.repairCost) && rightItem.repairCost > 0) ? rightItem.repairCost : 0;
+    const baseWorkCost = leftPriorCost + (rightItem ? rightPriorCost : 0);
+
+    let actionCost = 0;
+    let renameCost = 0;
+    let materialConsumeCount = 0;
+    let modified = false;
+
+    const outEnchMap = new Map();
+    if (Array.isArray(leftItem.enchantments)) {
+        for (let i = 0; i < leftItem.enchantments.length; i++) {
+            const e = leftItem.enchantments[i];
+            if (e && ENCHANTMENTS[e.id]) outEnchMap.set(e.id, e.level | 0);
+        }
+    }
+
+    if (rightItem && rightItem.key && rightItem.count > 0) {
+        if (leftItem.count > 1) return null; // 複数スタックの合成は不可（単一リネームのみ可）
+
+        const rightCfg = typeof getCfgByKey === "function" ? getCfgByKey(rightItem.key) : null;
+        const isLeftBook = !!(leftCfg.isEnchantedBook === true || leftCfg.name === "enchanted_book");
+        const isRightBook = !!(
+            rightCfg &&
+            (rightCfg.isEnchantedBook === true || rightCfg.name === "enchanted_book") &&
+            Array.isArray(rightItem.enchantments) &&
+            rightItem.enchantments.length > 0
+        );
+        const repairMats = getAnvilRepairMaterialKeys(leftCfg);
+        const isMaterialRepair = !!(repairMats && repairMats.includes(rightItem.key) && leftMaxDur > 0);
+        const isSameItemCombine = (rightItem.key === leftItem.key && leftMaxDur > 0);
+
+        if (isMaterialRepair) {
+            if (outDur >= leftMaxDur) return null;
+            const unitHeal = Math.max(1, Math.floor(leftMaxDur / 4));
+            let needHeal = leftMaxDur - outDur;
+            let used = 0;
+            while (needHeal > 0 && used < rightItem.count) {
+                outDur = Math.min(leftMaxDur, outDur + unitHeal);
+                needHeal = leftMaxDur - outDur;
+                used++;
+                actionCost += 1;
+            }
+            if (used <= 0) return null;
+            materialConsumeCount = used;
+            modified = true;
+        } else if (isSameItemCombine || isRightBook) {
+            if (isSameItemCombine && !isLeftBook) {
+                const rightDur = Number.isInteger(rightItem.durability) ? rightItem.durability : leftMaxDur;
+                if (outDur < leftMaxDur) {
+                    const bonus = Math.floor(leftMaxDur * 0.12);
+                    const nextDur = Math.min(leftMaxDur, outDur + rightDur + bonus);
+                    if (nextDur > outDur) {
+                        outDur = nextDur;
+                        actionCost += 2;
+                        modified = true;
+                    }
+                }
+            }
+
+            // エンチャント合成（装備＋同装備 / 装備＋エンチャントの本 / エンチャントの本＋本）
+            if (Array.isArray(rightItem.enchantments) && rightItem.enchantments.length > 0) {
+                const leftCategory = getItemEnchantCategory(leftCfg);
+                let anyCompatible = false;
+                let anyIncompatible = false;
+
+                for (let i = 0; i < rightItem.enchantments.length; i++) {
+                    const rEnch = rightItem.enchantments[i];
+                    const rDef = rEnch ? ENCHANTMENTS[rEnch.id] : null;
+                    if (!rDef) continue;
+
+                    const curLv = outEnchMap.get(rDef.id) || 0;
+                    const rLv = Math.max(1, Math.min(rDef.maxLevel, rEnch.level | 0));
+                    const nextLv = (curLv === rLv) ? Math.min(rDef.maxLevel, rLv + 1) : Math.max(curLv, rLv);
+
+                    // 本＋本は全て許可、装備＋本は対応カテゴリのみ（クリエイティブ時は任意装備へ付与可）
+                    let compatible = isLeftBook || isCreative || !!(leftCategory && leftCategory !== "book" && rDef.categories.includes(leftCategory));
+                    if (compatible) {
+                        for (const existingId of outEnchMap.keys()) {
+                            if (existingId === rDef.id) continue;
+                            const eDef = ENCHANTMENTS[existingId];
+                            if (eDef && eDef.conflictGroup && rDef.conflictGroup && eDef.conflictGroup === rDef.conflictGroup) {
+                                compatible = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!compatible) {
+                        anyIncompatible = true;
+                        actionCost += 1;
+                        continue;
+                    }
+
+                    anyCompatible = true;
+                    if (nextLv > curLv) {
+                        outEnchMap.set(rDef.id, nextLv);
+                        modified = true;
+                    }
+                    actionCost += nextLv * getAnvilEnchantMultiplier(rDef.weight, isRightBook);
+                }
+
+                if (anyIncompatible && !anyCompatible && !modified) {
+                    return null;
+                }
+            }
+
+            if (!modified && !isRenaming) return null;
+            materialConsumeCount = 1;
+        } else {
+            return null;
+        }
+    }
+
+    if (isRenaming) {
+        renameCost = 1;
+        actionCost += renameCost;
+        modified = true;
+    }
+
+    if (!modified) return null;
+
+    let totalCost = baseWorkCost + actionCost;
+    // Java 1.10 準拠: リネーム単体作業は最大 39 レベルにキャップ（Too Expensive を回避）
+    if (renameCost > 0 && renameCost === actionCost && totalCost >= 40) {
+        totalCost = 39;
+    }
+    if (totalCost <= 0) totalCost = 1;
+
+    const tooExpensive = (!isCreative && totalCost >= 40);
+
+    let nextPriorCost = leftPriorCost;
+    if (rightItem && rightItem.key && rightItem.count > 0) {
+        nextPriorCost = Math.max(leftPriorCost, rightPriorCost) * 2 + 1;
+    } else if (!isRenaming) {
+        nextPriorCost = leftPriorCost * 2 + 1;
+    }
+
+    const outEnchList = [];
+    for (const [id, level] of outEnchMap.entries()) {
+        outEnchList.push({ id, level });
+    }
+
+    const resultItem = {
+        key: leftItem.key,
+        count: leftItem.count
+    };
+    if (leftMaxDur > 0 && outDur !== null) {
+        resultItem.durability = outDur;
+    }
+    if (outEnchList.length > 0) {
+        resultItem.enchantments = outEnchList;
+    }
+    if (nextCustomName) {
+        resultItem.customName = nextCustomName;
+    }
+    if (nextPriorCost > 0) {
+        resultItem.repairCost = nextPriorCost;
+    }
+
+    return {
+        resultItem,
+        levelCost: totalCost,
+        materialConsumeCount,
+        tooExpensive
+    };
 }

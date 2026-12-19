@@ -150,7 +150,11 @@ const TOOL_AND_MATERIAL_DEFS = {
     BOWL: makeMaterialItem("bowl", "textures/items/bowl.png"),
     SUGAR: makeMaterialItem("sugar", "textures/items/sugar.png"),
     PAPER: makeMaterialItem("paper", "textures/items/paper.png"),
-    BOOK: makeMaterialItem("book", "textures/items/book_normal.png"),
+    BOOK: makeMaterialItem("book", "textures/items/book_normal.png", { isBook: true }),
+    ENCHANTED_BOOK: makeMaterialItem("enchanted_book", "textures/items/book_enchanted.png", {
+        isEnchantedBook: true,
+        maxStackSize: 1
+    }),
     // --- Java Edition / Beta 1.8 準拠 食料 (nutrition, saturationModifier) ---
     APPLE: makeFoodItem("apple", "textures/items/apple.png", 4, 0.3),
     GOLDEN_APPLE: makeFoodItem("golden_apple", "textures/items/apple_golden.png", 4, 1.2, {

@@ -28,13 +28,21 @@ self.onmessage = function (e) {
     if (msg.type === "init") {
         opacityByRaw = new Uint8Array(msg.opacityByRaw);
         emissionByRaw = new Uint8Array(msg.emissionByRaw);
-        lightGen = -1;
+        lightGen = (msg.gen !== undefined) ? (msg.gen | 0) : -1;
+        hasLightCenter = false;
+        return;
+    }
+
+    if (msg.type === "resetGen") {
+        lightGen = (msg.gen !== undefined) ? (msg.gen | 0) : -1;
         hasLightCenter = false;
         return;
     }
 
     if (msg.type === "center") {
-        lightGen = msg.gen | 0;
+        const nextGen = msg.gen | 0;
+        if (lightGen >= 0 && nextGen < lightGen) return;
+        lightGen = nextGen;
         lightCenterCx = msg.pCx | 0;
         lightCenterCz = msg.pCz | 0;
         lightMaxR2 = Number(msg.maxRetainR2) || 0;
@@ -43,7 +51,11 @@ self.onmessage = function (e) {
     }
 
     if (msg.type === "compute") {
-        if (hasLightCenter && msg.gen === lightGen) {
+        if (!opacityByRaw || !emissionByRaw || (lightGen >= 0 && (msg.gen | 0) !== lightGen)) {
+            self.postMessage({ type: "cancelled", gen: msg.gen, key: msg.key });
+            return;
+        }
+        if (hasLightCenter && (msg.gen | 0) === lightGen) {
             const dx = (msg.cx | 0) - lightCenterCx;
             const dz = (msg.cz | 0) - lightCenterCz;
             if ((dx * dx + dz * dz) > lightMaxR2) {

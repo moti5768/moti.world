@@ -735,6 +735,25 @@ export function createRecipeEngine(deps) {
             }
         }
 
+        // 18.5. 紙・本（recipes.json に未登録の場合のみ Java Edition 準拠で自動補完）
+        if (!recipes.some((r) => r.result.key === "PAPER")) {
+            if (registerRecipe({
+                id: "builtin_paper",
+                type: "crafting_shaped",
+                pattern: ["RRR"],
+                key: { R: "SUGAR_CANE" },
+                result: { key: "PAPER", count: 3 }
+            })) added++;
+        }
+        if (!recipes.some((r) => r.result.key === "BOOK")) {
+            if (registerRecipe({
+                id: "builtin_book",
+                type: "crafting_shapeless",
+                ingredients: ["PAPER", "PAPER", "PAPER", "LEATHER"],
+                result: { key: "BOOK", count: 1 }
+            })) added++;
+        }
+
         // 19. エンチャント台・ジュークボックス・石レンガ・フラワーポット（Java Edition 準拠）
         const extraBlockRecipes = [
             {
@@ -743,6 +762,13 @@ export function createRecipeEngine(deps) {
                 pattern: [" B ", "DOD", "OOO"],
                 key: { B: "BOOK", D: "DIAMOND", O: "OBSIDIAN" },
                 result: { key: "ENCHANTING_TABLE", count: 1 }
+            },
+            {
+                id: "builtin_anvil",
+                type: "crafting_shaped",
+                pattern: ["BBB", " I ", "III"],
+                key: { B: "IRON_BLOCK", I: "IRON_INGOT" },
+                result: { key: "ANVIL", count: 1 }
             },
             {
                 id: "builtin_jukebox",

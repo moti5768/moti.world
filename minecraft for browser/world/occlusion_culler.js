@@ -313,7 +313,7 @@ export function createOcclusionCuller(deps) {
             _usingFallback = true;
             _prevVisibleChunks.length = 0;
             _prevVisibleSections.length = 0;
-            fallbackFrustumOnly(loadedChunks, startCx, startCz);
+            fallbackFrustumOnly(loadedChunks);
             _lastSceneVersion = _sceneVersion;
             _lastChunkCount = chunkCount;
             _lastRenderDist = renderDistance;
@@ -338,7 +338,7 @@ export function createOcclusionCuller(deps) {
             _usingFallback = true;
             _prevVisibleChunks.length = 0;
             _prevVisibleSections.length = 0;
-            fallbackFrustumOnly(loadedChunks, startCx, startCz);
+            fallbackFrustumOnly(loadedChunks);
             return stats;
         }
 

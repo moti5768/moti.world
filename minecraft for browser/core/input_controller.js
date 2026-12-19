@@ -81,6 +81,7 @@ export function createInputController(deps) {
         setJumpRequest,
         addLookDelta,
         onInteractBlock,
+        onPickBlock = null,
         onPlaceRelease = null,
         onTapAttackEntity = null,
         isRightHoldUseMode = null,
@@ -611,8 +612,14 @@ export function createInputController(deps) {
         const renderer = getRenderer();
         if (!renderer || !isGameplayInputActive() || document.pointerLockElement !== renderer.domElement) return;
 
-        if (event.button === 0) startInteraction("destroy", "left");
-        else if (event.button === 2) startInteraction("place", "right");
+        if (event.button === 0) {
+            startInteraction("destroy", "left");
+        } else if (event.button === 1) {
+            event.preventDefault();
+            if (typeof onPickBlock === "function") onPickBlock();
+        } else if (event.button === 2) {
+            startInteraction("place", "right");
+        }
     }
 
     // --- タブ切り替え・フォーカス喪失保護 ---

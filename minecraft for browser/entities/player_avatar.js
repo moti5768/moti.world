@@ -1,6 +1,8 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { createPlayerMesh, loadPlayerHeldItemVisual } from './mob_registry.js';
+import { getItemGlintMaterial, getMaskedItemGlintMaterial } from '../blocks/enchant_glint.js';
+import { hasEnchantments } from '../world/enchantment_engine.js';
 
 /* ======================================================
    【プレイヤー 3D 全身アバター管理】(entities/player_avatar.js)
@@ -67,15 +69,18 @@ export function createPlayerAvatar(deps) {
     const _heldCenter = new THREE.Vector3();
     const _heldSize = new THREE.Vector3();
     const _armorKeysTmp = ["", "", "", ""];
+    const _armorEnchTmp = [false, false, false, false];
     const _avatarLightRgb = { r: 0.85, g: 0.85, b: 0.85 };
 
     let heldBlockId = -1;
+    let heldIsEnchanted = false;
     let heldBuildToken = 0;
     let heldMode = "none"; // "none" | "block3d" | "item2d"
     let heldBlockGeom = null;
     let heldLastLightCell = -1;
     let held2DMat = null;
     let held2DMesh = null;
+    let heldGlintMesh = null;
     let heldItemCfg = null;
     let appliedAvatarBowTex = "";
     let held2DIsLightSource = false;
@@ -104,6 +109,7 @@ export function createPlayerAvatar(deps) {
             held2DMat = null;
         }
         held2DMesh = null;
+        heldGlintMesh = null;
         heldItemCfg = null;
         appliedAvatarBowTex = "";
         heldMode = "none";
@@ -212,12 +218,16 @@ export function createPlayerAvatar(deps) {
             const itemMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
             itemMesh.visible = false;
             itemMesh.userData.ownsGeometry = true;
+            const glintMesh = new THREE.Mesh(itemMesh.geometry, getItemGlintMaterial());
+            glintMesh.visible = false;
+            itemMesh.add(glintMesh);
             holder.add(itemMesh);
             heldAnchor.add(holder);
 
             heldMode = "item2d";
             held2DMat = mat;
             held2DMesh = itemMesh;
+            heldGlintMesh = glintMesh;
             heldItemCfg = cfg;
             appliedAvatarBowTex = iconSpec.texture || "";
             held2DIsLightSource = !!(cfg.lightLevel > 0 || cfg.isLightSource);
@@ -239,6 +249,11 @@ export function createPlayerAvatar(deps) {
                     itemMesh.userData.ownsGeometry = false;
                 }
                 itemMesh.geometry = entry.geometry;
+                if (heldGlintMesh === glintMesh) {
+                    glintMesh.geometry = entry.geometry;
+                    glintMesh.material = getMaskedItemGlintMaterial(entry.texture);
+                    glintMesh.visible = heldIsEnchanted;
+                }
                 held2DMat.map = entry.texture;
                 held2DMat.needsUpdate = true;
                 itemMesh.visible = true;
@@ -264,6 +279,10 @@ export function createPlayerAvatar(deps) {
         _heldBox.getSize(_heldSize);
         bMesh.position.sub(_heldCenter);
 
+        const glintMesh = new THREE.Mesh(geom, getItemGlintMaterial());
+        glintMesh.visible = heldIsEnchanted;
+        bMesh.add(glintMesh);
+
         const maxDim = Math.max(_heldSize.x, _heldSize.y, _heldSize.z, 1.0);
         const holder = new THREE.Group();
         holder.add(bMesh);
@@ -276,6 +295,7 @@ export function createPlayerAvatar(deps) {
         heldAnchor.add(holder);
         heldMode = "block3d";
         heldBlockGeom = geom;
+        heldGlintMesh = glintMesh;
         heldLastLightCell = -1;
     }
 
@@ -309,6 +329,11 @@ export function createPlayerAvatar(deps) {
                     targetMesh.userData.ownsGeometry = false;
                 }
                 targetMesh.geometry = entry.geometry;
+                if (heldGlintMesh) {
+                    heldGlintMesh.geometry = entry.geometry;
+                    heldGlintMesh.material = getMaskedItemGlintMaterial(entry.texture);
+                    heldGlintMesh.visible = heldIsEnchanted;
+                }
                 held2DMat.map = entry.texture;
                 held2DMat.needsUpdate = true;
                 targetMesh.visible = true;
@@ -322,8 +347,9 @@ export function createPlayerAvatar(deps) {
         for (let i = 0; i < 4; i++) {
             const slot = playerData.getArmorSlot(i);
             _armorKeysTmp[i] = (slot && slot.key) ? slot.key : "";
+            _armorEnchTmp[i] = !!(slot && hasEnchantments(slot));
         }
-        mesh.userData.setArmorKeys(_armorKeysTmp);
+        mesh.userData.setArmorKeys(_armorKeysTmp, _armorEnchTmp);
     }
 
     function reset(initialYaw = 0) {
@@ -338,7 +364,7 @@ export function createPlayerAvatar(deps) {
         heldBlockId = -1;
         clearHeldVisual();
         if (typeof mesh.userData.setArmorKeys === "function") {
-            mesh.userData.setArmorKeys(["", "", "", ""]);
+            mesh.userData.setArmorKeys(["", "", "", ""], [false, false, false, false]);
         }
         mesh.visible = false;
     }
@@ -427,7 +453,17 @@ export function createPlayerAvatar(deps) {
             }
         }
 
+        const pDataForHeld = getPlayerData();
+        const heldSlot = (pDataForHeld && typeof pDataForHeld.getSlot === "function" && pDataForHeld.data)
+            ? pDataForHeld.getSlot(pDataForHeld.data.selectedItemSlot)
+            : null;
+        const nextHeldEnch = !!(heldSlot && (hasEnchantments(heldSlot) || heldSlot.key === "ENCHANTED_BOOK"));
+        heldIsEnchanted = nextHeldEnch;
+
         syncHeldItem(getActiveBlockType());
+        if (heldGlintMesh) {
+            heldGlintMesh.visible = heldIsEnchanted && (heldMode === "block3d" || (!!held2DMesh && held2DMesh.visible));
+        }
         syncArmorVisual();
 
         const t = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);

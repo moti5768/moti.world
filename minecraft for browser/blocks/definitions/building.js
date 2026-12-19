@@ -373,6 +373,13 @@ registerPlacementRule("horizontal_facing_opposite", (cfg, camDir) => {
     return setBlockStateProp(cfg.id, 0, "facing", FACING_4[facingIdx]);
 });
 
+// 金床の配置ルール（Java Edition 1.10 BlockAnvil 準拠: 視線の90度回転で横長に設置）
+registerPlacementRule("anvil", (cfg, camDir) => {
+    const facingIdx = (getHorizontalFacingIdx(camDir) + 1) & 3;
+    let meta = setBlockStateProp(cfg.id, 0, "facing", FACING_4[facingIdx]);
+    return setBlockStateProp(cfg.id, meta, "damage", "intact");
+});
+
 // フラワーポットに植えられる植物一覧（インデックス 0..18 が geometry_builders.js と完全一致）
 export const FLOWER_POT_ENTRIES = Object.freeze([
     { state: "empty", key: null, texture: "textures/blocks/flower_pot.png" },
@@ -512,6 +519,69 @@ defineBlocks({
         onInteract: ({ x, y, z, openEnchantingTable }) => {
             if (typeof openEnchantingTable === "function") {
                 openEnchantingTable({ x, y, z });
+                return "consumed";
+            }
+            return null;
+        }
+    },
+    ANVIL: {
+        name: "anvil",
+        creativeTab: "functional",
+        hardness: 5.0,
+        blastResistance: 1200.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        isFallingBlock: true,
+        isAnvil: true,
+        properties: {
+            facing: FACING_4,
+            damage: ["intact", "chipped", "damaged"]
+        },
+        defaultState: { facing: "north", damage: "intact" },
+        previewState: { facing: "east", damage: "intact" },
+        placementRule: "anvil",
+        shapeMode: "raw",
+        geometryType: "anvil",
+        collision: true,
+        customCollision: () => getCustomCollision("anvil"),
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        hasStateMaterials: true,
+        textures: {
+            top: "textures/blocks/anvil_top_damaged_0.png",
+            bottom: "textures/blocks/anvil_base.png",
+            side: "textures/blocks/anvil_base.png"
+        },
+        stateVariants: {
+            "damage=intact": {
+                textures: {
+                    top: "textures/blocks/anvil_top_damaged_0.png",
+                    bottom: "textures/blocks/anvil_base.png",
+                    side: "textures/blocks/anvil_base.png"
+                }
+            },
+            "damage=chipped": {
+                textures: {
+                    top: "textures/blocks/anvil_top_damaged_1.png",
+                    bottom: "textures/blocks/anvil_base.png",
+                    side: "textures/blocks/anvil_base.png"
+                }
+            },
+            "damage=damaged": {
+                textures: {
+                    top: "textures/blocks/anvil_top_damaged_2.png",
+                    bottom: "textures/blocks/anvil_base.png",
+                    side: "textures/blocks/anvil_base.png"
+                }
+            }
+        },
+        fallbackTexture: "textures/blocks/iron_block.png",
+        onInteract: ({ x, y, z, openAnvil }) => {
+            if (typeof openAnvil === "function") {
+                openAnvil({ x, y, z });
                 return "consumed";
             }
             return null;

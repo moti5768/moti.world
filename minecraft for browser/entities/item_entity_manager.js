@@ -2,6 +2,8 @@
 import * as THREE from '../build/three.module.js';
 import { getRawBlockId } from '../blockstate.js';
 import { FALLBACK_2D_ITEM_GEO, loadExtruded2DItem } from '../blocks/item_2d_mesh.js';
+import { getItemGlintMaterial, getMaskedItemGlintMaterial } from '../blocks/enchant_glint.js';
+import { cloneEnchantments, hasEnchantments } from '../world/enchantment_engine.js';
 
 /* ======================================================
    【ドロップアイテム管理エンジン】(entities/item_entity_manager.js)
@@ -142,8 +144,11 @@ export function createItemEntityManager(deps) {
         const spinGroup = new THREE.Group();
         root.add(spinGroup);
 
+        const hasGlint = hasEnchantments(ent) || cfg.isEnchantedBook === true;
+
         ent.mesh = root;
         ent.spinGroup = spinGroup;
+        ent.glintMesh = null;
         ent.isLightSource = !!(cfg.lightLevel > 0 || cfg.isLightSource);
         ent.ownedGeom = null;
         ent.ownedMat = null;
@@ -170,6 +175,12 @@ export function createItemEntityManager(deps) {
             const maxDim = Math.max(_tmpSize.x, _tmpSize.y, _tmpSize.z, 1.0);
             const holder = new THREE.Group();
             holder.add(mesh);
+            if (hasGlint) {
+                const glintMesh = new THREE.Mesh(geom, getItemGlintMaterial());
+                glintMesh.position.copy(mesh.position);
+                holder.add(glintMesh);
+                ent.glintMesh = glintMesh;
+            }
             const dropScale = (typeof cfg.dropScale === "number" && cfg.dropScale > 0) ? cfg.dropScale : 0.25;
             holder.scale.setScalar(dropScale / maxDim);
 
@@ -194,6 +205,16 @@ export function createItemEntityManager(deps) {
             mesh.scale.setScalar(0.5);
             spinGroup.add(mesh);
 
+            let glintMesh = null;
+            if (hasGlint) {
+                glintMesh = new THREE.Mesh(FALLBACK_2D_ITEM_GEO, getItemGlintMaterial());
+                glintMesh.scale.setScalar(0.5);
+                // 押し出しシルエット確定まで非表示にして四角いフラッシュを防止
+                glintMesh.visible = false;
+                spinGroup.add(glintMesh);
+                ent.glintMesh = glintMesh;
+            }
+
             ent.mode = "item2d";
             ent.ownedMat = mat;
             ent.tintColor.setHex(resolve2DTintHex(cfg, maskedMeta, false));
@@ -212,12 +233,21 @@ export function createItemEntityManager(deps) {
                     if (ent.disposed) return;
                     if (entry.failed || !entry.texture) {
                         spinGroup.remove(mesh);
+                        if (glintMesh) {
+                            spinGroup.remove(glintMesh);
+                            ent.glintMesh = null;
+                        }
                         mat.dispose();
                         ent.ownedMat = null;
                         if (cfg.geometryType !== "none") attach3D();
                         return;
                     }
                     mesh.geometry = entry.geometry;
+                    if (glintMesh) {
+                        glintMesh.geometry = entry.geometry;
+                        glintMesh.material = getMaskedItemGlintMaterial(entry.texture);
+                        glintMesh.visible = true;
+                    }
                     mat.map = entry.texture;
                     mat.needsUpdate = true;
                     ent.tintColor.setHex(resolve2DTintHex(cfg, maskedMeta, entry.isGrayscale));
@@ -245,6 +275,7 @@ export function createItemEntityManager(deps) {
             ent.ownedMat.dispose();
             ent.ownedMat = null;
         }
+        ent.glintMesh = null;
         ent.mesh = null;
         ent.spinGroup = null;
         ent.baseShades = null;
@@ -442,9 +473,18 @@ export function createItemEntityManager(deps) {
         const pickupDelay = (options && Number.isInteger(options.pickupDelay)) ? Math.max(0, options.pickupDelay) : 10;
         const age = (options && Number.isInteger(options.age)) ? Math.max(0, options.age) : 0;
 
+        const durability = (options && Number.isInteger(options.durability) && options.durability >= 0) ? options.durability : null;
+        const enchantments = (options && options.enchantments) ? cloneEnchantments(options.enchantments) : null;
+        const customName = (options && typeof options.customName === "string" && options.customName.length > 0) ? options.customName : "";
+        const repairCost = (options && Number.isInteger(options.repairCost) && options.repairCost > 0) ? options.repairCost : 0;
+
         const ent = {
             blockId: bid,
             count,
+            durability,
+            enchantments,
+            customName,
+            repairCost,
             x, y, z,
             prevX: x, prevY: y, prevZ: z,
             vx, vy, vz,
@@ -469,7 +509,7 @@ export function createItemEntityManager(deps) {
     /**
      * ブロック破壊時の標準ドロップ（ブロック中心付近から小さく跳ねる）
      */
-    function spawnBlockDrop(blockId, bx, by, bz, count = 1) {
+    function spawnBlockDrop(blockId, bx, by, bz, count = 1, itemMeta = null) {
         const ox = bx + 0.5 + (Math.random() - 0.5) * 0.3;
         const oy = by + 0.35 + (Math.random() - 0.5) * 0.15;
         const oz = bz + 0.5 + (Math.random() - 0.5) * 0.3;
@@ -478,14 +518,18 @@ export function createItemEntityManager(deps) {
             vy: 0.2,
             vz: (Math.random() - 0.5) * 0.16,
             count,
-            pickupDelay: 10
+            pickupDelay: 10,
+            durability: itemMeta?.durability ?? null,
+            enchantments: itemMeta?.enchantments ?? null,
+            customName: itemMeta?.customName || "",
+            repairCost: itemMeta?.repairCost || 0
         });
     }
 
     /**
      * プレイヤーの Q キー投げ捨て（Java Edition Player#drop 準拠: 40 ticks 回収猶予）
      */
-    function spawnPlayerThrow(blockId, eyeX, eyeY, eyeZ, dirX, dirY, dirZ, count = 1) {
+    function spawnPlayerThrow(blockId, eyeX, eyeY, eyeZ, dirX, dirY, dirZ, count = 1, itemMeta = null) {
         const spreadAngle = Math.random() * Math.PI * 2;
         const spreadMag = 0.02 * Math.random();
         return spawn(blockId, eyeX, eyeY - 0.3, eyeZ, {
@@ -493,7 +537,11 @@ export function createItemEntityManager(deps) {
             vy: dirY * 0.3 + 0.1 + (Math.random() - Math.random()) * 0.04,
             vz: dirZ * 0.3 + Math.sin(spreadAngle) * spreadMag,
             count,
-            pickupDelay: 40
+            pickupDelay: 40,
+            durability: itemMeta?.durability ?? null,
+            enchantments: itemMeta?.enchantments ?? null,
+            customName: itemMeta?.customName || "",
+            repairCost: itemMeta?.repairCost || 0
         });
     }
 
@@ -552,17 +600,26 @@ export function createItemEntityManager(deps) {
         if (Math.abs(ent.vy) < 0.001 && ent.onGround) ent.vy = 0;
     }
 
+    function canMergeDropItems(a, b) {
+        if (a.blockId !== b.blockId) return false;
+        if (a.durability !== null || b.durability !== null) return false;
+        if (hasEnchantments(a) || hasEnchantments(b)) return false;
+        if ((a.customName || "") !== (b.customName || "")) return false;
+        if ((a.repairCost || 0) !== (b.repairCost || 0)) return false;
+        return true;
+    }
+
     function tryMergeNearbyItems() {
         for (let i = items.length - 1; i >= 0; i--) {
             const a = items[i];
             if (!a) continue;
             const cfgA = blockConfigFastArray[a.blockId];
             const maxStack = (cfgA && Number.isInteger(cfgA.maxStackSize) && cfgA.maxStackSize > 0) ? cfgA.maxStackSize : MAX_STACK_SIZE;
-            if (a.count >= maxStack) continue;
+            if (a.count >= maxStack || hasEnchantments(a)) continue;
 
             for (let j = i - 1; j >= 0; j--) {
                 const b = items[j];
-                if (!b || b.blockId !== a.blockId || b.count >= maxStack) continue;
+                if (!b || b.count >= maxStack || !canMergeDropItems(a, b)) continue;
 
                 const dx = a.x - b.x;
                 const dy = a.y - b.y;
@@ -692,14 +749,20 @@ export function createItemEntityManager(deps) {
             const e = items[i];
             const key = idToKey(e.blockId);
             if (!key || key === "SKY") continue;
-            out.push({
+            const rec = {
                 key,
                 count: e.count,
                 Pos: [e.x, e.y, e.z],
                 Motion: [e.vx, e.vy, e.vz],
                 Age: e.age,
                 PickupDelay: e.pickupDelay
-            });
+            };
+            if (Number.isInteger(e.durability) && e.durability >= 0) rec.durability = e.durability;
+            const ench = cloneEnchantments(e.enchantments);
+            if (ench) rec.enchantments = ench;
+            if (e.customName) rec.customName = e.customName;
+            if (e.repairCost > 0) rec.repairCost = e.repairCost;
+            out.push(rec);
         }
         return out;
     }
@@ -718,7 +781,11 @@ export function createItemEntityManager(deps) {
                 vz: Array.isArray(s.Motion) ? s.Motion[2] : 0,
                 count: Number.isInteger(s.count) ? s.count : 1,
                 age: Number.isInteger(s.Age) ? s.Age : 0,
-                pickupDelay: Number.isInteger(s.PickupDelay) ? s.PickupDelay : 10
+                pickupDelay: Number.isInteger(s.PickupDelay) ? s.PickupDelay : 10,
+                durability: Number.isInteger(s.durability) ? s.durability : null,
+                enchantments: s.enchantments ?? null,
+                customName: s.customName || "",
+                repairCost: Number.isInteger(s.repairCost) ? s.repairCost : 0
             });
         }
     }

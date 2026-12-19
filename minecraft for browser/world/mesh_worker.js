@@ -2,6 +2,16 @@
 import { unpackSparseVoxels, unpackSparseLight } from './sparse_chunk.js';
 import { VIS_ALL, VIS_NONE, computeSectionVisibilityMaskRaw } from './vis_graph.js';
 import { blendBiomeArea24 } from '../biomes/biome_blender.js';
+import {
+    AO_BIT_BOTTOM,
+    AO_BIT_TOP,
+    FACE_FW,
+    LIQUID_HEIGHTS,
+    AO_CURVE,
+    computeFaceAOPackCore,
+    computeCustomVertexAOCore,
+    computeFaceSmoothLightsCore
+} from './mesher_core.js';
 
 /* ======================================================
    【新規チャンク メッシュ生成 Web Worker】(world/mesh_worker.js)
@@ -27,12 +37,6 @@ const FLAG_LEAVES = 1 << 4;
 const FLAG_SNOW_LAYER = 1 << 5;
 const FLAG_CROSS = 1 << 6;
 const FLAG_LIQUID = 1 << 7;
-const AO_BIT_BOTTOM = 1;
-const AO_BIT_TOP = 2;
-
-const FACE_FW = new Float32Array([0.8, 0.8, 1.0, 0.5, 0.65, 0.65]);
-const LIQUID_HEIGHTS = new Float32Array([0.0, 0.12, 0.22, 0.33, 0.44, 0.55, 0.66, 0.77, 0.88, 1.0]);
-const AO_CURVE = new Float32Array([0.58, 0.72, 0.86, 1.0]);
 
 // init でメインスレッドから受領する不変テーブル群
 let initialized = false;
@@ -105,6 +109,9 @@ function _isRawOpaqueWorker(raw) {
     return (rawFlags[raw] & FLAG_OPAQUE) !== 0;
 }
 
+const MAX_BATCH_POOL = 12;
+const MAX_POOLED_BATCH_VERTS = 8192;
+
 const _batchPool = [];
 let _matBatches = [];
 const _usedMatIds = [];
@@ -116,8 +123,8 @@ function acquireBatch() {
         b.iCount = 0;
         return b;
     }
-    const initV = 1024;
-    const initI = 1536;
+    const initV = 512;
+    const initI = 768;
     return {
         pos: new Float32Array(initV * 3),
         col: new Uint8Array(initV * 3),
@@ -190,7 +197,7 @@ function releaseUsedBatches() {
         if (b) {
             b.vCount = 0;
             b.iCount = 0;
-            if (_batchPool.length < 32 && b.vCap <= 32768) {
+            if (_batchPool.length < MAX_BATCH_POOL && b.vCap <= MAX_POOLED_BATCH_VERTS) {
                 _batchPool.push(b);
             }
             _matBatches[mid] = null;
@@ -263,41 +270,62 @@ function buildChunkInWorker(msg) {
 
     const borderH = (msg.borderH !== undefined) ? (msg.borderH | 0) : CH_H;
 
-    const voxPX = msg.voxPX ? new Uint16Array(msg.voxPX) : null;
-    const voxNX = msg.voxNX ? new Uint16Array(msg.voxNX) : null;
-    const voxPZ = msg.voxPZ ? new Uint16Array(msg.voxPZ) : null;
-    const voxNZ = msg.voxNZ ? new Uint16Array(msg.voxNZ) : null;
-    const voxCorners = msg.voxCorners ? new Uint16Array(msg.voxCorners) : null;
-    const cornerMask = msg.cornerMask | 0;
+    const borderVox = msg.borderVoxBuf ? new Uint16Array(msg.borderVoxBuf) : null;
+    const borderVoxMask = msg.borderVoxMask | 0;
+    const borderLight = msg.borderLightBuf ? new Uint8Array(msg.borderLightBuf) : null;
+    const borderLightMask = msg.borderLightMask | 0;
 
-    const lightPX = msg.lightPX ? new Uint8Array(msg.lightPX) : null;
-    const lightNX = msg.lightNX ? new Uint8Array(msg.lightNX) : null;
-    const lightPZ = msg.lightPZ ? new Uint8Array(msg.lightPZ) : null;
-    const lightNZ = msg.lightNZ ? new Uint8Array(msg.lightNZ) : null;
-    const lightCorners = msg.lightCorners ? new Uint8Array(msg.lightCorners) : null;
-    const lightCornerMask = msg.lightCornerMask | 0;
+    let offVoxPX = -1, offVoxNX = -1, offVoxPZ = -1, offVoxNZ = -1;
+    let offVoxC0 = -1, offVoxC1 = -1, offVoxC2 = -1, offVoxC3 = -1;
+    if (borderVox && borderH > 0) {
+        const stride2 = borderH * 32;
+        let off = 0;
+        if (borderVoxMask & 1) { offVoxPX = off; off += stride2; }
+        if (borderVoxMask & 2) { offVoxNX = off; off += stride2; }
+        if (borderVoxMask & 4) { offVoxPZ = off; off += stride2; }
+        if (borderVoxMask & 8) { offVoxNZ = off; off += stride2; }
+        if (borderVoxMask & 16) { offVoxC0 = off; off += borderH; }
+        if (borderVoxMask & 32) { offVoxC1 = off; off += borderH; }
+        if (borderVoxMask & 64) { offVoxC2 = off; off += borderH; }
+        if (borderVoxMask & 128) { offVoxC3 = off; off += borderH; }
+    }
+
+    let offLightPX = -1, offLightNX = -1, offLightPZ = -1, offLightNZ = -1;
+    let offLightC0 = -1, offLightC1 = -1, offLightC2 = -1, offLightC3 = -1;
+    if (borderLight && borderH > 0) {
+        const stride1 = borderH * 16;
+        let off = 0;
+        if (borderLightMask & 1) { offLightPX = off; off += stride1; }
+        if (borderLightMask & 2) { offLightNX = off; off += stride1; }
+        if (borderLightMask & 4) { offLightPZ = off; off += stride1; }
+        if (borderLightMask & 8) { offLightNZ = off; off += stride1; }
+        if (borderLightMask & 16) { offLightC0 = off; off += borderH; }
+        if (borderLightMask & 32) { offLightC1 = off; off += borderH; }
+        if (borderLightMask & 64) { offLightC2 = off; off += borderH; }
+        if (borderLightMask & 128) { offLightC3 = off; off += borderH; }
+    }
 
     function getRawPadded(x, y, z) {
         if (y < 0 || y >= CH_H) return 0;
         if (((x | z) & ~15) === 0) {
             return voxelData[y | (z << 8) | (x << 12)];
         }
-        if (y >= borderH) return 0;
+        if (y >= borderH || !borderVox) return 0;
         if ((z & ~15) === 0) {
-            if (x === 16 || x === 17) return voxPX ? voxPX[(((x - 16) << 4) | z) * borderH + y] : 0;
-            if (x === -1 || x === -2) return voxNX ? voxNX[(((x + 2) << 4) | z) * borderH + y] : 0;
+            if (x === 16 || x === 17) return offVoxPX >= 0 ? borderVox[offVoxPX + (((x - 16) << 4) | z) * borderH + y] : 0;
+            if (x === -1 || x === -2) return offVoxNX >= 0 ? borderVox[offVoxNX + (((x + 2) << 4) | z) * borderH + y] : 0;
             return 0;
         }
         if ((x & ~15) === 0) {
-            if (z === 16 || z === 17) return voxPZ ? voxPZ[((x << 1) | (z - 16)) * borderH + y] : 0;
-            if (z === -1 || z === -2) return voxNZ ? voxNZ[((x << 1) | (z + 2)) * borderH + y] : 0;
+            if (z === 16 || z === 17) return offVoxPZ >= 0 ? borderVox[offVoxPZ + ((x << 1) | (z - 16)) * borderH + y] : 0;
+            if (z === -1 || z === -2) return offVoxNZ >= 0 ? borderVox[offVoxNZ + ((x << 1) | (z + 2)) * borderH + y] : 0;
             return 0;
         }
-        if ((x === -1 || x === 16) && (z === -1 || z === 16) && voxCorners) {
-            const cIdx = (x === 16 ? 2 : 0) | (z === 16 ? 1 : 0);
-            if (((cornerMask >> cIdx) & 1) !== 0) {
-                return voxCorners[cIdx * borderH + y];
-            }
+        if ((x === -1 || x === 16) && (z === -1 || z === 16)) {
+            const cOff = (x === 16)
+                ? (z === 16 ? offVoxC3 : offVoxC2)
+                : (z === 16 ? offVoxC1 : offVoxC0);
+            if (cOff >= 0) return borderVox[cOff + y];
         }
         return 0;
     }
@@ -310,14 +338,16 @@ function buildChunkInWorker(msg) {
             return lightMap[ly | (lz << 8) | (lx << 12)];
         }
         if (ly >= borderH) return 0xF0;
-        if (lx === 16 && (lz & ~15) === 0 && lightPX) return lightPX[lz * borderH + ly];
-        if (lx === -1 && (lz & ~15) === 0 && lightNX) return lightNX[lz * borderH + ly];
-        if (lz === 16 && (lx & ~15) === 0 && lightPZ) return lightPZ[lx * borderH + ly];
-        if (lz === -1 && (lx & ~15) === 0 && lightNZ) return lightNZ[lx * borderH + ly];
-        if ((lx === -1 || lx === 16) && (lz === -1 || lz === 16) && lightCorners) {
-            const cIdx = (lx === 16 ? 2 : 0) | (lz === 16 ? 1 : 0);
-            if (((lightCornerMask >> cIdx) & 1) !== 0) {
-                return lightCorners[cIdx * borderH + ly];
+        if (borderLight) {
+            if (lx === 16 && (lz & ~15) === 0 && offLightPX >= 0) return borderLight[offLightPX + lz * borderH + ly];
+            if (lx === -1 && (lz & ~15) === 0 && offLightNX >= 0) return borderLight[offLightNX + lz * borderH + ly];
+            if (lz === 16 && (lx & ~15) === 0 && offLightPZ >= 0) return borderLight[offLightPZ + lx * borderH + ly];
+            if (lz === -1 && (lx & ~15) === 0 && offLightNZ >= 0) return borderLight[offLightNZ + lx * borderH + ly];
+            if ((lx === -1 || lx === 16) && (lz === -1 || lz === 16)) {
+                const cOff = (lx === 16)
+                    ? (lz === 16 ? offLightC3 : offLightC2)
+                    : (lz === 16 ? offLightC1 : offLightC0);
+                if (cOff >= 0) return borderLight[cOff + ly];
             }
         }
 
@@ -347,172 +377,7 @@ function buildChunkInWorker(msg) {
     }
 
     function computeFaceAOPack(faceIdx, x, y, z) {
-        let s0a, s0b, c0, s1a, s1b, c1, s2a, s2b, c2, s3a, s3b, c3;
-
-        if (rawAOBits && x > 0 && x < 15 && z > 0 && z < 15 && y > 0 && y < 255) {
-            const aoTbl = rawAOBits;
-            const baseIdx = y | (z << 8) | (x << 12);
-
-            if (faceIdx === 2) {
-                const c = baseIdx + 1;
-                const xm = (aoTbl[voxelData[c - STRIDE_X]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const xp = (aoTbl[voxelData[c + STRIDE_X]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const zm = (aoTbl[voxelData[c - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const zp = (aoTbl[voxelData[c + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : ((aoTbl[voxelData[c - STRIDE_X + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-                s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : ((aoTbl[voxelData[c + STRIDE_X + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-                s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : ((aoTbl[voxelData[c + STRIDE_X - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-                s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : ((aoTbl[voxelData[c - STRIDE_X - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-            } else if (faceIdx === 3) {
-                const c = baseIdx - 1;
-                const xm = (aoTbl[voxelData[c - STRIDE_X]] & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const xp = (aoTbl[voxelData[c + STRIDE_X]] & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const zm = (aoTbl[voxelData[c - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const zp = (aoTbl[voxelData[c + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0;
-                s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : ((aoTbl[voxelData[c - STRIDE_X - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : ((aoTbl[voxelData[c + STRIDE_X - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : ((aoTbl[voxelData[c + STRIDE_X + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : ((aoTbl[voxelData[c - STRIDE_X + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-            } else if (faceIdx === 0) {
-                const c = baseIdx + STRIDE_X;
-                const ym = (aoTbl[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const yp = (aoTbl[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const zmBits = aoTbl[voxelData[c - STRIDE_Z]];
-                const zpBits = aoTbl[voxelData[c + STRIDE_Z]];
-                const zmB = (zmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const zpB = (zpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const zmT = (zmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const zpT = (zpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
-                s0a = ym; s0b = zpB; c0 = (ym & zpB) ? 1 : ((aoTbl[voxelData[c - 1 + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s1a = ym; s1b = zmB; c1 = (ym & zmB) ? 1 : ((aoTbl[voxelData[c - 1 - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s2a = yp; s2b = zmT; c2 = (yp & zmT) ? 1 : ((aoTbl[voxelData[c + 1 - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-                s3a = yp; s3b = zpT; c3 = (yp & zpT) ? 1 : ((aoTbl[voxelData[c + 1 + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-            } else if (faceIdx === 1) {
-                const c = baseIdx - STRIDE_X;
-                const ym = (aoTbl[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const yp = (aoTbl[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const zmBits = aoTbl[voxelData[c - STRIDE_Z]];
-                const zpBits = aoTbl[voxelData[c + STRIDE_Z]];
-                const zmB = (zmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const zpB = (zpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const zmT = (zmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const zpT = (zpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
-                s0a = ym; s0b = zmB; c0 = (ym & zmB) ? 1 : ((aoTbl[voxelData[c - 1 - STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s1a = ym; s1b = zpB; c1 = (ym & zpB) ? 1 : ((aoTbl[voxelData[c - 1 + STRIDE_Z]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s2a = yp; s2b = zpT; c2 = (yp & zpT) ? 1 : ((aoTbl[voxelData[c + 1 + STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-                s3a = yp; s3b = zmT; c3 = (yp & zmT) ? 1 : ((aoTbl[voxelData[c + 1 - STRIDE_Z]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-            } else if (faceIdx === 4) {
-                const c = baseIdx + STRIDE_Z;
-                const xmBits = aoTbl[voxelData[c - STRIDE_X]];
-                const xpBits = aoTbl[voxelData[c + STRIDE_X]];
-                const xmB = (xmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const xpB = (xpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const xmT = (xmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const xpT = (xpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const ym = (aoTbl[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const yp = (aoTbl[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                s0a = xmB; s0b = ym; c0 = (xmB & ym) ? 1 : ((aoTbl[voxelData[c - STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s1a = xpB; s1b = ym; c1 = (xpB & ym) ? 1 : ((aoTbl[voxelData[c + STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s2a = xpT; s2b = yp; c2 = (xpT & yp) ? 1 : ((aoTbl[voxelData[c + STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-                s3a = xmT; s3b = yp; c3 = (xmT & yp) ? 1 : ((aoTbl[voxelData[c - STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-            } else {
-                const c = baseIdx - STRIDE_Z;
-                const xmBits = aoTbl[voxelData[c - STRIDE_X]];
-                const xpBits = aoTbl[voxelData[c + STRIDE_X]];
-                const xmB = (xmBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const xpB = (xpBits & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                const xmT = (xmBits & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const xpT = (xpBits & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const ym = (aoTbl[voxelData[c - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0;
-                const yp = (aoTbl[voxelData[c + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0;
-                s0a = xpB; s0b = ym; c0 = (xpB & ym) ? 1 : ((aoTbl[voxelData[c + STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s1a = xmB; s1b = ym; c1 = (xmB & ym) ? 1 : ((aoTbl[voxelData[c - STRIDE_X - 1]] & AO_BIT_TOP) !== 0 ? 1 : 0);
-                s2a = xmT; s2b = yp; c2 = (xmT & yp) ? 1 : ((aoTbl[voxelData[c - STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-                s3a = xpT; s3b = yp; c3 = (xpT & yp) ? 1 : ((aoTbl[voxelData[c + STRIDE_X + 1]] & AO_BIT_BOTTOM) !== 0 ? 1 : 0);
-            }
-
-            const ao0 = (s0a & s0b) ? 0 : (3 - (s0a + s0b + c0));
-            const ao1 = (s1a & s1b) ? 0 : (3 - (s1a + s1b + c1));
-            const ao2 = (s2a & s2b) ? 0 : (3 - (s2a + s2b + c2));
-            const ao3 = (s3a & s3b) ? 0 : (3 - (s3a + s3b + c3));
-            return ao0 | (ao1 << 2) | (ao2 << 4) | (ao3 << 6);
-        }
-
-        if (faceIdx === 2) {
-            const ny = y + 1;
-            const xm = isAOBlocked(x - 1, ny, z, AO_BIT_BOTTOM);
-            const xp = isAOBlocked(x + 1, ny, z, AO_BIT_BOTTOM);
-            const zm = isAOBlocked(x, ny, z - 1, AO_BIT_BOTTOM);
-            const zp = isAOBlocked(x, ny, z + 1, AO_BIT_BOTTOM);
-            s0a = xm; s0b = zp; c0 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1, AO_BIT_BOTTOM);
-            s1a = xp; s1b = zp; c1 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1, AO_BIT_BOTTOM);
-            s2a = xp; s2b = zm; c2 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1, AO_BIT_BOTTOM);
-            s3a = xm; s3b = zm; c3 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1, AO_BIT_BOTTOM);
-        } else if (faceIdx === 3) {
-            const ny = y - 1;
-            const xm = isAOBlocked(x - 1, ny, z, AO_BIT_TOP);
-            const xp = isAOBlocked(x + 1, ny, z, AO_BIT_TOP);
-            const zm = isAOBlocked(x, ny, z - 1, AO_BIT_TOP);
-            const zp = isAOBlocked(x, ny, z + 1, AO_BIT_TOP);
-            s0a = xm; s0b = zm; c0 = (xm & zm) ? 1 : isAOBlocked(x - 1, ny, z - 1, AO_BIT_TOP);
-            s1a = xp; s1b = zm; c1 = (xp & zm) ? 1 : isAOBlocked(x + 1, ny, z - 1, AO_BIT_TOP);
-            s2a = xp; s2b = zp; c2 = (xp & zp) ? 1 : isAOBlocked(x + 1, ny, z + 1, AO_BIT_TOP);
-            s3a = xm; s3b = zp; c3 = (xm & zp) ? 1 : isAOBlocked(x - 1, ny, z + 1, AO_BIT_TOP);
-        } else if (faceIdx === 0) {
-            const nx = x + 1;
-            const ym = isAOBlocked(nx, y - 1, z, AO_BIT_TOP);
-            const yp = isAOBlocked(nx, y + 1, z, AO_BIT_BOTTOM);
-            const zmB = isAOBlocked(nx, y, z - 1, AO_BIT_BOTTOM);
-            const zpB = isAOBlocked(nx, y, z + 1, AO_BIT_BOTTOM);
-            const zmT = isAOBlocked(nx, y, z - 1, AO_BIT_TOP);
-            const zpT = isAOBlocked(nx, y, z + 1, AO_BIT_TOP);
-            s0a = ym; s0b = zpB; c0 = (ym & zpB) ? 1 : isAOBlocked(nx, y - 1, z + 1, AO_BIT_TOP);
-            s1a = ym; s1b = zmB; c1 = (ym & zmB) ? 1 : isAOBlocked(nx, y - 1, z - 1, AO_BIT_TOP);
-            s2a = yp; s2b = zmT; c2 = (yp & zmT) ? 1 : isAOBlocked(nx, y + 1, z - 1, AO_BIT_BOTTOM);
-            s3a = yp; s3b = zpT; c3 = (yp & zpT) ? 1 : isAOBlocked(nx, y + 1, z + 1, AO_BIT_BOTTOM);
-        } else if (faceIdx === 1) {
-            const nx = x - 1;
-            const ym = isAOBlocked(nx, y - 1, z, AO_BIT_TOP);
-            const yp = isAOBlocked(nx, y + 1, z, AO_BIT_BOTTOM);
-            const zmB = isAOBlocked(nx, y, z - 1, AO_BIT_BOTTOM);
-            const zpB = isAOBlocked(nx, y, z + 1, AO_BIT_BOTTOM);
-            const zmT = isAOBlocked(nx, y, z - 1, AO_BIT_TOP);
-            const zpT = isAOBlocked(nx, y, z + 1, AO_BIT_TOP);
-            s0a = ym; s0b = zmB; c0 = (ym & zmB) ? 1 : isAOBlocked(nx, y - 1, z - 1, AO_BIT_TOP);
-            s1a = ym; s1b = zpB; c1 = (ym & zpB) ? 1 : isAOBlocked(nx, y - 1, z + 1, AO_BIT_TOP);
-            s2a = yp; s2b = zpT; c2 = (yp & zpT) ? 1 : isAOBlocked(nx, y + 1, z + 1, AO_BIT_BOTTOM);
-            s3a = yp; s3b = zmT; c3 = (yp & zmT) ? 1 : isAOBlocked(nx, y + 1, z - 1, AO_BIT_BOTTOM);
-        } else if (faceIdx === 4) {
-            const nz = z + 1;
-            const xmB = isAOBlocked(x - 1, y, nz, AO_BIT_BOTTOM);
-            const xpB = isAOBlocked(x + 1, y, nz, AO_BIT_BOTTOM);
-            const xmT = isAOBlocked(x - 1, y, nz, AO_BIT_TOP);
-            const xpT = isAOBlocked(x + 1, y, nz, AO_BIT_TOP);
-            const ym = isAOBlocked(x, y - 1, nz, AO_BIT_TOP);
-            const yp = isAOBlocked(x, y + 1, nz, AO_BIT_BOTTOM);
-            s0a = xmB; s0b = ym; c0 = (xmB & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz, AO_BIT_TOP);
-            s1a = xpB; s1b = ym; c1 = (xpB & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz, AO_BIT_TOP);
-            s2a = xpT; s2b = yp; c2 = (xpT & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz, AO_BIT_BOTTOM);
-            s3a = xmT; s3b = yp; c3 = (xmT & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz, AO_BIT_BOTTOM);
-        } else {
-            const nz = z - 1;
-            const xmB = isAOBlocked(x - 1, y, nz, AO_BIT_BOTTOM);
-            const xpB = isAOBlocked(x + 1, y, nz, AO_BIT_BOTTOM);
-            const xmT = isAOBlocked(x - 1, y, nz, AO_BIT_TOP);
-            const xpT = isAOBlocked(x + 1, y, nz, AO_BIT_TOP);
-            const ym = isAOBlocked(x, y - 1, nz, AO_BIT_TOP);
-            const yp = isAOBlocked(x, y + 1, nz, AO_BIT_BOTTOM);
-            s0a = xpB; s0b = ym; c0 = (xpB & ym) ? 1 : isAOBlocked(x + 1, y - 1, nz, AO_BIT_TOP);
-            s1a = xmB; s1b = ym; c1 = (xmB & ym) ? 1 : isAOBlocked(x - 1, y - 1, nz, AO_BIT_TOP);
-            s2a = xmT; s2b = yp; c2 = (xmT & yp) ? 1 : isAOBlocked(x - 1, y + 1, nz, AO_BIT_BOTTOM);
-            s3a = xpT; s3b = yp; c3 = (xpT & yp) ? 1 : isAOBlocked(x + 1, y + 1, nz, AO_BIT_BOTTOM);
-        }
-
-        const ao0 = (s0a & s0b) ? 0 : (3 - (s0a + s0b + c0));
-        const ao1 = (s1a & s1b) ? 0 : (3 - (s1a + s1b + c1));
-        const ao2 = (s2a & s2b) ? 0 : (3 - (s2a + s2b + c2));
-        const ao3 = (s3a & s3b) ? 0 : (3 - (s3a + s3b + c3));
-        return ao0 | (ao1 << 2) | (ao2 << 4) | (ao3 << 6);
+        return computeFaceAOPackCore(faceIdx, x, y, z, voxelData, rawAOBits, true, isAOBlocked);
     }
 
     function sampleOpenNeighborLight(x, y, z) {
@@ -534,60 +399,7 @@ function buildChunkInWorker(msg) {
     }
 
     function computeCustomVertexAO(x, y, z, vx, vy, vz, wdx, wdy, wdz, isStairs) {
-        const isOuter = (
-            (wdx > 0 && vx >= 0.999) || (wdx < 0 && vx <= 0.001) ||
-            (wdy > 0 && vy >= 0.999) || (wdy < 0 && vy <= 0.001) ||
-            (wdz > 0 && vz >= 0.999) || (wdz < 0 && vz <= 0.001)
-        );
-        const ox = (wdx !== 0) ? 0 : (vx <= 0.01 ? -1 : (vx >= 0.99 ? 1 : 0));
-        const oy = (wdy !== 0) ? 0 : (vy <= 0.01 ? -1 : (vy >= 0.99 ? 1 : 0));
-        const oz = (wdz !== 0) ? 0 : (vz <= 0.01 ? -1 : (vz >= 0.99 ? 1 : 0));
-
-        if (isOuter) {
-            const nx = x + wdx;
-            const ny = y + wdy;
-            const nz = z + wdz;
-            if (wdy !== 0) {
-                const mask = (wdy > 0) ? AO_BIT_BOTTOM : AO_BIT_TOP;
-                const s1 = (ox !== 0) ? isAOBlocked(nx + ox, ny, nz, mask) : 0;
-                const s2 = (oz !== 0) ? isAOBlocked(nx, ny, nz + oz, mask) : 0;
-                const c = (ox !== 0 && oz !== 0) ? ((s1 & s2) ? 1 : isAOBlocked(nx + ox, ny, nz + oz, mask)) : 0;
-                return (s1 & s2) ? 0 : (3 - (s1 + s2 + c));
-            }
-            const hMask = (vy <= 0.51) ? AO_BIT_BOTTOM : AO_BIT_TOP;
-            const vMask = (oy < 0) ? AO_BIT_TOP : AO_BIT_BOTTOM;
-            if (wdx !== 0) {
-                const s1 = (oy !== 0) ? isAOBlocked(nx, ny + oy, nz, vMask) : 0;
-                const s2 = (oz !== 0) ? isAOBlocked(nx, ny, nz + oz, hMask) : 0;
-                const c = (oy !== 0 && oz !== 0) ? ((s1 & s2) ? 1 : isAOBlocked(nx, ny + oy, nz + oz, vMask)) : 0;
-                return (s1 & s2) ? 0 : (3 - (s1 + s2 + c));
-            } else {
-                const s1 = (oy !== 0) ? isAOBlocked(nx, ny + oy, nz, vMask) : 0;
-                const s2 = (ox !== 0) ? isAOBlocked(nx + ox, ny, nz, hMask) : 0;
-                const c = (oy !== 0 && ox !== 0) ? ((s1 & s2) ? 1 : isAOBlocked(nx + ox, ny + oy, nz, vMask)) : 0;
-                return (s1 & s2) ? 0 : (3 - (s1 + s2 + c));
-            }
-        }
-
-        let occ = 0;
-        if (wdy !== 0) {
-            const sideMask = (wdy > 0) ? AO_BIT_TOP : AO_BIT_BOTTOM;
-            const s1 = (ox !== 0) ? isAOBlocked(x + ox, y, z, sideMask) : 0;
-            const s2 = (oz !== 0) ? isAOBlocked(x, y, z + oz, sideMask) : 0;
-            const c = (ox !== 0 && oz !== 0) ? ((s1 & s2) ? 1 : isAOBlocked(x + ox, y, z + oz, sideMask)) : 0;
-            occ = (s1 & s2) ? 3 : (s1 + s2 + c);
-            if (isStairs && ((vx > 0.45 && vx < 0.55) || (vz > 0.45 && vz < 0.55))) occ += 1;
-        } else {
-            const hMask = (vy <= 0.51) ? AO_BIT_BOTTOM : AO_BIT_TOP;
-            const vMask = (oy < 0) ? AO_BIT_TOP : AO_BIT_BOTTOM;
-            const s1 = (oy !== 0) ? isAOBlocked(x, y + oy, z, vMask) : 0;
-            const s2 = (wdx !== 0)
-                ? ((oz !== 0) ? isAOBlocked(x, y, z + oz, hMask) : 0)
-                : ((ox !== 0) ? isAOBlocked(x + ox, y, z, hMask) : 0);
-            occ = s1 + s2;
-            if (isStairs && vy > 0.45 && vy < 0.55) occ += 1;
-        }
-        return occ >= 3 ? 0 : (3 - occ);
+        return computeCustomVertexAOCore(x, y, z, vx, vy, vz, wdx, wdy, wdz, isStairs, isAOBlocked);
     }
 
     // Java Edition Heightmap 準拠: 疎パック先頭ヘッダから最上位非空セクションを O(1) 特定し、空の上空走査を省略
@@ -749,6 +561,10 @@ function buildChunkInWorker(msg) {
         let hasAnyGreedy = false;
         let hasAnySnow = false;
         let hasAnyLiquid = false;
+        let snowMinY = CH_H;
+        let snowMaxY = -1;
+        let liqMinY = CH_H;
+        let liqMaxY = -1;
 
         for (let x = 0; x < CH_S; x = (x + 1) | 0) {
             const xOff = x << 12;
@@ -775,8 +591,12 @@ function buildChunkInWorker(msg) {
                         hasAnyGreedy = true;
                     } else if ((fl & FLAG_SNOW_LAYER) !== 0) {
                         hasAnySnow = true;
+                        if (y < snowMinY) snowMinY = y;
+                        if (y > snowMaxY) snowMaxY = y;
                     } else if ((fl & FLAG_LIQUID) !== 0) {
                         hasAnyLiquid = true;
+                        if (y < liqMinY) liqMinY = y;
+                        if (y > liqMaxY) liqMaxY = y;
                     } else if ((fl & FLAG_CROSS) !== 0) {
                         _crossIdxScratch[crossCount++] = vIdx;
                     } else if ((fl & FLAG_CUSTOM_OR_ROTLOG) !== 0) {
@@ -871,68 +691,11 @@ function buildChunkInWorker(msg) {
                     return r !== 0 && (rawFlags[r] & FLAG_OPAQUE) !== 0;
                 };
 
-                const computeFaceSmoothLights = (faceIdx, x, y, z, centerLight) => {
-                    let nx = x, ny = y, nz = z;
-                    let ux = 0, uy = 0, uz = 0;
-                    let vx = 0, vy = 0, vz = 0;
-                    if (faceIdx === 2) {
-                        ny = y + 1; ux = 1; vz = -1;
-                    } else if (faceIdx === 3) {
-                        ny = y - 1; ux = 1; vz = 1;
-                    } else if (faceIdx === 0) {
-                        nx = x + 1; uz = -1; vy = 1;
-                    } else if (faceIdx === 1) {
-                        nx = x - 1; uz = 1; vy = 1;
-                    } else if (faceIdx === 4) {
-                        nz = z + 1; ux = 1; vy = 1;
-                    } else {
-                        nz = z - 1; ux = -1; vy = 1;
-                    }
-
-                    const opUm = isOpaquePadded(nx - ux, ny - uy, nz - uz);
-                    const opUp = isOpaquePadded(nx + ux, ny + uy, nz + uz);
-                    const opVm = isOpaquePadded(nx - vx, ny - vy, nz - vz);
-                    const opVp = isOpaquePadded(nx + vx, ny + vy, nz + vz);
-
-                    const lUm = opUm ? centerLight : getLightPadded(nx - ux, ny - uy, nz - uz, centerLight);
-                    const lUp = opUp ? centerLight : getLightPadded(nx + ux, ny + uy, nz + uz, centerLight);
-                    const lVm = opVm ? centerLight : getLightPadded(nx - vx, ny - vy, nz - vz, centerLight);
-                    const lVp = opVp ? centerLight : getLightPadded(nx + vx, ny + vy, nz + vz, centerLight);
-
-                    const lC0 = ((opUm && opVm) || isOpaquePadded(nx - ux - vx, ny - uy - vy, nz - uz - vz))
-                        ? centerLight : getLightPadded(nx - ux - vx, ny - uy - vy, nz - uz - vz, centerLight);
-                    const lC1 = ((opUp && opVm) || isOpaquePadded(nx + ux - vx, ny + uy - vy, nz + uz - vz))
-                        ? centerLight : getLightPadded(nx + ux - vx, ny + uy - vy, nz + uz - vz, centerLight);
-                    const lC2 = ((opUp && opVp) || isOpaquePadded(nx + ux + vx, ny + uy + vy, nz + uz + vz))
-                        ? centerLight : getLightPadded(nx + ux + vx, ny + uy + vy, nz + uz + vz, centerLight);
-                    const lC3 = ((opUm && opVp) || isOpaquePadded(nx - ux + vx, ny - uy + vy, nz - uz + vz))
-                        ? centerLight : getLightPadded(nx - ux + vx, ny - uy + vy, nz - uz + vz, centerLight);
-
-                    if (
-                        lUm === centerLight && lUp === centerLight && lVm === centerLight && lVp === centerLight &&
-                        lC0 === centerLight && lC1 === centerLight && lC2 === centerLight && lC3 === centerLight
-                    ) {
-                        return false;
-                    }
-
-                    const cS = lightLevelFactors[(centerLight >> 4) & 15];
-                    const cB = lightLevelFactors[centerLight & 15];
-                    const sUm = lightLevelFactors[(lUm >> 4) & 15], bUm = lightLevelFactors[lUm & 15];
-                    const sUp = lightLevelFactors[(lUp >> 4) & 15], bUp = lightLevelFactors[lUp & 15];
-                    const sVm = lightLevelFactors[(lVm >> 4) & 15], bVm = lightLevelFactors[lVm & 15];
-                    const sVp = lightLevelFactors[(lVp >> 4) & 15], bVp = lightLevelFactors[lVp & 15];
-
-                    let v;
-                    v = ((cS + sUm + sVm + lightLevelFactors[(lC0 >> 4) & 15]) * 63.75 + 0.5) | 0; _wSmoothS[0] = v > 255 ? 255 : v;
-                    v = ((cB + bUm + bVm + lightLevelFactors[lC0 & 15]) * 63.75 + 0.5) | 0; _wSmoothB[0] = v > 255 ? 255 : v;
-                    v = ((cS + sUp + sVm + lightLevelFactors[(lC1 >> 4) & 15]) * 63.75 + 0.5) | 0; _wSmoothS[1] = v > 255 ? 255 : v;
-                    v = ((cB + bUp + bVm + lightLevelFactors[lC1 & 15]) * 63.75 + 0.5) | 0; _wSmoothB[1] = v > 255 ? 255 : v;
-                    v = ((cS + sUp + sVp + lightLevelFactors[(lC2 >> 4) & 15]) * 63.75 + 0.5) | 0; _wSmoothS[2] = v > 255 ? 255 : v;
-                    v = ((cB + bUp + bVp + lightLevelFactors[lC2 & 15]) * 63.75 + 0.5) | 0; _wSmoothB[2] = v > 255 ? 255 : v;
-                    v = ((cS + sUm + sVp + lightLevelFactors[(lC3 >> 4) & 15]) * 63.75 + 0.5) | 0; _wSmoothS[3] = v > 255 ? 255 : v;
-                    v = ((cB + bUm + bVp + lightLevelFactors[lC3 & 15]) * 63.75 + 0.5) | 0; _wSmoothB[3] = v > 255 ? 255 : v;
-                    return true;
-                };
+                const computeFaceSmoothLights = (faceIdx, x, y, z, centerLight) => computeFaceSmoothLightsCore(
+                    faceIdx, x, y, z, centerLight,
+                    isOpaquePadded, getLightPadded, lightLevelFactors,
+                    _wSmoothS, _wSmoothB
+                );
 
                 const emitGreedyQuad = (faceIdx, key, x0, y0, z0, w, h, smoothS = null, smoothB = null) => {
                     const matId = key >>> 20;
@@ -1608,7 +1371,7 @@ function buildChunkInWorker(msg) {
 
                 const getSnowLayers = (r) => (r !== 0 && (rawFlags[r] & FLAG_SNOW_LAYER) !== 0) ? rawToSnowLayers[r] : 0;
 
-                for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
+                for (let y = snowMinY; y <= snowMaxY; y = (y + 1) | 0) {
                     let hasTop = false;
                     let hasBot = false;
                     let hasRowSnow = false;
@@ -1917,13 +1680,13 @@ function buildChunkInWorker(msg) {
                             const nz = czCorner + dz;
                             if (nx < 0 || nx > 15 || nz < 0 || nz > 15) {
                                 if ((nx < 0 || nx > 15) && (nz < 0 || nz > 15)) {
-                                    const cIdx = (nx > 15 ? 2 : 0) | (nz > 15 ? 1 : 0);
-                                    if (!voxCorners || ((cornerMask >> cIdx) & 1) === 0) continue;
+                                    const cBit = 16 << ((nx > 15 ? 2 : 0) | (nz > 15 ? 1 : 0));
+                                    if (!borderVox || (borderVoxMask & cBit) === 0) continue;
                                 } else {
-                                    if (nx < 0 && voxNX === null) continue;
-                                    if (nx > 15 && voxPX === null) continue;
-                                    if (nz < 0 && voxNZ === null) continue;
-                                    if (nz > 15 && voxPZ === null) continue;
+                                    if (nx < 0 && offVoxNX < 0) continue;
+                                    if (nx > 15 && offVoxPX < 0) continue;
+                                    if (nz < 0 && offVoxNZ < 0) continue;
+                                    if (nz > 15 && offVoxPZ < 0) continue;
                                 }
                             }
                             if (yVal < H_MAX) {
@@ -1965,7 +1728,7 @@ function buildChunkInWorker(msg) {
                     return h;
                 };
 
-                for (let y = secMinY; y <= secMaxY; y = (y + 1) | 0) {
+                for (let y = liqMinY; y <= liqMaxY; y = (y + 1) | 0) {
                     let hasTop = false;
                     let hasBot = false;
                     let liqCornerCacheInit = false;
@@ -2048,7 +1811,7 @@ function buildChunkInWorker(msg) {
                                 if (shouldShowLiquidSide(myType, voxelData[vIdx + STRIDE_X])) {
                                     emitLiquidQuad(0, matId, h10, bIdxVal, getLightPadded(x + 1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h11);
                                 }
-                            } else if (voxPX !== null) {
+                            } else if (offVoxPX >= 0) {
                                 if (shouldShowLiquidSide(myType, getRawPadded(16, y, z))) {
                                     emitLiquidQuad(0, matId, h10, bIdxVal, getLightPadded(16, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h11);
                                 }
@@ -2058,7 +1821,7 @@ function buildChunkInWorker(msg) {
                                 if (shouldShowLiquidSide(myType, voxelData[vIdx - STRIDE_X])) {
                                     emitLiquidQuad(1, matId, h01, bIdxVal, getLightPadded(x - 1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h00);
                                 }
-                            } else if (voxNX !== null) {
+                            } else if (offVoxNX >= 0) {
                                 if (shouldShowLiquidSide(myType, getRawPadded(-1, y, z))) {
                                     emitLiquidQuad(1, matId, h01, bIdxVal, getLightPadded(-1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h00);
                                 }
@@ -2068,7 +1831,7 @@ function buildChunkInWorker(msg) {
                                 if (shouldShowLiquidSide(myType, voxelData[vIdx + STRIDE_Z])) {
                                     emitLiquidQuad(4, matId, h11, bIdxVal, getLightPadded(x, y, z + 1), wxWorld, wyWorld, wzWorld, 1, 1, h01);
                                 }
-                            } else if (voxPZ !== null) {
+                            } else if (offVoxPZ >= 0) {
                                 if (shouldShowLiquidSide(myType, getRawPadded(x, y, 16))) {
                                     emitLiquidQuad(4, matId, h11, bIdxVal, getLightPadded(x, y, 16), wxWorld, wyWorld, wzWorld, 1, 1, h01);
                                 }
@@ -2078,7 +1841,7 @@ function buildChunkInWorker(msg) {
                                 if (shouldShowLiquidSide(myType, voxelData[vIdx - STRIDE_Z])) {
                                     emitLiquidQuad(5, matId, h00, bIdxVal, getLightPadded(x, y, z - 1), wxWorld, wyWorld, wzWorld, 1, 1, h10);
                                 }
-                            } else if (voxNZ !== null) {
+                            } else if (offVoxNZ >= 0) {
                                 if (shouldShowLiquidSide(myType, getRawPadded(x, y, -1))) {
                                     emitLiquidQuad(5, matId, h00, bIdxVal, getLightPadded(x, y, -1), wxWorld, wyWorld, wzWorld, 1, 1, h10);
                                 }
@@ -2657,14 +2420,22 @@ self.onmessage = function (e) {
         connectBakedModels = msg.connectBakedModels ? new Uint16Array(msg.connectBakedModels) : null;
         _matBatches = new Array(matBiomeMode.length).fill(null);
         _usedMatIds.length = 0;
-        meshGen = -1;
+        meshGen = (msg.gen !== undefined) ? (msg.gen | 0) : -1;
         hasMeshCenter = false;
         initialized = true;
         return;
     }
 
+    if (msg.type === "resetGen") {
+        meshGen = (msg.gen !== undefined) ? (msg.gen | 0) : -1;
+        hasMeshCenter = false;
+        return;
+    }
+
     if (msg.type === "center") {
-        meshGen = msg.gen | 0;
+        const nextGen = msg.gen | 0;
+        if (meshGen >= 0 && nextGen < meshGen) return;
+        meshGen = nextGen;
         meshCenterCx = msg.pCx | 0;
         meshCenterCz = msg.pCz | 0;
         meshMaxR2 = Number(msg.maxUnloadR2) || 0;
@@ -2673,7 +2444,11 @@ self.onmessage = function (e) {
     }
 
     if (msg.type === "mesh" && initialized) {
-        if (hasMeshCenter && msg.gen === meshGen) {
+        if (meshGen >= 0 && (msg.gen | 0) !== meshGen) {
+            self.postMessage({ type: "cancelled", gen: msg.gen, key: msg.key });
+            return;
+        }
+        if (hasMeshCenter && (msg.gen | 0) === meshGen) {
             const dx = (msg.cx | 0) - meshCenterCx;
             const dz = (msg.cz | 0) - meshCenterCz;
             if ((dx * dx + dz * dz) > meshMaxR2) {

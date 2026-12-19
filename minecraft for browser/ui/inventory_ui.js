@@ -1,12 +1,14 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { isTgaPath, decodeTgaToCanvas } from '../blocks/materials.js';
+import { ensureUiGlintStyles, syncSlotGlintOverlay } from '../blocks/enchant_glint.js';
 import {
     cloneEnchantments,
     hasEnchantments,
     formatEnchantmentsTooltip,
     getEnchantmentLevel,
-    rollUnbreakingConsumesDurability
+    rollUnbreakingConsumesDurability,
+    isItemStackableWith
 } from '../world/enchantment_engine.js';
 
 /* ======================================================
@@ -768,7 +770,7 @@ export function createInventoryUI(deps) {
                 const bid = keyToId(cursorItem.key);
                 const dropQty = isRightClick ? 1 : cursorItem.count;
                 if (bid > 0 && typeof onDropOverflow === "function") {
-                    onDropOverflow(bid, dropQty);
+                    onDropOverflow(bid, dropQty, cursorItem);
                 }
                 cursorItem.count -= dropQty;
                 if (cursorItem.count <= 0) cursorItem = null;
@@ -783,7 +785,7 @@ export function createInventoryUI(deps) {
                     const bid = keyToId(src.key);
                     const dropQty = (touchMode === "one") ? 1 : src.count;
                     if (bid > 0 && typeof onDropOverflow === "function") {
-                        onDropOverflow(bid, dropQty);
+                        onDropOverflow(bid, dropQty, src);
                     }
                     const left = src.count - dropQty;
                     selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
@@ -889,7 +891,7 @@ export function createInventoryUI(deps) {
                 e.stopPropagation();
                 if (touchMode === id) return;
                 if (cursorItem && cursorItem.key && cursorItem.count > 0) {
-                    returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null, cursorItem.enchantments ?? null);
+                    returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null, cursorItem.enchantments ?? null, cursorItem);
                     cursorItem = null;
                     renderCursorItem();
                     syncAllInventoryViews();
@@ -955,13 +957,14 @@ export function createInventoryUI(deps) {
         tooltipEl.style.top = y + "px";
     }
 
-    function setTooltipContent(name, enchText = "") {
+    function setTooltipContent(name, enchText = "", isCustomName = false) {
         if (!tooltipEl) return;
         tooltipEl.innerHTML = "";
         const titleEl = document.createElement("div");
         titleEl.textContent = name || "Unknown";
         titleEl.style.color = enchText ? "#55ffff" : "#ffffff";
         titleEl.style.fontWeight = "bold";
+        if (isCustomName) titleEl.style.fontStyle = "italic";
         tooltipEl.appendChild(titleEl);
 
         if (enchText) {
@@ -987,7 +990,8 @@ export function createInventoryUI(deps) {
             const blockId = Number(itemEl.dataset.blocktype);
             const cfg = getBlockConfiguration(blockId);
             if (cfg) {
-                setTooltipContent(cfg.name || "Unknown", itemEl.dataset.enchText || "");
+                const customName = itemEl.dataset.customName || "";
+                setTooltipContent(customName || cfg.name || "Unknown", itemEl.dataset.enchText || "", customName.length > 0);
                 tooltipEl.style.display = "block";
                 updateTooltipPosition(lastMouseX, lastMouseY);
                 return;
@@ -1005,7 +1009,8 @@ export function createInventoryUI(deps) {
                 return;
             }
             const cfg = getBlockConfiguration(bid);
-            setTooltipContent(cfg?.name || "Unknown", element.dataset.enchText || "");
+            const customName = element.dataset.customName || "";
+            setTooltipContent(customName || cfg?.name || "Unknown", element.dataset.enchText || "", customName.length > 0);
             tooltipEl.style.display = "block";
         });
 
@@ -1017,25 +1022,7 @@ export function createInventoryUI(deps) {
 
     function ensureTooltip() {
         if (tooltipEl) return;
-        if (!document.getElementById("mc-inv-enchant-style")) {
-            const est = document.createElement("style");
-            est.id = "mc-inv-enchant-style";
-            est.textContent = `
-                .inv-slot.is-enchanted,
-                .hotbar-item.is-enchanted {
-                    box-shadow: inset 0 0 10px rgba(178, 92, 255, 0.78);
-                }
-                .inv-slot.is-enchanted::after,
-                .hotbar-item.is-enchanted::after {
-                    content: "";
-                    position: absolute;
-                    inset: 2px;
-                    background: linear-gradient(135deg, rgba(196, 110, 255, 0.34) 0%, rgba(120, 40, 220, 0.08) 50%, rgba(215, 130, 255, 0.36) 100%);
-                    pointer-events: none;
-                }
-            `;
-            document.head.appendChild(est);
-        }
+        ensureUiGlintStyles();
         tooltipEl = document.createElement("div");
         tooltipEl.style.position = "fixed";
         tooltipEl.style.pointerEvents = "none";
@@ -1153,6 +1140,12 @@ export function createInventoryUI(deps) {
         if (clonedEnch) {
             out.enchantments = clonedEnch;
         }
+        if (typeof src.customName === "string" && src.customName.length > 0) {
+            out.customName = src.customName;
+        }
+        if (Number.isInteger(src.repairCost) && src.repairCost > 0) {
+            out.repairCost = src.repairCost;
+        }
         return out;
     }
 
@@ -1163,12 +1156,16 @@ export function createInventoryUI(deps) {
         }
         const dur = (Number.isInteger(item.durability) && item.durability >= 0) ? item.durability : null;
         const ench = cloneEnchantments(item.enchantments);
-        store.setSlot(slotIdx, item.key, item.count, dur, ench);
+        store.setSlot(slotIdx, item.key, item.count, dur, ench, item);
         const stored = store.getSlot(slotIdx);
         if (stored) {
             if (dur !== null) stored.durability = dur;
             if (ench) stored.enchantments = ench;
             else delete stored.enchantments;
+            if (typeof item.customName === "string" && item.customName.length > 0) stored.customName = item.customName;
+            else delete stored.customName;
+            if (Number.isInteger(item.repairCost) && item.repairCost > 0) stored.repairCost = item.repairCost;
+            else delete stored.repairCost;
         }
     }
 
@@ -1187,13 +1184,14 @@ export function createInventoryUI(deps) {
         const count = key ? (item.count | 0) : 0;
         const maxStack = getMaxStackForKey(key);
         const durability = (item && Number.isInteger(item.durability)) ? item.durability : null;
-        const enchanted = !!(key && hasEnchantments(item));
+        const enchanted = !!(key && (hasEnchantments(item) || key === "ENCHANTED_BOOK"));
 
         slotEl.dataset.blocktype = bid > 0 ? String(bid) : "";
         slotEl.dataset.enchText = enchanted ? formatEnchantmentsTooltip(item) : "";
+        slotEl.dataset.customName = (item && typeof item.customName === "string") ? item.customName : "";
         slotEl.classList.toggle("is-enchanted", enchanted);
 
-        // 同一アイテムなら数値バッジと耐久値バーだけ即更新してキャンバス再生成を回避
+        // 同一アイテムなら数値バッジ・耐久値バー・オーラ有無だけ即更新してキャンバス再生成を回避
         const prevKey = slotEl.dataset.renderedKey || "";
         if (prevKey === key) {
             let badge = slotEl.querySelector(".slot-count");
@@ -1208,6 +1206,7 @@ export function createInventoryUI(deps) {
                 badge.remove();
             }
             updateSlotDurabilityBar(slotEl, key, durability);
+            syncSlotGlintOverlay(slotEl, enchanted);
             return;
         }
 
@@ -1236,6 +1235,7 @@ export function createInventoryUI(deps) {
                 canvas.style.width = canvas.style.height = HOTBAR_ICON_SIZE_PX;
             }
             slotEl.insertBefore(canvas, slotEl.firstChild);
+            syncSlotGlintOverlay(slotEl, enchanted, canvas);
         });
     }
 
@@ -1420,7 +1420,8 @@ export function createInventoryUI(deps) {
             armorIdx,
             item.key,
             Number.isInteger(item.durability) ? item.durability : null,
-            cloneEnchantments(item.enchantments)
+            cloneEnchantments(item.enchantments),
+            item
         );
     }
 
@@ -1540,7 +1541,7 @@ export function createInventoryUI(deps) {
         // 防具スロットで Shift + 左クリック: 持ち物へ外す
         if (isShiftClick && !isRightClick && armorFilterIdx >= 0) {
             if (!cur) return;
-            const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null, cur.enchantments ?? null);
+            const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null, cur.enchantments ?? null, cur);
             setSlotFn(remaining > 0 ? cloneItemWithDurability(cur, remaining) : null);
             syncAllInventoryViews();
             return;
@@ -1565,10 +1566,10 @@ export function createInventoryUI(deps) {
             const maxStack = getMaxStackForKey(cur.key);
             let remaining = cur.count;
 
-            // 同種スタックへ合体
+            // 同種スタックへ合体（エンチャント・カスタム名・repairCost 一致時のみ）
             for (let i = start; i < end && remaining > 0; i++) {
                 const dst = store.getSlot(i);
-                if (dst && dst.key === cur.key && dst.count < maxStack) {
+                if (dst && dst.count < maxStack && isItemStackableWith(dst, cur)) {
                     const put = Math.min(maxStack - dst.count, remaining);
                     dst.count += put;
                     remaining -= put;
@@ -1603,10 +1604,10 @@ export function createInventoryUI(deps) {
                 if (!cur) {
                     setSlotFn(cloneItemWithDurability(cursorItem, cursorItem.count));
                     cursorItem = null;
-                } else if (cur.key === cursorItem.key && cur.count < maxStack) {
+                } else if (cur.count < maxStack && isItemStackableWith(cur, cursorItem)) {
                     const space = maxStack - cur.count;
                     const put = Math.min(space, cursorItem.count);
-                    setSlotFn({ key: cur.key, count: cur.count + put });
+                    setSlotFn(cloneItemWithDurability(cur, cur.count + put));
                     cursorItem.count -= put;
                     if (cursorItem.count <= 0) cursorItem = null;
                 } else {
@@ -1630,8 +1631,8 @@ export function createInventoryUI(deps) {
                     setSlotFn(cloneItemWithDurability(cursorItem, 1));
                     cursorItem.count -= 1;
                     if (cursorItem.count <= 0) cursorItem = null;
-                } else if (cur.key === cursorItem.key && cur.count < maxStack) {
-                    setSlotFn({ key: cur.key, count: cur.count + 1 });
+                } else if (cur.count < maxStack && isItemStackableWith(cur, cursorItem)) {
+                    setSlotFn(cloneItemWithDurability(cur, cur.count + 1));
                     cursorItem.count -= 1;
                     if (cursorItem.count <= 0) cursorItem = null;
                 } else {
@@ -1709,7 +1710,7 @@ export function createInventoryUI(deps) {
             if (kind === "armor") {
                 handleSlotClick(getFn, setFn, false, true, -1, armorFilterIdx);
             } else if (kind === "craft") {
-                const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null);
+                const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null, cur.enchantments ?? null);
                 setFn(remaining > 0 ? cloneItemWithDurability(cur, remaining) : null);
                 refreshCraftingOutput();
                 syncAllInventoryViews();
@@ -2134,12 +2135,19 @@ export function createInventoryUI(deps) {
         });
     }
 
-    function returnItemToInventoryOrDrop(key, count, durability = null, enchantments = null) {
+    function returnItemToInventoryOrDrop(key, count, durability = null, enchantments = null, extraMeta = null) {
         if (!key || count <= 0) return;
-        const { remaining } = store.addItem(key, count, durability, enchantments);
+        const { remaining } = store.addItem(key, count, durability, enchantments, extraMeta);
         if (remaining > 0 && typeof onDropOverflow === "function") {
             const bid = keyToId(key);
-            if (bid > 0) onDropOverflow(bid, remaining);
+            if (bid > 0) {
+                onDropOverflow(bid, remaining, {
+                    durability,
+                    enchantments,
+                    customName: extraMeta?.customName || "",
+                    repairCost: extraMeta?.repairCost || 0
+                });
+            }
         }
     }
 
@@ -2147,7 +2155,7 @@ export function createInventoryUI(deps) {
         for (let i = 0; i < craftingSlots.length; i++) {
             const item = craftingSlots[i];
             if (item && item.key && item.count > 0) {
-                returnItemToInventoryOrDrop(item.key, item.count, item.durability ?? null, item.enchantments ?? null);
+                returnItemToInventoryOrDrop(item.key, item.count, item.durability ?? null, item.enchantments ?? null, item);
                 craftingSlots[i] = null;
             }
         }
@@ -2599,6 +2607,10 @@ export function createInventoryUI(deps) {
             const preview = await createInventoryItemPreview(blockConfig);
             preview.style.width = preview.style.height = INVENTORY_ICON_SIZE_PX;
             item.appendChild(preview);
+            if (blockConfig.isEnchantedBook === true || blockConfig.alwaysGlint === true) {
+                item.classList.add("is-enchanted");
+                syncSlotGlintOverlay(item, true, preview);
+            }
 
             let catStartX = 0;
             let catStartY = 0;
@@ -2730,7 +2742,7 @@ export function createInventoryUI(deps) {
 
         // カーソル保持中・クラフト枠残置中のアイテムを紛失せず持ち物へ自動返却
         if (cursorItem && cursorItem.key && cursorItem.count > 0) {
-            returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null, cursorItem.enchantments ?? null);
+            returnItemToInventoryOrDrop(cursorItem.key, cursorItem.count, cursorItem.durability ?? null, cursorItem.enchantments ?? null, cursorItem);
             cursorItem = null;
             renderCursorItem();
         }
@@ -2762,7 +2774,7 @@ export function createInventoryUI(deps) {
         }
         const bid = keyToId(key);
         if (!bid || bid === BLOCK_TYPES.SKY) return;
-        const c = (count !== null && count !== undefined) ? count : (isSurvivalMode() ? 1 : 1);
+        const c = (count !== null && count !== undefined) ? count : 1;
         store.setSlot(slotIdx, key, c);
         syncAllInventoryViews();
     }
@@ -2771,6 +2783,70 @@ export function createInventoryUI(deps) {
         if (slotIdx < 0 || slotIdx >= 9) return;
         store.clearSlot(slotIdx);
         syncAllInventoryViews();
+    }
+
+    /**
+     * Java Edition 1.10 準拠 ブロックのスポイト機能 (Pick Block / 中クリック)
+     * - ホットバー(0..8)に存在: そのスロットへ即切替
+     * - サバイバル: メイン持ち物(9..35)から検索し、空きホットバーまたは選択中スロットと入れ替え
+     * - クリエイティブ: 選択中が空ならそこへ、埋まっていれば空きホットバーへ、満杯なら選択中を上書き
+     */
+    function pickBlockFromWorld(blockId) {
+        const bid = blockId | 0;
+        if (bid <= 0 || bid === BLOCK_TYPES.SKY) return false;
+        const cfg = getBlockConfiguration(bid);
+        if (!cfg || cfg.itemdisplay === false) return false;
+        const key = idToKey(bid);
+        if (!key) return false;
+
+        // 1. ホットバーに既に同アイテムがあれば即フォーカス切替
+        for (let i = 0; i < 9; i++) {
+            const cur = store.getSlot(i);
+            if (cur && cur.key === key) {
+                selectSlot(i);
+                return true;
+            }
+        }
+
+        // ホットバーの配置先を決定（選択中が空なら選択中、そうでなければ最初の空きスロット、満杯なら選択中）
+        let targetIdx = selectedHotbarIndex;
+        if (store.getSlot(targetIdx)) {
+            for (let i = 0; i < 9; i++) {
+                if (!store.getSlot(i)) {
+                    targetIdx = i;
+                    break;
+                }
+            }
+        }
+
+        if (isSurvivalMode()) {
+            // 2. サバイバル: メイン持ち物 (9..35) から最初に見つかったスタックと交換
+            let foundIdx = -1;
+            for (let i = 9; i < 36; i++) {
+                const cur = store.getSlot(i);
+                if (cur && cur.key === key) {
+                    foundIdx = i;
+                    break;
+                }
+            }
+            if (foundIdx < 0) return false;
+
+            const srcItem = store.getSlot(foundIdx);
+            const dstItem = store.getSlot(targetIdx);
+            const srcCopy = cloneItemWithDurability(srcItem, srcItem.count);
+            const dstCopy = dstItem ? cloneItemWithDurability(dstItem, dstItem.count) : null;
+            writeStoreSlot(targetIdx, srcCopy);
+            writeStoreSlot(foundIdx, dstCopy);
+            selectedHotbarIndex = targetIdx;
+            syncAllInventoryViews();
+            return true;
+        }
+
+        // 3. クリエイティブ: 対象アイテムをセットして即選択
+        store.setSlot(targetIdx, key, 1);
+        selectedHotbarIndex = targetIdx;
+        syncAllInventoryViews();
+        return true;
     }
 
     function addPickedBlock(blockId, count = 1) {
@@ -2866,14 +2942,31 @@ export function createInventoryUI(deps) {
         const bid = keyToId(cur.key);
         if (!bid || bid === BLOCK_TYPES.SKY) return null;
 
+        const metaCopy = cloneItemWithDurability(cur, 1);
         if (!isSurvivalMode()) {
-            return { blockId: bid, key: cur.key, count: dropAll ? getMaxStackForKey(cur.key) : 1 };
+            return {
+                blockId: bid,
+                key: cur.key,
+                count: dropAll ? getMaxStackForKey(cur.key) : 1,
+                durability: metaCopy?.durability ?? null,
+                enchantments: metaCopy?.enchantments ?? null,
+                customName: metaCopy?.customName || "",
+                repairCost: metaCopy?.repairCost || 0
+            };
         }
 
         const dropCount = dropAll ? cur.count : 1;
         store.consumeSlot(selectedHotbarIndex, dropCount);
         syncAllInventoryViews();
-        return { blockId: bid, key: cur.key, count: dropCount };
+        return {
+            blockId: bid,
+            key: cur.key,
+            count: dropCount,
+            durability: metaCopy?.durability ?? null,
+            enchantments: metaCopy?.enchantments ?? null,
+            customName: metaCopy?.customName || "",
+            repairCost: metaCopy?.repairCost || 0
+        };
     }
 
     function getHotbarKeys() {
@@ -2909,7 +3002,7 @@ export function createInventoryUI(deps) {
             // PlayerData.importNBT で個数復元済みならそれを優先、未設定時のみ補完
             const existing = store.getSlot(i);
             if (!existing || existing.key !== key) {
-                store.setSlot(i, key, isSurvivalMode() ? 1 : 1);
+                store.setSlot(i, key, 1);
             }
         }
 
@@ -2945,6 +3038,7 @@ export function createInventoryUI(deps) {
         getHotbarKeys,
         setHotbarSlotKey,
         clearHotbarSlot,
+        pickBlockFromWorld,
         addPickedBlock,
         consumeSelectedSlot,
         hasItemKey,

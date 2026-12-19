@@ -1,6 +1,7 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { FALLBACK_2D_ITEM_GEO, loadExtruded2DItem } from '../blocks/item_2d_mesh.js';
+import { getItemGlintMaterial, getMaskedItemGlintMaterial } from '../blocks/enchant_glint.js';
 import { applyJavaGamma } from '../world/lighting_engine.js';
 import { SHARED_GAMMA_UNIFORM } from '../blocks/materials.js';
 
@@ -290,9 +291,12 @@ export function createFirstPersonHand(deps) {
     // 表示中／切替先ブロックID
     let displayedBlockId = -1;
     let targetBlockId = 0;
+    let displayedIsEnchanted = false;
+    let targetIsEnchanted = false;
     let buildToken = 0;
     let activeMode = "arm"; // "arm" | "block3d" | "item2d"
     let activeMesh = null;
+    let activeGlintMesh = null;
     let activeBlockGeom = null;
     let activeBlockShades = null;
     let active2DMaterial = null;
@@ -350,6 +354,7 @@ export function createFirstPersonHand(deps) {
         }
         activeBlockShades = null;
         activeMesh = null;
+        activeGlintMesh = null;
         activeItemConfig = null;
         appliedBowTexPath = "";
         activeIsLightSource = false;
@@ -420,6 +425,10 @@ export function createFirstPersonHand(deps) {
         _tmpBox.getSize(_tmpSize);
         mesh.position.sub(_tmpCenter);
 
+        const glintMesh = new THREE.Mesh(geom, getItemGlintMaterial());
+        glintMesh.visible = displayedIsEnchanted;
+        mesh.add(glintMesh);
+
         const maxDim = Math.max(_tmpSize.x, _tmpSize.y, _tmpSize.z, 1.0);
         const holder = new THREE.Group();
         holder.add(mesh);
@@ -435,6 +444,7 @@ export function createFirstPersonHand(deps) {
         poseRoot.add(holder);
         activeMode = "block3d";
         activeMesh = holder;
+        activeGlintMesh = glintMesh;
         activeBlockGeom = geom;
         activeBlockShades = baseShades;
         activeIsLightSource = !!(cfg.lightLevel > 0 || cfg.isLightSource);
@@ -451,6 +461,9 @@ export function createFirstPersonHand(deps) {
         });
 
         const mesh = new THREE.Mesh(FALLBACK_2D_ITEM_GEO, mat);
+        const glintMesh = new THREE.Mesh(FALLBACK_2D_ITEM_GEO, getItemGlintMaterial());
+        glintMesh.visible = false;
+        mesh.add(glintMesh);
 
         // 本家 models/item/generated.json の firstperson_righthand:
         //   rotation: [0, -90, 25], translation: [1.13/16, 3.2/16, 1.13/16], scale: [0.68, 0.68, 0.68]
@@ -462,6 +475,7 @@ export function createFirstPersonHand(deps) {
         poseRoot.add(mesh);
         activeMode = "item2d";
         activeMesh = mesh;
+        activeGlintMesh = glintMesh;
         activeItemConfig = cfg;
         appliedBowTexPath = iconSpec.texture || "";
         active2DMaterial = mat;
@@ -487,6 +501,11 @@ export function createFirstPersonHand(deps) {
                 return;
             }
             mesh.geometry = entry.geometry;
+            if (activeGlintMesh === glintMesh) {
+                glintMesh.geometry = entry.geometry;
+                glintMesh.material = getMaskedItemGlintMaterial(entry.texture);
+                glintMesh.visible = displayedIsEnchanted;
+            }
             mat.map = entry.texture;
             mat.needsUpdate = true;
             active2DTintColor.setHex(resolve2DTintHex(cfg, maskedMeta, entry.isGrayscale));
@@ -502,8 +521,18 @@ export function createFirstPersonHand(deps) {
         lastLightCell = -1;
     }
 
+    function syncActiveGlintVisibility() {
+        if (!activeGlintMesh) return;
+        if (activeMode === "item2d") {
+            activeGlintMesh.visible = displayedIsEnchanted && !!activeMesh && activeMesh.geometry !== FALLBACK_2D_ITEM_GEO;
+        } else {
+            activeGlintMesh.visible = displayedIsEnchanted;
+        }
+    }
+
     function applyHeldModel(blockId) {
         displayedBlockId = blockId | 0;
+        displayedIsEnchanted = targetIsEnchanted;
         buildToken++;
         const token = buildToken;
 
@@ -532,15 +561,22 @@ export function createFirstPersonHand(deps) {
         attach3DBlockModel(displayedBlockId, cfg);
     }
 
-    function setHeldBlock(blockId, playEquipAnim = true) {
+    function setHeldBlock(blockId, playEquipAnim = true, isEnchanted = false) {
         const nextId = (blockId | 0);
+        const nextEnch = !!isEnchanted;
         targetBlockId = nextId;
+        targetIsEnchanted = nextEnch;
 
         if (!playEquipAnim || !activeMesh) {
             mainHandHeight = 1.0;
             oMainHandHeight = 1.0;
             applyHeldModel(nextId);
             return;
+        }
+        // 同種アイテム同士（無エンチャント⇔エンチャント付）の切替・付与直後は即時同期
+        if (nextId === displayedBlockId && nextEnch !== displayedIsEnchanted) {
+            displayedIsEnchanted = nextEnch;
+            syncActiveGlintVisibility();
         }
         // ItemInHandRenderer#tick() が displayedBlockId !== targetBlockId を検知して
         // 0.4/tick で下げ、height < 0.1 で差し替えて再び 0.4/tick で持ち上げる
@@ -568,6 +604,11 @@ export function createFirstPersonHand(deps) {
             if (token !== buildToken || appliedBowTexPath !== targetPath) return;
             if (!entry.failed && entry.texture && activeMesh && active2DMaterial) {
                 activeMesh.geometry = entry.geometry;
+                if (activeGlintMesh) {
+                    activeGlintMesh.geometry = entry.geometry;
+                    activeGlintMesh.material = getMaskedItemGlintMaterial(entry.texture);
+                    syncActiveGlintVisibility();
+                }
                 active2DMaterial.map = entry.texture;
                 active2DMaterial.needsUpdate = true;
             }
@@ -603,6 +644,11 @@ export function createFirstPersonHand(deps) {
             if (token !== buildToken || appliedBowTexPath !== targetPath) return;
             if (!entry.failed && entry.texture && activeMesh && active2DMaterial) {
                 activeMesh.geometry = entry.geometry;
+                if (activeGlintMesh) {
+                    activeGlintMesh.geometry = entry.geometry;
+                    activeGlintMesh.material = getMaskedItemGlintMaterial(entry.texture);
+                    syncActiveGlintVisibility();
+                }
                 active2DMaterial.map = entry.texture;
                 active2DMaterial.needsUpdate = true;
             }
@@ -901,6 +947,9 @@ export function createFirstPersonHand(deps) {
         fishingCastActive = false;
         eatActive = false;
         eatElapsed = 0.0;
+        displayedIsEnchanted = false;
+        targetIsEnchanted = false;
+        syncActiveGlintVisibility();
         fireOverlayGroup.visible = false;
     }
 

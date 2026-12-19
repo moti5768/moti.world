@@ -102,6 +102,7 @@ export function createLightingEngine(deps) {
     const _opacityByRaw = new Uint8Array(65536);
     const _emissionByRaw = new Uint8Array(65536);
     let _opticalTablesDirty = true;
+    let _opticalTablesVersion = 0;
 
     function ensureOpticalTables() {
         if (!_opticalTablesDirty) return;
@@ -117,6 +118,7 @@ export function createLightingEngine(deps) {
             }
         }
         _opticalTablesDirty = false;
+        _opticalTablesVersion++;
     }
 
     function invalidateOpticalTables() {
@@ -125,7 +127,7 @@ export function createLightingEngine(deps) {
 
     function getOpticalTables() {
         ensureOpticalTables();
-        return { opacityByRaw: _opacityByRaw, emissionByRaw: _emissionByRaw };
+        return { opacityByRaw: _opacityByRaw, emissionByRaw: _emissionByRaw, version: _opticalTablesVersion };
     }
 
     const _incRemX = new Int32Array(INC_RING_SIZE);

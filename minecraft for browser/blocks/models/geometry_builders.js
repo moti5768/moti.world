@@ -247,6 +247,57 @@ function addDiodeTorchPin(parts, px, pz, capY, matIdx, halfThick = 0.0625) {
     );
 }
 
+/**
+ * 1×h×1 の部分高さボックス（スラブ・雪の層・耕地・エンチャント台）の共通ビルダー
+ * 6面マテリアルインデックスとブロック高さ準拠の UV を統一算出する
+ */
+function createPartialHeightBoxGeometry(height) {
+    const geom = new THREE.BoxGeometry(1, height, 1);
+    geom.translate(0.5, height * 0.5, 0.5);
+    const posAttr = geom.getAttribute('position');
+    const normAttr = geom.getAttribute('normal');
+    const uvAttr = geom.getAttribute('uv');
+    const indexAttr = geom.index;
+
+    geom.clearGroups();
+    for (let i = 0; i < indexAttr.count; i += 6) {
+        const vi = indexAttr.array[i] * 3;
+        const nx = normAttr.array[vi];
+        const ny = normAttr.array[vi + 1];
+        const nz = normAttr.array[vi + 2];
+
+        let matIdx = 0;
+        if (nx > 0.5) matIdx = 0;
+        else if (nx < -0.5) matIdx = 1;
+        else if (ny > 0.5) matIdx = 2;
+        else if (ny < -0.5) matIdx = 3;
+        else if (nz > 0.5) matIdx = 4;
+        else if (nz < -0.5) matIdx = 5;
+
+        geom.addGroup(i, 6, matIdx);
+
+        for (let f = 0; f < 6; f++) {
+            const idx = indexAttr.array[i + f];
+            const vx = posAttr.array[idx * 3];
+            const vy = posAttr.array[idx * 3 + 1];
+            const vz = posAttr.array[idx * 3 + 2];
+            let u = 0, v = 0;
+            switch (matIdx) {
+                case 0: u = 1.0 - vz; v = vy; break;
+                case 1: u = vz; v = vy; break;
+                case 2: u = vx; v = 1.0 - vz; break;
+                case 3: u = vx; v = vz; break;
+                case 4: u = vx; v = vy; break;
+                case 5: u = 1.0 - vx; v = vy; break;
+            }
+            uvAttr.array[idx * 2] = u;
+            uvAttr.array[idx * 2 + 1] = v;
+        }
+    }
+    uvAttr.needsUpdate = true;
+    return geom;
+}
+
 // 形状ごとのビルダー関数マップ（ストラテジーパターン）
 const GEOMETRY_BUILDERS = {
     cube: () => {
@@ -254,52 +305,7 @@ const GEOMETRY_BUILDERS = {
         geom.translate(0.5, 0.5, 0.5);
         return geom;
     },
-    slab: () => {
-        const slabGeom = new THREE.BoxGeometry(1, 0.5, 1);
-        slabGeom.translate(0.5, 0.25, 0.5);
-        const posAttr = slabGeom.getAttribute('position');
-        const normAttr = slabGeom.getAttribute('normal');
-        const uvAttr = slabGeom.getAttribute('uv');
-        const indexAttr = slabGeom.index;
-
-        slabGeom.clearGroups();
-        for (let i = 0; i < indexAttr.count; i += 6) {
-            const vertexIndex = indexAttr.array[i] * 3;
-            const nx = normAttr.array[vertexIndex];
-            const ny = normAttr.array[vertexIndex + 1];
-            const nz = normAttr.array[vertexIndex + 2];
-
-            let matIdx = 0;
-            if (nx > 0.5) matIdx = 0;
-            else if (nx < -0.5) matIdx = 1;
-            else if (ny > 0.5) matIdx = 2;
-            else if (ny < -0.5) matIdx = 3;
-            else if (nz > 0.5) matIdx = 4;
-            else if (nz < -0.5) matIdx = 5;
-
-            slabGeom.addGroup(i, 6, matIdx);
-
-            for (let f = 0; f < 6; f++) {
-                const idx = indexAttr.array[i + f];
-                const vx = posAttr.array[idx * 3];
-                const vy = posAttr.array[idx * 3 + 1];
-                const vz = posAttr.array[idx * 3 + 2];
-                let u = 0, v = 0;
-                switch (matIdx) {
-                    case 0: u = 1.0 - vz; v = vy; break;
-                    case 1: u = vz; v = vy; break;
-                    case 2: u = vx; v = 1.0 - vz; break;
-                    case 3: u = vx; v = vz; break;
-                    case 4: u = vx; v = vy; break;
-                    case 5: u = 1.0 - vx; v = vy; break;
-                }
-                uvAttr.array[idx * 2] = u;
-                uvAttr.array[idx * 2 + 1] = v;
-            }
-        }
-        uvAttr.needsUpdate = true;
-        return slabGeom;
-    },
+    slab: () => createPartialHeightBoxGeometry(0.5),
     stairs: () => {
         const lower = new THREE.BoxGeometry(1, 0.5, 1);
         lower.translate(0.5, 0.25, 0.5);
@@ -763,104 +769,8 @@ const GEOMETRY_BUILDERS = {
         adjustSideUVsForCarpet(geom, 0.0625);
         return geom;
     },
-    snow_layer: (config, meta = 0) => {
-        // meta: 0..7 -> 1..8層 (高さ 2/16 .. 16/16 ブロック)
-        const layers = (meta & 7) + 1;
-        const h = (layers * 2) / 16;
-        const geom = new THREE.BoxGeometry(1, h, 1);
-        geom.translate(0.5, h * 0.5, 0.5);
-
-        const posAttr = geom.getAttribute('position');
-        const normAttr = geom.getAttribute('normal');
-        const uvAttr = geom.getAttribute('uv');
-        const indexAttr = geom.index;
-
-        geom.clearGroups();
-        for (let i = 0; i < indexAttr.count; i += 6) {
-            const vi = indexAttr.array[i] * 3;
-            const nx = normAttr.array[vi];
-            const ny = normAttr.array[vi + 1];
-            const nz = normAttr.array[vi + 2];
-
-            let matIdx = 0;
-            if (nx > 0.5) matIdx = 0;
-            else if (nx < -0.5) matIdx = 1;
-            else if (ny > 0.5) matIdx = 2;
-            else if (ny < -0.5) matIdx = 3;
-            else if (nz > 0.5) matIdx = 4;
-            else if (nz < -0.5) matIdx = 5;
-
-            geom.addGroup(i, 6, matIdx);
-
-            for (let f = 0; f < 6; f++) {
-                const idx = indexAttr.array[i + f];
-                const vx = posAttr.array[idx * 3];
-                const vy = posAttr.array[idx * 3 + 1];
-                const vz = posAttr.array[idx * 3 + 2];
-                let u = 0, v = 0;
-                switch (matIdx) {
-                    case 0: u = 1.0 - vz; v = vy; break;
-                    case 1: u = vz; v = vy; break;
-                    case 2: u = vx; v = 1.0 - vz; break;
-                    case 3: u = vx; v = vz; break;
-                    case 4: u = vx; v = vy; break;
-                    case 5: u = 1.0 - vx; v = vy; break;
-                }
-                uvAttr.array[idx * 2] = u;
-                uvAttr.array[idx * 2 + 1] = v;
-            }
-        }
-        uvAttr.needsUpdate = true;
-        return geom;
-    },
-    farmland: () => {
-        // Java Edition template_farmland.json 準拠: 高さ 15/16 ブロック
-        const h = 15 / 16;
-        const geom = new THREE.BoxGeometry(1, h, 1);
-        geom.translate(0.5, h * 0.5, 0.5);
-        const posAttr = geom.getAttribute('position');
-        const normAttr = geom.getAttribute('normal');
-        const uvAttr = geom.getAttribute('uv');
-        const indexAttr = geom.index;
-
-        geom.clearGroups();
-        for (let i = 0; i < indexAttr.count; i += 6) {
-            const vi = indexAttr.array[i] * 3;
-            const nx = normAttr.array[vi];
-            const ny = normAttr.array[vi + 1];
-            const nz = normAttr.array[vi + 2];
-
-            let matIdx = 0;
-            if (nx > 0.5) matIdx = 0;
-            else if (nx < -0.5) matIdx = 1;
-            else if (ny > 0.5) matIdx = 2;
-            else if (ny < -0.5) matIdx = 3;
-            else if (nz > 0.5) matIdx = 4;
-            else if (nz < -0.5) matIdx = 5;
-
-            geom.addGroup(i, 6, matIdx);
-
-            for (let f = 0; f < 6; f++) {
-                const idx = indexAttr.array[i + f];
-                const vx = posAttr.array[idx * 3];
-                const vy = posAttr.array[idx * 3 + 1];
-                const vz = posAttr.array[idx * 3 + 2];
-                let u = 0, v = 0;
-                switch (matIdx) {
-                    case 0: u = 1.0 - vz; v = vy; break;
-                    case 1: u = vz; v = vy; break;
-                    case 2: u = vx; v = 1.0 - vz; break;
-                    case 3: u = vx; v = vz; break;
-                    case 4: u = vx; v = vy; break;
-                    case 5: u = 1.0 - vx; v = vy; break;
-                }
-                uvAttr.array[idx * 2] = u;
-                uvAttr.array[idx * 2 + 1] = v;
-            }
-        }
-        uvAttr.needsUpdate = true;
-        return geom;
-    },
+    snow_layer: (config, meta = 0) => createPartialHeightBoxGeometry((((meta & 7) + 1) * 2) / 16),
+    farmland: () => createPartialHeightBoxGeometry(15 / 16),
     crop: () => {
         // Java Edition block/crop.json 完全準拠: 井桁状(#)の4枚板 (y = -1/16 .. 15/16) を表裏ペアで出力
         const y0 = -1 / 16;
@@ -1699,54 +1609,7 @@ const GEOMETRY_BUILDERS = {
         geom.translate(0.5, 0.5, 0.5);
         return geom;
     },
-    enchanting_table: () => {
-        // Java Edition models/block/enchanting_table.json 準拠: 高さ 12/16 (0.75) ブロック
-        const h = 12 / 16;
-        const geom = new THREE.BoxGeometry(1, h, 1);
-        geom.translate(0.5, h * 0.5, 0.5);
-        const posAttr = geom.getAttribute('position');
-        const normAttr = geom.getAttribute('normal');
-        const uvAttr = geom.getAttribute('uv');
-        const indexAttr = geom.index;
-
-        geom.clearGroups();
-        for (let i = 0; i < indexAttr.count; i += 6) {
-            const vi = indexAttr.array[i] * 3;
-            const nx = normAttr.array[vi];
-            const ny = normAttr.array[vi + 1];
-            const nz = normAttr.array[vi + 2];
-
-            let matIdx = 0;
-            if (nx > 0.5) matIdx = 0;
-            else if (nx < -0.5) matIdx = 1;
-            else if (ny > 0.5) matIdx = 2;
-            else if (ny < -0.5) matIdx = 3;
-            else if (nz > 0.5) matIdx = 4;
-            else if (nz < -0.5) matIdx = 5;
-
-            geom.addGroup(i, 6, matIdx);
-
-            for (let f = 0; f < 6; f++) {
-                const idx = indexAttr.array[i + f];
-                const vx = posAttr.array[idx * 3];
-                const vy = posAttr.array[idx * 3 + 1];
-                const vz = posAttr.array[idx * 3 + 2];
-                let u = 0, v = 0;
-                switch (matIdx) {
-                    case 0: u = 1.0 - vz; v = vy; break;
-                    case 1: u = vz; v = vy; break;
-                    case 2: u = vx; v = 1.0 - vz; break;
-                    case 3: u = vx; v = vz; break;
-                    case 4: u = vx; v = vy; break;
-                    case 5: u = 1.0 - vx; v = vy; break;
-                }
-                uvAttr.array[idx * 2] = u;
-                uvAttr.array[idx * 2 + 1] = v;
-            }
-        }
-        uvAttr.needsUpdate = true;
-        return geom;
-    },
+    enchanting_table: () => createPartialHeightBoxGeometry(12 / 16),
     end_portal_frame: (config, meta = 0) => {
         // Java Edition models/block/end_portal_frame.json / end_portal_frame_filled.json 準拠
         // matIdx: 0=side(endframe_side), 2=top(endframe_top), 3=bottom(end_stone), 4=eye(endframe_eye)
@@ -2119,6 +1982,63 @@ const GEOMETRY_BUILDERS = {
         geom.clearGroups();
         geom.addGroup(0, 12, 0);
         return splitGroupsByFaceNormal(geom);
+    },
+    anvil: () => {
+        // Java Edition 1.10 models/block/anvil.json 準拠（4段構造・matIdx 0:anvil_base / 2:anvil_top_damaged_*）
+        const parts = [];
+        const addAnvilBox = (x0, y0, z0, x1, y1, z1, topMatIdx = 0) => {
+            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
+            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
+
+            const pos = b.attributes.position;
+            const norm = b.attributes.normal;
+            const uv = b.attributes.uv;
+            const idx = b.index;
+            b.clearGroups();
+
+            for (let i = 0; i < idx.count; i += 6) {
+                const vi = idx.array[i] * 3;
+                const nx = norm.array[vi];
+                const ny = norm.array[vi + 1];
+                const matIdx = (ny > 0.5) ? topMatIdx : 0;
+                b.addGroup(i, 6, matIdx);
+
+                for (let f = 0; f < 6; f++) {
+                    const k = idx.array[i + f];
+                    const vx = pos.array[k * 3];
+                    const vy = pos.array[k * 3 + 1];
+                    const vz = pos.array[k * 3 + 2];
+                    let u = 0, v = 0;
+                    if (Math.abs(ny) > 0.5) {
+                        u = vx;
+                        v = 1.0 - vz;
+                    } else if (Math.abs(nx) > 0.5) {
+                        u = vz;
+                        v = vy;
+                    } else {
+                        u = vx;
+                        v = vy;
+                    }
+                    uv.array[k * 2] = u;
+                    uv.array[k * 2 + 1] = v;
+                }
+            }
+            uv.needsUpdate = true;
+            parts.push(b);
+        };
+
+        // 1. 最下段ベース (12x4x12)
+        addAnvilBox(2, 0, 2, 14, 4, 14, 0);
+        // 2. 下段ステップ (8x1x10)
+        addAnvilBox(4, 4, 3, 12, 5, 13, 0);
+        // 3. くびれ胴体 (4x5x8)
+        addAnvilBox(6, 5, 4, 10, 10, 12, 0);
+        // 4. 上部天板 (10x6x16・上面のみ損傷テクスチャ)
+        addAnvilBox(3, 10, 0, 13, 16, 16, 2);
+
+        const merged = mergeGeometriesPreservingGroups(parts);
+        for (let i = 0; i < parts.length; i++) parts[i].dispose();
+        return splitGroupsByFaceNormal(merged);
     }
 };
 

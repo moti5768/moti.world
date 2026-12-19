@@ -36,7 +36,9 @@ const CUSTOM_COLLISION_CACHE = {
     // Java Edition SoulSandBlock.COLLISION_SHAPE: Block.box(0, 0, 0, 16, 14, 16)
     soul_sand: Object.freeze([createBox(0, 0, 0, 1, 14 / 16, 1)]),
     // Java Edition CactusBlock.COLLISION_SHAPE: Block.box(1, 0, 1, 15, 15, 15)
-    cactus: Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)])
+    cactus: Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)]),
+    // Java Edition 1.10 BlockAnvil 準拠 (Z軸長: X=2..14, Y=0..16, Z=0..16 / 向き回転は getTransformMeta が自動適用)
+    anvil: Object.freeze([createBox(2 / 16, 0, 0, 14 / 16, 1, 1)])
 };
 
 // Java Edition CactusBlock.OUTLINE_SHAPE: Block.box(1, 0, 1, 15, 16, 15)
@@ -329,6 +331,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "bed") return CUSTOM_COLLISION_CACHE.bed;
     if (preset === "farmland") return CUSTOM_COLLISION_CACHE.farmland;
     if (preset === "enchanting_table") return CUSTOM_COLLISION_CACHE.enchanting_table;
+    if (preset === "anvil") return CUSTOM_COLLISION_CACHE.anvil;
     if (preset === "flower_pot") return CUSTOM_COLLISION_CACHE.flower_pot;
     if (preset === "end_portal_frame") return END_PORTAL_FRAME_BOXES[(meta >> 2) & 1];
     if (preset === "tripwire_hook") return TRIPWIRE_HOOK_SELECTION_BOXES[meta & 3];

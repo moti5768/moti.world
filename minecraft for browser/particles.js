@@ -1,6 +1,6 @@
 "use strict";
 import * as THREE from './build/three.module.js';
-import { camera, scene, getVoxelAtWorld, ChunkSaveManager, blockCollisionBoxCache, getBiomeTintColorAt } from './script.js';
+import { camera, scene, getVoxelAtWorld, ChunkSaveManager, blockCollisionBoxCache, getBiomeTintColorAt, sampleWorldLightColor } from './script.js';
 import { getBlockMaterials, getBlockMaterialsForState, BLOCK_TYPES, getBlockConfiguration, applyRotationToCollisionBox, usesConnectionMeta, getRawBlockId, getRawLocalState } from './blocks.js';
 
 /* ======================================================
@@ -91,6 +91,19 @@ const _pMat4 = new THREE.Matrix4();
 const _pZeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
 const _pWhiteColor = new THREE.Color(0xffffff);
 const _pTintColor = new THREE.Color(0xffffff);
+const _pLightTmp = { r: 1, g: 1, b: 1 };
+
+function applyWorldLightToTintColor(wx, wy, wz, colorOut) {
+    sampleWorldLightColor(Math.floor(wx), Math.floor(wy), Math.floor(wz), _pLightTmp, 1.0, 1.0);
+    colorOut.r *= _pLightTmp.r;
+    colorOut.g *= _pLightTmp.g;
+    colorOut.b *= _pLightTmp.b;
+    // setColorAt は sRGB->Linear 変換を行うため、二重暗転を防ぐために逆補正する
+    colorOut.r = Math.pow(Math.max(0, colorOut.r), 1.0 / 2.2);
+    colorOut.g = Math.pow(Math.max(0, colorOut.g), 1.0 / 2.2);
+    colorOut.b = Math.pow(Math.max(0, colorOut.b), 1.0 / 2.2);
+    return colorOut;
+}
 
 const _particleGrayCache = new WeakMap();
 let _particleGrayCanvas = null;
@@ -258,6 +271,7 @@ export const createMinecraftBreakParticles = (pos, blockType, lifetime = 3.0, me
     const st = instMesh.userData.state;
 
     _pTintColor.setHex(tintHex);
+    applyWorldLightToTintColor(pos.x, pos.y, pos.z, _pTintColor);
     for (let i = 0; i < PARTICLE_COUNT; i++) {
         instMesh.setColorAt(i, _pTintColor);
     }
@@ -627,6 +641,7 @@ function pushJavaShard(blockType, x, y, z, rawVx, rawVy, rawVz, power, sizeScale
     b.uvAttr.needsUpdate = true;
 
     _pTintColor.setHex(tintHex);
+    applyWorldLightToTintColor(x, y, z, _pTintColor);
     b.mesh.setColorAt(slot, _pTintColor);
     if (b.mesh.instanceColor) b.mesh.instanceColor.needsUpdate = true;
 
@@ -969,6 +984,31 @@ const EffectPool = (() => {
             side: THREE.DoubleSide
         });
 
+        // Java Edition 標準パスを優先ロードし、存在すれば内蔵シートと差し替える
+        const javaParticlePaths = [
+            "assets/minecraft/textures/particle/particles.png",
+            "textures/particle/particles.png"
+        ];
+        const texLoader = new THREE.TextureLoader();
+        const tryLoadJavaSheet = (pathIdx) => {
+            if (pathIdx >= javaParticlePaths.length) return;
+            texLoader.load(
+                javaParticlePaths[pathIdx],
+                (loadedTex) => {
+                    loadedTex.magFilter = THREE.NearestFilter;
+                    loadedTex.minFilter = THREE.NearestFilter;
+                    loadedTex.generateMipmaps = false;
+                    loadedTex.needsUpdate = true;
+                    mat.map = loadedTex;
+                    mat.needsUpdate = true;
+                    if (proceduralSheet) proceduralSheet.dispose();
+                },
+                undefined,
+                () => tryLoadJavaSheet(pathIdx + 1)
+            );
+        };
+        tryLoadJavaSheet(0);
+
         mat.customProgramCacheKey = () => 'mc_java_effect_sheet_v2';
         mat.onBeforeCompile = (shader) => {
             shader.vertexShader = `
@@ -1093,6 +1133,14 @@ const EffectPool = (() => {
         velX[slot] = dx; velY[slot] = dy; velZ[slot] = dz;
         baseSize[slot] = sz;
         lifetime[slot] = Math.max(1, life);
+
+        // Java Edition 準拠: 炎・溶岩火花は自発光（最大輝度）、それ以外はワールド光源を反映
+        if (t !== TYPE_FLAME && t !== TYPE_LAVA) {
+            sampleWorldLightColor(Math.floor(x), Math.floor(y), Math.floor(z), _pLightTmp, 1.0, 1.0);
+            r *= _pLightTmp.r;
+            g *= _pLightTmp.g;
+            b *= _pLightTmp.b;
+        }
 
         colorAttr.setXYZ(slot, r, g, b);
         colorAttr.needsUpdate = true;
