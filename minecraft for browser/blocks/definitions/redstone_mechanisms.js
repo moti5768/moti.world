@@ -785,7 +785,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
             const ck = encodeChunkKey(wx >> 4, wz >> 4);
             chunkSaveManager.playerModifiedKeys.add(ck);
             chunkSaveManager.dirtySaveKeys.add(ck);
-            redstoneEngine.onBlockChanged(wx, wy, wz);
+            redstoneEngine.onComparatorSourceChanged(wx, wy, wz);
         };
 
         const consumeOne = () => {

@@ -1269,6 +1269,35 @@ export function createRedstoneEngine(deps) {
             }
             resolveFromOrigin(bx, by, bz, prevRaw);
         },
+        // Java Edition 1.10.2 World#updateComparatorOutputLevel 準拠:
+        // コンテナ中身変化時は水平4方向（距離1、および不透明導体越し距離2）のコンパレーターのみを再評価し、
+        // 周囲のピストン・ドロッパー・ディスペンサー等への不要なブロック更新(NC)を飛ばさない
+        onComparatorSourceChanged(wx, wy, wz) {
+            const bx = wx | 0, by = wy | 0, bz = wz | 0;
+            if (by < 0 || by >= chunkHeight) return;
+            for (let d = 0; d < 4; d++) {
+                const dx = RS_HORIZ_DX[d];
+                const dz = RS_HORIZ_DZ[d];
+                const nx = bx + dx;
+                const nz = bz + dz;
+                const nRaw = getRaw(nx, by, nz);
+                if (nRaw <= 0) continue;
+                const nCfg = blockConfigFastArray[getRawBlockId(nRaw)];
+                if (nCfg && nCfg.redstoneRole === "comparator") {
+                    evaluateDevice(nx, by, nz);
+                } else if (isRawConductive(nRaw)) {
+                    const nx2 = nx + dx;
+                    const nz2 = nz + dz;
+                    const n2Raw = getRaw(nx2, by, nz2);
+                    if (n2Raw > 0) {
+                        const n2Cfg = blockConfigFastArray[getRawBlockId(n2Raw)];
+                        if (n2Cfg && n2Cfg.redstoneRole === "comparator") {
+                            evaluateDevice(nx2, by, nz2);
+                        }
+                    }
+                }
+            }
+        },
         evaluateDevice,
         handleScheduledDeviceTick,
         getWireConnectionMask,

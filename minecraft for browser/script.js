@@ -4983,13 +4983,13 @@ const ContainerUI = createContainerUI({
                 const mx = Math.floor(be.cart.x);
                 const my = Math.floor(be.cart.y);
                 const mz = Math.floor(be.cart.z);
-                RedstoneEngine.onBlockChanged(mx, my, mz);
+                RedstoneEngine.onComparatorSourceChanged(mx, my, mz);
             } else {
                 BlockEntityManager.markTouched(be);
                 const k = encodeChunkKey(be.x >> 4, be.z >> 4);
                 ChunkSaveManager.playerModifiedKeys.add(k);
                 ChunkSaveManager.dirtySaveKeys.add(k);
-                RedstoneEngine.onBlockChanged(be.x, be.y, be.z);
+                RedstoneEngine.onComparatorSourceChanged(be.x, be.y, be.z);
             }
         }
         if (partnerBE) {
@@ -4997,7 +4997,7 @@ const ContainerUI = createContainerUI({
             const k = encodeChunkKey(partnerBE.x >> 4, partnerBE.z >> 4);
             ChunkSaveManager.playerModifiedKeys.add(k);
             ChunkSaveManager.dirtySaveKeys.add(k);
-            RedstoneEngine.onBlockChanged(partnerBE.x, partnerBE.y, partnerBE.z);
+            RedstoneEngine.onComparatorSourceChanged(partnerBE.x, partnerBE.y, partnerBE.z);
         }
     },
     onTakeFurnaceOutput: (be) => {
@@ -5078,7 +5078,7 @@ const BlockEntityManager = createBlockEntityManager({
         const cKey = encodeChunkKey(wx >> 4, wz >> 4);
         ChunkSaveManager.playerModifiedKeys.add(cKey);
         ChunkSaveManager.dirtySaveKeys.add(cKey);
-        RedstoneEngine.onBlockChanged(wx, wy, wz);
+        RedstoneEngine.onComparatorSourceChanged(wx, wy, wz);
     },
     getPlayerPosition: () => (player ? player.position : null),
     getWorldLightCell: _getWorldLightCell,
@@ -5341,7 +5341,7 @@ const MinecartManager = createMinecartManager({
         if (!cart) return;
         const cx = Math.floor(cart.x), cy = Math.floor(cart.y), cz = Math.floor(cart.z);
         if (BLOCK_TYPES.DETECTOR_RAIL && _getWorldBlockIdLoaded(cx, cy, cz) === BLOCK_TYPES.DETECTOR_RAIL) {
-            RedstoneEngine.onBlockChanged(cx, cy, cz);
+            RedstoneEngine.onComparatorSourceChanged(cx, cy, cz);
         }
     },
     onCartDisposed: (cart) => {

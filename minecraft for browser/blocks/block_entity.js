@@ -926,9 +926,10 @@ export function createBlockEntityManager(deps) {
 
             const { moved, touchedTargets } = insertIntoSlotTargets(targets, key, count, durability, enchantments, itemMeta);
             if (moved > 0) {
-                // Java Edition 準拠:
-                // 空だったホッパーに別ホッパーから押し込まれた際、送り先が同Tick処理済みなら 7gt / 未処理なら 8gt にして配置順依存のズレを解消
-                if (wasEmptyHopper && (be.data.transferCooldown | 0) <= 0 && sourceHopper !== be) {
+                // Java Edition 1.10.2 TileEntityHopper#insertStack (!mayTransfer() = transferCooldown <= 8) 準拠:
+                // 空だったホッパーに別ホッパー等から押し込まれた際、残りクールダウンが8以下なら
+                // 同Tick処理済みは 7gt / 未処理は 8gt へ必ず再設定する（1gt即押し戻しを防止）
+                if (wasEmptyHopper && (be.data.transferCooldown | 0) <= 8 && sourceHopper !== be) {
                     const alreadyTicked = !!(sourceHopper && (be._lastTickId | 0) >= (sourceHopper._lastTickId | 0));
                     be.data.transferCooldown = alreadyTicked ? 7 : 8;
                 }
