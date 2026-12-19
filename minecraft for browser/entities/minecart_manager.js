@@ -9,6 +9,7 @@ import {
 } from '../blockstate.js';
 import { applyJavaGamma } from '../world/lighting_engine.js';
 import { getBlockGeometry } from '../blocks/models/geometry_builders.js';
+import { cloneEnchantments, hasEnchantments } from '../world/enchantment_engine.js';
 
 /* ======================================================
    【トロッコ管理エンジン】(entities/minecart_manager.js)
@@ -434,16 +435,64 @@ export function createMinecartManager(deps) {
         return 64;
     }
 
-    function insertItemIntoCart(cart, key, count = 1, durability = null) {
+    function normalizeCartItemMeta(durability = null, enchantments = null, itemMeta = null) {
+        const meta = (itemMeta && typeof itemMeta === "object") ? itemMeta : null;
+        const dur = (Number.isInteger(durability) && durability >= 0)
+            ? durability
+            : (meta && Number.isInteger(meta.durability) && meta.durability >= 0 ? meta.durability : null);
+        const ench = cloneEnchantments(enchantments || (meta ? meta.enchantments : null));
+        const customName = (meta && typeof meta.customName === "string" && meta.customName.length > 0)
+            ? meta.customName
+            : "";
+        const repairCost = (meta && Number.isInteger(meta.repairCost) && meta.repairCost > 0)
+            ? meta.repairCost
+            : 0;
+        return { durability: dur, enchantments: ench, customName, repairCost };
+    }
+
+    function buildCartSlotMeta(slot) {
+        if (!slot || typeof slot !== "object") return null;
+        const meta = {};
+        let hasAny = false;
+        if (Number.isInteger(slot.durability) && slot.durability >= 0) {
+            meta.durability = slot.durability;
+            hasAny = true;
+        }
+        const ench = cloneEnchantments(slot.enchantments);
+        if (ench) {
+            meta.enchantments = ench;
+            hasAny = true;
+        }
+        if (typeof slot.customName === "string" && slot.customName.length > 0) {
+            meta.customName = slot.customName;
+            hasAny = true;
+        }
+        if (Number.isInteger(slot.repairCost) && slot.repairCost > 0) {
+            meta.repairCost = slot.repairCost;
+            hasAny = true;
+        }
+        return hasAny ? meta : null;
+    }
+
+    function canStackWithCartSlot(slot, key, normMeta) {
+        if (!slot || slot.key !== key) return false;
+        if (Number.isInteger(slot.durability) || normMeta.durability !== null) return false;
+        if (hasEnchantments(slot) || !!normMeta.enchantments) return false;
+        if ((slot.customName || "") !== normMeta.customName) return false;
+        if ((slot.repairCost || 0) !== normMeta.repairCost) return false;
+        return true;
+    }
+
+    function insertItemIntoCart(cart, key, count = 1, durability = null, enchantments = null, itemMeta = null) {
         if (!cart || !Array.isArray(cart.slots) || !key || count <= 0) return 0;
         const maxStack = resolveMaxStack(key);
-        const hasDur = Number.isInteger(durability) && durability >= 0;
+        const norm = normalizeCartItemMeta(durability, enchantments, itemMeta);
         let rem = count | 0;
 
-        if (maxStack > 1 && !hasDur) {
+        if (maxStack > 1 && norm.durability === null && !norm.enchantments) {
             for (let i = 0; i < cart.slots.length && rem > 0; i++) {
                 const s = cart.slots[i];
-                if (s && s.key === key && s.count < maxStack && !Number.isInteger(s.durability)) {
+                if (s && s.count < maxStack && canStackWithCartSlot(s, key, norm)) {
                     const add = Math.min(rem, maxStack - s.count);
                     s.count += add;
                     rem -= add;
@@ -454,7 +503,10 @@ export function createMinecartManager(deps) {
             if (!cart.slots[i]) {
                 const put = Math.min(rem, maxStack);
                 const rec = { key: String(key), count: put };
-                if (hasDur) rec.durability = durability;
+                if (norm.durability !== null) rec.durability = norm.durability;
+                if (norm.enchantments) rec.enchantments = cloneEnchantments(norm.enchantments);
+                if (norm.customName) rec.customName = norm.customName;
+                if (norm.repairCost > 0) rec.repairCost = norm.repairCost;
                 cart.slots[i] = rec;
                 rem -= put;
             }
@@ -466,14 +518,14 @@ export function createMinecartManager(deps) {
         return inserted;
     }
 
-    function canAcceptInCart(cart, key, durability = null) {
+    function canAcceptInCart(cart, key, durability = null, enchantments = null, itemMeta = null) {
         if (!cart || !Array.isArray(cart.slots) || !key) return false;
         const maxStack = resolveMaxStack(key);
-        const hasDur = Number.isInteger(durability) && durability >= 0;
+        const norm = normalizeCartItemMeta(durability, enchantments, itemMeta);
         for (let i = 0; i < cart.slots.length; i++) {
             const s = cart.slots[i];
             if (!s) return true;
-            if (!hasDur && maxStack > 1 && s.key === key && s.count < maxStack && !Number.isInteger(s.durability)) {
+            if (maxStack > 1 && norm.durability === null && !norm.enchantments && s.count < maxStack && canStackWithCartSlot(s, key, norm)) {
                 return true;
             }
         }
@@ -486,8 +538,12 @@ export function createMinecartManager(deps) {
             const s = cart.slots[i];
             if (!s || !s.key || s.count <= 0) continue;
             const dur = Number.isInteger(s.durability) ? s.durability : null;
-            if (typeof canAcceptFn === "function" && !canAcceptFn(s.key, dur)) continue;
+            const meta = buildCartSlotMeta(s);
+            if (typeof canAcceptFn === "function" && !canAcceptFn(s.key, dur, meta?.enchantments ?? null, meta)) continue;
             const taken = { key: s.key, count: 1, durability: dur };
+            if (meta?.enchantments) taken.enchantments = meta.enchantments;
+            if (meta?.customName) taken.customName = meta.customName;
+            if (meta?.repairCost > 0) taken.repairCost = meta.repairCost;
             s.count -= 1;
             if (s.count <= 0) cart.slots[i] = null;
             if (typeof onCartInventoryChanged === "function") {
@@ -520,7 +576,7 @@ export function createMinecartManager(deps) {
         for (let i = 0; i < cart.slots.length; i++) {
             const s = cart.slots[i];
             if (s && s.key && s.count > 0) {
-                onDropItemKey(s.key, cx, cy, cz, s.count);
+                onDropItemKey(s.key, cx, cy, cz, s.count, buildCartSlotMeta(s));
                 cart.slots[i] = null;
             }
         }
@@ -608,8 +664,13 @@ export function createMinecartManager(deps) {
 
     function removeAtIndex(idx) {
         if (idx < 0 || idx >= carts.length) return;
-        disposeCart(carts[idx]);
+        const removed = carts[idx];
+        const prevDetectorPos = removed ? removed.lastDetectorPos : null;
+        disposeCart(removed);
         carts.splice(idx, 1);
+        if (prevDetectorPos && redstoneEngine && typeof redstoneEngine.onBlockChanged === "function") {
+            redstoneEngine.onBlockChanged(prevDetectorPos.x, prevDetectorPos.y, prevDetectorPos.z);
+        }
     }
 
     function spawn(x, y, z, options = null) {
@@ -629,9 +690,11 @@ export function createMinecartManager(deps) {
                 const sIdx = Number.isInteger(entry.Slot) ? entry.Slot : i;
                 if (sIdx < 0 || sIdx >= slotCount) continue;
                 const rec = { key: String(entry.key), count: Math.min(resolveMaxStack(entry.key), entry.count | 0) };
-                if (Number.isInteger(entry.durability) && entry.durability >= 0) {
-                    rec.durability = entry.durability;
-                }
+                if (Number.isInteger(entry.durability) && entry.durability >= 0) rec.durability = entry.durability;
+                const ench = cloneEnchantments(entry.enchantments);
+                if (ench) rec.enchantments = ench;
+                if (typeof entry.customName === "string" && entry.customName.length > 0) rec.customName = entry.customName;
+                if (Number.isInteger(entry.repairCost) && entry.repairCost > 0) rec.repairCost = entry.repairCost;
                 slots[sIdx] = rec;
             }
         }
@@ -1375,19 +1438,36 @@ export function createMinecartManager(deps) {
                     const ax = Math.floor(cart.x);
                     const ay = Math.floor(cart.y + 1.0);
                     const az = Math.floor(cart.z);
-                    const res = extractContainerAbove(ax, ay, az, (key, dur) => canAcceptInCart(cart, key, dur));
+                    const res = extractContainerAbove(
+                        ax, ay, az,
+                        (key, dur, ench, itemMeta) => canAcceptInCart(cart, key, dur, ench, itemMeta)
+                    );
                     if (res && res.hasContainer) {
                         suckedFromBlock = true;
                         if (res.item) {
-                            insertItemIntoCart(cart, res.item.key, res.item.count, res.item.durability ?? null);
+                            insertItemIntoCart(
+                                cart,
+                                res.item.key,
+                                res.item.count,
+                                res.item.durability ?? null,
+                                res.item.enchantments ?? null,
+                                res.item
+                            );
                         }
                     }
                 }
                 if (!suckedFromBlock && typeof pullWorldItem === "function") {
                     pullWorldItem(
                         cart.x - 0.85, cart.y - 0.05, cart.z - 0.85,
-                        cart.x + 0.85, cart.y + 1.55, cart.z + 0.85,
-                        (key, count) => insertItemIntoCart(cart, key, count)
+                        cart.x + 0.85, cart.y + 2.0, cart.z + 0.85,
+                        (key, count, itemMeta) => insertItemIntoCart(
+                            cart,
+                            key,
+                            count,
+                            itemMeta?.durability ?? null,
+                            itemMeta?.enchantments ?? null,
+                            itemMeta
+                        )
                     );
                 }
             }
@@ -1395,10 +1475,17 @@ export function createMinecartManager(deps) {
             // コンテナ付きトロッコがディテクターレール上へ進入/退出/積載変化したらコンパレーターへ通知
             if (cart.cartType === "chest" || cart.cartType === "hopper") {
                 const curBx = Math.floor(cart.x);
-                const curBy = Math.floor(cart.y);
+                let curBy = Math.floor(cart.y);
                 const curBz = Math.floor(cart.z);
-                const curRaw = getWorldRawLoaded(curBx, curBy, curBz);
-                const onDetector = !!(blockTypes.DETECTOR_RAIL && curRaw > 0 && getRawBlockId(curRaw) === blockTypes.DETECTOR_RAIL);
+                let curRaw = getWorldRawLoaded(curBx, curBy, curBz);
+                let onDetector = !!(blockTypes.DETECTOR_RAIL && curRaw > 0 && getRawBlockId(curRaw) === blockTypes.DETECTOR_RAIL);
+                if (!onDetector && curBy > 0) {
+                    const belowRaw = getWorldRawLoaded(curBx, curBy - 1, curBz);
+                    if (blockTypes.DETECTOR_RAIL && belowRaw > 0 && getRawBlockId(belowRaw) === blockTypes.DETECTOR_RAIL) {
+                        curBy -= 1;
+                        onDetector = true;
+                    }
+                }
                 const sig = onDetector ? computeCartAnalogSignal(cart) : -1;
                 const prevPos = cart.lastDetectorPos;
                 const movedOff = !!(prevPos && (!onDetector || prevPos.x !== curBx || prevPos.y !== curBy || prevPos.z !== curBz));
@@ -1673,9 +1760,11 @@ export function createMinecartManager(deps) {
                     const item = c.slots[s];
                     if (item && item.key && item.count > 0) {
                         const slotRec = { Slot: s, key: item.key, count: item.count };
-                        if (Number.isInteger(item.durability) && item.durability >= 0) {
-                            slotRec.durability = item.durability;
-                        }
+                        if (Number.isInteger(item.durability) && item.durability >= 0) slotRec.durability = item.durability;
+                        const ench = cloneEnchantments(item.enchantments);
+                        if (ench) slotRec.enchantments = ench;
+                        if (typeof item.customName === "string" && item.customName.length > 0) slotRec.customName = item.customName;
+                        if (Number.isInteger(item.repairCost) && item.repairCost > 0) slotRec.repairCost = item.repairCost;
                         compact.push(slotRec);
                     }
                 }

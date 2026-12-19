@@ -116,6 +116,7 @@ export function createRedstoneEngine(deps) {
     const _deviceCoordsZ = new Int32Array(512);
     const _deviceVisited = new Set();
     const _pistonWaveVisited = new Set();
+    const _risingWaveVisited = new Set();
 
     const customRoles = new Map();
     let _isResolving = false;
@@ -747,7 +748,7 @@ export function createRedstoneEngine(deps) {
             pushDevice(x, y, z);
         };
 
-        const evalPistonAt = (x, y, z) => {
+        const evalPistonAt = (x, y, z, visitedSet = _pistonWaveVisited) => {
             if (y < 0 || y >= chunkHeight) return;
             const cfg = blockConfigFastArray[getRawBlockId(getRaw(x, y, z))];
             if (!cfg || !cfg.redstoneDevice) return;
@@ -758,40 +759,67 @@ export function createRedstoneEngine(deps) {
             }
             if (role !== "piston") return;
             const k = encodeBlockKey(x, y, z);
-            if (_pistonWaveVisited.has(k)) return;
-            _pistonWaveVisited.add(k);
+            if (visitedSet.has(k)) return;
+            visitedSet.add(k);
             evaluateDevice(x, y, z);
         };
 
-        const evalPistonsAround = (cx, cy, cz, includeCenter = true) => {
-            if (includeCenter) evalPistonAt(cx, cy, cz);
-            for (let i = 0; i < 6; i++) evalPistonAt(cx + DIR6_DX[i], cy + DIR6_DY[i], cz + DIR6_DZ[i]);
+        const evalPistonsAround = (cx, cy, cz, includeCenter = true, visitedSet = _pistonWaveVisited) => {
+            if (includeCenter) evalPistonAt(cx, cy, cz, visitedSet);
+            for (let i = 0; i < 6; i++) {
+                evalPistonAt(cx + DIR6_DX[i], cy + DIR6_DY[i], cz + DIR6_DZ[i], visitedSet);
+            }
         };
 
         // Java Edition World#notifyNeighborsOfStateExcept 準拠 (skipX, skipY, skipZ を除外して W,E,D,U,N,S 順)
-        const evalPistonsAroundExcept = (cx, cy, cz, skipX, skipY, skipZ) => {
+        const evalPistonsAroundExcept = (cx, cy, cz, skipX, skipY, skipZ, visitedSet = _pistonWaveVisited) => {
             for (let i = 0; i < 6; i++) {
                 const nx = cx + DIR6_DX[i];
                 const ny = cy + DIR6_DY[i];
                 const nz = cz + DIR6_DZ[i];
                 if (nx === skipX && ny === skipY && nz === skipZ) continue;
-                evalPistonAt(nx, ny, nz);
+                evalPistonAt(nx, ny, nz, visitedSet);
             }
         };
 
         // Java Edition BlockRedstoneTorch#onBlockAdded / breakBlock 準拠:
         // 1. D-U-N-S-W-E 各隣接点の周囲6マス (W-E-D-U-N-S) -> 2. トーチ自身の直接周囲6マス (W-E-D-U-N-S)
-        const evalTorchPistons = (bx, by, bz) => {
+        // 途中で上昇ワイヤーに当たった瞬間にワイヤー更新を再帰実行する
+        const evalTorchPistons = (bx, by, bz, triggerRisingWires = null) => {
             for (let i = 0; i < 6; i++) {
-                evalPistonsAround(bx + FACING6_DX[i], by + FACING6_DY[i], bz + FACING6_DZ[i], false);
+                const ax = bx + FACING6_DX[i];
+                const ay = by + FACING6_DY[i];
+                const az = bz + FACING6_DZ[i];
+                if (triggerRisingWires && isRisingWireAt(ax, ay, az)) {
+                    triggerRisingWires();
+                }
+                for (let j = 0; j < 6; j++) {
+                    const nx = ax + DIR6_DX[j];
+                    const ny = ay + DIR6_DY[j];
+                    const nz = az + DIR6_DZ[j];
+                    if (triggerRisingWires && isRisingWireAt(nx, ny, nz)) {
+                        triggerRisingWires();
+                    } else {
+                        evalPistonAt(nx, ny, nz);
+                    }
+                }
             }
-            evalPistonsAround(bx, by, bz, false);
+            for (let i = 0; i < 6; i++) {
+                const nx = bx + DIR6_DX[i];
+                const ny = by + DIR6_DY[i];
+                const nz = bz + DIR6_DZ[i];
+                if (triggerRisingWires && isRisingWireAt(nx, ny, nz)) {
+                    triggerRisingWires();
+                } else {
+                    evalPistonAt(nx, ny, nz);
+                }
+            }
         };
 
         // Java Edition BlockRedstoneWire 距離2更新 (直接周囲6マス -> 各隣接点の周囲6マス)
-        const evalWirePistonsDist2 = (wx, wy, wz) => {
+        const evalWirePistonsDist2 = (wx, wy, wz, visitedSet = _pistonWaveVisited) => {
             for (let i = 0; i < 6; i++) {
-                evalPistonsAround(wx + FACING6_DX[i], wy + FACING6_DY[i], wz + FACING6_DZ[i], false);
+                evalPistonsAround(wx + FACING6_DX[i], wy + FACING6_DY[i], wz + FACING6_DZ[i], false, visitedSet);
             }
         };
 
@@ -817,7 +845,7 @@ export function createRedstoneEngine(deps) {
             const role = (cId === BLOCK_TYPES.SKY && pRole) ? pRole : cRole;
 
             if (role === "torch") {
-                evalTorchPistons(bx, by, bz);
+                evalTorchPistons(bx, by, bz, triggerRisingWires);
                 return;
             }
 
@@ -1027,16 +1055,16 @@ export function createRedstoneEngine(deps) {
                 }
                 if (!anyAtLevel) continue;
 
-                _pistonWaveVisited.clear();
+                _risingWaveVisited.clear();
                 // 同電力レベルの直接隣接(距離1: 横・上ピストン)を先に評価してから、距離2(ブロック越し・QC)を評価
                 for (let idx = 0; idx < wireCount; idx++) {
                     if (_wireNewPower[idx] === p && _wireNewPower[idx] > _wireOldPower[idx]) {
-                        evalPistonsAround(_wireX[idx], _wireY[idx], _wireZ[idx], false);
+                        evalPistonsAround(_wireX[idx], _wireY[idx], _wireZ[idx], false, _risingWaveVisited);
                     }
                 }
                 for (let idx = 0; idx < wireCount; idx++) {
                     if (_wireNewPower[idx] === p && _wireNewPower[idx] > _wireOldPower[idx]) {
-                        evalWirePistonsDist2(_wireX[idx], _wireY[idx], _wireZ[idx]);
+                        evalWirePistonsDist2(_wireX[idx], _wireY[idx], _wireZ[idx], _risingWaveVisited);
                     }
                 }
             }

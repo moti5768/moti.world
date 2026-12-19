@@ -822,7 +822,26 @@ export function createItemEntityManager(deps) {
             ) {
                 const key = idToKey(ent.blockId);
                 if (!key || key === "SKY") continue;
-                const taken = acceptFn(key, ent.count) | 0;
+                const itemMeta = {};
+                let hasMeta = false;
+                if (Number.isInteger(ent.durability) && ent.durability >= 0) {
+                    itemMeta.durability = ent.durability;
+                    hasMeta = true;
+                }
+                const ench = cloneEnchantments(ent.enchantments);
+                if (ench) {
+                    itemMeta.enchantments = ench;
+                    hasMeta = true;
+                }
+                if (ent.customName) {
+                    itemMeta.customName = ent.customName;
+                    hasMeta = true;
+                }
+                if (ent.repairCost > 0) {
+                    itemMeta.repairCost = ent.repairCost;
+                    hasMeta = true;
+                }
+                const taken = acceptFn(key, ent.count, hasMeta ? itemMeta : null) | 0;
                 if (taken > 0) {
                     ent.count -= taken;
                     if (ent.count <= 0) {

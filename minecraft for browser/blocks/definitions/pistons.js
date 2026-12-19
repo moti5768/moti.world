@@ -439,17 +439,9 @@ function checkPistonIfExtend(x, y, z) {
             queueBlockEvent(bx, by, bz, ACTION_EXTEND, facingIdx);
         }
     } else if (!powered && extended) {
-        const currentTick = _deps.getCurrentTick ? _deps.getCurrentTick() : 0;
-        const isHandlingScheduled = _deps.isHandlingScheduledTicks ? !!_deps.isHandlingScheduledTicks() : false;
-        const mb2 = _movingBlocks.get(pistonCoordKey(bx + dx * 2, by + dy * 2, bz + dz * 2));
-        // progressO >= 1.0 は今TickのPhase 3で確定済みになるブロックのため、短パルス吐き出し対象から除外する
-        const isSpit = !!(
-            mb2 && !mb2.finished && mb2.extending &&
-            mb2.dx === dx && mb2.dy === dy && mb2.dz === dz &&
-            mb2.progressO < 1.0 &&
-            (mb2.progressO < 0.5 || mb2.lastTicked === currentTick || isHandlingScheduled)
-        );
-        queueBlockEvent(bx, by, bz, isSpit ? ACTION_DROP : ACTION_CONTRACT, facingIdx);
+        // Java Edition 1.10.2 BlockPistonBase#checkForMove 準拠:
+        // 収縮イベント(ACTION_CONTRACT)を一律予約し、短パルス吐き出しか通常引き戻しかは実行時に2マス先B36の有無で判定
+        queueBlockEvent(bx, by, bz, ACTION_CONTRACT, facingIdx);
     }
 }
 
@@ -490,7 +482,8 @@ function executeExtend(x, y, z, id, meta, facingIdx, dx, dy, dz, getRaw, setBloc
         notifyBlock(hx, hy, hz, oldHeadSpotRaw, BLOCK_TYPES.SKY);
     }
 
-    // 2. 本体 extended=true を確定してアニメーション開始・本体隣接へ通知（高速クロックの上向き更新ピストン連動）
+    // 2. Java Edition 1.10.2 BlockPistonBase#eventReceived(id=0) 準拠:
+    //    本体 extended=true の書き込みはフラグ3（周囲6マスへ NC 更新あり）で確定し、真下の QC ピストン等へ連動させる
     const extBaseRaw = packRawBlock(id, setBlockStateProp(id, meta, "extended", true));
     setBlock(x, y, z, extBaseRaw, SILENT_WRITE);
 
@@ -532,27 +525,16 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
     let movedTargets = [];
     let destroyedList = [];
     let headFilledByPull = false;
-    let spitBlocks = null;
+    let spitKey = null;
 
     if (isSticky) {
         const pKey = pistonCoordKey(px, py, pz);
         const mb2 = _movingBlocks.get(pKey);
-        if (action === ACTION_DROP && mb2 && !mb2.finished && mb2.extending && mb2.dx === dx && mb2.dy === dy && mb2.dz === dz) {
-            // Java Edition 1.10 準拠:
-            // 短パルス(ACTION_DROP)で2マス先が同方向へ伸長移動中なら即確定して置き去り（スライム連結塊も一括確定）
-            spitBlocks = [];
-            const srcKey = mb2.sourcePistonKey;
-            if (srcKey !== null) {
-                for (const cand of _movingBlocks.values()) {
-                    if (!cand.finished && cand.extending && !cand.isHead && !cand.isSourcePiston && cand.sourcePistonKey === srcKey) {
-                        spitBlocks.push(cand);
-                    }
-                }
-            } else {
-                spitBlocks.push(mb2);
-            }
-            if (hasOwnHead) setBlock(hx, hy, hz, BLOCK_TYPES.SKY, SILENT_WRITE);
-        } else if (action === ACTION_CONTRACT) {
+        if (mb2 && !mb2.finished && mb2.extending && mb2.dx === dx && mb2.dy === dy && mb2.dz === dz) {
+            // Java Edition 1.10.2 BlockPistonBase#eventReceived(id=1) 準拠:
+            // 2マス先が同方向へ伸長中の移動ブロック(B36)なら、その1ブロックを即確定して置き去りにする
+            spitKey = pKey;
+        } else {
             const plan = resolvePistonStructure(x, y, z, dx, dy, dz, false, getRaw, hasOwnHead ? headKey : null);
             if (plan && plan.toMove.length > 0) {
                 const res = applyPistonStructureMove(plan, -dx, -dy, -dz, false, getRaw, setBlock, selfKey);
@@ -567,8 +549,6 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
             } else if (hasOwnHead) {
                 setBlock(hx, hy, hz, BLOCK_TYPES.SKY, SILENT_WRITE);
             }
-        } else if (hasOwnHead) {
-            setBlock(hx, hy, hz, BLOCK_TYPES.SKY, SILENT_WRITE);
         }
     } else if (hasOwnHead) {
         setBlock(hx, hy, hz, BLOCK_TYPES.SKY, SILENT_WRITE);
@@ -580,6 +560,29 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
             headRaw: makePistonHeadRaw(facingName, isSticky),
             movedBlocks: animatedBlocks, durationTicks: PISTON_MOVE_TICKS
         });
+    }
+
+    if (spitKey !== null) {
+        // Java Edition 1.10.2 準拠の通知順:
+        // 1. 本体 B36 化通知 -> 2. 2マス先ブロックの即確定＆通知 -> 3. ヘッド空気化＆通知
+        if (typeof notifyBlock === "function") {
+            notifyBlock(x, y, z, oldBaseRaw, retBaseRaw);
+        }
+        finishMovingBlock(spitKey, false);
+        if (hasOwnHead) {
+            const curHeadRaw = getRaw(hx, hy, hz);
+            if (
+                curHeadRaw > 0 &&
+                getRawBlockId(curHeadRaw) === BLOCK_TYPES.PISTON_HEAD &&
+                getBlockStateProp(BLOCK_TYPES.PISTON_HEAD, getRawLocalState(curHeadRaw), "facing") === facingName
+            ) {
+                setBlock(hx, hy, hz, BLOCK_TYPES.SKY, SILENT_WRITE);
+                if (typeof notifyBlock === "function") {
+                    notifyBlock(hx, hy, hz, curHeadRaw, BLOCK_TYPES.SKY);
+                }
+            }
+        }
+        return;
     }
 
     if (typeof notifyBlock === "function") {
@@ -600,7 +603,6 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
             notifyBlock(hx, hy, hz, oldHeadRaw, BLOCK_TYPES.SKY);
         }
     }
-    if (spitBlocks && spitBlocks.length > 0) finishMovingBlockBatch(spitBlocks, false);
 }
 
 function executeBlockEvent(x, y, z, action, expectedFacingIdx) {

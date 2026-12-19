@@ -135,6 +135,11 @@ function dispenserMachineBlock(name, role, blockEntityType, frontHorizTex, front
         requiresTool: true,
         minToolTier: 0,
         onInteract: openBlockContainer,
+        onAfterPlace: ({ x, y, z, engine }) => {
+            if (engine && typeof engine.evaluateDevice === "function") {
+                engine.evaluateDevice(x, y, z);
+            }
+        },
         onBlockUpdate: ({ x, y, z, engine }) => {
             // Java Edition 準拠: 上空 QC 信号が入った状態で隣接ブロックが更新されたら BUD 発火
             if (engine && typeof engine.evaluateDevice === "function") {
@@ -190,6 +195,11 @@ defineBlocks({
         requiresTool: true,
         minToolTier: 0,
         onInteract: openBlockContainer,
+        onAfterPlace: ({ x, y, z, engine }) => {
+            if (engine && typeof engine.evaluateDevice === "function") {
+                engine.evaluateDevice(x, y, z);
+            }
+        },
         onRedstoneUpdate: ({ x, y, z, id, meta, power, setBlock }) => {
             const shouldEnable = (power === 0);
             if (getBlockStateProp(id, meta, "enabled") !== shouldEnable) {
@@ -476,6 +486,9 @@ defineBlocks({
         defaultState: { shape: 'north_south' },
         previewState: { shape: 'north_south' },
         stateVariants: NORMAL_RAIL_VARIANTS,
+        onDestroy: ({ x, y, z }) => {
+            _poweredNormalRails.delete(railPosKey(x, y, z));
+        },
         onRedstoneUpdate: ({ x, y, z, id, meta, power, getRaw, setBlock, setWorldBlock }) => {
             const pKey = railPosKey(x, y, z);
             const isPowered = power > 0;
@@ -695,21 +708,45 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
         spawnEffectParticle
     } = deps;
 
-    function ejectItemFromMachine(wx, wy, wz, dx, dy, dz, blockId, speed = 0.22, enchantments = null) {
+    function buildItemMeta(item) {
+        if (!item || typeof item !== "object") return null;
+        const meta = {};
+        let hasAny = false;
+        if (Number.isInteger(item.durability) && item.durability >= 0) {
+            meta.durability = item.durability;
+            hasAny = true;
+        }
+        const ench = cloneEnchantments(item.enchantments);
+        if (ench) {
+            meta.enchantments = ench;
+            hasAny = true;
+        }
+        if (typeof item.customName === "string" && item.customName.length > 0) {
+            meta.customName = item.customName;
+            hasAny = true;
+        }
+        if (Number.isInteger(item.repairCost) && item.repairCost > 0) {
+            meta.repairCost = item.repairCost;
+            hasAny = true;
+        }
+        return hasAny ? meta : null;
+    }
+
+    function ejectItemFromMachine(wx, wy, wz, dx, dy, dz, blockId, speed = 0.22, itemMeta = null) {
         const ox = wx + 0.5 + dx * 0.7;
         const oy = wy + (dy < 0 ? 0.2 : 0.45) + dy * 0.7;
         const oz = wz + 0.5 + dz * 0.7;
-        const spawned = itemEntityManager.spawn(blockId, ox, oy, oz, {
+        itemEntityManager.spawn(blockId, ox, oy, oz, {
             vx: dx * speed + (Math.random() - 0.5) * 0.04,
             vy: dy * speed + (dy === 0 ? 0.12 : 0.0) + (Math.random() - 0.5) * 0.03,
             vz: dz * speed + (Math.random() - 0.5) * 0.04,
             count: 1,
-            pickupDelay: 10
+            pickupDelay: 10,
+            durability: itemMeta?.durability ?? null,
+            enchantments: itemMeta?.enchantments ?? null,
+            customName: itemMeta?.customName || "",
+            repairCost: itemMeta?.repairCost || 0
         });
-        if (spawned && enchantments) {
-            const cloned = cloneEnchantments(enchantments);
-            if (cloned) spawned.enchantments = cloned;
-        }
         for (let p = 0; p < 5; p++) {
             spawnEffectParticle(
                 "smoke",
@@ -773,11 +810,12 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
 
         // 1. ドロッパー: 正面にコンテナまたはコンテナ付きトロッコがあれば 1 個転送（満杯時はドロップせず中止）
         if (!isDispenser) {
-            let moved = blockEntityManager.insertItem(tx, ty, tz, item.key, 1, item.durability ?? null, _DISP_OPP_SIDE[fIdx], item.enchantments ?? null);
+            const itemMeta = buildItemMeta(item);
+            let moved = blockEntityManager.insertItem(tx, ty, tz, item.key, 1, item.durability ?? null, _DISP_OPP_SIDE[fIdx], item.enchantments ?? null, null, itemMeta);
             if (moved < 0) {
                 const cart = minecartManager.findContainerCartInBox(tx, ty, tz, tx + 1, ty + 1, tz + 1);
                 if (cart) {
-                    moved = minecartManager.insertItemIntoCart(cart, item.key, 1, item.durability ?? null, item.enchantments ?? null);
+                    moved = minecartManager.insertItemIntoCart(cart, item.key, 1, item.durability ?? null, item.enchantments ?? null, itemMeta);
                 }
             }
             if (moved > 0) {
@@ -788,7 +826,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
 
             const bid = keyToId(item.key);
             if (bid > 0) {
-                ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.22, item.enchantments ?? null);
+                ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.22, itemMeta);
                 consumeOne();
             }
             return;
@@ -882,7 +920,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                     consumeOne();
                 } else {
                     item.durability = curDur - 1;
-                    blockEntityManager.markTouched(be);
+                    markDirty();
                 }
             }
             return;
@@ -1022,7 +1060,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
         }
 
         if (bid > 0) {
-            ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.34, item.enchantments ?? null);
+            ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.34, buildItemMeta(item));
             consumeOne();
         }
     }

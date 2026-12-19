@@ -470,7 +470,13 @@ function notifyHooksFromWire(wx, wy, wz, opts) {
     const hookId = BLOCK_TYPES.TRIPWIRE_HOOK;
     const wireId = BLOCK_TYPES.TRIPWIRE;
 
+    // 対向する1軸につき片側のフックを1回計算すれば、対向フックと間の糸すべてが同期される
+    // （両側から2回呼ぶと、糸破壊時の2回目で wasAttached=false になり powered=true が打ち消される）
+    const handledAxis = [false, false]; // 0: north-south (d=0,2), 1: east-west (d=1,3)
+
     for (let d = 0; d < 4; d++) {
+        const axis = d & 1;
+        if (handledAxis[axis]) continue;
         const dx = DIR4_DX[d];
         const dz = DIR4_DZ[d];
         const oppIdx = (d + 2) & 3;
@@ -484,6 +490,7 @@ function notifyHooksFromWire(wx, wy, wz, opts) {
                 const hMeta = getRawLocalState(raw);
                 if ((hMeta & 3) === oppIdx) {
                     calculateTripwireHookState(nx, wy, nz, hookId, hMeta, opts);
+                    handledAxis[axis] = true;
                 }
                 break;
             }

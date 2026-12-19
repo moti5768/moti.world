@@ -5044,19 +5044,20 @@ const BlockEntityManager = createBlockEntityManager({
     getWorldRawLoaded: _getWorldRawLoaded,
     setBlockFromWorldTick,
     setBlockStateProp,
+    bookshelfBlockId: BLOCK_TYPES.BOOKSHELF || 0,
     recipeEngine: RecipeEngine,
     getMaxStackSize: (key) => {
         const bid = keyToId(key);
         const cfg = bid > 0 ? getBlockConfiguration(bid) : null;
         return (cfg && Number.isInteger(cfg.maxStackSize) && cfg.maxStackSize > 0) ? cfg.maxStackSize : 64;
     },
-    onDropItem: (key, wx, wy, wz, count) => {
+    onDropItem: (key, wx, wy, wz, count, itemMeta = null) => {
         if (!key || count <= 0) return;
         let bid = keyToId(key);
         if (bid <= 0) {
             bid = LootTableEngine.resolveItemNameToBlockId(key);
         }
-        if (bid > 0) ItemEntityManager.spawnBlockDrop(bid, wx, wy, wz, count);
+        if (bid > 0) ItemEntityManager.spawnBlockDrop(bid, wx, wy, wz, count, itemMeta);
     },
     onRemovedEntity: (be) => {
         if (be && be.type === "minecraft:chest") {
@@ -5074,6 +5075,9 @@ const BlockEntityManager = createBlockEntityManager({
         if (typeof addChatMessage === "function") addChatMessage(text, color);
     },
     onInventoryChanged: (wx, wy, wz) => {
+        const cKey = encodeChunkKey(wx >> 4, wz >> 4);
+        ChunkSaveManager.playerModifiedKeys.add(cKey);
+        ChunkSaveManager.dirtySaveKeys.add(cKey);
         RedstoneEngine.onBlockChanged(wx, wy, wz);
     },
     getPlayerPosition: () => (player ? player.position : null),
@@ -5094,10 +5098,10 @@ const BlockEntityManager = createBlockEntityManager({
     spawnEffectParticle,
     pullWorldItem: (minX, minY, minZ, maxX, maxY, maxZ, acceptFn) =>
         ItemEntityManager.pullItemInBox(minX, minY, minZ, maxX, maxY, maxZ, acceptFn),
-    insertIntoMinecart: (tx, ty, tz, key, count, durability, enchantments = null) => {
+    insertIntoMinecart: (tx, ty, tz, key, count, durability, enchantments = null, itemMeta = null) => {
         const cart = MinecartManager.findContainerCartInBox(tx, ty, tz, tx + 1, ty + 1, tz + 1);
         if (!cart) return -1;
-        return MinecartManager.insertItemIntoCart(cart, key, count, durability, enchantments);
+        return MinecartManager.insertItemIntoCart(cart, key, count, durability, enchantments, itemMeta);
     },
     extractFromMinecart: (tx, ty, tz, canAcceptFn) => {
         const cart = MinecartManager.findContainerCartInBox(tx, ty - 0.15, tz, tx + 1, ty + 1.0, tz + 1);
@@ -5355,11 +5359,11 @@ const MinecartManager = createMinecartManager({
             ItemEntityManager.spawnBlockDrop(dropId, bx, by, bz, 1);
         }
     },
-    onDropItemKey: (key, bx, by, bz, count) => {
+    onDropItemKey: (key, bx, by, bz, count, itemMeta = null) => {
         if (!key || count <= 0) return;
         let bid = keyToId(key);
         if (bid <= 0) bid = LootTableEngine.resolveItemNameToBlockId(key);
-        if (bid > 0) ItemEntityManager.spawnBlockDrop(bid, bx, by, bz, count);
+        if (bid > 0) ItemEntityManager.spawnBlockDrop(bid, bx, by, bz, count, itemMeta);
     },
     onDismount: () => InputController.clearSneakInput(),
     spawnEffectParticle,
@@ -5458,7 +5462,7 @@ registerDispenserRedstoneRoles(RedstoneEngine, {
         }
         const maxDur = cfg.maxDurability || 0;
         const dur = Number.isInteger(item.durability) ? item.durability : (maxDur > 0 ? maxDur : null);
-        PlayerData.setArmorSlot(slotIdx, item.key, dur, item.enchantments ?? null);
+        PlayerData.setArmorSlot(slotIdx, item.key, dur, item.enchantments ?? null, item);
         InventoryUI.syncFromPlayerData();
         ContainerUI.updateSurvivalHUD(PlayerData.data, isEyeInWater);
         return true;
@@ -6564,6 +6568,20 @@ function runWorldTick(pCx, pCz) {
             WeatherSystem.tick();
         }
         TextureAnimator.tick();
+
+        // Java Edition 1.10.2 WorldServer#tick() 準拠のフェーズ順:
+        // Phase 1: 予約ブロック Tick（リピーター・トーチ・コンパレーター・ボタン・ディスペンサー・流体）
+        isHandlingScheduledTicks = true;
+        try {
+            TickScheduler.processTick(worldTickCount);
+        } finally {
+            isHandlingScheduledTicks = false;
+        }
+        // Phase 2: ランダム Tick
+        processRandomTicks(pCx, pCz);
+        // Phase 3: ピストン BlockEvent 実行
+        PistonEngine.runBlockEvents(worldTickCount);
+        // Phase 4: エンティティ更新 ＆ 感圧板・トリップワイヤー・木のボタン接触判定
         EntityManager.tick();
         FallingBlockManager.tick();
         ItemEntityManager.tick();
@@ -6572,17 +6590,11 @@ function runWorldTick(pCx, pCz) {
         BoatManager.tick();
         FishingManager.tick();
         processEntityBlockSteps();
-        isHandlingScheduledTicks = true;
-        try {
-            TickScheduler.processTick(worldTickCount);  // Phase 1: リピーター・トーチ・コンパレーター・ボタン
-        } finally {
-            isHandlingScheduledTicks = false;
-        }
-        PistonEngine.runBlockEvents(worldTickCount);    // Phase 2: ピストン BlockEvent 実行
-        PistonEngine.tickMovingBlocks(worldTickCount);  // Phase 3-A: 移動中ブロック(2gt)の到着確定
-        BlockEntityManager.tick();                      // Phase 3-B: ホッパー・かまど等の TileEntity 更新
+        // Phase 5: TileEntity 更新（移動中ブロック2gt到着確定 -> ホッパー・かまど・スポナー）
+        PistonEngine.tickMovingBlocks(worldTickCount);
+        BlockEntityManager.tick();
+
         stepPlayerHungerAndRegen();
-        processRandomTicks(pCx, pCz);
         spawnAmbientBlockParticles();
         ContainerUI.refreshIfOpen();
         ContainerUI.updateSurvivalHUD(PlayerData.data, isEyeInWater);
@@ -7909,13 +7921,7 @@ function resolvePickBlockId(blockId, metadata = 0) {
         return (isSticky && BLOCK_TYPES.STICKY_PISTON) ? BLOCK_TYPES.STICKY_PISTON : (BLOCK_TYPES.PISTON || 0);
     }
     if (BLOCK_TYPES.REDSTONE_REPEATER_ON && bid === BLOCK_TYPES.REDSTONE_REPEATER_ON) {
-        return BLOCK_TYPES.REDSTONE_REPEATER_OFF || bid;
-    }
-    if (BLOCK_TYPES.REDSTONE_COMPARATOR_ON && bid === BLOCK_TYPES.REDSTONE_COMPARATOR_ON) {
-        return BLOCK_TYPES.REDSTONE_COMPARATOR_OFF || bid;
-    }
-    if (BLOCK_TYPES.REDSTONE_LAMP_ON && bid === BLOCK_TYPES.REDSTONE_LAMP_ON) {
-        return BLOCK_TYPES.REDSTONE_LAMP_OFF || bid;
+        return BLOCK_TYPES.REDSTONE_REPEATER || bid;
     }
     if (BLOCK_TYPES.WHEAT_CROPS && bid === BLOCK_TYPES.WHEAT_CROPS) {
         return BLOCK_TYPES.WHEAT_SEEDS || 0;

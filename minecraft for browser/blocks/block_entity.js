@@ -34,19 +34,76 @@ function structuredCloneSafe(obj) {
     return obj ? JSON.parse(JSON.stringify(obj)) : {};
 }
 
+function extractItemMeta(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const meta = {};
+    let hasAny = false;
+    if (Number.isInteger(raw.durability) && raw.durability >= 0) {
+        meta.durability = raw.durability;
+        hasAny = true;
+    }
+    const ench = cloneEnchantments(raw.enchantments);
+    if (ench) {
+        meta.enchantments = ench;
+        hasAny = true;
+    }
+    if (typeof raw.customName === "string" && raw.customName.length > 0) {
+        meta.customName = raw.customName;
+        hasAny = true;
+    }
+    if (Number.isInteger(raw.repairCost) && raw.repairCost > 0) {
+        meta.repairCost = raw.repairCost;
+        hasAny = true;
+    }
+    return hasAny ? meta : null;
+}
+
+function applyItemMeta(target, durability = null, enchantments = null, itemMeta = null) {
+    const resolvedDur = (Number.isInteger(durability) && durability >= 0)
+        ? durability
+        : ((itemMeta && Number.isInteger(itemMeta.durability) && itemMeta.durability >= 0) ? itemMeta.durability : null);
+    if (resolvedDur !== null) {
+        target.durability = resolvedDur;
+    }
+    const resolvedEnch = cloneEnchantments(enchantments || (itemMeta ? itemMeta.enchantments : null));
+    if (resolvedEnch) {
+        target.enchantments = resolvedEnch;
+    }
+    if (itemMeta && typeof itemMeta.customName === "string" && itemMeta.customName.length > 0) {
+        target.customName = itemMeta.customName;
+    }
+    if (itemMeta && Number.isInteger(itemMeta.repairCost) && itemMeta.repairCost > 0) {
+        target.repairCost = itemMeta.repairCost;
+    }
+    return target;
+}
+
+function hasIncomingItemMeta(durability = null, enchantments = null, itemMeta = null) {
+    if (Number.isInteger(durability) && durability >= 0) return true;
+    if (enchantments && Object.keys(enchantments).length > 0) return true;
+    if (!itemMeta || typeof itemMeta !== "object") return false;
+    if (Number.isInteger(itemMeta.durability) && itemMeta.durability >= 0) return true;
+    if (itemMeta.enchantments && Object.keys(itemMeta.enchantments).length > 0) return true;
+    if (typeof itemMeta.customName === "string" && itemMeta.customName.length > 0) return true;
+    if (Number.isInteger(itemMeta.repairCost) && itemMeta.repairCost > 0) return true;
+    return false;
+}
+
+function hasSlotItemMeta(slot) {
+    if (!slot || typeof slot !== "object") return false;
+    if (Number.isInteger(slot.durability) && slot.durability >= 0) return true;
+    if (hasEnchantments(slot)) return true;
+    if (typeof slot.customName === "string" && slot.customName.length > 0) return true;
+    if (Number.isInteger(slot.repairCost) && slot.repairCost > 0) return true;
+    return false;
+}
+
 function sanitizeSlotItem(raw) {
     if (!raw || typeof raw.key !== "string" || !raw.key) return null;
     const count = raw.count | 0;
     if (count <= 0) return null;
     const item = { key: raw.key, count: Math.min(64, count) };
-    if (Number.isInteger(raw.durability) && raw.durability >= 0) {
-        item.durability = raw.durability;
-    }
-    const ench = cloneEnchantments(raw.enchantments);
-    if (ench) {
-        item.enchantments = ench;
-    }
-    return item;
+    return applyItemMeta(item, raw.durability ?? null, raw.enchantments ?? null, raw);
 }
 
 // 後方互換フォールバック用（RecipeEngine 未注入時のみ参照）
@@ -68,40 +125,6 @@ export function registerSmeltingRecipe(inputKey, outputKey) {
 // ======================================================
 // 標準 BlockEntityType 登録（チェスト・コンパレーター・かまど）
 // ======================================================
-registerBlockEntityType("minecraft:chest", {
-    createData: () => ({
-        customName: "",
-        slots: new Array(27).fill(null)
-    }),
-    deserialize: (saved) => {
-        const slots = new Array(27).fill(null);
-        if (saved && Array.isArray(saved.slots)) {
-            for (let i = 0; i < 27; i++) {
-                slots[i] = sanitizeSlotItem(saved.slots[i]);
-            }
-        }
-        return {
-            customName: (saved && typeof saved.customName === "string") ? saved.customName : "",
-            slots
-        };
-    },
-    onRemoved: (be, ctx) => {
-        if (!be.data || !Array.isArray(be.data.slots) || typeof ctx.dropSlotItem !== "function") return;
-        for (let i = 0; i < be.data.slots.length; i++) {
-            const item = be.data.slots[i];
-            if (item && item.key && item.count > 0) {
-                ctx.dropSlotItem(item.key, be.x, be.y, be.z, item.count);
-            }
-        }
-    }
-});
-
-registerBlockEntityType("minecraft:comparator", {
-    createData: () => ({
-        outputSignal: 0
-    })
-});
-
 function createSlotContainerSpec(slotCount) {
     return {
         createData: () => ({
@@ -125,12 +148,20 @@ function createSlotContainerSpec(slotCount) {
             for (let i = 0; i < be.data.slots.length; i++) {
                 const item = be.data.slots[i];
                 if (item && item.key && item.count > 0) {
-                    ctx.dropSlotItem(item.key, be.x, be.y, be.z, item.count);
+                    ctx.dropSlotItem(item.key, be.x, be.y, be.z, item.count, extractItemMeta(item));
                 }
             }
         }
     };
 }
+
+registerBlockEntityType("minecraft:chest", createSlotContainerSpec(27));
+
+registerBlockEntityType("minecraft:comparator", {
+    createData: () => ({
+        outputSignal: 0
+    })
+});
 
 registerBlockEntityType("minecraft:dispenser", createSlotContainerSpec(9));
 registerBlockEntityType("minecraft:dropper", createSlotContainerSpec(9));
@@ -167,13 +198,14 @@ registerBlockEntityType("minecraft:hopper", {
         for (let i = 0; i < be.data.slots.length; i++) {
             const item = be.data.slots[i];
             if (item && item.key && item.count > 0) {
-                ctx.dropSlotItem(item.key, be.x, be.y, be.z, item.count);
+                ctx.dropSlotItem(item.key, be.x, be.y, be.z, item.count, extractItemMeta(item));
             }
         }
     },
     tick: (be, ctx) => {
         const d = be.data;
         if (!d || !Array.isArray(d.slots)) return;
+        be._lastTickId = ctx.getTickId();
         if (d.transferCooldown > 0) {
             d.transferCooldown--;
         }
@@ -199,9 +231,10 @@ registerBlockEntityType("minecraft:hopper", {
             for (let i = 0; i < slots.length; i++) {
                 const s = slots[i];
                 if (!s || !s.key || s.count <= 0) continue;
-                let moved = ctx.insertItem(tx, ty, tz, s.key, 1, s.durability ?? null, dir.targetSide, s.enchantments ?? null);
+                const sMeta = extractItemMeta(s);
+                let moved = ctx.insertItem(tx, ty, tz, s.key, 1, s.durability ?? null, dir.targetSide, s.enchantments ?? null, be, sMeta);
                 if (moved < 0 && typeof ctx.insertIntoMinecart === "function") {
-                    moved = ctx.insertIntoMinecart(tx, ty, tz, s.key, 1, s.durability ?? null);
+                    moved = ctx.insertIntoMinecart(tx, ty, tz, s.key, 1, s.durability ?? null, s.enchantments ?? null, sMeta);
                 }
                 if (moved > 0) {
                     s.count -= moved;
@@ -220,11 +253,16 @@ registerBlockEntityType("minecraft:hopper", {
             if (aboveBE && (aboveBE.type === "minecraft:furnace" || Array.isArray(aboveBE.data?.slots))) {
                 const extracted = ctx.extractMatchingItem(
                     be.x, aboveY, be.z,
-                    (candKey, candDur) => ctx.canAcceptInSlots(slots, candKey, candDur),
+                    (candKey, candDur, candEnch, candMeta) => ctx.canAcceptInSlots(slots, candKey, candDur, candEnch, candMeta),
                     "down"
                 );
                 if (extracted) {
-                    ctx.insertItem(be.x, be.y, be.z, extracted.key, extracted.count, extracted.durability ?? null, "up", extracted.enchantments ?? null);
+                    ctx.insertItem(
+                        be.x, be.y, be.z,
+                        extracted.key, extracted.count,
+                        extracted.durability ?? null, "up",
+                        extracted.enchantments ?? null, be, extractItemMeta(extracted)
+                    );
                     changed = true;
                 }
             } else {
@@ -232,10 +270,15 @@ registerBlockEntityType("minecraft:hopper", {
                 if (typeof ctx.extractFromMinecart === "function") {
                     const extractedCart = ctx.extractFromMinecart(
                         be.x, aboveY, be.z,
-                        (candKey, candDur) => ctx.canAcceptInSlots(slots, candKey, candDur)
+                        (candKey, candDur, candEnch, candMeta) => ctx.canAcceptInSlots(slots, candKey, candDur, candEnch, candMeta)
                     );
                     if (extractedCart) {
-                        ctx.insertItem(be.x, be.y, be.z, extractedCart.key, extractedCart.count, extractedCart.durability ?? null, "up");
+                        ctx.insertItem(
+                            be.x, be.y, be.z,
+                            extractedCart.key, extractedCart.count,
+                            extractedCart.durability ?? null, "up",
+                            extractedCart.enchantments ?? null, be, extractItemMeta(extractedCart)
+                        );
                         changed = true;
                         pulledFromCart = true;
                     }
@@ -244,7 +287,13 @@ registerBlockEntityType("minecraft:hopper", {
                     const pulled = ctx.pullWorldItem(
                         be.x, be.y + 0.625, be.z,
                         be.x + 1.0, be.y + 2.0, be.z + 1.0,
-                        (itemKey, availCount) => ctx.insertItem(be.x, be.y, be.z, itemKey, availCount, null, "up")
+                        (itemKey, availCount, itemMeta = null) =>
+                            ctx.insertItem(
+                                be.x, be.y, be.z,
+                                itemKey, availCount,
+                                itemMeta?.durability ?? null, "up",
+                                itemMeta?.enchantments ?? null, be, itemMeta
+                            )
                     );
                     if (pulled) {
                         changed = true;
@@ -294,9 +343,9 @@ registerBlockEntityType("minecraft:furnace", {
     onRemoved: (be, ctx) => {
         const d = be.data;
         if (!d || typeof ctx.dropSlotItem !== "function") return;
-        if (d.input && d.input.key && d.input.count > 0) ctx.dropSlotItem(d.input.key, be.x, be.y, be.z, d.input.count);
-        if (d.fuel && d.fuel.key && d.fuel.count > 0) ctx.dropSlotItem(d.fuel.key, be.x, be.y, be.z, d.fuel.count);
-        if (d.output && d.output.key && d.output.count > 0) ctx.dropSlotItem(d.output.key, be.x, be.y, be.z, d.output.count);
+        if (d.input && d.input.key && d.input.count > 0) ctx.dropSlotItem(d.input.key, be.x, be.y, be.z, d.input.count, extractItemMeta(d.input));
+        if (d.fuel && d.fuel.key && d.fuel.count > 0) ctx.dropSlotItem(d.fuel.key, be.x, be.y, be.z, d.fuel.count, extractItemMeta(d.fuel));
+        if (d.output && d.output.key && d.output.count > 0) ctx.dropSlotItem(d.output.key, be.x, be.y, be.z, d.output.count, extractItemMeta(d.output));
         if (d.storedXp > 0 && typeof ctx.spawnXpOrbs === "function") {
             const whole = Math.floor(d.storedXp);
             const frac = d.storedXp - whole;
@@ -322,7 +371,7 @@ registerBlockEntityType("minecraft:furnace", {
         const maxOutStack = recipe ? ctx.getMaxStack(recipe.resultKey) : 64;
         const canBurn = !!(
             recipe &&
-            (!d.output || (d.output.key === recipe.resultKey && d.output.count < maxOutStack))
+            (!d.output || (d.output.key === recipe.resultKey && d.output.count < maxOutStack && !hasSlotItemMeta(d.output)))
         );
 
         // 3. 燃焼中でなく精錬可能なら、燃料スロットから1個消費して着火
@@ -374,10 +423,14 @@ registerBlockEntityType("minecraft:furnace", {
 
         const isLit = d.burnTime > 0;
         if (wasLit !== isLit) {
+            ctx.markTouched(be);
             ctx.setBlockProp(be.x, be.y, be.z, "lit", isLit);
         }
-        if (invChanged && typeof ctx.onInventoryChanged === "function") {
-            ctx.onInventoryChanged(be.x, be.y, be.z);
+        if (invChanged) {
+            ctx.markTouched(be);
+            if (typeof ctx.onInventoryChanged === "function") {
+                ctx.onInventoryChanged(be.x, be.y, be.z);
+            }
         }
     }
 });
@@ -585,26 +638,32 @@ registerBlockEntityType("minecraft:enchanting_table", {
         d.flipSpeed += (f - d.flipSpeed) * 0.9;
         d.pageFlip += d.flipSpeed;
 
-        // 周囲の本棚からエンチャント台へ吸い込まれる紫のルーン粒子演出
-        if (nearPlayer && typeof ctx.spawnEffectParticle === "function" && Math.random() < 0.25) {
+        // 周囲の本棚からエンチャント台へ吸い込まれる紫のルーン粒子演出（Java Edition 1.10 準拠）
+        if (nearPlayer && ctx.bookshelfBlockId > 0 && typeof ctx.spawnEffectParticle === "function" && Math.random() < 0.25) {
             const ox = (Math.random() < 0.5 ? -2 : 2);
             const oz = ((Math.random() * 5) | 0) - 2;
             const swap = Math.random() < 0.5;
-            const sx = be.x + (swap ? ox : oz);
-            const sz = be.z + (swap ? oz : ox);
+            const dx = swap ? ox : oz;
+            const dz = swap ? oz : ox;
+            const sx = be.x + dx;
+            const sz = be.z + dz;
             const sy = be.y + (Math.random() < 0.5 ? 0 : 1);
             const raw = ctx.getRaw(sx, sy, sz);
-            if (raw > 0) {
-                ctx.spawnEffectParticle(
-                    "redstone",
-                    sx + 0.5,
-                    sy + 0.8,
-                    sz + 0.5,
-                    (be.x + 0.5 - (sx + 0.5)) * 0.05,
-                    (be.y + 1.15 - (sy + 0.8)) * 0.05,
-                    (be.z + 0.5 - (sz + 0.5)) * 0.05,
-                    0.85
-                );
+            if (raw > 0 && getRawBlockId(raw) === ctx.bookshelfBlockId) {
+                const midX = be.x + Math.trunc(dx / 2);
+                const midZ = be.z + Math.trunc(dz / 2);
+                if (ctx.getRaw(midX, be.y, midZ) === 0 && (sy === be.y || ctx.getRaw(midX, sy, midZ) === 0)) {
+                    ctx.spawnEffectParticle(
+                        "redstone",
+                        sx + 0.5,
+                        sy + 0.8,
+                        sz + 0.5,
+                        (be.x + 0.5 - (sx + 0.5)) * 0.05,
+                        (be.y + 1.15 - (sy + 0.8)) * 0.05,
+                        (be.z + 0.5 - (sz + 0.5)) * 0.05,
+                        0.85
+                    );
+                }
             }
         }
     }
@@ -616,6 +675,7 @@ export function createBlockEntityManager(deps) {
         getWorldRawLoaded,
         setBlockFromWorldTick,
         setBlockStateProp,
+        bookshelfBlockId = 0,
         recipeEngine = null,
         getMaxStackSize = null,
         onDropItem = null,
@@ -641,6 +701,7 @@ export function createBlockEntityManager(deps) {
     const tickingSet = new Set();
     const spawnerSet = new Set();
     const enchantingTableSet = new Set();
+    let _managerTickId = 0;
 
     function encodeChunkKeyLocal(cx, cz) {
         return ((cx & 0xFFFF) << 16) | (cz & 0xFFFF);
@@ -697,9 +758,10 @@ export function createBlockEntityManager(deps) {
                 ? 1600
                 : (fuelKey === "PLANKS_OAK" || fuelKey === "LOG_OAK" ? 300 : 0);
         },
+        bookshelfBlockId,
         getMaxStack,
-        dropSlotItem: (key, wx, wy, wz, count) => {
-            if (typeof onDropItem === "function") onDropItem(key, wx, wy, wz, count);
+        dropSlotItem: (key, wx, wy, wz, count, itemMeta = null) => {
+            if (typeof onDropItem === "function") onDropItem(key, wx, wy, wz, count, itemMeta);
         },
         onMessage,
         onInventoryChanged,
@@ -719,10 +781,11 @@ export function createBlockEntityManager(deps) {
         },
         getEntity: (wx, wy, wz) => get(wx, wy, wz),
         markTouched: (be) => markTouched(be),
-        insertItem: (wx, wy, wz, key, count, durability, fromSide, enchantments = null) =>
-            insertItem(wx, wy, wz, key, count, durability, fromSide, enchantments),
+        getTickId: () => _managerTickId,
+        insertItem: (wx, wy, wz, key, count, durability, fromSide, enchantments = null, sourceHopper = null, itemMeta = null) =>
+            insertItem(wx, wy, wz, key, count, durability, fromSide, enchantments, sourceHopper, itemMeta),
         extractMatchingItem: (wx, wy, wz, canAcceptFn, fromSide) => extractMatchingItem(wx, wy, wz, canAcceptFn, fromSide),
-        canAcceptInSlots: (slots, key, durability) => canAcceptInSlots(slots, key, durability)
+        canAcceptInSlots: (slots, key, durability, enchantments = null, itemMeta = null) => canAcceptInSlots(slots, key, durability, enchantments, itemMeta)
     };
 
     const CHEST_FACING_LIST = ['west', 'south', 'east', 'north'];
@@ -749,45 +812,61 @@ export function createBlockEntityManager(deps) {
         return partner;
     }
 
-    function canAcceptInSlots(slots, key, durability = null) {
+    function canAcceptInSlots(slots, key, durability = null, enchantments = null, itemMeta = null) {
         if (!Array.isArray(slots) || !key) return false;
         const maxStack = getMaxStack(key);
-        const canMerge = !(Number.isInteger(durability) && durability >= 0);
+        const canMerge = !hasIncomingItemMeta(durability, enchantments, itemMeta);
         for (let i = 0; i < slots.length; i++) {
             const dst = slots[i];
             if (!dst) return true;
-            if (canMerge && maxStack > 1 && dst.key === key && dst.count < maxStack) return true;
+            if (canMerge && maxStack > 1 && dst.key === key && dst.count < maxStack && !hasSlotItemMeta(dst)) return true;
         }
         return false;
     }
 
-    function insertIntoSlotList(slots, key, count, durability = null, enchantments = null) {
+    function insertIntoSlotTargets(targets, key, count, durability = null, enchantments = null, itemMeta = null) {
         const maxStack = getMaxStack(key);
         let rem = count | 0;
-        const clonedEnch = cloneEnchantments(enchantments);
-        const canMerge = !(Number.isInteger(durability) && durability >= 0) && !clonedEnch;
+        const canMerge = !hasIncomingItemMeta(durability, enchantments, itemMeta);
+        const touchedTargets = [];
 
+        const markTargetHit = (target) => {
+            if (!touchedTargets.includes(target)) touchedTargets.push(target);
+        };
+
+        // Pass 1: ラージチェスト全体を含め、既存の通常スタックへの結合を優先する
         if (canMerge && maxStack > 1) {
-            for (let i = 0; i < slots.length && rem > 0; i++) {
-                const dst = slots[i];
-                if (dst && dst.key === key && dst.count < maxStack && !hasEnchantments(dst)) {
-                    const put = Math.min(maxStack - dst.count, rem);
-                    dst.count += put;
-                    rem -= put;
+            for (let t = 0; t < targets.length && rem > 0; t++) {
+                const target = targets[t];
+                const slots = target.data.slots;
+                for (let i = 0; i < slots.length && rem > 0; i++) {
+                    const dst = slots[i];
+                    if (dst && dst.key === key && dst.count < maxStack && !hasSlotItemMeta(dst)) {
+                        const put = Math.min(maxStack - dst.count, rem);
+                        dst.count += put;
+                        rem -= put;
+                        markTargetHit(target);
+                    }
                 }
             }
         }
-        for (let i = 0; i < slots.length && rem > 0; i++) {
-            if (!slots[i]) {
-                const put = Math.min(maxStack, rem);
-                const item = { key, count: put };
-                if (Number.isInteger(durability) && durability >= 0) item.durability = durability;
-                if (clonedEnch) item.enchantments = cloneEnchantments(clonedEnch);
-                slots[i] = item;
-                rem -= put;
+
+        // Pass 2: 残りを空きスロットへ配置する
+        for (let t = 0; t < targets.length && rem > 0; t++) {
+            const target = targets[t];
+            const slots = target.data.slots;
+            for (let i = 0; i < slots.length && rem > 0; i++) {
+                if (!slots[i]) {
+                    const put = Math.min(maxStack, rem);
+                    const item = applyItemMeta({ key, count: put }, durability, enchantments, itemMeta);
+                    slots[i] = item;
+                    rem -= put;
+                    markTargetHit(target);
+                }
             }
         }
-        return (count | 0) - rem;
+
+        return { moved: (count | 0) - rem, touchedTargets };
     }
 
     /**
@@ -795,7 +874,7 @@ export function createBlockEntityManager(deps) {
      * @param {string} fromSide - 搬入元の面 ("up"|"down"|"north"|"south"|"east"|"west")
      * @returns {number} 実際に搬入できた個数（コンテナでない場合は -1）
      */
-    function insertItem(wx, wy, wz, key, count = 1, durability = null, fromSide = "side", enchantments = null) {
+    function insertItem(wx, wy, wz, key, count = 1, durability = null, fromSide = "side", enchantments = null, sourceHopper = null, itemMeta = null) {
         if (!key || count <= 0) return 0;
         const be = get(wx, wy, wz);
         if (!be || !be.data) return -1;
@@ -808,13 +887,12 @@ export function createBlockEntityManager(deps) {
             if (targetProp === "fuel" && tickCtx.getFuelBurnTicks(key) <= 0) return 0;
 
             const cur = d[targetProp];
+            const canMerge = !hasIncomingItemMeta(durability, enchantments, itemMeta);
             let moved = 0;
             if (!cur) {
                 moved = Math.min(maxStack, count | 0);
-                const next = { key, count: moved };
-                if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
-                d[targetProp] = next;
-            } else if (cur.key === key && cur.count < maxStack && !(Number.isInteger(durability) && durability >= 0)) {
+                d[targetProp] = applyItemMeta({ key, count: moved }, durability, enchantments, itemMeta);
+            } else if (canMerge && cur.key === key && cur.count < maxStack && !hasSlotItemMeta(cur)) {
                 moved = Math.min(maxStack - cur.count, count | 0);
                 cur.count += moved;
             }
@@ -838,25 +916,30 @@ export function createBlockEntityManager(deps) {
                 }
             }
 
-            let moved = insertIntoSlotList(be.data.slots, key, count, durability, enchantments);
-            let partner = null;
-            if (moved < count && be.type === "minecraft:chest") {
-                partner = getLargeChestPartner(be);
+            const targets = [be];
+            if (be.type === "minecraft:chest") {
+                const partner = getLargeChestPartner(be);
                 if (partner && Array.isArray(partner.data.slots)) {
-                    moved += insertIntoSlotList(partner.data.slots, key, count - moved, durability, enchantments);
+                    targets.push(partner);
                 }
             }
+
+            const { moved, touchedTargets } = insertIntoSlotTargets(targets, key, count, durability, enchantments, itemMeta);
             if (moved > 0) {
-                // Java Edition HopperBlockEntity#tryMoveInItem 準拠:
-                // 空だったホッパーにアイテムが入ったら 8gt の転送待機を入れ、チェイン貫通ワープを防ぐ
-                if (wasEmptyHopper && (be.data.transferCooldown | 0) <= 0) {
-                    be.data.transferCooldown = 8;
+                // Java Edition 準拠:
+                // 空だったホッパーに別ホッパーから押し込まれた際、送り先が同Tick処理済みなら 7gt / 未処理なら 8gt にして配置順依存のズレを解消
+                if (wasEmptyHopper && (be.data.transferCooldown | 0) <= 0 && sourceHopper !== be) {
+                    const alreadyTicked = !!(sourceHopper && (be._lastTickId | 0) >= (sourceHopper._lastTickId | 0));
+                    be.data.transferCooldown = alreadyTicked ? 7 : 8;
                 }
-                markTouched(be);
-                if (typeof onInventoryChanged === "function") onInventoryChanged(be.x, be.y, be.z);
-                if (partner) {
-                    markTouched(partner);
-                    if (typeof onInventoryChanged === "function") onInventoryChanged(partner.x, partner.y, partner.z);
+                for (let i = 0; i < touchedTargets.length; i++) {
+                    markTouched(touchedTargets[i]);
+                }
+                if (typeof onInventoryChanged === "function") {
+                    for (let i = 0; i < targets.length; i++) {
+                        const t = targets[i];
+                        onInventoryChanged(t.x, t.y, t.z);
+                    }
                 }
             }
             return moved;
@@ -867,7 +950,7 @@ export function createBlockEntityManager(deps) {
 
     /**
      * 指定座標のコンテナからアイテムを最大 maxCount 個取り出す（ホッパー吸い出し用）
-     * @returns {{ key: string, count: number, durability?: number } | null}
+     * @returns {{ key: string, count: number, durability?: number, enchantments?: Object, customName?: string, repairCost?: number } | null}
      */
     function extractItem(wx, wy, wz, maxCount = 1, fromSide = "down") {
         const be = get(wx, wy, wz);
@@ -885,8 +968,7 @@ export function createBlockEntityManager(deps) {
             if (!slotName) return null;
             const src = d[slotName];
             const take = Math.min(maxCount | 0, src.count);
-            const out = { key: src.key, count: take };
-            if (Number.isInteger(src.durability) && src.durability >= 0) out.durability = src.durability;
+            const out = applyItemMeta({ key: src.key, count: take }, src.durability ?? null, src.enchantments ?? null, src);
             src.count -= take;
             if (src.count <= 0) d[slotName] = null;
             markTouched(be);
@@ -907,12 +989,15 @@ export function createBlockEntityManager(deps) {
                     const src = slots[i];
                     if (!src || !src.key || src.count <= 0) continue;
                     const take = Math.min(maxCount | 0, src.count);
-                    const out = { key: src.key, count: take };
-                    if (Number.isInteger(src.durability) && src.durability >= 0) out.durability = src.durability;
+                    const out = applyItemMeta({ key: src.key, count: take }, src.durability ?? null, src.enchantments ?? null, src);
                     src.count -= take;
                     if (src.count <= 0) slots[i] = null;
                     markTouched(target);
-                    if (typeof onInventoryChanged === "function") onInventoryChanged(target.x, target.y, target.z);
+                    if (typeof onInventoryChanged === "function") {
+                        for (let n = 0; n < targets.length; n++) {
+                            onInventoryChanged(targets[n].x, targets[n].y, targets[n].z);
+                        }
+                    }
                     return out;
                 }
             }
@@ -932,9 +1017,9 @@ export function createBlockEntityManager(deps) {
                 const src = d[slotName];
                 if (!src || !src.key || src.count <= 0) continue;
                 if (slotName === "fuel" && src.key !== "BUCKET") continue;
-                if (typeof canAcceptFn === "function" && !canAcceptFn(src.key, src.durability ?? null)) continue;
-                const out = { key: src.key, count: 1 };
-                if (Number.isInteger(src.durability) && src.durability >= 0) out.durability = src.durability;
+                const srcMeta = extractItemMeta(src);
+                if (typeof canAcceptFn === "function" && !canAcceptFn(src.key, src.durability ?? null, src.enchantments ?? null, srcMeta)) continue;
+                const out = applyItemMeta({ key: src.key, count: 1 }, src.durability ?? null, src.enchantments ?? null, src);
                 src.count -= 1;
                 if (src.count <= 0) d[slotName] = null;
                 markTouched(be);
@@ -956,15 +1041,17 @@ export function createBlockEntityManager(deps) {
                 for (let i = 0; i < slots.length; i++) {
                     const src = slots[i];
                     if (!src || !src.key || src.count <= 0) continue;
-                    if (typeof canAcceptFn === "function" && !canAcceptFn(src.key, src.durability ?? null)) continue;
-                    const out = { key: src.key, count: 1 };
-                    if (Number.isInteger(src.durability) && src.durability >= 0) out.durability = src.durability;
-                    const srcEnch = cloneEnchantments(src.enchantments);
-                    if (srcEnch) out.enchantments = srcEnch;
+                    const srcMeta = extractItemMeta(src);
+                    if (typeof canAcceptFn === "function" && !canAcceptFn(src.key, src.durability ?? null, src.enchantments ?? null, srcMeta)) continue;
+                    const out = applyItemMeta({ key: src.key, count: 1 }, src.durability ?? null, src.enchantments ?? null, src);
                     src.count -= 1;
                     if (src.count <= 0) slots[i] = null;
                     markTouched(target);
-                    if (typeof onInventoryChanged === "function") onInventoryChanged(target.x, target.y, target.z);
+                    if (typeof onInventoryChanged === "function") {
+                        for (let n = 0; n < targets.length; n++) {
+                            onInventoryChanged(targets[n].x, targets[n].y, targets[n].z);
+                        }
+                    }
                     return out;
                 }
             }
@@ -981,18 +1068,29 @@ export function createBlockEntityManager(deps) {
         if (!be || !be.data) return -1;
 
         if (Array.isArray(be.data.slots)) {
-            const slots = be.data.slots;
-            if (slots.length === 0) return 0;
-            let nonEmpty = 0;
-            let fillSum = 0;
-            for (let i = 0; i < slots.length; i++) {
-                const s = slots[i];
-                if (s && s.count > 0) {
-                    nonEmpty++;
-                    fillSum += Math.min(1.0, s.count / getMaxStack(s.key));
+            const slotLists = [be.data.slots];
+            if (be.type === "minecraft:chest") {
+                const partner = getLargeChestPartner(be);
+                if (partner && Array.isArray(partner.data?.slots)) {
+                    slotLists.push(partner.data.slots);
                 }
             }
-            return nonEmpty === 0 ? 0 : (Math.floor((fillSum / slots.length) * 14) + 1);
+            let totalSlots = 0;
+            let nonEmpty = 0;
+            let fillSum = 0;
+            for (let li = 0; li < slotLists.length; li++) {
+                const slots = slotLists[li];
+                totalSlots += slots.length;
+                for (let i = 0; i < slots.length; i++) {
+                    const s = slots[i];
+                    if (s && s.count > 0) {
+                        nonEmpty++;
+                        fillSum += Math.min(1.0, s.count / getMaxStack(s.key));
+                    }
+                }
+            }
+            if (totalSlots === 0) return 0;
+            return nonEmpty === 0 ? 0 : (Math.floor((fillSum / totalSlots) * 14) + 1);
         }
 
         if (be.type === "minecraft:furnace") {
@@ -1087,6 +1185,7 @@ export function createBlockEntityManager(deps) {
 
     function tick() {
         if (tickingSet.size === 0) return;
+        _managerTickId++;
         for (const be of tickingSet) {
             const cx = be.x >> 4;
             const cz = be.z >> 4;
@@ -1106,13 +1205,15 @@ export function createBlockEntityManager(deps) {
     function exportState() {
         const out = [];
         for (const be of entitiesByKey.values()) {
-            out.push({
+            const entry = {
                 id: be.type,
                 x: be.x,
                 y: be.y,
                 z: be.z,
                 data: be.spec.serialize(be.data)
-            });
+            };
+            if (be.natural) entry.natural = true;
+            out.push(entry);
         }
         return out;
     }
@@ -1123,7 +1224,7 @@ export function createBlockEntityManager(deps) {
         for (let i = 0; i < savedList.length; i++) {
             const s = savedList[i];
             if (!s || typeof s.id !== "string") continue;
-            create(s.x | 0, s.y | 0, s.z | 0, s.id, s.data || null);
+            create(s.x | 0, s.y | 0, s.z | 0, s.id, s.data || null, s.natural ? { natural: true } : null);
         }
     }
 
