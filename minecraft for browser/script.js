@@ -3774,6 +3774,24 @@ function setWorldBlock(wx, wy, wz, newRaw, options = null) {
     return true;
 }
 
+function notifyExtraRailUpdatesNC(bx, by, bz, curRaw, oldRaw) {
+    const curId = curRaw > 0 ? getRawBlockId(curRaw) : 0;
+    const oldId = oldRaw > 0 ? getRawBlockId(oldRaw) : 0;
+    const isSignalRail = (id) => (
+        (BLOCK_TYPES.POWERED_RAIL && id === BLOCK_TYPES.POWERED_RAIL) ||
+        (BLOCK_TYPES.ACTIVATOR_RAIL && id === BLOCK_TYPES.ACTIVATOR_RAIL)
+    );
+    const activeRaw = isSignalRail(curId) ? curRaw : (isSignalRail(oldId) ? oldRaw : 0);
+    if (activeRaw <= 0) return;
+
+    const activeId = getRawBlockId(activeRaw);
+    if (by > 0) notifyNeighborsNC(bx, by - 1, bz);
+    const shape = getBlockStateProp(activeId, getRawLocalState(activeRaw), "shape");
+    if (by + 1 < CHUNK_HEIGHT && typeof shape === "string" && shape.startsWith("ascending_")) {
+        notifyNeighborsNC(bx, by + 1, bz);
+    }
+}
+
 function dispatchNeighborUpdates(bx, by, bz, oldRaw, persist = true, notifyRedstone = true, notifyFluid = true) {
     if (_blockUpdateDepth >= MAX_BLOCK_UPDATE_DEPTH) return;
     _blockUpdateDepth++;
@@ -3792,6 +3810,7 @@ function dispatchNeighborUpdates(bx, by, bz, oldRaw, persist = true, notifyRedst
 
         if (notifyRedstone) RedstoneEngine.onBlockChanged(bx, by, bz, oldRaw);
         notifyNeighborsNC(bx, by, bz);
+        notifyExtraRailUpdatesNC(bx, by, bz, rawAfterUpdate, oldRaw);
         if (notifyFluid) FluidEngine.onBlockChanged(bx, by, bz);
         FlameEngine.onBlockChanged(bx, by, bz);
         checkFallingBlocksNear(bx, by, bz);
@@ -3801,6 +3820,7 @@ function dispatchNeighborUpdates(bx, by, bz, oldRaw, persist = true, notifyRedst
             TickScheduler.cancelAt(pos.x, pos.y, pos.z);
             if (notifyRedstone) RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
             notifyNeighborsNC(pos.x, pos.y, pos.z);
+            notifyExtraRailUpdatesNC(pos.x, pos.y, pos.z, _getWorldRawLoaded(pos.x, pos.y, pos.z), pos.oldRaw || 0);
             if (notifyFluid) FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
             FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
             checkFallingBlocksNear(pos.x, pos.y, pos.z);

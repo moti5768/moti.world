@@ -476,7 +476,7 @@ defineBlocks({
         defaultState: { shape: 'north_south' },
         previewState: { shape: 'north_south' },
         stateVariants: NORMAL_RAIL_VARIANTS,
-        onRedstoneUpdate: ({ x, y, z, id, meta, power, getRaw, setBlock }) => {
+        onRedstoneUpdate: ({ x, y, z, id, meta, power, getRaw, setBlock, setWorldBlock }) => {
             const pKey = railPosKey(x, y, z);
             const isPowered = power > 0;
             const wasPowered = _poweredNormalRails.has(pKey);
@@ -497,7 +497,8 @@ defineBlocks({
             const curShape = getBlockStateProp(id, meta, "shape") || "north_south";
             const nextShape = computeJavaRailPlaceShape(x, y, z, true, curShape, isPowered, null, getRaw);
             if (nextShape !== curShape) {
-                setBlock(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "shape", nextShape)));
+                const writeBlock = setWorldBlock || setBlock;
+                writeBlock(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "shape", nextShape)));
             }
         }
     },
@@ -521,20 +522,40 @@ function getRailStepDirs(shape) {
     return { dxA: 0, dzA: 1, dxB: 0, dzB: -1, axis: "ns" };
 }
 
-function findNextSameAxisRail(x, y, z, dx, dz, targetId, axis, getRaw) {
-    const ys = [y, y + 1, y - 1];
-    for (let i = 0; i < 3; i++) {
-        const ny = ys[i];
-        if (ny < 0 || ny >= WORLD_HEIGHT) continue;
+function getNextRailForSignal(x, y, z, shape, dx, dz, targetId, axis, getRaw) {
+    const isAscendingDir =
+        (shape === "ascending_east" && dx === 1) ||
+        (shape === "ascending_west" && dx === -1) ||
+        (shape === "ascending_south" && dz === 1) ||
+        (shape === "ascending_north" && dz === -1);
+
+    const checkAt = (ny) => {
+        if (ny < 0 || ny >= WORLD_HEIGHT) return null;
         const r = getRaw(x + dx, ny, z + dz);
-        if (r <= 0 || getRawBlockId(r) !== targetId) continue;
+        if (r <= 0 || getRawBlockId(r) !== targetId) return null;
         const nMeta = getRawLocalState(r);
         const nShape = getBlockStateProp(targetId, nMeta, "shape") || "north_south";
-        if (getRailStepDirs(nShape).axis === axis) {
-            return { x: x + dx, y: ny, z: z + dz, meta: nMeta };
-        }
+        if (getRailStepDirs(nShape).axis !== axis) return null;
+        return { x: x + dx, y: ny, z: z + dz, meta: nMeta, shape: nShape };
+    };
+
+    // Java Edition 1.10 BlockRailPowered#findPoweredRailSignal 準拠:
+    // 登り坂の登り方向は y+1 のみ、平坦・下り方向は y -> y-1 のみ参照
+    if (isAscendingDir) {
+        return checkAt(y + 1);
     }
-    return null;
+    return checkAt(y) || checkAt(y - 1);
+}
+
+function findRailPowerDistInDir(startNode, dx, dz, targetId, axis, engine, getRaw) {
+    let cur = startNode;
+    for (let step = 1; step <= 8; step++) {
+        const next = getNextRailForSignal(cur.x, cur.y, cur.z, cur.shape, dx, dz, targetId, axis, getRaw);
+        if (!next) return 99;
+        if (engine.getTotalPowerAt(next.x, next.y, next.z) > 0) return step;
+        cur = next;
+    }
+    return 99;
 }
 
 function syncPoweredRailChain(originX, originY, originZ, targetId, engine, setBlock, getRaw) {
@@ -544,57 +565,64 @@ function syncPoweredRailChain(originX, originY, originZ, targetId, engine, setBl
     const originMeta = getRawLocalState(originRaw);
     const originShape = getBlockStateProp(targetId, originMeta, "shape") || "north_south";
     const { dxA, dzA, dxB, dzB, axis } = getRailStepDirs(originShape);
+    const originNode = { x: originX, y: originY, z: originZ, meta: originMeta, shape: originShape };
 
     const sideB = [];
-    let cx = originX, cy = originY, cz = originZ;
+    let cur = originNode;
     for (let step = 0; step < 16; step++) {
-        const next = findNextSameAxisRail(cx, cy, cz, dxB, dzB, targetId, axis, getRaw);
+        const next = getNextRailForSignal(cur.x, cur.y, cur.z, cur.shape, dxB, dzB, targetId, axis, getRaw);
         if (!next) break;
         sideB.push(next);
-        cx = next.x; cy = next.y; cz = next.z;
+        cur = next;
     }
 
     const chain = [];
     for (let i = sideB.length - 1; i >= 0; i--) chain.push(sideB[i]);
-    chain.push({ x: originX, y: originY, z: originZ, meta: originMeta });
+    chain.push(originNode);
 
-    cx = originX; cy = originY; cz = originZ;
+    cur = originNode;
     for (let step = 0; step < 16; step++) {
-        const next = findNextSameAxisRail(cx, cy, cz, dxA, dzA, targetId, axis, getRaw);
+        const next = getNextRailForSignal(cur.x, cur.y, cur.z, cur.shape, dxA, dzA, targetId, axis, getRaw);
         if (!next) break;
         chain.push(next);
-        cx = next.x; cy = next.y; cz = next.z;
+        cur = next;
     }
 
-    const len = chain.length;
-    const dist = new Int8Array(len);
-    for (let i = 0; i < len; i++) {
+    const changed = [];
+    for (let i = 0; i < chain.length; i++) {
         const node = chain[i];
-        dist[i] = engine.getTotalPowerAt(node.x, node.y, node.z) > 0 ? 0 : 99;
-    }
-    for (let i = 1; i < len; i++) {
-        if (dist[i - 1] + 1 < dist[i]) dist[i] = dist[i - 1] + 1;
-    }
-    for (let i = len - 2; i >= 0; i--) {
-        if (dist[i + 1] + 1 < dist[i]) dist[i] = dist[i + 1] + 1;
-    }
-
-    for (let i = 0; i < len; i++) {
-        const node = chain[i];
-        const shouldPower = dist[i] <= 8;
+        let powerDist = engine.getTotalPowerAt(node.x, node.y, node.z) > 0 ? 0 : 99;
+        if (powerDist > 0) {
+            const dA = findRailPowerDistInDir(node, dxA, dzA, targetId, axis, engine, getRaw);
+            const dB = findRailPowerDistInDir(node, dxB, dzB, targetId, axis, engine, getRaw);
+            powerDist = dA < dB ? dA : dB;
+        }
+        const shouldPower = powerDist <= 8;
         const curPower = !!getBlockStateProp(targetId, node.meta, "powered");
         if (curPower !== shouldPower) {
-            const nextMeta = setBlockStateProp(targetId, node.meta, "powered", shouldPower);
-            setBlock(node.x, node.y, node.z, packRawBlock(targetId, nextMeta));
+            const fromOrigin = Math.abs(node.x - originX) + Math.abs(node.z - originZ);
+            changed.push({ node, shouldPower, order: powerDist * 64 + fromOrigin });
         }
+    }
+    if (changed.length === 0) return;
+
+    // Java Edition 1.10 準拠: 電源（消灯時は起点）に近いレールから順に書き換え＆NC/PP/周囲回路へ通知
+    changed.sort((a, b) => a.order - b.order);
+    for (let i = 0; i < changed.length; i++) {
+        const { node, shouldPower } = changed[i];
+        const latestRaw = getRaw(node.x, node.y, node.z);
+        if (latestRaw <= 0 || getRawBlockId(latestRaw) !== targetId) continue;
+        const latestMeta = getRawLocalState(latestRaw);
+        const nextMeta = setBlockStateProp(targetId, latestMeta, "powered", shouldPower);
+        setBlock(node.x, node.y, node.z, packRawBlock(targetId, nextMeta));
     }
 }
 
 export function registerRailRedstoneRoles(redstoneEngine, deps) {
     const { getRaw, tickScheduler, isAnyMinecartInBox } = deps;
     const poweredRailHandler = {
-        evaluate: ({ x, y, z, id, setBlock, engine }) => {
-            syncPoweredRailChain(x, y, z, id, engine, setBlock, getRaw);
+        evaluate: ({ x, y, z, id, setBlock, setWorldBlock, engine }) => {
+            syncPoweredRailChain(x, y, z, id, engine, setWorldBlock || setBlock, getRaw);
         }
     };
     redstoneEngine.registerRole("powered_rail", poweredRailHandler);
