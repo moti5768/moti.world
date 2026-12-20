@@ -32,14 +32,13 @@ function cloneBlockGeometryForHand(srcGeom) {
     const normAttr = geom.getAttribute('normal');
     const vCount = posAttr ? posAttr.count : 0;
 
-    const baseShades = new Float32Array(vCount);
     const colors = new Float32Array(vCount * 3);
     const biomeColors = new Uint8Array(vCount * 3); // 0埋め -> シェーダーが標準Plains緑へ自動フォールバック
 
+    // materials.js シェーダー新形式 (R=天空光, G=ブロック光, B=方向シェード) に統一
     for (let i = 0; i < vCount; i++) {
         let fw = 1.0;
         if (normAttr) {
-            const nx = normAttr.getX(i);
             const ny = normAttr.getY(i);
             const nz = normAttr.getZ(i);
             if (ny > 0.5) fw = 1.0;
@@ -47,16 +46,15 @@ function cloneBlockGeometryForHand(srcGeom) {
             else if (Math.abs(nz) > 0.5) fw = 0.68;
             else fw = 0.84;
         }
-        baseShades[i] = fw;
         const i3 = i * 3;
-        colors[i3] = fw;
-        colors[i3 + 1] = 0;
-        colors[i3 + 2] = 0;
+        colors[i3] = 1.0;
+        colors[i3 + 1] = 0.0;
+        colors[i3 + 2] = fw;
     }
 
     geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(biomeColors, 3, true));
-    return { geom, baseShades };
+    return geom;
 }
 
 /**
@@ -298,7 +296,6 @@ export function createFirstPersonHand(deps) {
     let activeMesh = null;
     let activeGlintMesh = null;
     let activeBlockGeom = null;
-    let activeBlockShades = null;
     let active2DMaterial = null;
     let active2DTintColor = new THREE.Color(0xffffff);
     let activeIsLightSource = false;
@@ -352,7 +349,6 @@ export function createFirstPersonHand(deps) {
             active2DMaterial.dispose();
             active2DMaterial = null;
         }
-        activeBlockShades = null;
         activeMesh = null;
         activeGlintMesh = null;
         activeItemConfig = null;
@@ -416,7 +412,7 @@ export function createFirstPersonHand(deps) {
             return;
         }
 
-        const { geom, baseShades } = cloneBlockGeometryForHand(srcGeom);
+        const geom = cloneBlockGeometryForHand(srcGeom);
         const mesh = new THREE.Mesh(geom, mats);
 
         mesh.updateMatrixWorld(true);
@@ -446,7 +442,6 @@ export function createFirstPersonHand(deps) {
         activeMesh = holder;
         activeGlintMesh = glintMesh;
         activeBlockGeom = geom;
-        activeBlockShades = baseShades;
         activeIsLightSource = !!(cfg.lightLevel > 0 || cfg.isLightSource);
         lastLightCell = -1;
     }
@@ -805,24 +800,20 @@ export function createFirstPersonHand(deps) {
         const lightCell = (rawCell >= 0) ? rawCell : 0xF0;
 
         const skyFactor = sharedSkyUniform ? sharedSkyUniform.value : 1.0;
-        const brightness = sharedBrightnessUniform ? sharedBrightnessUniform.value : 1.0;
 
-        if (activeMode === "block3d" && activeBlockGeom && activeBlockShades) {
+        if (activeMode === "block3d" && activeBlockGeom) {
             if (lightCell === lastLightCell) return;
             lastLightCell = lightCell;
 
             const sky = lightLevelFactors[(lightCell >> 4) & 15];
-            const blk = lightLevelFactors[lightCell & 15];
+            const blk = activeIsLightSource ? 1.0 : lightLevelFactors[lightCell & 15];
             const colorAttr = activeBlockGeom.attributes.color;
             const arr = colorAttr.array;
-            const shades = activeBlockShades;
 
-            for (let i = 0, len = shades.length; i < len; i++) {
-                const fw = shades[i];
-                const i3 = i * 3;
-                arr[i3] = sky * fw;
-                arr[i3 + 1] = blk * fw;
-                arr[i3 + 2] = 0;
+            // R=天空光, G=ブロック光のみ更新し、Bチャンネルの面陰影(fw)を保持
+            for (let i = 0, len = arr.length; i < len; i += 3) {
+                arr[i] = sky;
+                arr[i + 1] = blk;
             }
             colorAttr.needsUpdate = true;
             return;

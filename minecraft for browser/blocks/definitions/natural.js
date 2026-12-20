@@ -206,21 +206,65 @@ function isLeafSupportedByLog(ox, oy, oz, getBlockId) {
     return false;
 }
 
+function computeLeafDistance(x, y, z, getRaw) {
+    let minDist = 7;
+    for (let d = 0; d < 6; d++) {
+        const ny = y + _LEAF_DY[d];
+        if (ny < 0 || ny >= WORLD_HEIGHT) continue;
+        const nRaw = getRaw(x + _LEAF_DX[d], ny, z + _LEAF_DZ[d]);
+        if (nRaw <= 0) continue;
+        const nId = getRawBlockId(nRaw);
+        const nCfg = getBlockConfiguration(nId);
+        if (!nCfg) continue;
+        if (nCfg.isLog === true) return 1;
+        if (nCfg.geometryType === "leaves") {
+            const nDist = (getBlockStateProp(nId, getRawLocalState(nRaw), "distance") | 0) + 1;
+            if (nDist < minDist) minDist = nDist;
+        }
+    }
+    return minDist;
+}
+
 function leavesBlock(name, texture, extra = null) {
     return {
         name,
         hardness: 0.2,
         biomeTint: "foliage",
-        properties: { persistent: false },
+        // 先頭(0)を 7 にすることで既存ワールド・自然生成木の meta=0 と互換を保ちつつ、葉っぱ信号線を1gt伝播で再現
+        properties: {
+            distance: [7, 1, 2, 3, 4, 5, 6],
+            persistent: false
+        },
+        defaultState: { distance: 7, persistent: false },
+        previewState: { distance: 7, persistent: true },
         textures: { all: texture },
         geometryType: "leaves",
         transparent: true,
         cullAdjacentFaces: false,
         lightOpacity: 1,
         screenFill: false,
-        onPlace: ({ blockId, state }) => setBlockStateProp(blockId, state, "persistent", true),
+        pistonPushReaction: "destroy",
+        onPlace: ({ x, y, z, blockId, state, getRaw }) => {
+            const persistentState = setBlockStateProp(blockId, state, "persistent", true);
+            return setBlockStateProp(blockId, persistentState, "distance", computeLeafDistance(x, y, z, getRaw));
+        },
+        onShapeUpdate: ({ x, y, z, blockId, state, getRaw, hasScheduled, scheduleTick }) => {
+            const curDist = getBlockStateProp(blockId, state, "distance") | 0;
+            const nextDist = computeLeafDistance(x, y, z, getRaw);
+            if (nextDist === curDist) return;
+            if (typeof hasScheduled === "function" && hasScheduled("block_tick")) return;
+            scheduleTick(1, "block_tick", 0, 0);
+        },
+        onScheduledTick: ({ x, y, z, id, meta, getRaw, setBlock }) => {
+            const curDist = getBlockStateProp(id, meta, "distance") | 0;
+            const nextDist = computeLeafDistance(x, y, z, getRaw);
+            if (nextDist !== curDist) {
+                setBlock(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "distance", nextDist)), false);
+            }
+        },
         onRandomTick: ({ x, y, z, blockId, state, getBlockId, decayBlock }) => {
             if (getBlockStateProp(blockId, state, "persistent")) return;
+            if ((getBlockStateProp(blockId, state, "distance") | 0) < 7) return;
             if (!isLeafSupportedByLog(x, y, z, getBlockId) && typeof decayBlock === "function") {
                 decayBlock(x, y, z, blockId, state);
             }
@@ -539,6 +583,7 @@ defineBlocks({
         name: "cactus",
         creativeTab: "natural",
         hardness: 0.4,
+        properties: { age: { min: 0, max: 15, default: 0 } },
         geometryType: "cactus",
         transparent: true,
         alphaCutout: true,
@@ -560,9 +605,9 @@ defineBlocks({
             if (belowId !== BLOCK_TYPES.SAND && belowId !== BLOCK_TYPES.CACTUS) return false;
             return !hasCactusBlockingNeighbor(wx, wy, wz, getBlockIdFn);
         },
-        onRandomTick: ({ x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight }) =>
+        onRandomTick: ({ x, y, z, blockId, state, getBlockId, setBlock, setWorldBlock, chunkHeight }) =>
             tryGrowVerticalPlant(
-                x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight,
+                x, y, z, blockId, state, getBlockId, setBlock, setWorldBlock, chunkHeight,
                 (nx, ny, nz, gId) => !hasCactusBlockingNeighbor(nx, ny, nz, gId)
             )
     },
@@ -571,6 +616,7 @@ defineBlocks({
         ...plant("sugar_cane", "textures/blocks/reeds.png", 0.75, 0.5),
         creativeTab: "natural",
         biomeTint: "grass",
+        properties: { age: { min: 0, max: 15, default: 0 } },
         supportRule: "none",
         canSurvive: (cfg, meta, wx, wy, wz, getBlockIdFn) => {
             if (wy <= 0 || wy >= WORLD_HEIGHT - 1) return false;
@@ -585,8 +631,8 @@ defineBlocks({
                 getBlockIdFn(wx, by, wz - 1) === BLOCK_TYPES.WATER
             );
         },
-        onRandomTick: ({ x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight }) =>
-            tryGrowVerticalPlant(x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight)
+        onRandomTick: ({ x, y, z, blockId, state, getBlockId, setBlock, setWorldBlock, chunkHeight }) =>
+            tryGrowVerticalPlant(x, y, z, blockId, state, getBlockId, setBlock, setWorldBlock, chunkHeight)
     },
 
     VINE: {

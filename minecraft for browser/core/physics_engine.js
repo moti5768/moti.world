@@ -28,7 +28,6 @@ const JAVA_GRAVITY = 0.08;
 const JAVA_AIR_DRAG_Y = 0.98;
 const JAVA_BLOCK_FRICTION = 0.6;
 const JAVA_AIR_DRAG_XZ = 0.91;
-const JAVA_GROUND_DRAG_XZ = JAVA_BLOCK_FRICTION * JAVA_AIR_DRAG_XZ; // 0.546
 const JAVA_INPUT_DAMPING = 0.98;        // LocalPlayer#aiStep の入力係数
 const JAVA_WALK_SPEED = 0.1;            // 定常 4.317 blocks/s
 const JAVA_SPRINT_MULT = 1.3;           // 定常 5.612 blocks/s
@@ -171,6 +170,11 @@ export function createPhysicsEngine(deps) {
     // ======================================================
     // 1. 衝突ボックス収集・解析的軸別クリップ
     // ======================================================
+    function isFastFullCubeCollision(cfg) {
+        const gType = cfg.geometryType;
+        return !gType || gType === "cube" || gType === "leaves" || (cfg.isFullCube === true && !cfg.customCollision);
+    }
+
     function collectCollisionBoxes(
         sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
         ignoreX = 0x7FFFFFFF, ignoreY = 0x7FFFFFFF, ignoreZ = 0x7FFFFFFF
@@ -198,7 +202,7 @@ export function createPhysicsEngine(deps) {
                     if (!cfg || cfg.collision === false) continue;
 
                     const gType = cfg.geometryType;
-                    if (!gType || gType === "cube" || gType === "leaves") {
+                    if (isFastFullCubeCollision(cfg)) {
                         if (count >= MAX_COLL_BOXES) return count;
                         _collBoxes[ptr] = x;
                         _collBoxes[ptr + 1] = y;
@@ -367,7 +371,7 @@ export function createPhysicsEngine(deps) {
                     if (!cfg || cfg.collision === false) continue;
 
                     const gType = cfg.geometryType;
-                    if (!gType || gType === "cube" || gType === "leaves") {
+                    if (isFastFullCubeCollision(cfg)) {
                         if (
                             aMaxX > x + COLL_OVERLAP_EPS && aMinX < x + 1 - COLL_OVERLAP_EPS &&
                             aMaxY > y + COLL_OVERLAP_EPS && aMinY < y + 1 - COLL_OVERLAP_EPS &&
@@ -586,7 +590,7 @@ export function createPhysicsEngine(deps) {
             if (!cfg || cfg.collision === false) continue;
 
             const gType = cfg.geometryType;
-            if (!gType || gType === "cube" || gType === "leaves") {
+            if (isFastFullCubeCollision(cfg)) {
                 return true;
             }
 
@@ -1178,9 +1182,9 @@ export function createPhysicsEngine(deps) {
     /**
      * 本家 Java Edition の移動後フェーズ（重力・摩擦・空気抵抗・飛行ドラッグ・ハシゴ登り・岸上がり・ゼロカット）
      */
-    function applyFluidFallingGravity(vel) {
-        // 本家 LivingEntity#getFluidFallingAdjustedMovement (gravity / 16 = 0.005)
-        let nextVy = vel.y - JAVA_WATER_GRAVITY;
+    function applyFluidFallingGravity(vel, gravity = JAVA_WATER_GRAVITY) {
+        // 本家 LivingEntity#getFluidFallingAdjustedMovement
+        let nextVy = vel.y - gravity;
         if (stepStartVelY <= 0 && Math.abs(vel.y) >= JAVA_VELOCITY_EPSILON && Math.abs(nextVy) < JAVA_VELOCITY_EPSILON) {
             nextVy = -JAVA_VELOCITY_EPSILON;
         }
@@ -1220,13 +1224,13 @@ export function createPhysicsEngine(deps) {
                 vel.x *= JAVA_LAVA_DRAG;
                 vel.y *= JAVA_WATER_DRAG;
                 vel.z *= JAVA_LAVA_DRAG;
-                applyFluidFallingGravity(vel);
+                applyFluidFallingGravity(vel, JAVA_LAVA_GRAVITY);
             } else {
                 vel.x *= JAVA_LAVA_DRAG;
                 vel.y *= JAVA_LAVA_DRAG;
                 vel.z *= JAVA_LAVA_DRAG;
+                vel.y -= JAVA_LAVA_GRAVITY;
             }
-            vel.y -= JAVA_LAVA_GRAVITY;
 
             if (lastHorizontalCollision && isFreeForFluidExit(vel.x, vel.y + 0.6 - player.position.y + stepStartY, vel.z)) {
                 vel.y = JAVA_WATER_EXIT_BOOST;

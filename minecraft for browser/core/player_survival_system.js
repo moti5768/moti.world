@@ -136,12 +136,12 @@ export function createPlayerSurvivalSystem(deps) {
         updateBowChargeUI();
     }
 
-    function canStartBowCharge() {
+    function canStartBowCharge(skipLookCheck = false) {
         const pd = getPlayerData();
         if (!pd || pd.data.gameMode === spectatorMode) return false;
         const cfg = blockConfigFastArray[getActiveBlockType()];
         if (!cfg || cfg.isBow !== true) return false;
-        return !isLookingAtInteractableBlock();
+        return skipLookCheck || !isLookingAtInteractableBlock();
     }
 
     function setBowChargeHeld(active, cancelled = false, skipCanCheck = false) {
@@ -276,7 +276,7 @@ export function createPlayerSurvivalSystem(deps) {
         if (hand) hand.setEatState(false, 0, eatState.duration);
     }
 
-    function canStartEating() {
+    function canStartEating(skipLookCheck = false) {
         const pd = getPlayerData();
         if (!pd || pd.data.gameMode === spectatorMode) return false;
         const cfg = blockConfigFastArray[getActiveBlockType()];
@@ -289,30 +289,33 @@ export function createPlayerSurvivalSystem(deps) {
             if (!heldSlot || heldSlot.count <= 0) return false;
         }
 
-        return !isLookingAtInteractableBlock();
+        return skipLookCheck || !isLookingAtInteractableBlock();
     }
 
     function canStartRightHoldUse() {
-        return canStartBowCharge() || canStartEating();
+        if (!canStartBowCharge(true) && !canStartEating(true)) return false;
+        return !isLookingAtInteractableBlock();
     }
 
     function setRightHoldUse(active, cancelled = false) {
         if (active) {
-            if (canStartBowCharge()) {
+            const wantBow = canStartBowCharge(true);
+            const wantEat = !wantBow && canStartEating(true);
+            if ((!wantBow && !wantEat) || isLookingAtInteractableBlock()) return;
+
+            if (wantBow) {
                 cancelEatState();
                 setBowChargeHeld(true, false, true);
                 return;
             }
-            if (canStartEating()) {
-                cancelBowCharge();
-                const cfg = blockConfigFastArray[getActiveBlockType()];
-                eatState.active = true;
-                eatState.elapsed = 0;
-                eatState.duration = (cfg && Number.isFinite(cfg.eatDuration)) ? cfg.eatDuration : 1.6;
-                eatState.particleTimer = 0.25;
-                const hand = getFirstPersonHand();
-                if (hand) hand.setEatState(true, 0, eatState.duration);
-            }
+            cancelBowCharge();
+            const cfg = blockConfigFastArray[getActiveBlockType()];
+            eatState.active = true;
+            eatState.elapsed = 0;
+            eatState.duration = (cfg && Number.isFinite(cfg.eatDuration)) ? cfg.eatDuration : 1.6;
+            eatState.particleTimer = 0.25;
+            const hand = getFirstPersonHand();
+            if (hand) hand.setEatState(true, 0, eatState.duration);
             return;
         }
 
@@ -605,9 +608,12 @@ export function createPlayerSurvivalSystem(deps) {
             if (typeof onWakeClearWeather === "function") {
                 onWakeClearWeather();
             }
-            setGameTime(0);
-            updateGlobalSkyLight(0);
-            syncSkySystem(0);
+            const curTime = getGameTime();
+            const rem = ((curTime % ticksPerDay) + ticksPerDay) % ticksPerDay;
+            const nextMorning = curTime + (ticksPerDay - rem);
+            setGameTime(nextMorning);
+            updateGlobalSkyLight(nextMorning);
+            syncSkySystem(nextMorning);
 
             if (info) {
                 const wake = findSafeBedWakePos(info.headX, info.headY, info.headZ);
@@ -660,7 +666,7 @@ export function createPlayerSurvivalSystem(deps) {
                 bid = resolveItemNameToBlockId(slot.key);
             }
             if (bid > 0 && itemMgr) {
-                itemMgr.spawnBlockDrop(bid, bx, by, bz, slot.count);
+                itemMgr.spawnBlockDrop(bid, bx, by, bz, slot.count, slot);
             }
             pd.clearSlot(i);
         }
@@ -675,7 +681,7 @@ export function createPlayerSurvivalSystem(deps) {
                     aBid = resolveItemNameToBlockId(arm.key);
                 }
                 if (aBid > 0 && itemMgr) {
-                    itemMgr.spawnBlockDrop(aBid, bx, by, bz, 1);
+                    itemMgr.spawnBlockDrop(aBid, bx, by, bz, 1, arm);
                 }
                 pd.setArmorSlot(a, null, null);
             }

@@ -1,5 +1,7 @@
 "use strict";
 import {
+    DIRECTION_VECTORS,
+    DIRECTION_OPPOSITE,
     getBlockStateProp,
     setBlockStateProp,
     getRawBlockId,
@@ -55,6 +57,11 @@ function fenceGateBlock(name, texture, options = {}) {
         screenFill: false,
         hardness: 2.0,
         harvestTool: "axe",
+        onAfterPlace: ({ x, y, z, engine }) => {
+            if (engine && typeof engine.evaluateDevice === "function") {
+                engine.evaluateDevice(x, y, z);
+            }
+        },
         onRedstoneUpdate: syncRedstoneOpenable,
         ...options
     };
@@ -83,9 +90,26 @@ defineBlocks({
 });
 
 // ======================================================
-// ディスペンサー・ドロッパー・ホッパー
+// ディスペンサー・ドロッパー・ホッパー・オブザーバー
 // ======================================================
 const MACHINE_FACINGS = ['north', 'east', 'south', 'west', 'up', 'down'];
+
+// Java Edition ObserverBlock#getStateForPlacement 準拠:
+// 視線方向（奥側）に顔（検知面）、手前側に出力面（赤い点）が向く
+registerPlacementRule("observer", (cfg, camDir) => {
+    let facing = 'north';
+    if (camDir) {
+        const ax = Math.abs(camDir.x);
+        const ay = Math.abs(camDir.y);
+        const az = Math.abs(camDir.z);
+        if (ay > 0.7 && ay >= ax && ay >= az) {
+            facing = camDir.y > 0 ? 'up' : 'down';
+        } else {
+            facing = FACING_4[getHorizontalFacingIdx(camDir)];
+        }
+    }
+    return setBlockStateProp(cfg.id, setBlockStateProp(cfg.id, 0, "facing", facing), "powered", false);
+});
 
 function buildSixDirMachineVariants(frontHorizTex, frontVertTex) {
     const topTex = "textures/blocks/furnace_top.png";
@@ -149,6 +173,118 @@ function dispenserMachineBlock(name, role, blockEntityType, frontHorizTex, front
     };
 }
 
+let _noteAudioCtx = null;
+
+function getNoteAudioContext() {
+    if (_noteAudioCtx) {
+        if (_noteAudioCtx.state === "suspended") _noteAudioCtx.resume().catch(() => { });
+        return _noteAudioCtx;
+    }
+    const Ctx = (typeof window !== "undefined") && (window.AudioContext || window.webkitAudioContext);
+    if (!Ctx) return null;
+    try {
+        _noteAudioCtx = new Ctx();
+    } catch (_) {
+        return null;
+    }
+    return _noteAudioCtx;
+}
+
+function resolveNoteInstrument(belowId) {
+    if (belowId <= 0 || belowId === BLOCK_TYPES.SKY) return "harp";
+    const cfg = getBlockConfiguration(belowId);
+    const name = (cfg && cfg.name) ? cfg.name : "";
+    if (belowId === BLOCK_TYPES.SAND || belowId === BLOCK_TYPES.GRAVEL || name.includes("sand") || name.includes("gravel")) {
+        return "snare";
+    }
+    if (belowId === BLOCK_TYPES.GLASS || belowId === BLOCK_TYPES.GLOWSTONE || name.includes("glass") || name.includes("lantern")) {
+        return "hat";
+    }
+    if (
+        (cfg && (cfg.isLog === true || cfg.harvestTool === "axe")) ||
+        name.includes("planks") || name.includes("wood") || name.includes("log") || name.includes("chest") || name.includes("note_block")
+    ) {
+        return "bass";
+    }
+    if (
+        (cfg && cfg.harvestTool === "pickaxe") ||
+        name.includes("stone") || name.includes("obsidian") || name.includes("brick") || name.includes("ore") || name.includes("bedrock")
+    ) {
+        return "basedrum";
+    }
+    return "harp";
+}
+
+function playNoteBlockSoundAt(wx, wy, wz, note, getRaw) {
+    if (typeof getRaw !== "function") return;
+    // Java Edition 準拠: 直上が空気でない場合は発音しない（状態変化・オブザーバー検知は維持）
+    if (wy + 1 < WORLD_HEIGHT) {
+        const aboveRaw = getRaw(wx, wy + 1, wz);
+        if (aboveRaw > 0 && getRawBlockId(aboveRaw) !== BLOCK_TYPES.SKY) return;
+    }
+
+    const ctx = getNoteAudioContext();
+    if (!ctx) return;
+
+    const belowRaw = wy > 0 ? getRaw(wx, wy - 1, wz) : 0;
+    const belowId = belowRaw > 0 ? getRawBlockId(belowRaw) : 0;
+    const instrument = resolveNoteInstrument(belowId);
+    const pitchMult = Math.pow(2, ((note | 0) - 12) / 12);
+    const now = ctx.currentTime;
+
+    if (instrument === "snare" || instrument === "hat") {
+        const dur = instrument === "hat" ? 0.06 : 0.14;
+        const bufLen = Math.max(1, Math.floor(ctx.sampleRate * dur));
+        const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+        const ch = buf.getChannelData(0);
+        for (let i = 0; i < bufLen; i++) ch[i] = Math.random() * 2 - 1;
+
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        const filter = ctx.createBiquadFilter();
+        filter.type = instrument === "hat" ? "highpass" : "bandpass";
+        filter.frequency.setValueAtTime((instrument === "hat" ? 4200 : 1200) * pitchMult, now);
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(instrument === "hat" ? 0.14 : 0.20, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+        src.connect(filter);
+        filter.connect(gain);
+        gain.connect(ctx.destination);
+        src.start(now);
+        src.stop(now + dur);
+        return;
+    }
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    if (instrument === "basedrum") {
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(140 * pitchMult, now);
+        osc.frequency.exponentialRampToValueAtTime(42 * pitchMult, now + 0.16);
+        gain.gain.setValueAtTime(0.32, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.19);
+        return;
+    }
+
+    const baseFreq = (instrument === "bass") ? 185.0 : 370.0; // Java Edition F#3 / F#4 基準
+    osc.type = (instrument === "bass") ? "triangle" : "sine";
+    osc.frequency.setValueAtTime(baseFreq * pitchMult, now);
+    gain.gain.setValueAtTime(0.24, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.36);
+}
+
 registerPlacementRule("hopper", (cfg, camDir, rawNormal) => {
     let facing = 'down';
     if (rawNormal) {
@@ -204,6 +340,95 @@ defineBlocks({
             const shouldEnable = (power === 0);
             if (getBlockStateProp(id, meta, "enabled") !== shouldEnable) {
                 setBlock(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "enabled", shouldEnable)));
+            }
+        }
+    },
+    OBSERVER: {
+        name: "observer",
+        creativeTab: "redstone",
+        redstoneRole: "observer",
+        redstoneDevice: true,
+        redstoneConductive: false,
+        redstoneConnectsWire: "back",
+        pistonPushReaction: "normal",
+        properties: { facing: MACHINE_FACINGS, powered: false },
+        defaultState: { facing: 'south', powered: false },
+        previewState: { facing: 'south', powered: false },
+        placementRule: "observer",
+        shapeMode: "propRaw:facing",
+        transformMask: 0,
+        geometryType: "observer",
+        isFullCube: true,
+        fallbackTexture: "textures/blocks/furnace_side.png",
+        textures: {
+            top: "textures/blocks/observer_top.png",
+            bottom: "textures/blocks/observer_top.png",
+            north: "textures/blocks/observer_front.png",
+            south: "textures/blocks/observer_back.png",
+            east: "textures/blocks/observer_side.png",
+            west: "textures/blocks/observer_side.png"
+        },
+        stateVariants: {
+            "powered=false": {
+                textures: { south: "textures/blocks/observer_back.png" }
+            },
+            "powered=true": {
+                textures: { south: "textures/blocks/observer_back_lit.png" }
+            }
+        },
+        hardness: 3.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        onShapeUpdate: ({ blockId, state, dx, dy, dz, hasScheduled, scheduleTick }) => {
+            // 顔(facing)方向のブロック状態変化(PP)のみ検知し、2gt 後に 2gt パルスを予約
+            if (getBlockStateProp(blockId, state, "powered")) return;
+            const v = DIRECTION_VECTORS[getBlockStateProp(blockId, state, "facing")];
+            if (!v || dx !== v.dx || dy !== v.dy || dz !== v.dz) return;
+            if (typeof hasScheduled === "function" && hasScheduled("redstone_device")) return;
+            scheduleTick(2, "redstone_device", -1, 0);
+        }
+    },
+    NOTE_BLOCK: {
+        name: "note_block",
+        creativeTab: "redstone",
+        redstoneRole: "note_block",
+        redstoneDevice: true,
+        redstoneConductive: true,
+        redstoneConnectsWire: false,
+        pistonPushReaction: "normal",
+        properties: {
+            note: { min: 0, max: 24, default: 0 },
+            powered: false
+        },
+        defaultState: { note: 0, powered: false },
+        previewState: { note: 0, powered: false },
+        placementRule: "default_state",
+        geometryType: "cube",
+        fallbackTexture: "textures/blocks/planks_oak.png",
+        textures: { all: "textures/blocks/noteblock.png" },
+        hardness: 0.8,
+        harvestTool: "axe",
+        onAfterPlace: ({ x, y, z, engine }) => {
+            if (engine && typeof engine.evaluateDevice === "function") {
+                engine.evaluateDevice(x, y, z);
+            }
+        },
+        onInteract: ({ x, y, z, blockId, state, getRaw }) => {
+            const nextNote = ((getBlockStateProp(blockId, state, "note") | 0) + 1) % 25;
+            const nextState = setBlockStateProp(blockId, state, "note", nextNote);
+            playNoteBlockSoundAt(x, y, z, nextNote, getRaw);
+            return nextState;
+        },
+        onRedstoneUpdate: ({ x, y, z, id, meta, power, getRaw, setBlock }) => {
+            const isPowered = power > 0;
+            const wasPowered = !!getBlockStateProp(id, meta, "powered");
+            if (isPowered === wasPowered) return;
+            const nextMeta = setBlockStateProp(id, meta, "powered", isPowered);
+            setBlock(x, y, z, packRawBlock(id, nextMeta));
+            if (isPowered) {
+                const note = getBlockStateProp(id, meta, "note") | 0;
+                playNoteBlockSoundAt(x, y, z, note, getRaw);
             }
         }
     }
@@ -664,11 +889,6 @@ export function registerRailRedstoneRoles(redstoneEngine, deps) {
 // ======================================================
 // ドロッパー＆ディスペンサー RedstoneEngine 登録
 // ======================================================
-const _DISP_FACINGS = ['north', 'east', 'south', 'west', 'up', 'down'];
-const _DISP_DX = [0, 1, 0, -1, 0, 0];
-const _DISP_DY = [0, 0, 0, 0, 1, -1];
-const _DISP_DZ = [-1, 0, 1, 0, 0, 0];
-const _DISP_OPP_SIDE = ['south', 'west', 'north', 'east', 'down', 'up'];
 
 function pickRandomDispenserSlot(slots) {
     let picked = -1;
@@ -769,12 +989,13 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
 
         const item = slots[slotIdx];
         const facing = getBlockStateProp(id, meta, "facing");
-        const fIdx = _DISP_FACINGS.indexOf(facing);
-        if (fIdx < 0) return;
+        const dirVec = DIRECTION_VECTORS[facing];
+        if (!dirVec) return;
 
-        const dx = _DISP_DX[fIdx];
-        const dy = _DISP_DY[fIdx];
-        const dz = _DISP_DZ[fIdx];
+        const dx = dirVec.dx;
+        const dy = dirVec.dy;
+        const dz = dirVec.dz;
+        const oppSide = DIRECTION_OPPOSITE[facing] || "side";
         const tx = wx + dx;
         const ty = wy + dy;
         const tz = wz + dz;
@@ -811,7 +1032,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
         // 1. ドロッパー: 正面にコンテナまたはコンテナ付きトロッコがあれば 1 個転送（満杯時はドロップせず中止）
         if (!isDispenser) {
             const itemMeta = buildItemMeta(item);
-            let moved = blockEntityManager.insertItem(tx, ty, tz, item.key, 1, item.durability ?? null, _DISP_OPP_SIDE[fIdx], item.enchantments ?? null, null, itemMeta);
+            let moved = blockEntityManager.insertItem(tx, ty, tz, item.key, 1, item.durability ?? null, oppSide, item.enchantments ?? null, null, itemMeta);
             if (moved < 0) {
                 const cart = minecartManager.findContainerCartInBox(tx, ty, tz, tx + 1, ty + 1, tz + 1);
                 if (cart) {

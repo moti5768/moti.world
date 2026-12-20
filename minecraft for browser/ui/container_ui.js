@@ -1257,9 +1257,9 @@ export function createContainerUI(deps) {
             if (!cur) {
                 setFn(cloneItemWithDurability(src, src.count));
                 selectedSlot.setFn(null);
-            } else if (cur.key === src.key && cur.count < maxStack) {
+            } else if (cur.count < maxStack && isItemStackableWith(cur, src)) {
                 const put = Math.min(maxStack - cur.count, src.count);
-                setFn({ key: cur.key, count: cur.count + put });
+                setFn(cloneItemWithDurability(cur, cur.count + put));
                 const left = src.count - put;
                 selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
             } else if (!srcIsOutput) {
@@ -1281,22 +1281,21 @@ export function createContainerUI(deps) {
         const maxStack = getMaxStackForKey(cursorItem.key);
         if (maxStack <= 1 || cursorItem.count >= maxStack) return false;
 
-        const targetKey = cursorItem.key;
         const targets = [];
 
         if (activeBE && activeBE.type === "minecraft:furnace") {
             const d = activeBE.data;
-            if (d.input && d.input.key === targetKey && d.input.count > 0) {
+            if (d.input && d.input.count > 0 && isItemStackableWith(d.input, cursorItem)) {
                 targets.push({ get: () => d.input, set: (v) => { d.input = v; }, count: d.input.count });
             }
-            if (d.fuel && d.fuel.key === targetKey && d.fuel.count > 0) {
+            if (d.fuel && d.fuel.count > 0 && isItemStackableWith(d.fuel, cursorItem)) {
                 targets.push({ get: () => d.fuel, set: (v) => { d.fuel = v; }, count: d.fuel.count });
             }
         } else if (activeBE && Array.isArray(activeBE.data?.slots)) {
             const arrA = activeBE.data.slots;
             for (let i = 0; i < arrA.length; i++) {
                 const it = arrA[i];
-                if (it && it.key === targetKey && it.count > 0) {
+                if (it && it.count > 0 && isItemStackableWith(it, cursorItem)) {
                     const idx = i;
                     targets.push({ get: () => arrA[idx], set: (v) => { arrA[idx] = v; }, count: it.count });
                 }
@@ -1305,7 +1304,7 @@ export function createContainerUI(deps) {
                 const arrB = activePartnerBE.data.slots;
                 for (let i = 0; i < arrB.length; i++) {
                     const it = arrB[i];
-                    if (it && it.key === targetKey && it.count > 0) {
+                    if (it && it.count > 0 && isItemStackableWith(it, cursorItem)) {
                         const idx = i;
                         targets.push({ get: () => arrB[idx], set: (v) => { arrB[idx] = v; }, count: it.count });
                     }
@@ -1315,7 +1314,7 @@ export function createContainerUI(deps) {
 
         for (let i = 0; i < 36; i++) {
             const it = getPlayerSlot(i);
-            if (it && it.key === targetKey && it.count > 0) {
+            if (it && it.count > 0 && isItemStackableWith(it, cursorItem)) {
                 const idx = i;
                 targets.push({ get: () => getPlayerSlot(idx), set: (v) => setPlayerSlot(idx, v), count: it.count });
             }
@@ -1325,7 +1324,7 @@ export function createContainerUI(deps) {
         let collected = false;
         for (let i = 0; i < targets.length && cursorItem.count < maxStack; i++) {
             const cur = targets[i].get();
-            if (!cur || cur.key !== targetKey || cur.count <= 0) continue;
+            if (!cur || cur.count <= 0 || !isItemStackableWith(cur, cursorItem)) continue;
             const take = Math.min(maxStack - cursorItem.count, cur.count);
             if (take <= 0) continue;
             cursorItem.count += take;
@@ -1337,7 +1336,8 @@ export function createContainerUI(deps) {
         return collected;
     }
 
-    function canAcceptDragItem(slotMeta, itemKey) {
+    function canAcceptDragItem(slotMeta, srcItem) {
+        const itemKey = typeof srcItem === "string" ? srcItem : srcItem?.key;
         if (!slotMeta || !itemKey) return false;
         if (slotMeta.options && slotMeta.options.outputOnly) return false;
         if (slotMeta.options && typeof slotMeta.options.canPlace === "function" && !slotMeta.options.canPlace(itemKey)) {
@@ -1346,7 +1346,7 @@ export function createContainerUI(deps) {
         const cur = slotMeta.getFn();
         if (!cur) return true;
         const maxStack = getMaxStackForKey(itemKey);
-        return cur.key === itemKey && cur.count < maxStack;
+        return cur.count < maxStack && (typeof srcItem === "object" ? isItemStackableWith(cur, srcItem) : cur.key === itemKey);
     }
 
     function applyDragDistribution() {
@@ -1385,7 +1385,7 @@ export function createContainerUI(deps) {
         if (dragState.slotSet.has(slotMeta.el)) return false;
         if (dragState.sourceSlot && slotMeta.el === dragState.sourceSlot.el) return false;
         if (dragState.slots.length >= dragState.distributableCount) return false;
-        if (!canAcceptDragItem(slotMeta, dragState.originItem.key)) return false;
+        if (!canAcceptDragItem(slotMeta, dragState.originItem)) return false;
 
         const cur = slotMeta.getFn();
         const baseItem = cur ? cloneItemWithDurability(cur, cur.count) : null;
@@ -1398,7 +1398,7 @@ export function createContainerUI(deps) {
 
     function startMouseDragDistribution(slotMeta, isRightClick) {
         if (!cursorItem || !cursorItem.key || cursorItem.count <= 0) return false;
-        if (!canAcceptDragItem(slotMeta, cursorItem.key)) return false;
+        if (!canAcceptDragItem(slotMeta, cursorItem)) return false;
 
         dragState.active = true;
         dragState.isTouch = false;
@@ -1516,7 +1516,7 @@ export function createContainerUI(deps) {
 
             if (!touchDragStarted && selectedSlot && selectedSlot.el !== slotEl && distSq > 64) {
                 const srcMeta = slotRegistry.get(selectedSlot.el);
-                if (srcMeta && canAcceptDragItem(slotMeta, srcMeta.getFn()?.key)) {
+                if (srcMeta && canAcceptDragItem(slotMeta, srcMeta.getFn())) {
                     clearHoldTimer();
                     touchMoved = true;
                     if (touchMode === "normal" || touchMode === "quick") touchMode = "one";
@@ -1670,25 +1670,28 @@ export function createContainerUI(deps) {
 
         for (let i = 0; i < total; i++) {
             const item = (i < 27) ? slotsA[i] : slotsB[i - 27];
-            if (item && item.key && item.count > 0) renderSlotIcon(chestRefs.slotEls[i], item.key, item.count, true, item.durability ?? null, item.enchantments ?? null);
-            else renderSlotIcon(chestRefs.slotEls[i], "", 0, true, null, null);
+            if (item && item.key && item.count > 0) {
+                renderSlotIcon(chestRefs.slotEls[i], item.key, item.count, true, item.durability ?? null, item.enchantments ?? null, item.customName || "");
+            } else {
+                renderSlotIcon(chestRefs.slotEls[i], "", 0, true, null, null, "");
+            }
         }
         syncPlayerSlotsDOM();
     }
 
-    function insertIntoChestSlots(slotsA, slotsB, key, count, durability = null, enchantments = null) {
+    function insertIntoChestSlots(slotsA, slotsB, key, count, durability = null, enchantments = null, extraMeta = null) {
         const maxStack = getMaxStackForKey(key);
-        const clonedEnch = cloneEnchantments(enchantments);
+        const probe = buildItemWithMeta(key, 1, durability, enchantments, extraMeta);
         let rem = count | 0;
         const lists = slotsB ? [slotsA, slotsB] : [slotsA];
 
-        // Pass 1: 非エンチャント品のみ既存の同種スタックへ優先合体
-        if (!clonedEnch) {
+        // Pass 1: スタック可能かつメタ一致の既存スタックへ優先合体
+        if (!hasEnchantments(probe)) {
             for (let l = 0; l < lists.length && rem > 0; l++) {
                 const arr = lists[l];
                 for (let i = 0; i < arr.length && rem > 0; i++) {
                     const dst = arr[i];
-                    if (dst && dst.key === key && dst.count < maxStack && !hasEnchantments(dst)) {
+                    if (dst && dst.count < maxStack && isItemStackableWith(dst, probe)) {
                         const put = Math.min(maxStack - dst.count, rem);
                         dst.count += put;
                         rem -= put;
@@ -1702,10 +1705,7 @@ export function createContainerUI(deps) {
             for (let i = 0; i < arr.length && rem > 0; i++) {
                 if (!arr[i]) {
                     const put = Math.min(maxStack, rem);
-                    const next = { key, count: put };
-                    if (Number.isInteger(durability) && durability >= 0) next.durability = durability;
-                    if (clonedEnch) next.enchantments = cloneEnchantments(clonedEnch);
-                    arr[i] = next;
+                    arr[i] = buildItemWithMeta(key, put, durability, enchantments, extraMeta);
                     rem -= put;
                 }
             }
@@ -1757,7 +1757,7 @@ export function createContainerUI(deps) {
             const slotEl = document.createElement("div");
             slotEl.className = "mc-slot";
             const transferToPlayer = (cur, moveCount) => {
-                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null);
+                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null, cur);
                 const left = (cur.count - moveCount) + rem;
                 targetArr[localIdx] = left > 0 ? cloneItemWithDurability(cur, left) : null;
             };
@@ -1775,7 +1775,7 @@ export function createContainerUI(deps) {
         }
 
         buildPlayerInventorySection((idx, cur, moveCount) => {
-            const rem = insertIntoChestSlots(slotsA, slotsB, cur.key, moveCount, cur.durability ?? null, cur.enchantments ?? null);
+            const rem = insertIntoChestSlots(slotsA, slotsB, cur.key, moveCount, cur.durability ?? null, cur.enchantments ?? null, cur);
             const left = (cur.count - moveCount) + rem;
             setPlayerSlot(idx, left > 0 ? cloneItemWithDurability(cur, left) : null);
         });
@@ -1817,8 +1817,11 @@ export function createContainerUI(deps) {
         const slots = be.data.slots;
         for (let i = 0; i < gridRefs.slotEls.length; i++) {
             const item = slots[i];
-            if (item && item.key && item.count > 0) renderSlotIcon(gridRefs.slotEls[i], item.key, item.count, true, item.durability ?? null, item.enchantments ?? null);
-            else renderSlotIcon(gridRefs.slotEls[i], "", 0, true, null, null);
+            if (item && item.key && item.count > 0) {
+                renderSlotIcon(gridRefs.slotEls[i], item.key, item.count, true, item.durability ?? null, item.enchantments ?? null, item.customName || "");
+            } else {
+                renderSlotIcon(gridRefs.slotEls[i], "", 0, true, null, null, "");
+            }
         }
         syncPlayerSlotsDOM();
     }
@@ -1865,7 +1868,7 @@ export function createContainerUI(deps) {
             const slotEl = document.createElement("div");
             slotEl.className = "mc-slot fixed-slot";
             const transferToPlayer = (cur, moveCount) => {
-                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null);
+                const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null, cur);
                 const left = (cur.count - moveCount) + rem;
                 slots[slotIdx] = left > 0 ? cloneItemWithDurability(cur, left) : null;
             };
@@ -1883,7 +1886,7 @@ export function createContainerUI(deps) {
         }
 
         buildPlayerInventorySection((idx, cur, moveCount) => {
-            const rem = insertIntoSlotArray(slots, cur.key, moveCount, cur.durability ?? null, cur.enchantments ?? null);
+            const rem = insertIntoSlotArray(slots, cur.key, moveCount, cur.durability ?? null, cur.enchantments ?? null, cur);
             const left = (cur.count - moveCount) + rem;
             setPlayerSlot(idx, left > 0 ? cloneItemWithDurability(cur, left) : null);
         });
@@ -2062,9 +2065,9 @@ export function createContainerUI(deps) {
         const lItem = enchantState.lapisItem;
 
         if (tItem && tItem.count > 0) {
-            renderSlotIcon(enchantRefs.targetSlot, tItem.key, tItem.count, true, tItem.durability ?? null, tItem.enchantments ?? null);
+            renderSlotIcon(enchantRefs.targetSlot, tItem.key, tItem.count, true, tItem.durability ?? null, tItem.enchantments ?? null, tItem.customName || "");
         } else {
-            renderSlotIcon(enchantRefs.targetSlot, "", 0, true, null, null);
+            renderSlotIcon(enchantRefs.targetSlot, "", 0, true, null, null, "");
         }
         if (lItem && lItem.count > 0) {
             renderSlotIcon(enchantRefs.lapisSlot, lItem.key, lItem.count, true, lItem.durability ?? null, null);
@@ -2225,7 +2228,7 @@ export function createContainerUI(deps) {
         }
 
         const transferTargetToPlayer = (cur, moveCount) => {
-            const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null);
+            const rem = insertIntoPlayerInventory(cur.key, moveCount, true, cur.durability ?? null, cur.enchantments ?? null, cur);
             const left = (cur.count - moveCount) + rem;
             enchantState.targetItem = left > 0 ? cloneItemWithDurability(cur, left) : null;
         };
@@ -2659,7 +2662,7 @@ export function createContainerUI(deps) {
         for (let i = 0; i < slots.length; i++) {
             const s = slots[i];
             if (s) {
-                out += `${s.key}:${s.count}:${s.durability ?? -1}:${serializeEnchantmentsSig(s.enchantments)},`;
+                out += `${s.key}:${s.count}:${s.durability ?? -1}:${serializeEnchantmentsSig(s.enchantments)}:${s.customName || ""},`;
             } else {
                 out += ",";
             }

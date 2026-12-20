@@ -1,6 +1,7 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { createPlayerMesh, loadPlayerHeldItemVisual } from './mob_registry.js';
+import { FALLBACK_2D_ITEM_GEO } from '../blocks/item_2d_mesh.js';
 import { getItemGlintMaterial, getMaskedItemGlintMaterial } from '../blocks/enchant_glint.js';
 import { hasEnchantments } from '../world/enchantment_engine.js';
 
@@ -100,9 +101,6 @@ export function createPlayerAvatar(deps) {
         if (heldBlockGeom) {
             heldBlockGeom.dispose();
             heldBlockGeom = null;
-        }
-        if (held2DMesh && held2DMesh.userData.ownsGeometry && held2DMesh.geometry) {
-            held2DMesh.geometry.dispose();
         }
         if (held2DMat) {
             held2DMat.dispose();
@@ -215,10 +213,9 @@ export function createPlayerAvatar(deps) {
                 holder.scale.setScalar(0.55);
             }
 
-            const itemMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+            const itemMesh = new THREE.Mesh(FALLBACK_2D_ITEM_GEO, mat);
             itemMesh.visible = false;
-            itemMesh.userData.ownsGeometry = true;
-            const glintMesh = new THREE.Mesh(itemMesh.geometry, getItemGlintMaterial());
+            const glintMesh = new THREE.Mesh(FALLBACK_2D_ITEM_GEO, getItemGlintMaterial());
             glintMesh.visible = false;
             itemMesh.add(glintMesh);
             holder.add(itemMesh);
@@ -243,10 +240,6 @@ export function createPlayerAvatar(deps) {
                 if (entry.failed || !entry.texture) {
                     clearHeldVisual();
                     return;
-                }
-                if (itemMesh.userData.ownsGeometry && itemMesh.geometry) {
-                    itemMesh.geometry.dispose();
-                    itemMesh.userData.ownsGeometry = false;
                 }
                 itemMesh.geometry = entry.geometry;
                 if (heldGlintMesh === glintMesh) {
@@ -324,10 +317,6 @@ export function createPlayerAvatar(deps) {
                 return;
             }
             if (!entry.failed && entry.texture) {
-                if (targetMesh.userData.ownsGeometry && targetMesh.geometry) {
-                    targetMesh.geometry.dispose();
-                    targetMesh.userData.ownsGeometry = false;
-                }
                 targetMesh.geometry = entry.geometry;
                 if (heldGlintMesh) {
                     heldGlintMesh.geometry = entry.geometry;

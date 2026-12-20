@@ -1,7 +1,7 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import {
-    getRawBlockId, getRawLocalState, setBlockStateProp, packRawBlock
+    getRawBlockId, getRawLocalState, getBlockStateRawProp, setBlockStateProp, packRawBlock
 } from '../blockstate.js';
 import { encodeWorldBlockKey as encodeCoordKey } from '../world/tick_scheduler.js';
 
@@ -72,6 +72,10 @@ export function createPistonAnimator(deps) {
         else if (lx === 15) emit(cx + 1, cz);
         if (lz === 0) emit(cx, cz - 1);
         else if (lz === 15) emit(cx, cz + 1);
+        if (lx === 0 && lz === 0) emit(cx - 1, cz - 1);
+        else if (lx === 0 && lz === 15) emit(cx - 1, cz + 1);
+        else if (lx === 15 && lz === 0) emit(cx + 1, cz - 1);
+        else if (lx === 15 && lz === 15) emit(cx + 1, cz + 1);
     }
 
     /**
@@ -108,7 +112,12 @@ export function createPistonAnimator(deps) {
                 geom.applyMatrix4(getLogRotationMatrixReadOnly(meta));
             }
         } else {
-            const shapeMeta = (cfg.shapeMode === "static") ? 0 : meta;
+            let shapeMeta = meta;
+            if (cfg.shapeMode === "static") {
+                shapeMeta = 0;
+            } else if (typeof cfg.shapeMode === "string" && cfg.shapeMode.startsWith("propRaw:")) {
+                shapeMeta = getBlockStateRawProp(id, meta, cfg.shapeMode.slice(8));
+            }
             const src = getBlockGeometry(gType, cfg, shapeMeta);
             if (!src) return null;
             geom = src.clone();

@@ -169,14 +169,24 @@ export function canSurviveVerticalPair(cfg, meta, wx, wy, wz, getBlockIdFn, getR
 }
 
 /**
- * サボテン・サトウキビ共通: 最大高さ3マスの垂直自然成長ランダムTick処理
+ * サボテン・サトウキビ共通: Java Edition 準拠の age(0..15) カウント＋最大高さ3マスの垂直自然成長処理
  */
-export function tryGrowVerticalPlant(x, y, z, blockId, getBlockId, setBlock, nextRng, chunkHeight, canGrowAtFn = null) {
+export function tryGrowVerticalPlant(x, y, z, blockId, state, getBlockId, setBlock, setWorldBlock, chunkHeight, canGrowAtFn = null) {
     const ny = y + 1;
     if (ny >= chunkHeight || getBlockId(x, ny, z) !== BLOCK_TYPES.SKY) return;
     let height = 1;
     while (height < 3 && y - height >= 0 && getBlockId(x, y - height, z) === blockId) height++;
-    if (height >= 3 || (nextRng() & 15) !== 0) return;
-    if (typeof canGrowAtFn === "function" && !canGrowAtFn(x, ny, z, getBlockId)) return;
-    setBlock(x, ny, z, blockId);
+    if (height >= 3) return;
+
+    const age = getBlockStateProp(blockId, state, "age") | 0;
+    if (age >= 15) {
+        if (typeof canGrowAtFn !== "function" || canGrowAtFn(x, ny, z, getBlockId)) {
+            const nextRaw = packRawBlock(blockId, 0);
+            if (typeof setWorldBlock === "function") setWorldBlock(x, ny, z, nextRaw, { persist: false });
+            else setBlock(x, ny, z, nextRaw);
+        }
+        setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "age", 0)));
+    } else {
+        setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "age", age + 1)));
+    }
 }

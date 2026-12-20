@@ -1,5 +1,6 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
+import { hasBlockStateProp, getBlockStateProp } from '../blockstate.js';
 
 /* ======================================================
    【ブロック衝突判定・選択枠・回転変換モジュール】(blocks/collision.js)
@@ -38,7 +39,9 @@ const CUSTOM_COLLISION_CACHE = {
     // Java Edition CactusBlock.COLLISION_SHAPE: Block.box(1, 0, 1, 15, 15, 15)
     cactus: Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 15 / 16, 15 / 16)]),
     // Java Edition 1.10 BlockAnvil 準拠 (Z軸長: X=2..14, Y=0..16, Z=0..16 / 向き回転は getTransformMeta が自動適用)
-    anvil: Object.freeze([createBox(2 / 16, 0, 0, 14 / 16, 1, 1)])
+    anvil: Object.freeze([createBox(2 / 16, 0, 0, 14 / 16, 1, 1)]),
+    // Java Edition DaylightDetectorBlock 準拠: 高さ 6/16 (0.375)
+    daylight_detector: Object.freeze([createBox(0, 0, 0, 1, 6 / 16, 1)])
 };
 
 // Java Edition CactusBlock.OUTLINE_SHAPE: Block.box(1, 0, 1, 15, 16, 15)
@@ -226,34 +229,77 @@ const FENCE_GATE_COLLISION_BOXES = Object.freeze(
     })
 );
 
+const SLAB_BOTTOM_BOXES = Object.freeze([createBox(0, 0, 0, 1, 0.5, 1)]);
+const SLAB_TOP_BOXES = Object.freeze([createBox(0, 0.5, 0, 1, 1, 1)]);
+
+// フェンスゲート選択枠: 閉状態(open=0)は中央の1枚枠、開状態(open=1)は facing 方向へ両開きした左右2枚の扉枠
 const FENCE_GATE_SELECTION_BOXES = Object.freeze(
     Array.from({ length: 8 }, (_, meta) => {
         const facing = meta & 3;
-        const isNS = (facing === 0 || facing === 2);
+        const isOpen = (meta & 4) !== 0;
+        if (!isOpen) {
+            const isNS = (facing === 0 || facing === 2);
+            return Object.freeze([
+                isNS
+                    ? createBox(0, 0, 0.375, 1, 1.0, 0.625)
+                    : createBox(0.375, 0, 0, 0.625, 1.0, 1)
+            ]);
+        }
+        if (facing === 0) { // north (-Z 側へ両開き)
+            return Object.freeze([
+                createBox(0, 5 / 16, 1 / 16, 2 / 16, 1, 9 / 16),
+                createBox(14 / 16, 5 / 16, 1 / 16, 1, 1, 9 / 16)
+            ]);
+        }
+        if (facing === 1) { // east (+X 側へ両開き)
+            return Object.freeze([
+                createBox(7 / 16, 5 / 16, 0, 15 / 16, 1, 2 / 16),
+                createBox(7 / 16, 5 / 16, 14 / 16, 15 / 16, 1, 1)
+            ]);
+        }
+        if (facing === 2) { // south (+Z 側へ両開き)
+            return Object.freeze([
+                createBox(0, 5 / 16, 7 / 16, 2 / 16, 1, 15 / 16),
+                createBox(14 / 16, 5 / 16, 7 / 16, 1, 1, 15 / 16)
+            ]);
+        }
+        // west (-X 側へ両開き)
         return Object.freeze([
-            isNS
-                ? createBox(0, 0, 0.375, 1, 1.0, 0.625)
-                : createBox(0.375, 0, 0, 0.625, 1.0, 1)
+            createBox(1 / 16, 5 / 16, 0, 9 / 16, 1, 2 / 16),
+            createBox(1 / 16, 5 / 16, 14 / 16, 9 / 16, 1, 1)
         ]);
     })
 );
 
-// Java Edition HopperBlock 準拠: 下段ボディ + 上部4辺リム（中央の受け皿へアイテム・プレイヤーが入れる）
-const HOPPER_COLLISION_BOXES = Object.freeze([
+// Java Edition HopperBlock 準拠: facing (0:down, 1:north, 2:east, 3:south, 4:west) ごとに注ぎ口を切り替え
+const HOPPER_SPOUT_BOXES = Object.freeze([
+    createBox(6 / 16, 0, 6 / 16, 10 / 16, 4 / 16, 10 / 16),       // 0: down
+    createBox(6 / 16, 4 / 16, 0, 10 / 16, 8 / 16, 4 / 16),        // 1: north
+    createBox(12 / 16, 4 / 16, 6 / 16, 1, 8 / 16, 10 / 16),       // 2: east
+    createBox(6 / 16, 4 / 16, 12 / 16, 10 / 16, 8 / 16, 1),       // 3: south
+    createBox(0, 4 / 16, 6 / 16, 4 / 16, 8 / 16, 10 / 16)         // 4: west
+]);
+
+const HOPPER_COLLISION_BASE = [
     createBox(0, 10 / 16, 0, 1, 1, 2 / 16),
     createBox(0, 10 / 16, 14 / 16, 1, 1, 1),
     createBox(0, 10 / 16, 2 / 16, 2 / 16, 1, 14 / 16),
     createBox(14 / 16, 10 / 16, 2 / 16, 1, 1, 14 / 16),
     createBox(0, 10 / 16, 0, 1, 11 / 16, 1),
-    createBox(4 / 16, 4 / 16, 4 / 16, 12 / 16, 10 / 16, 12 / 16),
-    createBox(6 / 16, 0, 6 / 16, 10 / 16, 4 / 16, 10 / 16)
-]);
+    createBox(4 / 16, 4 / 16, 4 / 16, 12 / 16, 10 / 16, 12 / 16)
+];
 
-const HOPPER_SELECTION_BOXES = Object.freeze([
-    createBox(0, 10 / 16, 0, 1, 1, 1),
-    createBox(4 / 16, 4 / 16, 4 / 16, 12 / 16, 10 / 16, 12 / 16),
-    createBox(6 / 16, 0, 6 / 16, 10 / 16, 4 / 16, 10 / 16)
-]);
+const HOPPER_COLLISION_BOXES_BY_FACING = Object.freeze(
+    HOPPER_SPOUT_BOXES.map((spout) => Object.freeze([...HOPPER_COLLISION_BASE, spout]))
+);
+
+const HOPPER_SELECTION_BOXES_BY_FACING = Object.freeze(
+    HOPPER_SPOUT_BOXES.map((spout) => Object.freeze([
+        createBox(0, 10 / 16, 0, 1, 1, 1),
+        createBox(4 / 16, 4 / 16, 4 / 16, 12 / 16, 10 / 16, 12 / 16),
+        spout
+    ]))
+);
 
 // Java Edition BaseRailBlock 準拠: 平地 2/16、坂道(shape 2..5) 8/16 の選択枠
 const RAIL_FLAT_SELECTION_BOX = Object.freeze([createBox(0, 0, 0, 1, 2 / 16, 1)]);
@@ -294,9 +340,15 @@ const END_PORTAL_SELECTION_BOXES = Object.freeze([
 ]);
 
 export function getCollisionBoxesReadOnly(type, meta = 0) {
+    if (type === "slab") {
+        // type=['bottom','top','double'] は 0/1/2、旧式 half は 0/4(反転は呼び出し側が適用)
+        if (meta === 1) return SLAB_TOP_BOXES;
+        if (meta === 2) return DEFAULT_BOX_ARRAY;
+        return SLAB_BOTTOM_BOXES;
+    }
     if (type === "fence") return FENCE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "fence_gate") return FENCE_GATE_COLLISION_BOXES[meta & 7];
-    if (type === "hopper") return HOPPER_COLLISION_BOXES;
+    if (type === "hopper") return HOPPER_COLLISION_BOXES_BY_FACING[meta & 7] || HOPPER_COLLISION_BOXES_BY_FACING[0];
     if (type === "pane") return PANE_BOXES_PRECOMPUTED[meta & 15];
     if (type === "chest") return CHEST_BOXES_BY_TYPE[(meta >> 2) & 3] || CHEST_BOXES_BY_TYPE[0];
     if (type === "snow_layer") return SNOW_LAYER_COLLISION_BOXES[meta & 7];
@@ -316,9 +368,19 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (!cfg) return DEFAULT_BOX_ARRAY;
 
     const preset = cfg.selectionPreset || cfg.geometryType;
+    if (preset === "slab") {
+        if (typeof cfg.id === "number" && hasBlockStateProp(cfg.id, "type")) {
+            const slabType = getBlockStateProp(cfg.id, meta, "type");
+            if (slabType === "double") return DEFAULT_BOX_ARRAY;
+            if (slabType === "top") return SLAB_TOP_BOXES;
+            return SLAB_BOTTOM_BOXES;
+        }
+        // 旧式 half(bit2) スラブは 0..0.5 を返し、world_overlays 側の tMeta 反転へ委譲
+        return SLAB_BOTTOM_BOXES;
+    }
     if (preset === "fence") return FENCE_SELECTION_BOXES_PRECOMPUTED[meta & 15];
     if (preset === "fence_gate") return FENCE_GATE_SELECTION_BOXES[meta & 7];
-    if (preset === "hopper") return HOPPER_SELECTION_BOXES;
+    if (preset === "hopper") return HOPPER_SELECTION_BOXES_BY_FACING[meta & 7] || HOPPER_SELECTION_BOXES_BY_FACING[0];
     if (preset === "rail") {
         const shapeIdx = cfg.railCanCurve ? (meta & 15) : (meta & 7);
         return (shapeIdx >= 2 && shapeIdx <= 5) ? RAIL_SLOPE_SELECTION_BOX : RAIL_FLAT_SELECTION_BOX;
@@ -332,6 +394,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "farmland") return CUSTOM_COLLISION_CACHE.farmland;
     if (preset === "enchanting_table") return CUSTOM_COLLISION_CACHE.enchanting_table;
     if (preset === "anvil") return CUSTOM_COLLISION_CACHE.anvil;
+    if (preset === "daylight_detector") return CUSTOM_COLLISION_CACHE.daylight_detector;
     if (preset === "flower_pot") return CUSTOM_COLLISION_CACHE.flower_pot;
     if (preset === "end_portal_frame") return END_PORTAL_FRAME_BOXES[(meta >> 2) & 1];
     if (preset === "tripwire_hook") return TRIPWIRE_HOOK_SELECTION_BOXES[meta & 3];

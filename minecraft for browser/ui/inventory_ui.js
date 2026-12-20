@@ -1307,7 +1307,7 @@ export function createInventoryUI(deps) {
 
                 if (isOpen && !hbDragStarted && selectedSlot && selectedSlot.el !== item && distSq > 64) {
                     const srcMeta = slotRegistry.get(selectedSlot.el);
-                    if (srcMeta && canAcceptDragItem(hbMeta, srcMeta.getFn()?.key)) {
+                    if (srcMeta && canAcceptDragItem(hbMeta, srcMeta.getFn())) {
                         clearHbHold();
                         hbMoved = true;
                         if (touchMode === "normal") touchMode = "one";
@@ -1681,9 +1681,9 @@ export function createInventoryUI(deps) {
         if (!cur) {
             writeStoreSlot(slotIdx, cloneItemWithDurability(src, src.count));
             selectedSlot.setFn(null);
-        } else if (cur.key === src.key && cur.count < maxStack) {
+        } else if (cur.count < maxStack && isItemStackableWith(cur, src)) {
             const put = Math.min(maxStack - cur.count, src.count);
-            writeStoreSlot(slotIdx, { key: cur.key, count: cur.count + put });
+            writeStoreSlot(slotIdx, cloneItemWithDurability(cur, cur.count + put));
             const left = src.count - put;
             selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
         } else {
@@ -1710,7 +1710,7 @@ export function createInventoryUI(deps) {
             if (kind === "armor") {
                 handleSlotClick(getFn, setFn, false, true, -1, armorFilterIdx);
             } else if (kind === "craft") {
-                const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null, cur.enchantments ?? null);
+                const { remaining } = store.addItem(cur.key, cur.count, cur.durability ?? null, cur.enchantments ?? null, cur);
                 setFn(remaining > 0 ? cloneItemWithDurability(cur, remaining) : null);
                 refreshCraftingOutput();
                 syncAllInventoryViews();
@@ -1757,8 +1757,8 @@ export function createInventoryUI(deps) {
                 const left = src.count - 1;
                 selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
                 if (left <= 0) clearTouchSelection();
-            } else if (cur.key === src.key && cur.count < maxStack) {
-                setFn({ key: cur.key, count: cur.count + 1 });
+            } else if (cur.count < maxStack && isItemStackableWith(cur, src)) {
+                setFn(cloneItemWithDurability(cur, cur.count + 1));
                 const left = src.count - 1;
                 selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
                 if (left <= 0) clearTouchSelection();
@@ -1776,9 +1776,9 @@ export function createInventoryUI(deps) {
                 setFn(cloneItemWithDurability(src, half));
                 const left = src.count - half;
                 selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
-            } else if (cur.key === src.key && cur.count < maxStack) {
+            } else if (cur.count < maxStack && isItemStackableWith(cur, src)) {
                 const put = Math.min(maxStack - cur.count, half);
-                setFn({ key: cur.key, count: cur.count + put });
+                setFn(cloneItemWithDurability(cur, cur.count + put));
                 const left = src.count - put;
                 selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
             }
@@ -1792,9 +1792,9 @@ export function createInventoryUI(deps) {
         if (!cur) {
             setFn(cloneItemWithDurability(src, src.count));
             selectedSlot.setFn(null);
-        } else if (cur.key === src.key && cur.count < maxStack) {
+        } else if (cur.count < maxStack && isItemStackableWith(cur, src)) {
             const put = Math.min(maxStack - cur.count, src.count);
-            setFn({ key: cur.key, count: cur.count + put });
+            setFn(cloneItemWithDurability(cur, cur.count + put));
             const left = src.count - put;
             selectedSlot.setFn(left > 0 ? cloneItemWithDurability(src, left) : null);
         } else {
@@ -1813,19 +1813,18 @@ export function createInventoryUI(deps) {
         const maxStack = getMaxStackForKey(cursorItem.key);
         if (maxStack <= 1 || cursorItem.count >= maxStack) return false;
 
-        const targetKey = cursorItem.key;
         const targets = [];
         const craftTotal = craftingGridSize * craftingGridSize;
         for (let i = 0; i < craftTotal; i++) {
             const it = craftingSlots[i];
-            if (it && it.key === targetKey && it.count > 0) {
+            if (it && it.count > 0 && isItemStackableWith(it, cursorItem)) {
                 const cIdx = i;
                 targets.push({ get: () => craftingSlots[cIdx], set: (v) => { craftingSlots[cIdx] = v; }, count: it.count });
             }
         }
         for (let i = 0; i < 36; i++) {
             const it = store.getSlot(i);
-            if (it && it.key === targetKey && it.count > 0) {
+            if (it && it.count > 0 && isItemStackableWith(it, cursorItem)) {
                 const sIdx = i;
                 targets.push({ get: () => store.getSlot(sIdx), set: (v) => writeStoreSlot(sIdx, v), count: it.count });
             }
@@ -1835,7 +1834,7 @@ export function createInventoryUI(deps) {
         let collected = false;
         for (let i = 0; i < targets.length && cursorItem.count < maxStack; i++) {
             const cur = targets[i].get();
-            if (!cur || cur.key !== targetKey || cur.count <= 0) continue;
+            if (!cur || cur.count <= 0 || !isItemStackableWith(cur, cursorItem)) continue;
             const take = Math.min(maxStack - cursorItem.count, cur.count);
             if (take <= 0) continue;
             cursorItem.count += take;
@@ -1851,7 +1850,8 @@ export function createInventoryUI(deps) {
         return collected;
     }
 
-    function canAcceptDragItem(slotMeta, itemKey) {
+    function canAcceptDragItem(slotMeta, srcItem) {
+        const itemKey = typeof srcItem === "string" ? srcItem : srcItem?.key;
         if (!slotMeta || !itemKey) return false;
         if (slotMeta.armorFilterIdx >= 0 && getArmorSlotIndexForKey(itemKey) !== slotMeta.armorFilterIdx) {
             return false;
@@ -1859,7 +1859,7 @@ export function createInventoryUI(deps) {
         const cur = slotMeta.getFn();
         if (!cur) return true;
         const maxStack = getMaxStackForKey(itemKey);
-        return cur.key === itemKey && cur.count < maxStack;
+        return cur.count < maxStack && (typeof srcItem === "object" ? isItemStackableWith(cur, srcItem) : cur.key === itemKey);
     }
 
     function applyDragDistribution() {
@@ -1900,7 +1900,7 @@ export function createInventoryUI(deps) {
         if (dragState.slotSet.has(slotMeta.el)) return false;
         if (dragState.sourceSlot && slotMeta.el === dragState.sourceSlot.el) return false;
         if (dragState.slots.length >= dragState.distributableCount) return false;
-        if (!canAcceptDragItem(slotMeta, dragState.originItem.key)) return false;
+        if (!canAcceptDragItem(slotMeta, dragState.originItem)) return false;
 
         const cur = slotMeta.getFn();
         const baseItem = cur ? cloneItemWithDurability(cur, cur.count) : null;
@@ -1913,7 +1913,7 @@ export function createInventoryUI(deps) {
 
     function startMouseDragDistribution(slotMeta, isRightClick) {
         if (!cursorItem || !cursorItem.key || cursorItem.count <= 0) return false;
-        if (!canAcceptDragItem(slotMeta, cursorItem.key)) return false;
+        if (!canAcceptDragItem(slotMeta, cursorItem)) return false;
 
         dragState.active = true;
         dragState.isTouch = false;
@@ -2072,7 +2072,7 @@ export function createInventoryUI(deps) {
             // 選択済みスロットがある状態で別スロット上を 8px 以上なぞるとドラッグ分配開始
             if (!touchDragStarted && selectedSlot && selectedSlot.el !== slotEl && distSq > 64) {
                 const srcMeta = slotRegistry.get(selectedSlot.el);
-                if (srcMeta && canAcceptDragItem(slotMeta, srcMeta.getFn()?.key)) {
+                if (srcMeta && canAcceptDragItem(slotMeta, srcMeta.getFn())) {
                     clearHoldTimer();
                     moved = true;
                     if (touchMode === "normal") touchMode = "one";

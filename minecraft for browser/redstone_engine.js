@@ -2,6 +2,7 @@
 
 import {
     MOUNT_SUPPORT_DX, MOUNT_SUPPORT_DY, MOUNT_SUPPORT_DZ,
+    DIRECTION_VECTORS,
     getBlockStateProp, getBlockStateRawProp, setBlockStateProp, hasBlockStateProp,
     getRawBlockId, getRawLocalState, packRawBlock
 } from './blockstate.js';
@@ -98,7 +99,8 @@ export function createRedstoneEngine(deps) {
         onIgniteTnt = null,
         getBlockEntity = null,
         ensureBlockEntity = null,
-        getContainerAnalogSignal = null
+        getContainerAnalogSignal = null,
+        computeDaylightPower = null
     } = deps;
 
     const _torchToggleHistory = new Map(); // Map<coordKey, { x, y, z, ticks: number[] }>
@@ -228,7 +230,8 @@ export function createRedstoneEngine(deps) {
     }
 
     function canWireConnectToBlock(nRaw, dx, dz) {
-        const nCfg = blockConfigFastArray[getRawBlockId(nRaw)];
+        const nId = getRawBlockId(nRaw);
+        const nCfg = blockConfigFastArray[nId];
         const mode = nCfg && nCfg.redstoneConnectsWire;
         if (!mode) return false;
         if (mode === "axis") {
@@ -236,6 +239,11 @@ export function createRedstoneEngine(deps) {
             const rdx = REPEATER_OUT_DX[rot];
             const rdz = REPEATER_OUT_DZ[rot];
             return (dx === rdx && dz === rdz) || (dx === -rdx && dz === -rdz);
+        }
+        if (mode === "back") {
+            // 背面（出力面）の1方向のみ接続（オブザーバー等の方向性出力ブロック用）
+            const v = DIRECTION_VECTORS[getBlockStateProp(nId, getRawLocalState(nRaw), "facing")];
+            return !!(v && v.dy === 0 && dx === v.dx && dz === v.dz);
         }
         return true;
     }
@@ -379,6 +387,18 @@ export function createRedstoneEngine(deps) {
             if (outSig <= 0) return 0;
             const rot = getBlockStateRawProp(id, meta, "facing");
             return (tx === sx + REPEATER_OUT_DX[rot] && ty === sy && tz === sz + REPEATER_OUT_DZ[rot]) ? outSig : 0;
+        }
+
+        if (role === "daylight_detector") {
+            // Java Edition 準拠: 全6方向へ弱動力(0..15)のみ出力し、隣接導体は強動力化しない
+            return targetIsConductor ? 0 : (getBlockStateProp(id, meta, "power") | 0);
+        }
+
+        if (role === "observer") {
+            // Java Edition 準拠: 背面(facing の逆方向)のみ強動力15を出力（隣接導体も強動力化）
+            if (!getBlockStateProp(id, meta, "powered")) return 0;
+            const v = DIRECTION_VECTORS[getBlockStateProp(id, meta, "facing")];
+            return (v && tx === sx - v.dx && ty === sy - v.dy && tz === sz - v.dz) ? 15 : 0;
         }
 
         const custom = customRoles.get(role);
@@ -655,7 +675,7 @@ export function createRedstoneEngine(deps) {
             return;
         }
 
-        if (role === "button" || role === "pressure_plate" || role === "tripwire_hook" || role === "tripwire") return;
+        if (role === "button" || role === "pressure_plate" || role === "tripwire_hook" || role === "tripwire" || role === "observer") return;
 
         if (role === "torch") {
             const mount = Math.min(getBlockStateRawProp(id, meta, "mount"), 4);
@@ -702,6 +722,20 @@ export function createRedstoneEngine(deps) {
                     wx, wy, wz, 2, "redstone_device",
                     getComparatorTickPriority(wx, wy, wz, rot), 0
                 );
+            }
+            return;
+        }
+
+        if (role === "daylight_detector") {
+            if (typeof computeDaylightPower !== "function") return;
+            const inverted = !!getBlockStateProp(id, meta, "inverted");
+            const nextPower = clampSignal(computeDaylightPower(wx, wy, wz, inverted));
+            const curPower = getBlockStateProp(id, meta, "power") | 0;
+            if (nextPower !== curPower) {
+                const nextMeta = setBlockStateProp(id, meta, "power", nextPower);
+                if (setBlockFromWorldTick(wx, wy, wz, packRawBlock(id, nextMeta))) {
+                    resolveFromOrigin(wx, wy, wz, raw);
+                }
             }
             return;
         }
@@ -781,17 +815,6 @@ export function createRedstoneEngine(deps) {
             }
         };
 
-        // Java Edition World#notifyNeighborsOfStateExcept 準拠 (skipX, skipY, skipZ を除外して W,E,D,U,N,S 順)
-        const evalPistonsAroundExcept = (cx, cy, cz, skipX, skipY, skipZ, visitedSet = _pistonWaveVisited) => {
-            for (let i = 0; i < 6; i++) {
-                const nx = cx + DIR6_DX[i];
-                const ny = cy + DIR6_DY[i];
-                const nz = cz + DIR6_DZ[i];
-                if (nx === skipX && ny === skipY && nz === skipZ) continue;
-                evalPistonAt(nx, ny, nz, visitedSet);
-            }
-        };
-
         // Java Edition BlockRedstoneTorch#onBlockAdded / breakBlock 準拠:
         // 1. D-U-N-S-W-E 各隣接点の周囲6マス (W-E-D-U-N-S) -> 2. トーチ自身の直接周囲6マス (W-E-D-U-N-S)
         // 途中で上昇ワイヤーに当たった瞬間にワイヤー更新を再帰実行する
@@ -859,21 +882,17 @@ export function createRedstoneEngine(deps) {
                 return;
             }
 
-            if (role === "repeater" || role === "comparator") {
-                // BlockRedstoneDiode#notifyNeighbors:
-                // 1. 出力先自身(notifyBlockOfStateChange) -> 2. 出力先の周囲5マス(notifyNeighborsOfStateExcept, W-E-D-U-N-S)
-                // 途中で上昇ワイヤーに当たった瞬間にワイヤー更新を再帰実行するJava 1.10の順序を忠実に再現
-                const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
-                const ox = bx + REPEATER_OUT_DX[rot];
-                const oz = bz + REPEATER_OUT_DZ[rot];
-                if (triggerRisingWires && isRisingWireAt(ox, by, oz)) {
+            const evalDirectionalOutput = (odx, ody, odz) => {
+                // 出力先自身 -> 出力先の周囲5マス(自身を除く W-E-D-U-N-S) の順で通知し、上昇ワイヤーに当たったら即再帰
+                const ox = bx + odx, oy = by + ody, oz = bz + odz;
+                if (triggerRisingWires && isRisingWireAt(ox, oy, oz)) {
                     triggerRisingWires();
                 } else {
-                    evalPistonAt(ox, by, oz);
+                    evalPistonAt(ox, oy, oz);
                 }
                 for (let i = 0; i < 6; i++) {
                     const nx = ox + DIR6_DX[i];
-                    const ny = by + DIR6_DY[i];
+                    const ny = oy + DIR6_DY[i];
                     const nz = oz + DIR6_DZ[i];
                     if (nx === bx && ny === by && nz === bz) continue;
                     if (triggerRisingWires && isRisingWireAt(nx, ny, nz)) {
@@ -882,10 +901,20 @@ export function createRedstoneEngine(deps) {
                         evalPistonAt(nx, ny, nz);
                     }
                 }
-                // 破壊時は breakBlock 後に通常ブロック変更通知で直接周囲にも通知が入る
                 if (cId === BLOCK_TYPES.SKY) {
-                    evalPistonsAround(bx, by, bz, false);
+                    evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
                 }
+            };
+
+            if (role === "repeater" || role === "comparator") {
+                const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                evalDirectionalOutput(REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot]);
+                return;
+            }
+
+            if (role === "observer") {
+                const v = DIRECTION_VECTORS[getBlockStateProp(activeId, activeMeta, "facing")];
+                if (v) evalDirectionalOutput(-v.dx, -v.dy, -v.dz);
                 return;
             }
 
@@ -956,6 +985,7 @@ export function createRedstoneEngine(deps) {
         const originDist2TorchUpdate =
             originRole === "torch" || originRole === "wire" ||
             originRole === "repeater" || originRole === "comparator" ||
+            originRole === "observer" ||
             originRole === "lever" || originRole === "button" ||
             originRole === "pressure_plate" || originRole === "detector_rail" ||
             originRole === "powered_rail" || originRole === "activator_rail" ||
@@ -1220,6 +1250,20 @@ export function createRedstoneEngine(deps) {
             return;
         }
 
+        if (role === "observer") {
+            const curPowered = !!getBlockStateProp(id, meta, "powered");
+            if (curPowered) {
+                setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "powered", false)));
+                resolveFromOrigin(x, y, z, raw);
+            } else {
+                // 先に2gt後の消灯を予約してから点灯＆PP通知を飛ばし、顔合わせクロックのFIFO順序を保証
+                tickScheduler.schedule(x, y, z, 2, "redstone_device", -1, 0);
+                setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "powered", true)));
+                resolveFromOrigin(x, y, z, raw);
+            }
+            return;
+        }
+
         if (role === "button") {
             if (getBlockStateProp(id, meta, "powered")) {
                 if (cfg.arrowsCanPress === true && isArrowPressingButton(x, y, z)) {
@@ -1285,6 +1329,13 @@ export function createRedstoneEngine(deps) {
         onComparatorSourceChanged(wx, wy, wz) {
             const bx = wx | 0, by = wy | 0, bz = wz | 0;
             if (by < 0 || by >= chunkHeight) return;
+            const isComparatorBackFacing = (raw, dx, dz) => {
+                const id = getRawBlockId(raw);
+                const cfg = blockConfigFastArray[id];
+                if (!cfg || cfg.redstoneRole !== "comparator") return false;
+                const rot = getBlockStateRawProp(id, getRawLocalState(raw), "facing");
+                return REPEATER_OUT_DX[rot] === dx && REPEATER_OUT_DZ[rot] === dz;
+            };
             for (let d = 0; d < 4; d++) {
                 const dx = RS_HORIZ_DX[d];
                 const dz = RS_HORIZ_DZ[d];
@@ -1292,20 +1343,26 @@ export function createRedstoneEngine(deps) {
                 const nz = bz + dz;
                 const nRaw = getRaw(nx, by, nz);
                 if (nRaw <= 0) continue;
-                const nCfg = blockConfigFastArray[getRawBlockId(nRaw)];
-                if (nCfg && nCfg.redstoneRole === "comparator") {
+                if (isComparatorBackFacing(nRaw, dx, dz)) {
                     evaluateDevice(nx, by, nz);
                 } else if (isRawConductive(nRaw)) {
                     const nx2 = nx + dx;
                     const nz2 = nz + dz;
                     const n2Raw = getRaw(nx2, by, nz2);
-                    if (n2Raw > 0) {
-                        const n2Cfg = blockConfigFastArray[getRawBlockId(n2Raw)];
-                        if (n2Cfg && n2Cfg.redstoneRole === "comparator") {
-                            evaluateDevice(nx2, by, nz2);
-                        }
+                    if (n2Raw > 0 && isComparatorBackFacing(n2Raw, dx, dz)) {
+                        evaluateDevice(nx2, by, nz2);
                     }
                 }
+            }
+        },
+        scheduleObserverPulse(wx, wy, wz) {
+            const bx = wx | 0, by = wy | 0, bz = wz | 0;
+            const raw = getRaw(bx, by, bz);
+            const id = getRawBlockId(raw);
+            const cfg = blockConfigFastArray[id];
+            if (!cfg || cfg.redstoneRole !== "observer") return;
+            if (!isDeviceScheduled(bx, by, bz)) {
+                tickScheduler.schedule(bx, by, bz, 2, "redstone_device", -1, 0);
             }
         },
         evaluateDevice,

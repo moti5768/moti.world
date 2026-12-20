@@ -22,10 +22,26 @@ const WOOD_PALETTES = Object.freeze({
     spruce: { hull: 0x6b4b2a, trim: 0x52381e, inner: 0x5d4023, paddle: 0x7b5835 }
 });
 
+const BOAT_PX = 1.0 / 16.0;
+let _sharedBoatGeos = null;
+
+function getSharedBoatGeos() {
+    if (_sharedBoatGeos) return _sharedBoatGeos;
+    _sharedBoatGeos = {
+        bottom: new THREE.BoxGeometry(18 * BOAT_PX, 2 * BOAT_PX, 26 * BOAT_PX),
+        side: new THREE.BoxGeometry(2 * BOAT_PX, 6 * BOAT_PX, 28 * BOAT_PX),
+        end: new THREE.BoxGeometry(18 * BOAT_PX, 6 * BOAT_PX, 2 * BOAT_PX),
+        bench: new THREE.BoxGeometry(16 * BOAT_PX, 1.5 * BOAT_PX, 3 * BOAT_PX),
+        oarShaft: new THREE.BoxGeometry(14 * BOAT_PX, 1.5 * BOAT_PX, 1.5 * BOAT_PX),
+        oarBlade: new THREE.BoxGeometry(7 * BOAT_PX, 1.0 * BOAT_PX, 3.8 * BOAT_PX)
+    };
+    return _sharedBoatGeos;
+}
+
 function createBoatMesh(woodType = "oak") {
     const pal = WOOD_PALETTES[woodType] || WOOD_PALETTES.oak;
+    const geos = getSharedBoatGeos();
     const root = new THREE.Group();
-    const S = 1.0 / 16.0;
 
     const hullMat = new THREE.MeshBasicMaterial({ color: pal.hull });
     const trimMat = new THREE.MeshBasicMaterial({ color: pal.trim });
@@ -36,42 +52,38 @@ function createBoatMesh(woodType = "oak") {
         mats[i].userData.baseColor = mats[i].color.clone();
     }
 
-    const geos = [];
-    const addBox = (parent, w, h, d, x, y, z, mat) => {
-        const g = new THREE.BoxGeometry(w * S, h * S, d * S);
-        geos.push(g);
-        const m = new THREE.Mesh(g, mat);
-        m.position.set(x * S, y * S, z * S);
+    const addPart = (parent, geom, x, y, z, mat) => {
+        const m = new THREE.Mesh(geom, mat);
+        m.position.set(x * BOAT_PX, y * BOAT_PX, z * BOAT_PX);
         parent.add(m);
         return m;
     };
 
     // 船底・左右舷・船首・船尾 (長さ28px x 幅20px x 高さ9px, +Zが前)
-    addBox(root, 18, 2, 26, 0, 1.5, 0, innerMat);        // 底板
-    addBox(root, 2, 6, 28, -9, 5.5, 0, hullMat);        // 左舷
-    addBox(root, 2, 6, 28, 9, 5.5, 0, hullMat);         // 右舷
-    addBox(root, 18, 6, 2, 0, 5.5, 13, trimMat);        // 船首 (+Z)
-    addBox(root, 18, 6, 2, 0, 5.5, -13, trimMat);       // 船尾 (-Z)
-    addBox(root, 16, 1.5, 3, 0, 4.5, 3, trimMat);       // 前ベンチ
-    addBox(root, 16, 1.5, 3, 0, 4.5, -5, trimMat);      // 後ベンチ
+    addPart(root, geos.bottom, 0, 1.5, 0, innerMat);        // 底板
+    addPart(root, geos.side, -9, 5.5, 0, hullMat);          // 左舷
+    addPart(root, geos.side, 9, 5.5, 0, hullMat);           // 右舷
+    addPart(root, geos.end, 0, 5.5, 13, trimMat);           // 船首 (+Z)
+    addPart(root, geos.end, 0, 5.5, -13, trimMat);          // 船尾 (-Z)
+    addPart(root, geos.bench, 0, 4.5, 3, trimMat);          // 前ベンチ
+    addPart(root, geos.bench, 0, 4.5, -5, trimMat);         // 後ベンチ
 
-    // 左オール (+X側外向き)
+    // 左オール
     const paddleL = new THREE.Group();
-    paddleL.position.set(-9.5 * S, 8.5 * S, 2 * S);
-    addBox(paddleL, 14, 1.5, 1.5, -6, 0, 0, paddleMat);
-    addBox(paddleL, 7, 1.0, 3.8, -14, 0, 0, trimMat);
+    paddleL.position.set(-9.5 * BOAT_PX, 8.5 * BOAT_PX, 2 * BOAT_PX);
+    addPart(paddleL, geos.oarShaft, -6, 0, 0, paddleMat);
+    addPart(paddleL, geos.oarBlade, -14, 0, 0, trimMat);
     root.add(paddleL);
 
-    // 右オール (-X側外向き)
+    // 右オール
     const paddleR = new THREE.Group();
-    paddleR.position.set(9.5 * S, 8.5 * S, 2 * S);
-    addBox(paddleR, 14, 1.5, 1.5, 6, 0, 0, paddleMat);
-    addBox(paddleR, 7, 1.0, 3.8, 14, 0, 0, trimMat);
+    paddleR.position.set(9.5 * BOAT_PX, 8.5 * BOAT_PX, 2 * BOAT_PX);
+    addPart(paddleR, geos.oarShaft, 6, 0, 0, paddleMat);
+    addPart(paddleR, geos.oarBlade, 14, 0, 0, trimMat);
     root.add(paddleR);
 
     root.userData.paddleL = paddleL;
     root.userData.paddleR = paddleR;
-    root.userData.geometries = geos;
     root.userData.materials = mats;
     return root;
 }
@@ -79,9 +91,7 @@ function createBoatMesh(woodType = "oak") {
 function disposeBoatMesh(mesh) {
     if (!mesh) return;
     if (mesh.parent) mesh.parent.remove(mesh);
-    const geos = mesh.userData.geometries || [];
     const mats = mesh.userData.materials || [];
-    for (let i = 0; i < geos.length; i++) geos[i].dispose();
     for (let i = 0; i < mats.length; i++) mats[i].dispose();
 }
 
@@ -188,6 +198,8 @@ export function createBoatManager(deps) {
             damage: 0,
             hurtTime: 0,
             passengerUuids: [], // モブUUID (プレイヤー含め最大2席)
+            lastLightCell: -2,
+            lastSkyQ: -1,
             mesh
         };
         boats.push(boat);
@@ -273,28 +285,33 @@ export function createBoatManager(deps) {
             const minY = b.y, maxY = b.y + BOAT_HEIGHT + 0.1;
             const minZ = b.z - BOAT_HALF_W, maxZ = b.z + BOAT_HALF_W;
 
-            let tMin = 0, tMax = bestT;
-            const axes = [
-                [ox, dx, minX, maxX],
-                [oy, dy, minY, maxY],
-                [oz, dz, minZ, maxZ]
-            ];
-            let hit = true;
-            for (let a = 0; a < 3; a++) {
-                const [o, d, mn, mx] = axes[a];
-                if (Math.abs(d) > EPS) {
-                    let t1 = (mn - o) / d;
-                    let t2 = (mx - o) / d;
-                    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
-                    if (t1 > tMin) tMin = t1;
-                    if (t2 < tMax) tMax = t2;
-                    if (tMin > tMax) { hit = false; break; }
-                } else if (o < mn || o > mx) {
-                    hit = false;
-                    break;
-                }
-            }
-            if (hit && tMin >= 0 && tMin < bestT) {
+            let tMin = 0.0, tMax = bestT;
+
+            if (Math.abs(dx) > EPS) {
+                let t1 = (minX - ox) / dx, t2 = (maxX - ox) / dx;
+                if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+                if (t1 > tMin) tMin = t1;
+                if (t2 < tMax) tMax = t2;
+                if (tMin > tMax) continue;
+            } else if (ox < minX || ox > maxX) continue;
+
+            if (Math.abs(dy) > EPS) {
+                let t1 = (minY - oy) / dy, t2 = (maxY - oy) / dy;
+                if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+                if (t1 > tMin) tMin = t1;
+                if (t2 < tMax) tMax = t2;
+                if (tMin > tMax) continue;
+            } else if (oy < minY || oy > maxY) continue;
+
+            if (Math.abs(dz) > EPS) {
+                let t1 = (minZ - oz) / dz, t2 = (maxZ - oz) / dz;
+                if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+                if (t1 > tMin) tMin = t1;
+                if (t2 < tMax) tMax = t2;
+                if (tMin > tMax) continue;
+            } else if (oz < minZ || oz > maxZ) continue;
+
+            if (tMin >= 0 && tMin < bestT) {
                 bestT = tMin;
                 bestBoat = b;
             }
@@ -511,19 +528,24 @@ export function createBoatManager(deps) {
                 b.mesh.userData.paddleR.rotation.z = -0.25 - (Math.cos(pR) * 0.25);
             }
 
-            // 環境光適用
+            // 環境光適用（Dirty Check で静止・定常時の無駄更新を削減）
             const cell = getWorldLightCell(Math.floor(rx), Math.max(0, Math.min(chunkHeight - 1, Math.floor(ry + 0.5))), Math.floor(rz));
-            let lit = 0.85;
-            if (cell >= 0) {
-                const sky = lightLevelFactors[(cell >> 4) & 15] * skyFactor;
-                const blk = lightLevelFactors[cell & 15];
-                lit = Math.max(0.22, Math.min(1.0, Math.max(sky, blk)));
-            }
-            const mats = b.mesh.userData.materials;
-            if (mats) {
-                for (let m = 0; m < mats.length; m++) {
-                    const bc = mats[m].userData.baseColor;
-                    mats[m].color.setRGB(bc.r * lit, bc.g * lit, bc.b * lit);
+            const skyQ = (skyFactor * 255.0 + 0.5) | 0;
+            if (cell !== b.lastLightCell || skyQ !== b.lastSkyQ) {
+                b.lastLightCell = cell;
+                b.lastSkyQ = skyQ;
+                let lit = 0.85;
+                if (cell >= 0) {
+                    const sky = lightLevelFactors[(cell >> 4) & 15] * skyFactor;
+                    const blk = lightLevelFactors[cell & 15];
+                    lit = Math.max(0.22, Math.min(1.0, Math.max(sky, blk)));
+                }
+                const mats = b.mesh.userData.materials;
+                if (mats) {
+                    for (let m = 0; m < mats.length; m++) {
+                        const bc = mats[m].userData.baseColor;
+                        mats[m].color.setRGB(bc.r * lit, bc.g * lit, bc.b * lit);
+                    }
                 }
             }
         }

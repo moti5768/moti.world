@@ -1,4 +1,5 @@
 "use strict";
+import { DEFAULT_KEYBINDS } from './settings_manager.js';
 
 /* ======================================================
    【入力・ポーズ・設定・チャット統合コントローラ】(core/input_controller.js)
@@ -12,19 +13,6 @@ const TAP_THRESHOLD = 300;
 const TOUCH_SENSITIVITY = 0.005;
 const MOUSE_SENSITIVITY = 0.002;
 const MAX_CHAT_LOGS = 50;
-
-const FALLBACK_KEYBINDS = Object.freeze({
-    forward: "KeyW",
-    backward: "KeyS",
-    left: "KeyA",
-    right: "KeyD",
-    jump: "Space",
-    sneak: "ShiftLeft",
-    sprint: "ControlLeft",
-    inventory: "KeyE",
-    drop: "KeyQ",
-    camera: "F5"
-});
 
 const CODE_TO_HOTBAR_SLOT = {
     Digit1: 0, Digit2: 1, Digit3: 2, Digit4: 3, Digit5: 4,
@@ -125,7 +113,7 @@ export function createInputController(deps) {
     let onClearTouchSneak = null;
 
     // カスタマイズ可能なキーボード＆マウス動作設定
-    let keybinds = { ...FALLBACK_KEYBINDS };
+    let keybinds = { ...DEFAULT_KEYBINDS };
     let invertY = false;
     let sneakToggleMode = false;
     let sprintToggleMode = false;
@@ -143,7 +131,7 @@ export function createInputController(deps) {
     function applyControlSettings(cfg) {
         if (!cfg || typeof cfg !== "object") return;
         if (cfg.keybinds && typeof cfg.keybinds === "object") {
-            keybinds = { ...FALLBACK_KEYBINDS, ...cfg.keybinds };
+            keybinds = { ...DEFAULT_KEYBINDS, ...cfg.keybinds };
             rebuildBoundKeySet();
         }
         invertY = !!cfg.invertY;
@@ -625,6 +613,7 @@ export function createInputController(deps) {
     // --- タブ切り替え・フォーカス喪失保護 ---
     document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
+            if (isLayoutEditing) closeTouchLayoutEditor(false);
             releaseAllActiveInputs();
             if (typeof onResetAccumulators === "function") onResetAccumulators();
             if (getRenderer() && isMainMenuHidden() && !getIsPaused()) {
@@ -1587,10 +1576,13 @@ export function createInputController(deps) {
                 const touch = e.changedTouches[i];
                 if (touch.identifier === moveTouchId || touch.identifier === actionBtnTouchId) continue;
 
-                // 移動パッドのわずかな外周(36px以内)での親指着地は設置・破壊にせず移動操作として吸収
-                if (moveTouchId === null && isPointInMovePadZone(touch.clientX, touch.clientY, 36)) {
-                    moveTouchId = touch.identifier;
-                    updateMoveFromPoint(touch.clientX, touch.clientY, true);
+                const inMovePadNear = isPointInMovePadZone(touch.clientX, touch.clientY, 44);
+                // 移動パッドのわずかな外周での親指着地は設置・破壊にせず移動操作として吸収
+                if (inMovePadNear) {
+                    if (moveTouchId === null && isPointInMovePadZone(touch.clientX, touch.clientY, 36)) {
+                        moveTouchId = touch.identifier;
+                        updateMoveFromPoint(touch.clientX, touch.clientY, true);
+                    }
                     continue;
                 }
 

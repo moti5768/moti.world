@@ -460,6 +460,7 @@ defineBlocks({
         requiresTool: false,
         minToolTier: 0,
         geometryType: "soul_sand",
+        isFullCube: true,
         collision: true,
         customCollision: () => getCustomCollision("soul_sand"),
         textures: { all: "textures/blocks/soul_sand.png" },

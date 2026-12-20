@@ -98,6 +98,10 @@ export function createMiningOverlay(deps) {
         );
     }
 
+    const sharedUnitBox = new THREE.BoxGeometry(1, 1, 1);
+    const meshPool = [];
+    let activeMeshCount = 0;
+
     const _rotBox = new THREE.Box3();
     const _size = new THREE.Vector3();
     const _center = new THREE.Vector3();
@@ -108,16 +112,12 @@ export function createMiningOverlay(deps) {
     let lastRaw = -1;
     let lastStage = -1;
 
-    function clearMeshes() {
-        for (let i = group.children.length - 1; i >= 0; i--) {
-            const child = group.children[i];
-            if (child.geometry) child.geometry.dispose();
-            group.remove(child);
-        }
-    }
-
     function hide() {
         if (!group.visible && lastRaw === -1) return;
+        for (let i = 0; i < activeMeshCount; i++) {
+            meshPool[i].visible = false;
+        }
+        activeMeshCount = 0;
         group.visible = false;
         lastRaw = -1;
         lastStage = -1;
@@ -137,14 +137,14 @@ export function createMiningOverlay(deps) {
             hit.y !== lastY ||
             hit.z !== lastZ ||
             hit.rawVoxel !== lastRaw ||
-            group.children.length === 0;
+            activeMeshCount === 0;
 
         if (needRebuild) {
-            clearMeshes();
             const baseBoxes = getSelectionBoxesReadOnly(hit.blockId, hit.metadata);
             const tMeta = getTransformMeta(hit.blockId, hit.metadata);
+            const count = baseBoxes.length;
 
-            for (let i = 0; i < baseBoxes.length; i++) {
+            for (let i = 0; i < count; i++) {
                 if (tMeta === 0) {
                     _rotBox.copy(baseBoxes[i]);
                 } else {
@@ -153,28 +153,40 @@ export function createMiningOverlay(deps) {
                 _rotBox.getSize(_size);
                 _rotBox.getCenter(_center);
 
-                const geo = new THREE.BoxGeometry(
+                let mesh = meshPool[i];
+                if (!mesh) {
+                    mesh = new THREE.Mesh(sharedUnitBox, mat);
+                    mesh.frustumCulled = false;
+                    meshPool.push(mesh);
+                    group.add(mesh);
+                } else {
+                    mesh.material = mat;
+                }
+                mesh.scale.set(
                     _size.x + OVERLAY_INFLATE,
                     _size.y + OVERLAY_INFLATE,
                     _size.z + OVERLAY_INFLATE
                 );
-                const mesh = new THREE.Mesh(geo, mat);
                 mesh.position.set(
                     hit.x + _center.x,
                     hit.y + _center.y,
                     hit.z + _center.z
                 );
-                group.add(mesh);
+                mesh.visible = true;
+            }
+            for (let i = count; i < meshPool.length; i++) {
+                meshPool[i].visible = false;
             }
 
+            activeMeshCount = count;
             lastX = hit.x;
             lastY = hit.y;
             lastZ = hit.z;
             lastRaw = hit.rawVoxel;
             lastStage = clampedStage;
         } else if (clampedStage !== lastStage) {
-            for (let i = 0; i < group.children.length; i++) {
-                group.children[i].material = mat;
+            for (let i = 0; i < activeMeshCount; i++) {
+                meshPool[i].material = mat;
             }
             lastStage = clampedStage;
         }

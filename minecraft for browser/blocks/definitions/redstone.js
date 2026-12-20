@@ -315,7 +315,63 @@ defineBlocks({
     STONE_BUTTON: buttonBlock("stone_button", 20),
     OAK_BUTTON: buttonBlock("oak_button", 30, { arrowsCanPress: true }),
     STONE_PRESSURE_PLATE: pressurePlateBlock("stone_pressure_plate", 20),
-    OAK_PRESSURE_PLATE: pressurePlateBlock("oak_pressure_plate", 20)
+    OAK_PRESSURE_PLATE: pressurePlateBlock("oak_pressure_plate", 20),
+
+    DAYLIGHT_DETECTOR: {
+        name: "daylight_detector",
+        creativeTab: "redstone",
+        blockEntityType: "minecraft:daylight_detector",
+        redstoneRole: "daylight_detector",
+        redstoneDevice: true,
+        redstoneConductive: false,
+        redstoneConnectsWire: "all",
+        pistonPushReaction: "block",
+        properties: {
+            power: { min: 0, max: 15, default: 0 },
+            inverted: false
+        },
+        defaultState: { power: 0, inverted: false },
+        previewState: { power: 0, inverted: false },
+        interactCycle: "inverted",
+        placementRule: "default_state",
+        shapeMode: "static",
+        transformMask: 0,
+        geometryType: "daylight_detector",
+        selectionPreset: "daylight_detector",
+        textures: {
+            top: "textures/blocks/daylight_detector_top.png",
+            side: "textures/blocks/daylight_detector_side.png",
+            bottom: "textures/blocks/daylight_detector_side.png"
+        },
+        stateVariants: {
+            "inverted=false": {
+                textures: {
+                    top: "textures/blocks/daylight_detector_top.png",
+                    side: "textures/blocks/daylight_detector_side.png",
+                    bottom: "textures/blocks/daylight_detector_side.png"
+                }
+            },
+            "inverted=true": {
+                textures: {
+                    top: "textures/blocks/daylight_detector_inverted_top.png",
+                    side: "textures/blocks/daylight_detector_side.png",
+                    bottom: "textures/blocks/daylight_detector_side.png"
+                }
+            }
+        },
+        collision: true,
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        hardness: 0.2,
+        harvestTool: "axe",
+        onAfterPlace: ({ x, y, z, engine }) => {
+            if (engine && typeof engine.evaluateDevice === "function") {
+                engine.evaluateDevice(x, y, z);
+            }
+        }
+    }
 });
 
 // ======================================================

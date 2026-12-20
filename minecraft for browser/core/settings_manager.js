@@ -482,8 +482,8 @@ export function createSettingsManager(callbacks = {}) {
                 cancelKeybindCapture();
                 return;
             }
-            // 数字1〜9とF3はホットバー・デバッグ予約キーとして保護
-            if (/^Digit[1-9]$/.test(code) || code === "F3") {
+            // 数字1〜9(テンキー含む)とF3はホットバー・デバッグ予約キーとして保護
+            if (/^(Digit|Numpad)[1-9]$/.test(code) || code === "F3") {
                 return;
             }
 

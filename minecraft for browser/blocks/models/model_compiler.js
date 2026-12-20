@@ -97,18 +97,11 @@ export function resolveJavaTexturePath(rawPath) {
     if (rawPath.startsWith('#')) return rawPath;
 
     const clean = stripNamespace(rawPath.trim());
-    if (clean.startsWith('textures/')) {
-        return clean.endsWith('.png') ? clean : `${clean}.png`;
-    }
-    if (clean.startsWith('block/')) {
-        const name = clean.slice(6);
-        return `textures/blocks/${name.endsWith('.png') ? name : `${name}.png`}`;
-    }
-    if (clean.startsWith('blocks/')) {
-        const name = clean.slice(7);
-        return `textures/blocks/${name.endsWith('.png') ? name : `${name}.png`}`;
-    }
-    return `textures/blocks/${clean.endsWith('.png') ? clean : `${clean}.png`}`;
+    const ensureExt = (p) => (/\.(png|tga)$/i.test(p) ? p : `${p}.png`);
+    if (clean.startsWith('textures/')) return ensureExt(clean);
+    if (clean.startsWith('block/')) return `textures/blocks/${ensureExt(clean.slice(6))}`;
+    if (clean.startsWith('blocks/')) return `textures/blocks/${ensureExt(clean.slice(7))}`;
+    return `textures/blocks/${ensureExt(clean)}`;
 }
 
 async function fetchJsonCached(url, cacheMap) {

@@ -78,10 +78,8 @@ export function createFishingManager(deps) {
         blockConfigFastArray,
         getWorldRawLoaded,
         getPlayer,
-        getPlayerEyeHeight,
         getCamera,
         getYaw,
-        getPitch,
         getCameraPerspective = () => 0,
         onCastStateChanged = null,
         getActiveBlockType,
@@ -116,8 +114,6 @@ export function createFishingManager(deps) {
 
     const _camDir = new THREE.Vector3();
     const _handOrigin = new THREE.Vector3();
-    const _rightVec = new THREE.Vector3();
-    const _upVec = new THREE.Vector3(0, 1, 0);
 
     function isSolidBlockAt(bx, by, bz) {
         if (by < 0) return true;
@@ -266,7 +262,7 @@ export function createFishingManager(deps) {
         // 1. モブに引っ掛かっていたら手前へ引き寄せる
         if (b.hookedEntityUuid && entMgr && player) {
             const target = entMgr.getByUuid(b.hookedEntityUuid);
-            if (target && target.deathTime === 0) {
+            if (target && target.deathTime === 0 && !target.ridingMinecart) {
                 const dx = player.position.x - target.x;
                 const dy = (player.position.y + 0.8) - target.y;
                 const dz = player.position.z - target.z;
@@ -285,16 +281,14 @@ export function createFishingManager(deps) {
                 const dy = (player.position.y + 0.9) - b.y;
                 const dz = player.position.z - b.z;
                 const horiz = Math.hypot(dx, dz);
-                const spawned = itemMgr.spawn(loot.blockId, b.x, b.y + 0.15, b.z, {
+                itemMgr.spawn(loot.blockId, b.x, b.y + 0.15, b.z, {
                     vx: dx * 0.1,
                     vy: dy * 0.1 + Math.sqrt(horiz) * 0.08 + 0.12,
                     vz: dz * 0.1,
                     count: 1,
-                    pickupDelay: 5
+                    pickupDelay: 5,
+                    enchantments: loot.enchantments || null
                 });
-                if (spawned && loot.enchantments) {
-                    spawned.enchantments = loot.enchantments;
-                }
                 if (typeof onSpawnXpOrbs === "function") {
                     const xp = 1 + ((Math.random() * 6) | 0);
                     onSpawnXpOrbs(player.position.x, player.position.y + 0.5, player.position.z, xp);

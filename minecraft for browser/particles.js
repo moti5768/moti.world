@@ -1,7 +1,8 @@
 "use strict";
 import * as THREE from './build/three.module.js';
 import { camera, scene, getVoxelAtWorld, ChunkSaveManager, blockCollisionBoxCache, getBiomeTintColorAt, sampleWorldLightColor } from './script.js';
-import { getBlockMaterials, getBlockMaterialsForState, BLOCK_TYPES, getBlockConfiguration, applyRotationToCollisionBox, usesConnectionMeta, getRawBlockId, getRawLocalState } from './blocks.js';
+import { getBlockMaterials, getBlockMaterialsForState, BLOCK_TYPES, SHARED_SKY_UNIFORM, getBlockConfiguration, applyRotationToCollisionBox, usesConnectionMeta, getRawBlockId, getRawLocalState } from './blocks.js';
+import { SHARED_GAMMA_UNIFORM } from './blocks/materials.js';
 
 /* ======================================================
    【three.js r128 最適化版】InstancedMesh パーティクルシステム（64 Draw Calls -> 1 Draw Call）
@@ -37,13 +38,14 @@ const PARTICLE_INST_GEO = (() => {
     return geo;
 })();
 
-const _particleShaderKey = () => 'mc_particle_instanced_v1';
+const _particleShaderKey = () => 'mc_particle_instanced_v2';
 
 function _applyParticleInstancedShader(mat) {
     mat.customProgramCacheKey = _particleShaderKey;
     mat.onBeforeCompile = (shader) => {
         shader.vertexShader = `
             attribute vec2 aUvOffset;
+            varying vec3 vParticleColor;
             ${shader.vertexShader}
         `.replace(
             '#include <uv_vertex>',
@@ -51,6 +53,21 @@ function _applyParticleInstancedShader(mat) {
             #ifdef USE_UV
                 vUv = vUv * 0.25 + aUvOffset;
             #endif`
+        ).replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            #ifdef USE_INSTANCING_COLOR
+                vParticleColor = instanceColor.xyz;
+            #else
+                vParticleColor = vec3(1.0);
+            #endif`
+        );
+        shader.fragmentShader = `
+            varying vec3 vParticleColor;
+            ${shader.fragmentShader}
+        `.replace(
+            '#include <color_fragment>',
+            `diffuseColor.rgb *= vParticleColor;`
         );
     };
     return mat;
@@ -93,15 +110,65 @@ const _pWhiteColor = new THREE.Color(0xffffff);
 const _pTintColor = new THREE.Color(0xffffff);
 const _pLightTmp = { r: 1, g: 1, b: 1 };
 
-function applyWorldLightToTintColor(wx, wy, wz, colorOut) {
-    sampleWorldLightColor(Math.floor(wx), Math.floor(wy), Math.floor(wz), _pLightTmp, 1.0, 1.0);
+const _LIGHT_NEIGHBOR_DX = [0, 0, 1, -1, 0, 0];
+const _LIGHT_NEIGHBOR_DY = [1, -1, 0, 0, 0, 0];
+const _LIGHT_NEIGHBOR_DZ = [0, 0, 0, 0, 1, -1];
+const _pLightNeighborTmp = { r: 1, g: 1, b: 1 };
+
+function getParticleEnvLightKey() {
+    const skyQ = (SHARED_SKY_UNIFORM.value * 255.0 + 0.5) | 0;
+    const gamQ = (SHARED_GAMMA_UNIFORM.value * 255.0 + 0.5) | 0;
+    return (skyQ << 8) | gamQ;
+}
+
+function encodeParticleCellKey(bx, by, bz) {
+    return ((bx & 0x7FF) << 19) | ((by & 0xFF) << 11) | (bz & 0x7FF);
+}
+
+function isOpaqueBlockAt(bx, by, bz) {
+    const id = getVoxelAtWorld(bx, by, bz, false);
+    if (id <= 0 || id === BLOCK_TYPES.SKY) return false;
+    const cfg = getBlockConfiguration(id);
+    return !!(cfg && cfg.isOpaqueCube === true);
+}
+
+function sampleParticleWorldLight(wx, wy, wz, out, shade = 1.0) {
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+
+    if (!isOpaqueBlockAt(bx, by, bz)) {
+        return sampleWorldLightColor(bx, by, bz, out, shade, 1.0);
+    }
+
+    // 破壊直前など不透明ブロック中心(光量0)の場合は、非不透明な隣接6面の最大光量を採用
+    let foundOpen = false;
+    let maxR = 0, maxG = 0, maxB = 0;
+    for (let i = 0; i < 6; i++) {
+        const nx = bx + _LIGHT_NEIGHBOR_DX[i];
+        const ny = by + _LIGHT_NEIGHBOR_DY[i];
+        const nz = bz + _LIGHT_NEIGHBOR_DZ[i];
+        if (isOpaqueBlockAt(nx, ny, nz)) continue;
+        sampleWorldLightColor(nx, ny, nz, _pLightNeighborTmp, shade, 1.0);
+        if (!foundOpen || _pLightNeighborTmp.r > maxR) maxR = _pLightNeighborTmp.r;
+        if (!foundOpen || _pLightNeighborTmp.g > maxG) maxG = _pLightNeighborTmp.g;
+        if (!foundOpen || _pLightNeighborTmp.b > maxB) maxB = _pLightNeighborTmp.b;
+        foundOpen = true;
+    }
+    if (foundOpen) {
+        out.r = maxR;
+        out.g = maxG;
+        out.b = maxB;
+        return out;
+    }
+    return sampleWorldLightColor(bx, by, bz, out, shade, 1.0);
+}
+
+function applyWorldLightToTintColor(wx, wy, wz, colorOut, shade = 0.85) {
+    sampleParticleWorldLight(wx, wy, wz, _pLightTmp, shade);
     colorOut.r *= _pLightTmp.r;
     colorOut.g *= _pLightTmp.g;
     colorOut.b *= _pLightTmp.b;
-    // setColorAt は sRGB->Linear 変換を行うため、二重暗転を防ぐために逆補正する
-    colorOut.r = Math.pow(Math.max(0, colorOut.r), 1.0 / 2.2);
-    colorOut.g = Math.pow(Math.max(0, colorOut.g), 1.0 / 2.2);
-    colorOut.b = Math.pow(Math.max(0, colorOut.b), 1.0 / 2.2);
     return colorOut;
 }
 
@@ -241,6 +308,11 @@ function acquireParticleInstancedMesh(sharedMat) {
         lifetime: new Float32Array(PARTICLE_COUNT),
         alive: new Uint8Array(PARTICLE_COUNT),
         sleeping: new Uint8Array(PARTICLE_COUNT),
+        lastCellKey: new Int32Array(PARTICLE_COUNT),
+        baseR: 1.0,
+        baseG: 1.0,
+        baseB: 1.0,
+        lastEnvKey: -1,
         aliveCount: 0
     };
     return mesh;
@@ -271,9 +343,15 @@ export const createMinecraftBreakParticles = (pos, blockType, lifetime = 3.0, me
     const st = instMesh.userData.state;
 
     _pTintColor.setHex(tintHex);
-    applyWorldLightToTintColor(pos.x, pos.y, pos.z, _pTintColor);
+    st.baseR = _pTintColor.r;
+    st.baseG = _pTintColor.g;
+    st.baseB = _pTintColor.b;
+    st.lastEnvKey = getParticleEnvLightKey();
+    const originCellKey = encodeParticleCellKey(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z));
+    applyWorldLightToTintColor(pos.x, pos.y, pos.z, _pTintColor, 0.85);
     for (let i = 0; i < PARTICLE_COUNT; i++) {
         instMesh.setColorAt(i, _pTintColor);
+        st.lastCellKey[i] = originCellKey;
     }
     if (instMesh.instanceColor) instMesh.instanceColor.needsUpdate = true;
 
@@ -335,6 +413,7 @@ export const updateBlockParticles = delta => {
     if (meshes.length === 0) return;
 
     const camQuat = camera.quaternion;
+    const envKey = getParticleEnvLightKey();
 
     for (let mi = meshes.length - 1; mi >= 0; mi--) {
         const instMesh = meshes[mi];
@@ -342,6 +421,10 @@ export const updateBlockParticles = delta => {
         const posX = st.posX, posY = st.posY, posZ = st.posZ;
         const velX = st.velX, velY = st.velY, velZ = st.velZ;
         const elapsed = st.elapsed, lifetime = st.lifetime, alive = st.alive, sleeping = st.sleeping;
+        const lastCellKey = st.lastCellKey;
+        const envChanged = (st.lastEnvKey !== envKey);
+        st.lastEnvKey = envKey;
+        let colorDirty = false;
 
         for (let slot = 0; slot < PARTICLE_COUNT; slot++) {
             if (alive[slot] === 0) continue;
@@ -356,6 +439,12 @@ export const updateBlockParticles = delta => {
             elapsed[slot] += delta;
 
             if (sleeping[slot] === 1) {
+                if (envChanged) {
+                    _pTintColor.setRGB(st.baseR, st.baseG, st.baseB);
+                    applyWorldLightToTintColor(posX[slot], posY[slot], posZ[slot], _pTintColor, 0.85);
+                    instMesh.setColorAt(slot, _pTintColor);
+                    colorDirty = true;
+                }
                 _pPosTmp.set(posX[slot], posY[slot], posZ[slot]);
                 _pMat4.compose(_pPosTmp, camQuat, _pUnitScale);
                 instMesh.setMatrixAt(slot, _pMat4);
@@ -452,6 +541,15 @@ export const updateBlockParticles = delta => {
             posX[slot] = px; posY[slot] = py; posZ[slot] = pz;
             velX[slot] = vx; velY[slot] = vy; velZ[slot] = vz;
 
+            const cellKey = encodeParticleCellKey(Math.floor(px), Math.floor(py), Math.floor(pz));
+            if (envChanged || lastCellKey[slot] !== cellKey) {
+                lastCellKey[slot] = cellKey;
+                _pTintColor.setRGB(st.baseR, st.baseG, st.baseB);
+                applyWorldLightToTintColor(px, py, pz, _pTintColor, 0.85);
+                instMesh.setColorAt(slot, _pTintColor);
+                colorDirty = true;
+            }
+
             _pPosTmp.set(px, py, pz);
             _pMat4.compose(_pPosTmp, camQuat, _pUnitScale);
             instMesh.setMatrixAt(slot, _pMat4);
@@ -462,6 +560,9 @@ export const updateBlockParticles = delta => {
             meshes.splice(mi, 1);
         } else {
             instMesh.instanceMatrix.needsUpdate = true;
+            if (colorDirty && instMesh.instanceColor) {
+                instMesh.instanceColor.needsUpdate = true;
+            }
         }
     }
 };
@@ -559,6 +660,11 @@ function createCrackBucket(texture) {
         onGround: new Uint8Array(CRACK_SLOTS),
         sleeping: new Uint8Array(CRACK_SLOTS),
         alive: new Uint8Array(CRACK_SLOTS),
+        baseR: new Float32Array(CRACK_SLOTS),
+        baseG: new Float32Array(CRACK_SLOTS),
+        baseB: new Float32Array(CRACK_SLOTS),
+        lastCellKey: new Int32Array(CRACK_SLOTS),
+        lastEnvKey: -1,
         aliveCount: 0,
         cursor: 0,
         lastUsed: 0
@@ -641,7 +747,12 @@ function pushJavaShard(blockType, x, y, z, rawVx, rawVy, rawVz, power, sizeScale
     b.uvAttr.needsUpdate = true;
 
     _pTintColor.setHex(tintHex);
-    applyWorldLightToTintColor(x, y, z, _pTintColor);
+    b.baseR[slot] = _pTintColor.r;
+    b.baseG[slot] = _pTintColor.g;
+    b.baseB[slot] = _pTintColor.b;
+    b.lastCellKey[slot] = encodeParticleCellKey(Math.floor(x), Math.floor(y), Math.floor(z));
+    b.lastEnvKey = getParticleEnvLightKey();
+    applyWorldLightToTintColor(x, y, z, _pTintColor, 0.85);
     b.mesh.setColorAt(slot, _pTintColor);
     if (b.mesh.instanceColor) b.mesh.instanceColor.needsUpdate = true;
 
@@ -697,9 +808,13 @@ export function spawnBlockSprintParticle(x, y, z, blockType, count = 1, power = 
 }
 
 function tickCrackBuckets20() {
+    const envKey = getParticleEnvLightKey();
     for (let bi = 0; bi < crackBuckets.length; bi++) {
         const b = crackBuckets[bi];
         if (b.aliveCount === 0) continue;
+        const envChanged = (b.lastEnvKey !== envKey);
+        b.lastEnvKey = envKey;
+        let colorDirty = false;
 
         for (let slot = 0; slot < CRACK_SLOTS; slot++) {
             if (b.alive[slot] === 0) continue;
@@ -717,7 +832,15 @@ function tickCrackBuckets20() {
                 continue;
             }
 
-            if (b.sleeping[slot] === 1) continue;
+            if (b.sleeping[slot] === 1) {
+                if (envChanged) {
+                    _pTintColor.setRGB(b.baseR[slot], b.baseG[slot], b.baseB[slot]);
+                    applyWorldLightToTintColor(b.posX[slot], b.posY[slot], b.posZ[slot], _pTintColor, 0.85);
+                    b.mesh.setColorAt(slot, _pTintColor);
+                    colorDirty = true;
+                }
+                continue;
+            }
 
             let vx = b.velX[slot];
             let vy = b.velY[slot] - 0.04;
@@ -764,8 +887,20 @@ function tickCrackBuckets20() {
 
             b.posX[slot] = px; b.posY[slot] = py; b.posZ[slot] = pz;
             b.velX[slot] = vx; b.velY[slot] = vy; b.velZ[slot] = vz;
+
+            const cellKey = encodeParticleCellKey(bx, by, bz);
+            if (envChanged || b.lastCellKey[slot] !== cellKey) {
+                b.lastCellKey[slot] = cellKey;
+                _pTintColor.setRGB(b.baseR[slot], b.baseG[slot], b.baseB[slot]);
+                applyWorldLightToTintColor(px, py, pz, _pTintColor, 0.85);
+                b.mesh.setColorAt(slot, _pTintColor);
+                colorDirty = true;
+            }
         }
 
+        if (colorDirty && b.mesh.instanceColor) {
+            b.mesh.instanceColor.needsUpdate = true;
+        }
         if (b.aliveCount <= 0) {
             b.aliveCount = 0;
             b.mesh.visible = false;
@@ -913,6 +1048,11 @@ const EffectPool = (() => {
     const age = new Int16Array(EFFECT_MAX_PARTICLES);
     const lifetime = new Int16Array(EFFECT_MAX_PARTICLES);
     const alive = new Uint8Array(EFFECT_MAX_PARTICLES);
+    const baseR = new Float32Array(EFFECT_MAX_PARTICLES);
+    const baseG = new Float32Array(EFFECT_MAX_PARTICLES);
+    const baseB = new Float32Array(EFFECT_MAX_PARTICLES);
+    const lastCellKey = new Int32Array(EFFECT_MAX_PARTICLES);
+    let lastEnvKey = -1;
     let aliveCount = 0;
     let cursor = 0;
 
@@ -1134,9 +1274,15 @@ const EffectPool = (() => {
         baseSize[slot] = sz;
         lifetime[slot] = Math.max(1, life);
 
+        baseR[slot] = r;
+        baseG[slot] = g;
+        baseB[slot] = b;
+        lastCellKey[slot] = encodeParticleCellKey(Math.floor(x), Math.floor(y), Math.floor(z));
+        lastEnvKey = getParticleEnvLightKey();
+
         // Java Edition 準拠: 炎・溶岩火花は自発光（最大輝度）、それ以外はワールド光源を反映
         if (t !== TYPE_FLAME && t !== TYPE_LAVA) {
-            sampleWorldLightColor(Math.floor(x), Math.floor(y), Math.floor(z), _pLightTmp, 1.0, 1.0);
+            sampleParticleWorldLight(x, y, z, _pLightTmp, 1.0);
             r *= _pLightTmp.r;
             g *= _pLightTmp.g;
             b *= _pLightTmp.b;
@@ -1157,7 +1303,11 @@ const EffectPool = (() => {
 
     function tick20() {
         if (!initialized || aliveCount === 0) return;
+        const envKey = getParticleEnvLightKey();
+        const envChanged = (lastEnvKey !== envKey);
+        lastEnvKey = envKey;
         let uvDirty = false;
+        let colorDirty = false;
 
         for (let slot = 0; slot < EFFECT_MAX_PARTICLES; slot++) {
             if (alive[slot] === 0) continue;
@@ -1227,11 +1377,26 @@ const EffectPool = (() => {
             }
 
             velX[slot] = vx; velY[slot] = vy; velZ[slot] = vz;
+            if (t !== TYPE_FLAME && t !== TYPE_LAVA) {
+                const cKey = encodeParticleCellKey(Math.floor(posX[slot]), Math.floor(posY[slot]), Math.floor(posZ[slot]));
+                if (envChanged || lastCellKey[slot] !== cKey) {
+                    lastCellKey[slot] = cKey;
+                    sampleParticleWorldLight(posX[slot], posY[slot], posZ[slot], _pLightTmp, 1.0);
+                    colorAttr.setXYZ(
+                        slot,
+                        baseR[slot] * _pLightTmp.r,
+                        baseG[slot] * _pLightTmp.g,
+                        baseB[slot] * _pLightTmp.b
+                    );
+                    colorDirty = true;
+                }
+            }
             updateSpriteFrameForSlot(slot);
             uvDirty = true;
         }
 
         if (uvDirty) tileUvAttr.needsUpdate = true;
+        if (colorDirty) colorAttr.needsUpdate = true;
         if (aliveCount <= 0) {
             aliveCount = 0;
             mesh.visible = false;

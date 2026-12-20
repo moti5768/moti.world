@@ -731,7 +731,7 @@ function compileBlockConfig(config) {
 
     const gType = config.geometryType ?? "cube";
     const isTransparent = config.transparent === true;
-    const isFullCube = (gType === "cube") || config.isLog === true;
+    const isFullCube = (gType === "cube") || config.isLog === true || config.isFullCube === true;
     const isSky = (id === 0 && config.geometryType === "none");
     const isOpaqueCube = (!isSky && !isTransparent && isFullCube);
 
@@ -828,7 +828,7 @@ function compileBlockConfig(config) {
 
     compileAndRegisterBlockState(cfg);
 
-    if (cfg.selectionSize && gType !== "cube" && gType !== "stairs" && gType !== "fence" && gType !== "pane") {
+    if (cfg.selectionSize && gType !== "cube" && gType !== "stairs" && gType !== "slab" && gType !== "fence" && gType !== "pane") {
         const s = cfg.selectionSize;
         const o = cfg.selectionOffset || { x: 0.5, y: 0.5, z: 0.5 };
         cfg._selectionBoxes = Object.freeze([

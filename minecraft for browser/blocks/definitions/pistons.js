@@ -118,7 +118,8 @@ function finishMovingBlockBatch(blocks, skipNotify = false) {
     const notifyBlock = _deps.notifyBlock;
     for (let i = 0; i < finalized.length; i++) {
         const mb = finalized[i];
-        const isPiston = mb.isSourcePiston || isPistonId(getRawBlockId(mb.movedRaw));
+        const movedId = getRawBlockId(mb.movedRaw);
+        const isPiston = mb.isSourcePiston || isPistonId(movedId);
         // Java Edition 1.10 TileEntityPiston#update() 完全準拠:
         // 1. setBlockState 内の BlockPistonBase#onBlockAdded 相当（到着したピストン自身を周囲通知より先に評価）
         if (isPiston) {
@@ -131,6 +132,14 @@ function finishMovingBlockBatch(blocks, skipNotify = false) {
         // 3. TileEntityPiston#update() 末尾の notifyBlockOfStateChange(pos) 相当（周囲更新後の再確認）
         if (isPiston) {
             checkPistonIfExtend(mb.x, mb.y, mb.z);
+        }
+        // 4. Java Edition 1.11+ BlockObserver#onBlockAdded 準拠:
+        //    ピストンで運ばれて到着したオブザーバーは 2gt 後にパルス発火（フライングマシン対応）
+        if (!mb.isSourcePiston && BLOCK_TYPES.OBSERVER && movedId === BLOCK_TYPES.OBSERVER) {
+            const engine = _deps.getEngine ? _deps.getEngine() : null;
+            if (engine && typeof engine.scheduleObserverPulse === "function") {
+                engine.scheduleObserverPulse(mb.x, mb.y, mb.z);
+            }
         }
     }
 }
@@ -487,9 +496,9 @@ function executeExtend(x, y, z, id, meta, facingIdx, dx, dy, dz, getRaw, setBloc
         }
         for (let i = 0; i < movedTargets.length; i++) {
             const mt = movedTargets[i];
-            notifyBlock(mt.x, mt.y, mt.z, mt.oldRaw, BLOCK_TYPES.SKY);
+            notifyBlock(mt.x, mt.y, mt.z, mt.oldRaw, BLOCK_TYPES.SKY, true);
         }
-        notifyBlock(hx, hy, hz, oldHeadSpotRaw, BLOCK_TYPES.SKY);
+        notifyBlock(hx, hy, hz, oldHeadSpotRaw, BLOCK_TYPES.SKY, true);
     }
 
     // 2. Java Edition 1.10.2 BlockPistonBase#eventReceived(id=0) 準拠:
@@ -608,7 +617,7 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
         }
         for (let i = 0; i < movedTargets.length; i++) {
             const mt = movedTargets[i];
-            notifyBlock(mt.x, mt.y, mt.z, mt.oldRaw, BLOCK_TYPES.SKY);
+            notifyBlock(mt.x, mt.y, mt.z, mt.oldRaw, BLOCK_TYPES.SKY, true);
         }
         if (hasOwnHead && !headFilledByPull) {
             notifyBlock(hx, hy, hz, oldHeadRaw, BLOCK_TYPES.SKY);
@@ -823,7 +832,15 @@ export const PistonEngine = {
             for (let i = 0; i < state.pendingEvents.length; i++) {
                 const ev = state.pendingEvents[i];
                 if (Array.isArray(ev) && ev.length >= 5) {
-                    queueBlockEvent(ev[0] | 0, ev[1] | 0, ev[2] | 0, ev[3] | 0, ev[4] | 0);
+                    const ex = ev[0] | 0;
+                    const ey = ev[1] | 0;
+                    const ez = ev[2] | 0;
+                    const action = ev[3] | 0;
+                    const facingIdx = ev[4] | 0;
+                    if (action === ACTION_CONTRACT || action === ACTION_DROP) {
+                        _pendingContractKeys.add(pistonCoordKey(ex, ey, ez));
+                    }
+                    queueBlockEvent(ex, ey, ez, action, facingIdx);
                 }
             }
         }

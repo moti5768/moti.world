@@ -69,6 +69,11 @@ export function trapdoorBlock(name, fallbackTexture = "textures/blocks/planks_oa
         cullAdjacentFaces: false,
         screenFill: false,
         hardness,
+        onAfterPlace: ({ x, y, z, engine }) => {
+            if (engine && typeof engine.evaluateDevice === "function") {
+                engine.evaluateDevice(x, y, z);
+            }
+        },
         onRedstoneUpdate: syncRedstoneOpenable,
         ...options
     };
@@ -107,6 +112,7 @@ export function doorBlock(name, fallbackTexture, { hardness = 3.0, canHandOpen =
         redstoneConductive: false,
         redstoneConnectsWire: false,
         redstoneDevice: true,
+        pistonPushReaction: "destroy",
         properties: {
             facing: FACING_4,
             half: ['lower', 'upper'],
@@ -159,7 +165,12 @@ export function doorBlock(name, fallbackTexture, { hardness = 3.0, canHandOpen =
                 (gx, gy, gz, gId, gRaw) => canSupportTop(gx, gy, gz, SUPPORT_TYPES.RIGID, gId, gRaw)
             ),
 
-        onAfterPlace: placeVerticalPairUpper,
+        onAfterPlace: (ctx) => {
+            placeVerticalPairUpper(ctx);
+            if (ctx && ctx.engine && typeof ctx.engine.evaluateDevice === "function") {
+                ctx.engine.evaluateDevice(ctx.x, ctx.y, ctx.z);
+            }
+        },
         onDestroy: destroyVerticalPair,
 
         onInteract: canHandOpen

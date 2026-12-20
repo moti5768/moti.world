@@ -3199,6 +3199,18 @@ function _getWorldBlockIdLoaded(wx, wy, wz) {
     return raw < 0 ? -1 : getRawBlockId(raw);
 }
 
+// ピストン移動中(B36)の座標を 0 (空気扱い) として返す安定参照（PP通知・葉距離計算等の誤読防止）
+function _getWorldRawStable(wx, wy, wz) {
+    if (wy < 0 || wy >= CHUNK_HEIGHT) return 0;
+    if (PistonEngine.isCoordInTransit(wx, wy, wz)) return 0;
+    return _getWorldRawLoaded(wx, wy, wz);
+}
+
+function _getWorldBlockIdStable(wx, wy, wz) {
+    const raw = _getWorldRawStable(wx, wy, wz);
+    return raw < 0 ? -1 : getRawBlockId(raw);
+}
+
 const LightingEngine = createLightingEngine({
     CHUNK_SIZE,
     CHUNK_HEIGHT,
@@ -3565,6 +3577,8 @@ const _neighborHookCtx = {
 const MAX_BLOCK_UPDATE_DEPTH = 64;
 let _blockUpdateDepth = 0;
 
+const B36_PP_MARKER = 0x10000;
+
 const _ppUpdateCtx = {
     x: 0,
     y: 0,
@@ -3579,9 +3593,10 @@ const _ppUpdateCtx = {
     dz: 0,
     oldRaw: 0,
     newRaw: 0,
-    getRaw: _getWorldRawLoaded,
-    getBlockId: _getWorldBlockIdLoaded,
+    getRaw: _getWorldRawStable,
+    getBlockId: _getWorldBlockIdStable,
     setBlock: null,
+    hasScheduled: null,
     scheduleTick: null
 };
 
@@ -3618,7 +3633,7 @@ function notifyNeighborsPP(fx, fy, fz, oldRaw, newRaw) {
             const nx = fx + _NEIGHBOR_6_DX[i];
             const ny = fy + _NEIGHBOR_6_DY[i];
             const nz = fz + _NEIGHBOR_6_DZ[i];
-            if (ny < 0 || ny >= CHUNK_HEIGHT) continue;
+            if (ny < 0 || ny >= CHUNK_HEIGHT || PistonEngine.isCoordInTransit(nx, ny, nz)) continue;
 
             const nRaw = _getWorldRawLoaded(nx, ny, nz);
             if (nRaw <= 0) continue;
@@ -3641,6 +3656,10 @@ function notifyNeighborsPP(fx, fy, fz, oldRaw, newRaw) {
             _ppUpdateCtx.oldRaw = oldRaw;
             _ppUpdateCtx.newRaw = newRaw;
             _ppUpdateCtx.setBlock = setWorldBlock;
+            _ppUpdateCtx.hasScheduled = (type = "redstone_device") => {
+                return typeof TickScheduler.hasScheduled === "function"
+                    && TickScheduler.hasScheduled(nx, ny, nz, type);
+            };
             _ppUpdateCtx.scheduleTick = (delay, type = "redstone_device", priority = -1, payload = 0) => {
                 TickScheduler.schedule(nx, ny, nz, delay, type, priority, payload);
             };
@@ -3663,7 +3682,7 @@ function notifyNeighborsNC(fx, fy, fz) {
             const nx = fx + _NEIGHBOR_6_DX[i];
             const ny = fy + _NEIGHBOR_6_DY[i];
             const nz = fz + _NEIGHBOR_6_DZ[i];
-            if (ny < 0 || ny >= CHUNK_HEIGHT) continue;
+            if (ny < 0 || ny >= CHUNK_HEIGHT || PistonEngine.isCoordInTransit(nx, ny, nz)) continue;
 
             const nRaw = _getWorldRawLoaded(nx, ny, nz);
             if (nRaw <= 0) continue;
@@ -3792,6 +3811,15 @@ function notifyExtraRailUpdatesNC(bx, by, bz, curRaw, oldRaw) {
     }
 }
 
+function propagateBlockChange(tx, ty, tz, prevRaw, curRaw, notifyRedstone, notifyFluid) {
+    if (notifyRedstone) RedstoneEngine.onBlockChanged(tx, ty, tz, prevRaw);
+    notifyNeighborsNC(tx, ty, tz);
+    notifyExtraRailUpdatesNC(tx, ty, tz, curRaw, prevRaw);
+    if (notifyFluid) FluidEngine.onBlockChanged(tx, ty, tz);
+    FlameEngine.onBlockChanged(tx, ty, tz);
+    checkFallingBlocksNear(tx, ty, tz);
+}
+
 function dispatchNeighborUpdates(bx, by, bz, oldRaw, persist = true, notifyRedstone = true, notifyFluid = true) {
     if (_blockUpdateDepth >= MAX_BLOCK_UPDATE_DEPTH) return;
     _blockUpdateDepth++;
@@ -3808,22 +3836,17 @@ function dispatchNeighborUpdates(bx, by, bz, oldRaw, persist = true, notifyRedst
             }
         }
 
-        if (notifyRedstone) RedstoneEngine.onBlockChanged(bx, by, bz, oldRaw);
-        notifyNeighborsNC(bx, by, bz);
-        notifyExtraRailUpdatesNC(bx, by, bz, rawAfterUpdate, oldRaw);
-        if (notifyFluid) FluidEngine.onBlockChanged(bx, by, bz);
-        FlameEngine.onBlockChanged(bx, by, bz);
-        checkFallingBlocksNear(bx, by, bz);
+        propagateBlockChange(bx, by, bz, oldRaw, rawAfterUpdate, notifyRedstone, notifyFluid);
 
         for (let i = 0; i < extraCoords.length; i++) {
             const pos = extraCoords[i];
+            const prevRaw = pos.oldRaw || 0;
+            const curRaw = _getWorldRawLoaded(pos.x, pos.y, pos.z);
             TickScheduler.cancelAt(pos.x, pos.y, pos.z);
-            if (notifyRedstone) RedstoneEngine.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
-            notifyNeighborsNC(pos.x, pos.y, pos.z);
-            notifyExtraRailUpdatesNC(pos.x, pos.y, pos.z, _getWorldRawLoaded(pos.x, pos.y, pos.z), pos.oldRaw || 0);
-            if (notifyFluid) FluidEngine.onBlockChanged(pos.x, pos.y, pos.z);
-            FlameEngine.onBlockChanged(pos.x, pos.y, pos.z);
-            checkFallingBlocksNear(pos.x, pos.y, pos.z);
+            if (curRaw >= 0 && curRaw !== prevRaw) {
+                notifyNeighborsPP(pos.x, pos.y, pos.z, prevRaw, curRaw);
+            }
+            propagateBlockChange(pos.x, pos.y, pos.z, prevRaw, curRaw, notifyRedstone, notifyFluid);
             requestBlockSectionUpdate(pos.x, pos.y, pos.z);
         }
     } finally {
@@ -3846,9 +3869,9 @@ function setWorldBlockNatural(wx, wy, wz, newRaw, options = null) {
 
 /**
  * ブロックの書き換えを一切行わず、PP / NC / 隣接同期 / レッドストーン / 流体通知のみを安全に発火する
- * （ピストンの一括移動後に、連鎖動作した別ピストンの状態を上書きしないための専用通知API）
+ * （forcePP=true で 0gt AIR -> B36 遷移のオブザーバー検知にも対応）
  */
-function notifyWorldBlockChanged(wx, wy, wz, oldRaw = 0, newRaw = null) {
+function notifyWorldBlockChanged(wx, wy, wz, oldRaw = 0, newRaw = null, forcePP = false) {
     const bx = wx | 0, by = wy | 0, bz = wz | 0;
     if (by < 0 || by >= CHUNK_HEIGHT) return;
 
@@ -3857,9 +3880,10 @@ function notifyWorldBlockChanged(wx, wy, wz, oldRaw = 0, newRaw = null) {
         : _getWorldRawLoaded(bx, by, bz);
     if (currentRaw < 0) return;
 
-    if ((oldRaw & 0xFFFF) !== currentRaw) {
+    const prevMasked = oldRaw & 0xFFFF;
+    if (forcePP || prevMasked !== currentRaw) {
         requestBlockSectionUpdate(bx, by, bz);
-        notifyNeighborsPP(bx, by, bz, oldRaw & 0xFFFF, currentRaw);
+        notifyNeighborsPP(bx, by, bz, prevMasked, forcePP ? B36_PP_MARKER : currentRaw);
     }
 
     dispatchNeighborUpdates(bx, by, bz, oldRaw, true, true, true);
@@ -4590,6 +4614,31 @@ const TickScheduler = createTickScheduler({
     getIsInsideWorldTick: () => isInsideWorldTick
 });
 
+// 汎用ブロック予約 Tick ハンドラ（葉の距離伝播など非レッドストーン系ブロックの共通実行基盤）
+TickScheduler.registerHandler("block_tick", (task) => {
+    const bx = task.x | 0, by = task.y | 0, bz = task.z | 0;
+    if (by < 0 || by >= CHUNK_HEIGHT || PistonEngine.isCoordInTransit(bx, by, bz)) return;
+    const raw = _getWorldRawLoaded(bx, by, bz);
+    if (raw <= 0) return;
+    const id = getRawBlockId(raw);
+    const cfg = _blockConfigFastArray[id];
+    if (!cfg || typeof cfg.onScheduledTick !== "function") return;
+    cfg.onScheduledTick({
+        x: bx, y: by, z: bz,
+        id,
+        meta: getRawLocalState(raw),
+        cfg,
+        payload: task.payload | 0,
+        currentTick: worldTickCount,
+        getRaw: _getWorldRawStable,
+        setBlock: setBlockFromWorldTick,
+        setWorldBlock,
+        scheduleTick: (wx, wy, wz, delay, type = "block_tick", priority = 0, p = 0) =>
+            TickScheduler.schedule(wx, wy, wz, delay, type, priority, p),
+        engine: RedstoneEngine
+    });
+});
+
 /* ======================================================
    【レッドストーン信号伝播エンジン】(redstone_engine.js へ分離済)
    ====================================================== */
@@ -5019,7 +5068,7 @@ const FlameEngine = createFlameEngine({
     setBlockSilent: (wx, wy, wz, newRaw) => {
         if (wy < 0 || wy >= CHUNK_HEIGHT) return false;
         const key = encodeChunkKey(wx >> 4, wz >> 4);
-        const dataArray = ChunkSaveManager.modifiedChunks.get(key);
+        const dataArray = getOrHydrateLoadedVoxelData(key);
         if (!dataArray) return false;
         dataArray[wy | ((wz & 15) << 8) | ((wx & 15) << 12)] = newRaw & 0xFFFF;
         if (ChunkSaveManager.playerModifiedKeys.has(key)) {
@@ -5039,6 +5088,37 @@ const FlameEngine = createFlameEngine({
 });
 
 registerSupportRule("fire", (cfg, meta, wx, wy, wz) => FlameEngine.canSurviveAt(wx, wy, wz));
+
+/**
+ * Java Edition 1.10.2 BlockDaylightDetector#updatePower 完全準拠の日照出力計算 (0..15)
+ * - ネザー・エンド（空なし）は常に 0
+ * - 晴天正午(6000)の屋外: 昼モード 15 / 反転モード 0
+ * - 雨天正午(6000)の屋外: 昼モード 12 / 反転モード 3
+ * - 真夜中(18000)の屋外: 昼モード 0 / 反転モード 11（暗所屋根下は最大 15）
+ */
+function computeDaylightDetectorPower(wx, wy, wz, inverted = false) {
+    if (!getDimensionConfig(currentDimension).hasCelestials) return 0;
+
+    const cell = _getWorldLightCell(wx, wy, wz);
+    const skyLight = cell >= 0 ? ((cell >> 4) & 15) : 15;
+    let level = skyLight - computeSkyDarken(gameTime);
+
+    if (inverted) {
+        level = 15 - level;
+    } else if (level > 0) {
+        let f = ((gameTime % TICKS_PER_DAY) / TICKS_PER_DAY) - 0.25;
+        if (f < 0) f += 1.0;
+        const f1 = 1.0 - (Math.cos(f * Math.PI) + 1.0) * 0.5;
+        let rad = (f + (f1 - f) / 3.0) * Math.PI * 2.0;
+        const target = rad < Math.PI ? 0.0 : (Math.PI * 2.0);
+        rad += (target - rad) * 0.2;
+        level = Math.round(level * Math.cos(rad));
+    }
+
+    if (level < 0) return 0;
+    if (level > 15) return 15;
+    return level | 0;
+}
 
 const BlockEntityManager = createBlockEntityManager({
     isChunkLoaded: (cx, cz) => loadedChunks.has(encodeChunkKey(cx, cz)),
@@ -5109,7 +5189,8 @@ const BlockEntityManager = createBlockEntityManager({
         if (!cart) return null;
         return MinecartManager.extractOneFromCart(cart, canAcceptFn);
     },
-    onSpawnXpOrbs: (x, y, z, xp) => XpOrbManager.spawn(x, y, z, xp)
+    onSpawnXpOrbs: (x, y, z, xp) => XpOrbManager.spawn(x, y, z, xp),
+    updateDaylightDetector: (wx, wy, wz) => RedstoneEngine.evaluateDevice(wx, wy, wz)
 });
 
 const PistonAnimator = createPistonAnimator({
@@ -5249,6 +5330,7 @@ const RedstoneEngine = createRedstoneEngine({
         }
         return -1;
     },
+    computeDaylightPower: computeDaylightDetectorPower,
     onTorchBurnout: (wx, wy, wz) => {
         for (let i = 0; i < 5; i++) {
             spawnEffectParticle(
@@ -5602,7 +5684,7 @@ function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP 
     const lz = wz & 15;
     const key = encodeChunkKey(cx, cz);
 
-    const dataArray = ChunkSaveManager.modifiedChunks.get(key);
+    const dataArray = getOrHydrateLoadedVoxelData(key);
     if (!dataArray) return false;
 
     const idx = wy | (lz << 8) | (lx << 12);

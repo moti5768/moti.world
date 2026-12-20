@@ -18,7 +18,6 @@ const JAVA_GRAVITY = 0.08;
 const JAVA_AIR_DRAG_Y = 0.98;
 const JAVA_BLOCK_FRICTION = 0.6;
 const JAVA_AIR_DRAG_XZ = 0.91;
-const JAVA_GROUND_DRAG_XZ = JAVA_BLOCK_FRICTION * JAVA_AIR_DRAG_XZ; // 0.546
 const JAVA_MOB_AIR_ACCEL = 0.02;         // LivingEntity#flyingSpeed
 const JAVA_JUMP_VELOCITY = 0.42;         // LivingEntity#getJumpPower (最高到達高度 1.2522m)
 const JAVA_WATER_ACCEL = 0.02;
@@ -152,8 +151,10 @@ export function createEntityManager(deps) {
 
     const entities = [];
     const projectiles = [];
+    const entitiesByUuid = new Map();  // O(1) UUID 参照 (ボート・トロッコ・釣り・反撃AI共用)
     const entitiesByChunk = new Map(); // Java Edition EntitySectionStorage 準拠: Map<chunkKey, Array<Entity>>
     const spawnerVisuals = new Map();  // Map<blockKey, { mobType, mesh, lastLightCell, lastSkyQ }>
+    const _activeSpawnerKeys = new Set();
     const shadowRenderer = createEntityShadowRenderer({
         scene,
         chunkHeight,
@@ -161,6 +162,7 @@ export function createEntityManager(deps) {
         getWorldBlockIdLoaded,
         blockConfigFastArray,
         getBlockTopY,
+        getBlockBottomY,
         getLightBrightnessAt
     });
     const MAX_MOB_HALF_WIDTH = 0.85;   // 最大モブ(Spider width=1.4 -> 半径0.7) + 余裕
@@ -1270,6 +1272,11 @@ export function createEntityManager(deps) {
         return (cfg && typeof cfg.slipperiness === "number") ? cfg.slipperiness : JAVA_BLOCK_FRICTION;
     }
 
+    function isFastFullCubeCollision(cfg) {
+        const gType = cfg.geometryType;
+        return !gType || gType === "cube" || gType === "leaves" || (cfg.isFullCube === true && !cfg.customCollision);
+    }
+
     /**
      * スイープ範囲内の衝突ボックスを実形状（階段・スラブ・フェンス1.5等）込みで収集
      */
@@ -1304,7 +1311,7 @@ export function createEntityManager(deps) {
                     if (!cfg || cfg.collision === false) continue;
 
                     const gType = cfg.geometryType;
-                    if (!getWorldRawLoaded || !gType || gType === "cube" || gType === "leaves") {
+                    if (!getWorldRawLoaded || isFastFullCubeCollision(cfg)) {
                         if (count >= MAX_ENTITY_COLL_BOXES) return count;
                         _collBoxes[ptr] = x;
                         _collBoxes[ptr + 1] = y;
@@ -1545,6 +1552,7 @@ export function createEntityManager(deps) {
         }
 
         entities.push(ent);
+        entitiesByUuid.set(ent.uuid, ent);
         addToEntityChunkIndex(ent);
         return ent;
     }
@@ -1562,18 +1570,21 @@ export function createEntityManager(deps) {
     function removeAtIndex(idx) {
         if (idx < 0 || idx >= entities.length) return;
         const ent = entities[idx];
+        entitiesByUuid.delete(ent.uuid);
         removeFromEntityChunkIndex(ent);
         disposeMobMesh(ent.mesh);
         entities.splice(idx, 1);
     }
 
     function removeByUuid(uuid) {
-        for (let i = entities.length - 1; i >= 0; i--) {
-            if (entities[i].uuid === uuid) {
-                removeAtIndex(i);
-                return true;
-            }
+        const ent = uuid ? entitiesByUuid.get(uuid) : null;
+        if (!ent) return false;
+        const idx = entities.indexOf(ent);
+        if (idx >= 0) {
+            removeAtIndex(idx);
+            return true;
         }
+        entitiesByUuid.delete(uuid);
         return false;
     }
 
@@ -1582,6 +1593,7 @@ export function createEntityManager(deps) {
             disposeMobMesh(entities[i].mesh);
         }
         entities.length = 0;
+        entitiesByUuid.clear();
         entitiesByChunk.clear();
         for (const rec of spawnerVisuals.values()) {
             disposeMobMesh(rec.mesh);
@@ -2137,7 +2149,7 @@ export function createEntityManager(deps) {
         if (!cfg || cfg.collision === false) return -Infinity;
 
         const gType = cfg.geometryType;
-        if (!getWorldRawLoaded || !gType || gType === "cube" || gType === "leaves") {
+        if (!getWorldRawLoaded || isFastFullCubeCollision(cfg)) {
             return by + 1.0;
         }
 
@@ -2155,6 +2167,37 @@ export function createEntityManager(deps) {
             if (top > maxY) maxY = top;
         }
         return maxY;
+    }
+
+    function getBlockBottomY(bx, by, bz) {
+        if (by < 0) return by;
+        if (by >= chunkHeight) return Infinity;
+        const raw = getWorldRawLoaded ? getWorldRawLoaded(bx, by, bz) : getWorldBlockIdLoaded(bx, by, bz);
+        if (raw <= 0) return Infinity;
+
+        const id = getWorldRawLoaded ? getRawBlockId(raw) : raw;
+        const cfg = blockConfigFastArray[id];
+        if (!cfg || cfg.collision === false) return Infinity;
+
+        const gType = cfg.geometryType;
+        if (!getWorldRawLoaded || isFastFullCubeCollision(cfg)) {
+            return by;
+        }
+
+        const meta = getRawLocalState(raw);
+        const relBoxes = getCollisionBoxesReadOnly(gType, meta);
+        const tMeta = getTransformMeta(id, meta);
+        let minY = Infinity;
+        for (let j = 0, len = relBoxes.length; j < len; j++) {
+            let src = relBoxes[j];
+            if (tMeta !== 0) {
+                applyRotationToCollisionBox(src, tMeta, _collRotBox);
+                src = _collRotBox;
+            }
+            const bot = by + src.min.y;
+            if (bot < minY) minY = bot;
+        }
+        return minY;
     }
 
     /**
@@ -4652,7 +4695,7 @@ export function createEntityManager(deps) {
             return;
         }
 
-        const activeKeys = new Set();
+        _activeSpawnerKeys.clear();
         const maxDistSq = 32.0 * 32.0;
         const skyQ = (getSkyLightFactor() * 255.0 + 0.5) | 0;
 
@@ -4660,7 +4703,7 @@ export function createEntityManager(deps) {
             const cx = be.x >> 4;
             const cz = be.z >> 4;
             if (!isChunkLoaded(cx, cz)) continue;
-            activeKeys.add(be.key);
+            _activeSpawnerKeys.add(be.key);
 
             const wx = be.x + 0.5;
             const wy = be.y + 0.5;
@@ -4747,7 +4790,7 @@ export function createEntityManager(deps) {
 
         // 破壊・アンロードされたスポナーのメッシュを自動解放
         for (const [k, rec] of spawnerVisuals.entries()) {
-            if (!activeKeys.has(k)) {
+            if (!_activeSpawnerKeys.has(k)) {
                 disposeMobMesh(rec.mesh);
                 spawnerVisuals.delete(k);
             }
@@ -5179,11 +5222,7 @@ export function createEntityManager(deps) {
     }
 
     function getByUuid(uuid) {
-        if (!uuid) return null;
-        for (let i = 0; i < entities.length; i++) {
-            if (entities[i].uuid === uuid) return entities[i];
-        }
-        return null;
+        return uuid ? (entitiesByUuid.get(uuid) || null) : null;
     }
 
     function syncMountedEntity(ent, x, y, z, bodyYaw = null, syncHead = false) {

@@ -38,10 +38,10 @@ function cloneBlockGeometryForDrop(srcGeom) {
     const normAttr = geom.getAttribute('normal');
     const vCount = posAttr ? posAttr.count : 0;
 
-    const baseShades = new Float32Array(vCount);
     const colors = new Float32Array(vCount * 3);
     const biomeColors = new Uint8Array(vCount * 3); // 0埋め -> シェーダーが標準Plains緑へ自動フォールバック
 
+    // materials.js シェーダー新形式 (R=天空光, G=ブロック光, B=方向シェード) に統一
     for (let i = 0; i < vCount; i++) {
         let fw = 1.0;
         if (normAttr) {
@@ -52,16 +52,15 @@ function cloneBlockGeometryForDrop(srcGeom) {
             else if (Math.abs(nz) > 0.5) fw = 0.68;
             else fw = 0.84;
         }
-        baseShades[i] = fw;
         const i3 = i * 3;
-        colors[i3] = fw;
-        colors[i3 + 1] = 0;
-        colors[i3 + 2] = 0;
+        colors[i3] = 1.0;
+        colors[i3 + 1] = 0.0;
+        colors[i3 + 2] = fw;
     }
 
     geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geom.setAttribute('aBiomeColor', new THREE.BufferAttribute(biomeColors, 3, true));
-    return { geom, baseShades };
+    return geom;
 }
 
 export function createItemEntityManager(deps) {
@@ -152,7 +151,6 @@ export function createItemEntityManager(deps) {
         ent.isLightSource = !!(cfg.lightLevel > 0 || cfg.isLightSource);
         ent.ownedGeom = null;
         ent.ownedMat = null;
-        ent.baseShades = null;
         ent.tintColor = new THREE.Color(0xffffff);
         ent.mode = "block3d";
         ent.lastLightCell = -1;
@@ -163,7 +161,7 @@ export function createItemEntityManager(deps) {
             const mats = getBlockMaterialsFast(blockId, maskedMeta);
             if (!srcGeom || !mats) return false;
 
-            const { geom, baseShades } = cloneBlockGeometryForDrop(srcGeom);
+            const geom = cloneBlockGeometryForDrop(srcGeom);
             const mesh = new THREE.Mesh(geom, mats);
 
             mesh.updateMatrixWorld(true);
@@ -187,7 +185,6 @@ export function createItemEntityManager(deps) {
             spinGroup.add(holder);
             ent.mode = "block3d";
             ent.ownedGeom = geom;
-            ent.baseShades = baseShades;
             ent.lastLightCell = -1;
             return true;
         };
@@ -278,7 +275,6 @@ export function createItemEntityManager(deps) {
         ent.glintMesh = null;
         ent.mesh = null;
         ent.spinGroup = null;
-        ent.baseShades = null;
     }
 
     function removeAtIndex(idx) {
@@ -413,7 +409,7 @@ export function createItemEntityManager(deps) {
         const rawCell = getWorldLightCell(bx, by, bz);
         const lightCell = (rawCell >= 0) ? rawCell : 0xF0;
 
-        if (ent.mode === "block3d" && ent.ownedGeom && ent.baseShades) {
+        if (ent.mode === "block3d" && ent.ownedGeom) {
             if (lightCell === ent.lastLightCell) return;
             ent.lastLightCell = lightCell;
 
@@ -421,13 +417,10 @@ export function createItemEntityManager(deps) {
             const blk = lightLevelFactors[lightCell & 15];
             const colorAttr = ent.ownedGeom.attributes.color;
             const arr = colorAttr.array;
-            const shades = ent.baseShades;
-            for (let i = 0, len = shades.length; i < len; i++) {
-                const fw = shades[i];
-                const i3 = i * 3;
-                arr[i3] = sky * fw;
-                arr[i3 + 1] = blk * fw;
-                arr[i3 + 2] = 0;
+            // R=天空光, G=ブロック光のみ更新し、Bチャンネルの面陰影(fw)を保持
+            for (let i = 0; i < arr.length; i += 3) {
+                arr[i] = sky;
+                arr[i + 1] = blk;
             }
             colorAttr.needsUpdate = true;
             return;
@@ -615,7 +608,7 @@ export function createItemEntityManager(deps) {
             if (!a) continue;
             const cfgA = blockConfigFastArray[a.blockId];
             const maxStack = (cfgA && Number.isInteger(cfgA.maxStackSize) && cfgA.maxStackSize > 0) ? cfgA.maxStackSize : MAX_STACK_SIZE;
-            if (a.count >= maxStack || hasEnchantments(a)) continue;
+            if (a.count >= maxStack || a.durability !== null || hasEnchantments(a)) continue;
 
             for (let j = i - 1; j >= 0; j--) {
                 const b = items[j];
@@ -645,6 +638,7 @@ export function createItemEntityManager(deps) {
                     if (sourceIdx === i) break;
                     i--;
                 }
+                if (a.count >= maxStack) break;
             }
         }
     }

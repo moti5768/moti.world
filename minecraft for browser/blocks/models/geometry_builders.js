@@ -72,19 +72,6 @@ function adjustSideUVs(geom, scaleY = 0.5) {
     geom.attributes.uv.needsUpdate = true;
 }
 
-function adjustSideUVsForCarpet(geom, scaleY = 0.0625) {
-    const normals = geom.attributes.normal.array;
-    const uvs = geom.attributes.uv.array;
-    const count = uvs.length >> 1;
-    for (let i = 0; i < count; i++) {
-        const ny = normals[i * 3 + 1];
-        if (Math.abs(ny) < 0.9) {
-            uvs[i * 2 + 1] *= scaleY;
-        }
-    }
-    geom.attributes.uv.needsUpdate = true;
-}
-
 /**
  * three.js r128 の mergeBufferGeometries(..., true) が group.materialIndex を配列添字(0,1,2...)で
  * 強制上書きする仕様を回避し、各パーツが指定した materialIndex を 100% 保持して結合するヘルパー
@@ -766,7 +753,7 @@ const GEOMETRY_BUILDERS = {
     carpet: () => {
         const geom = new THREE.BoxGeometry(1, 0.0625, 1);
         geom.translate(0.5, 0.03125, 0.5);
-        adjustSideUVsForCarpet(geom, 0.0625);
+        adjustSideUVs(geom, 0.0625);
         return geom;
     },
     snow_layer: (config, meta = 0) => createPartialHeightBoxGeometry((((meta & 7) + 1) * 2) / 16),
@@ -1610,6 +1597,32 @@ const GEOMETRY_BUILDERS = {
         return geom;
     },
     enchanting_table: () => createPartialHeightBoxGeometry(12 / 16),
+    daylight_detector: () => createPartialHeightBoxGeometry(6 / 16),
+    observer: (config, meta = 0) => {
+        // meta 下位3bit = facing (0:north, 1:east, 2:south, 3:west, 4:up, 5:down)
+        // 基準向き north: -Z(mat5)=顔, +Z(mat4)=赤点, +Y(mat2)/-Y(mat3)=矢印(赤点=+Z向き), ±X(mat0/1)=側面
+        const facingIdx = meta & 7;
+        const geom = new THREE.BoxGeometry(1, 1, 1);
+
+        // 上面(+Y)の UV を 180° 回転し、上面・底面とも矢印が赤点(+Z)方向を指すように統一
+        const norm = geom.attributes.normal;
+        const uv = geom.attributes.uv;
+        for (let i = 0; i < uv.count; i++) {
+            if (norm.getY(i) > 0.5) {
+                uv.setXY(i, 1.0 - uv.getX(i), 1.0 - uv.getY(i));
+            }
+        }
+        uv.needsUpdate = true;
+
+        if (facingIdx === 1) geom.rotateY(-Math.PI / 2);      // east
+        else if (facingIdx === 2) geom.rotateY(Math.PI);      // south
+        else if (facingIdx === 3) geom.rotateY(Math.PI / 2);  // west
+        else if (facingIdx === 4) geom.rotateX(Math.PI / 2);  // up
+        else if (facingIdx === 5) geom.rotateX(-Math.PI / 2); // down
+
+        geom.translate(0.5, 0.5, 0.5);
+        return splitGroupsByFaceNormal(geom);
+    },
     end_portal_frame: (config, meta = 0) => {
         // Java Edition models/block/end_portal_frame.json / end_portal_frame_filled.json 準拠
         // matIdx: 0=side(endframe_side), 2=top(endframe_top), 3=bottom(end_stone), 4=eye(endframe_eye)
@@ -2261,8 +2274,8 @@ export function getBlockGeometry(type, config, meta = 0) {
     const builder = GEOMETRY_BUILDERS[type] || GEOMETRY_BUILDERS["cube"];
     const geom = builder(config, meta);
 
-    geom.computeBoundingBox();
-    geom.computeVertexNormals();
+    if (!geom.boundingBox) geom.computeBoundingBox();
+    if (!geom.attributes.normal) geom.computeVertexNormals();
 
     cachedBlockGeometries[cacheKey] = geom;
     return geom;

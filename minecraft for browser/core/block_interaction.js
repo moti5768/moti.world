@@ -134,20 +134,24 @@ export function createBlockInteraction(deps) {
         }
     }
 
-    function finalizeBlockEditAndNotify(bx, by, bz, oldRaw, newRaw) {
+    function finalizeBlockEditAndNotify(bx, by, bz, oldRaw, newRaw, cancelSelfTick = true) {
         const tickSched = getTickScheduler();
         const redstone = getRedstoneEngine();
         const fluid = getFluidEngine();
         const flame = getFlameEngine();
 
-        tickSched.cancelAt(bx, by, bz);
+        const propagateSideEffects = (tx, ty, tz, prevRaw) => {
+            redstone.onBlockChanged(tx, ty, tz, prevRaw);
+            notifyNeighborsNC(tx, ty, tz);
+            fluid.onBlockChanged(tx, ty, tz);
+            flame.onBlockChanged(tx, ty, tz);
+            checkFallingBlocksNear(tx, ty, tz);
+        };
+
+        if (cancelSelfTick) tickSched.cancelAt(bx, by, bz);
         const extraCoords = updateNeighborBlockStates(bx, by, bz);
         notifyNeighborsPP(bx, by, bz, oldRaw, newRaw);
-        redstone.onBlockChanged(bx, by, bz, oldRaw);
-        notifyNeighborsNC(bx, by, bz);
-        fluid.onBlockChanged(bx, by, bz);
-        flame.onBlockChanged(bx, by, bz);
-        checkFallingBlocksNear(bx, by, bz);
+        propagateSideEffects(bx, by, bz, oldRaw);
 
         _editPosTmp.x = bx;
         _editPosTmp.y = by;
@@ -156,12 +160,13 @@ export function createBlockInteraction(deps) {
 
         for (let i = 0; i < extraCoords.length; i++) {
             const pos = extraCoords[i];
+            const prevRaw = pos.oldRaw || 0;
+            const curRaw = getWorldRawLoaded(pos.x, pos.y, pos.z);
             tickSched.cancelAt(pos.x, pos.y, pos.z);
-            redstone.onBlockChanged(pos.x, pos.y, pos.z, pos.oldRaw || 0);
-            notifyNeighborsNC(pos.x, pos.y, pos.z);
-            fluid.onBlockChanged(pos.x, pos.y, pos.z);
-            flame.onBlockChanged(pos.x, pos.y, pos.z);
-            checkFallingBlocksNear(pos.x, pos.y, pos.z);
+            if (curRaw >= 0 && curRaw !== prevRaw) {
+                notifyNeighborsPP(pos.x, pos.y, pos.z, prevRaw, curRaw);
+            }
+            propagateSideEffects(pos.x, pos.y, pos.z, prevRaw);
             updateAffectedChunks(pos, false, null);
         }
 
@@ -1204,14 +1209,7 @@ export function createBlockInteraction(deps) {
                 lightDirtySet.clear();
                 ChunkSaveManager.setBlock(hCx, hCz, hit.x & 15, hit.y, hit.z & 15, updatedRaw);
                 updateLightAtBlockChange(hit.x, hit.y, hit.z, hitRaw, updatedRaw, lightDirtySet);
-                updateNeighborBlockStates(hit.x, hit.y, hit.z);
-                notifyNeighborsPP(hit.x, hit.y, hit.z, hitRaw, updatedRaw);
-                redstone.onBlockChanged(hit.x, hit.y, hit.z, hitRaw);
-                notifyNeighborsNC(hit.x, hit.y, hit.z);
-                checkFallingBlocksNear(hit.x, hit.y, hit.z);
-                _editPosTmp.x = hit.x; _editPosTmp.y = hit.y; _editPosTmp.z = hit.z;
-                updateAffectedChunks(_editPosTmp, false, lightDirtySet);
-                updateTargetBlockDisplay(true);
+                finalizeBlockEditAndNotify(hit.x, hit.y, hit.z, hitRaw, updatedRaw, false);
                 hand.triggerSwing();
                 stopPlaceInteractions();
                 return;
@@ -1638,7 +1636,8 @@ export function createBlockInteraction(deps) {
                 setBlock: setWorldBlock,
                 scheduleTick: (wx, wy, wz, delay, type = "redstone_device", priority = 0, payload = 0) =>
                     tickSched.schedule(wx, wy, wz, delay, type, priority, payload),
-                notifyRedstone: (wx, wy, wz, prevRaw = 0) => redstone.onBlockChanged(wx, wy, wz, prevRaw)
+                notifyRedstone: (wx, wy, wz, prevRaw = 0) => redstone.onBlockChanged(wx, wy, wz, prevRaw),
+                engine: redstone
             });
         }
 

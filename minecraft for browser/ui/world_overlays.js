@@ -164,7 +164,7 @@ export function createWorldOverlays(deps) {
             selectionLinePool.push(line);
             selectionGroup.add(line);
         }
-        line.scale.set(_selBoxSize.x + 0.001, _selBoxSize.y + 0.001, _selBoxSize.z + 0.001);
+        line.scale.set(_selBoxSize.x + 0.002, _selBoxSize.y + 0.002, _selBoxSize.z + 0.002);
         line.position.set(worldX + _selBoxCenter.x, worldY + _selBoxCenter.y, worldZ + _selBoxCenter.z);
         line.visible = true;
     }

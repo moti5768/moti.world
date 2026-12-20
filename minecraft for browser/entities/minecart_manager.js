@@ -10,6 +10,7 @@ import {
 import { applyJavaGamma } from '../world/lighting_engine.js';
 import { getBlockGeometry } from '../blocks/models/geometry_builders.js';
 import { cloneEnchantments, hasEnchantments } from '../world/enchantment_engine.js';
+import { GAME_MODES } from './player_data.js';
 
 /* ======================================================
    【トロッコ管理エンジン】(entities/minecart_manager.js)
@@ -662,14 +663,23 @@ export function createMinecartManager(deps) {
         }
     }
 
+    function notifyDetectorComparator(tx, ty, tz) {
+        if (!redstoneEngine) return;
+        if (typeof redstoneEngine.onComparatorSourceChanged === "function") {
+            redstoneEngine.onComparatorSourceChanged(tx, ty, tz);
+        } else if (typeof redstoneEngine.onBlockChanged === "function") {
+            redstoneEngine.onBlockChanged(tx, ty, tz);
+        }
+    }
+
     function removeAtIndex(idx) {
         if (idx < 0 || idx >= carts.length) return;
         const removed = carts[idx];
         const prevDetectorPos = removed ? removed.lastDetectorPos : null;
         disposeCart(removed);
         carts.splice(idx, 1);
-        if (prevDetectorPos && redstoneEngine && typeof redstoneEngine.onBlockChanged === "function") {
-            redstoneEngine.onBlockChanged(prevDetectorPos.x, prevDetectorPos.y, prevDetectorPos.z);
+        if (prevDetectorPos) {
+            notifyDetectorComparator(prevDetectorPos.x, prevDetectorPos.y, prevDetectorPos.z);
         }
     }
 
@@ -1337,9 +1347,9 @@ export function createMinecartManager(deps) {
                 continue;
             }
 
-            // プレイヤーがトロッコの上に立っているか / 横から接触して押しているか判定
+            // プレイヤーがトロッコの上に立っているか / 横から接触して押しているか判定（スペクテイター除外）
             let playerStandingOnCart = false;
-            if (player && ridingCart !== cart) {
+            if (player && ridingCart !== cart && getGameMode() !== GAME_MODES.SPECTATOR) {
                 const pHeight = typeof getPlayerHeight === "function" ? getPlayerHeight() : 1.8;
                 const dx = cart.x - player.position.x;
                 const dz = cart.z - player.position.z;
@@ -1490,14 +1500,14 @@ export function createMinecartManager(deps) {
                 const prevPos = cart.lastDetectorPos;
                 const movedOff = !!(prevPos && (!onDetector || prevPos.x !== curBx || prevPos.y !== curBy || prevPos.z !== curBz));
                 if (movedOff) {
-                    redstoneEngine.onBlockChanged(prevPos.x, prevPos.y, prevPos.z);
+                    notifyDetectorComparator(prevPos.x, prevPos.y, prevPos.z);
                     cart.lastDetectorPos = null;
                 }
                 if (onDetector) {
                     if (!prevPos || movedOff || cart.lastAnalogSignal !== sig) {
                         cart.lastDetectorPos = { x: curBx, y: curBy, z: curBz };
                         cart.lastAnalogSignal = sig;
-                        redstoneEngine.onBlockChanged(curBx, curBy, curBz);
+                        notifyDetectorComparator(curBx, curBy, curBz);
                     }
                 } else {
                     cart.lastAnalogSignal = -1;

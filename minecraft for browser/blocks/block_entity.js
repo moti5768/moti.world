@@ -217,7 +217,8 @@ registerBlockEntityType("minecraft:hopper", {
         const selfMeta = getRawLocalState(selfRaw);
         if (!getBlockStateProp(selfId, selfMeta, "enabled")) return;
 
-        let changed = false;
+        let pushed = false;
+        let pulled = false;
         const slots = d.slots;
 
         // 1. 搬出 (Push): 向いている先のコンテナへ 1 個押し出す
@@ -239,7 +240,7 @@ registerBlockEntityType("minecraft:hopper", {
                 if (moved > 0) {
                     s.count -= moved;
                     if (s.count <= 0) slots[i] = null;
-                    changed = true;
+                    pushed = true;
                     break;
                 }
                 if (moved < 0) break; // 出力先にブロックコンテナもコンテナ付きトロッコも無し
@@ -263,7 +264,7 @@ registerBlockEntityType("minecraft:hopper", {
                         extracted.durability ?? null, "up",
                         extracted.enchantments ?? null, be, extractItemMeta(extracted)
                     );
-                    changed = true;
+                    pulled = true;
                 }
             } else {
                 let pulledFromCart = false;
@@ -279,12 +280,12 @@ registerBlockEntityType("minecraft:hopper", {
                             extractedCart.durability ?? null, "up",
                             extractedCart.enchantments ?? null, be, extractItemMeta(extractedCart)
                         );
-                        changed = true;
+                        pulled = true;
                         pulledFromCart = true;
                     }
                 }
                 if (!pulledFromCart && typeof ctx.pullWorldItem === "function") {
-                    const pulled = ctx.pullWorldItem(
+                    const pulledItem = ctx.pullWorldItem(
                         be.x, be.y + 0.625, be.z,
                         be.x + 1.0, be.y + 2.0, be.z + 1.0,
                         (itemKey, availCount, itemMeta = null) =>
@@ -295,18 +296,21 @@ registerBlockEntityType("minecraft:hopper", {
                                 itemMeta?.enchantments ?? null, be, itemMeta
                             )
                     );
-                    if (pulled) {
-                        changed = true;
+                    if (pulledItem) {
+                        pulled = true;
                     }
                 }
             }
         }
 
-        if (changed) {
+        if (pushed || pulled) {
             d.transferCooldown = 8; // Java Edition 完全準拠: 8 game ticks (0.4秒 / 毎秒 2.5 個)
-            ctx.markTouched(be);
-            if (typeof ctx.onInventoryChanged === "function") {
-                ctx.onInventoryChanged(be.x, be.y, be.z);
+            // pulled 時は自ホッパーへの ctx.insertItem 内で既に markTouched / onInventoryChanged 済みのため重複発火を回避
+            if (pushed && !pulled) {
+                ctx.markTouched(be);
+                if (typeof ctx.onInventoryChanged === "function") {
+                    ctx.onInventoryChanged(be.x, be.y, be.z);
+                }
             }
         }
     }
@@ -669,6 +673,19 @@ registerBlockEntityType("minecraft:enchanting_table", {
     }
 });
 
+registerBlockEntityType("minecraft:daylight_detector", {
+    createData: () => ({}),
+    serialize: () => ({}),
+    deserialize: () => ({}),
+    tick: (be, ctx) => {
+        // Java Edition 1.10.2 TileEntityDaylightDetector#update 準拠: 20 game ticks (1秒) ごとに更新
+        if ((ctx.getTickId() % 20) !== 0) return;
+        if (typeof ctx.updateDaylightDetector === "function") {
+            ctx.updateDaylightDetector(be.x, be.y, be.z);
+        }
+    }
+});
+
 export function createBlockEntityManager(deps) {
     const {
         isChunkLoaded,
@@ -693,7 +710,8 @@ export function createBlockEntityManager(deps) {
         pullWorldItem = null,
         insertIntoMinecart = null,
         extractFromMinecart = null,
-        onSpawnXpOrbs = null
+        onSpawnXpOrbs = null,
+        updateDaylightDetector = null
     } = deps;
 
     const entitiesByKey = new Map();
@@ -779,6 +797,7 @@ export function createBlockEntityManager(deps) {
         spawnXpOrbs: (x, y, z, xp) => {
             if (typeof onSpawnXpOrbs === "function") onSpawnXpOrbs(x, y, z, xp);
         },
+        updateDaylightDetector,
         getEntity: (wx, wy, wz) => get(wx, wy, wz),
         markTouched: (be) => markTouched(be),
         getTickId: () => _managerTickId,
