@@ -1,6 +1,7 @@
 "use strict";
 import { getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
 import { idToKey, keyToId } from '../blocks.js';
+import { unpackSparseVoxels } from './sparse_chunk.js';
 
 /* ======================================================
    【保存システム】複数ワールド対応 IndexedDB Manager (world/save_manager.js)
@@ -23,6 +24,7 @@ let _legacyMigratePromise = null;
 const _rleValToPal = new Int32Array(65536).fill(-1);
 const _rleUsedVals = new Uint16Array(4096);
 const _rleScratch = new Uint16Array(TOTAL_CELLS * 2);
+const _sparseSaveScratch = new Uint16Array(TOTAL_CELLS);
 
 export function generateWorldUid() {
     return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -484,7 +486,10 @@ export async function saveWorldData({
 
     if (chunkManager && targetKeys && targetKeys.size > 0) {
         for (const key of targetKeys) {
-            const dataArray = chunkManager.modifiedChunks.get(key);
+            let dataArray = chunkManager.modifiedChunks.get(key);
+            if (!dataArray && chunkManager.sparseVoxelArchive && chunkManager.sparseVoxelArchive.has(key)) {
+                dataArray = unpackSparseVoxels(chunkManager.sparseVoxelArchive.get(key), _sparseSaveScratch);
+            }
             if (!dataArray) continue;
 
             const payload = encodeChunkPaletteRLE(dataArray);
@@ -659,4 +664,405 @@ export async function loadFullSaveData() {
     const worlds = await listWorlds();
     if (worlds.length === 0) return null;
     return loadWorldData(worlds[0].worldUid, worlds[0].dimension);
+}
+
+// ======================================================
+// 【ワールド複製・エクスポート・インポート】
+// ======================================================
+
+const WORLD_EXPORT_FORMAT = "MinecraftJS_WorldExport";
+const WORLD_EXPORT_VERSION = 1;
+
+function clonePlainData(value) {
+    if (value === null || value === undefined) return value;
+    if (typeof structuredClone === "function") return structuredClone(value);
+    return JSON.parse(JSON.stringify(value));
+}
+
+function makeUniqueWorldName(baseName, existingNames, defaultSuffix = "") {
+    const cleanBase = (typeof baseName === "string" && baseName.trim()) ? baseName.trim() : "新しい世界";
+    const used = new Set(existingNames);
+    const fitName = (stem, suffix) => {
+        const maxStemLen = Math.max(1, 40 - suffix.length);
+        return stem.slice(0, maxStemLen) + suffix;
+    };
+
+    const first = defaultSuffix ? fitName(cleanBase, defaultSuffix) : cleanBase.slice(0, 40);
+    if (!used.has(first)) return first;
+
+    const coreSuffix = defaultSuffix ? defaultSuffix.replace(/\)$/, "") : " (";
+    for (let n = 2; n < 1000; n++) {
+        const suffix = defaultSuffix ? `${coreSuffix} ${n})` : ` (${n})`;
+        const candidate = fitName(cleanBase, suffix);
+        if (!used.has(candidate)) return candidate;
+    }
+    return fitName(cleanBase, `_${Date.now().toString(36).slice(-4)}`);
+}
+
+function sanitizeExportFilename(name) {
+    const cleaned = String(name || "world")
+        .trim()
+        .replace(/[\\/:*?"<>|\x00-\x1F]/g, "_")
+        .replace(/\s+/g, "_")
+        .slice(0, 40);
+    return cleaned || "world";
+}
+
+function encodeUint16ToBase64(u16) {
+    const byteLen = u16.length * 2;
+    const bytes = new Uint8Array(byteLen);
+    for (let i = 0; i < u16.length; i++) {
+        const v = u16[i];
+        bytes[i * 2] = v & 0xFF;
+        bytes[i * 2 + 1] = (v >>> 8) & 0xFF;
+    }
+    const CHUNK = 0x8000;
+    let bin = "";
+    for (let i = 0; i < byteLen; i += CHUNK) {
+        const slice = bytes.subarray(i, Math.min(byteLen, i + CHUNK));
+        bin += String.fromCharCode.apply(null, slice);
+    }
+    return btoa(bin);
+}
+
+function decodeBase64ToUint16(b64) {
+    if (typeof b64 !== "string") throw new Error("チャンクRLEデータが不正です");
+    const bin = atob(b64);
+    const byteLen = bin.length;
+    if ((byteLen & 1) !== 0) throw new Error("チャンクRLEのバイト長が不正です");
+    const len = byteLen >>> 1;
+    if ((len & 1) !== 0) throw new Error("チャンクRLEのペア長が不正です");
+    const u16 = new Uint16Array(len);
+    for (let i = 0; i < len; i++) {
+        const lo = bin.charCodeAt(i * 2) & 0xFF;
+        const hi = bin.charCodeAt(i * 2 + 1) & 0xFF;
+        u16[i] = lo | (hi << 8);
+    }
+    return u16;
+}
+
+async function readWorldWithAllChunks(db, worldUid) {
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(["worlds", "world_chunks"], "readonly");
+        const reqWorld = tx.objectStore("worlds").get(worldUid);
+        const reqChunks = tx.objectStore("world_chunks").index("by_world").getAll(IDBKeyRange.only(worldUid));
+
+        tx.oncomplete = () => {
+            if (!reqWorld.result) {
+                resolve(null);
+                return;
+            }
+            resolve({
+                world: reqWorld.result,
+                chunks: Array.isArray(reqChunks.result) ? reqChunks.result : []
+            });
+        };
+        tx.onerror = () => reject(tx.error || new Error("ワールドデータの取得に失敗しました"));
+        tx.onabort = () => reject(tx.error || new Error("ワールドデータの取得が中断されました"));
+    });
+}
+
+async function compressTextGzipIfSupported(jsonText) {
+    const rawBytes = new TextEncoder().encode(jsonText);
+    if (typeof CompressionStream !== "function") {
+        return {
+            blob: new Blob([rawBytes], { type: "application/json" }),
+            compressed: false,
+            byteLength: rawBytes.byteLength
+        };
+    }
+    try {
+        const stream = new Blob([rawBytes]).stream().pipeThrough(new CompressionStream("gzip"));
+        const compressedBuf = await new Response(stream).arrayBuffer();
+        return {
+            blob: new Blob([compressedBuf], { type: "application/octet-stream" }),
+            compressed: true,
+            byteLength: compressedBuf.byteLength
+        };
+    } catch (_) {
+        return {
+            blob: new Blob([rawBytes], { type: "application/json" }),
+            compressed: false,
+            byteLength: rawBytes.byteLength
+        };
+    }
+}
+
+async function readImportInputAsText(input) {
+    if (typeof input === "string") return input;
+
+    let bytes;
+    if (input instanceof Uint8Array) {
+        bytes = input;
+    } else if (input instanceof ArrayBuffer) {
+        bytes = new Uint8Array(input);
+    } else if (input && typeof input.arrayBuffer === "function") {
+        bytes = new Uint8Array(await input.arrayBuffer());
+    } else {
+        throw new Error("読み込めないファイル形式です");
+    }
+
+    // Gzip マジックバイト (0x1f 0x8b) を検知したら自動解凍
+    const isGzip = bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+    if (isGzip) {
+        if (typeof DecompressionStream !== "function") {
+            throw new Error("このブラウザは圧縮ワールド(.mcjsworld)の解凍に対応していません");
+        }
+        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+        return await new Response(stream).text();
+    }
+
+    return new TextDecoder("utf-8").decode(bytes);
+}
+
+/**
+ * 指定ワールドを全ディメンションのチャンクごと複製する
+ */
+export async function duplicateWorld(worldUid, customName = null) {
+    if (!worldUid) throw new Error("複製元のワールドIDが指定されていません");
+    const db = await getDB();
+
+    const [source, existingWorlds] = await Promise.all([
+        readWorldWithAllChunks(db, worldUid),
+        listWorlds()
+    ]);
+    if (!source) throw new Error("複製元のワールドが見つかりません");
+
+    const existingNames = existingWorlds.map((w) => w.name);
+    const newName = (typeof customName === "string" && customName.trim())
+        ? customName.trim().slice(0, 40)
+        : makeUniqueWorldName(source.world.name, existingNames, " (コピー)");
+
+    const newWorldUid = generateWorldUid();
+    const now = Date.now();
+    const newWorldRecord = {
+        ...clonePlainData(source.world),
+        worldUid: newWorldUid,
+        name: newName,
+        createdAt: now,
+        savedAt: now,
+        chunkCount: source.chunks.length,
+        saveVersion: SAVE_FORMAT_VERSION
+    };
+
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction(["worlds", "world_chunks"], "readwrite");
+        const worldsStore = tx.objectStore("worlds");
+        const chunkStore = tx.objectStore("world_chunks");
+
+        worldsStore.put(newWorldRecord);
+
+        for (let i = 0; i < source.chunks.length; i++) {
+            const rec = source.chunks[i];
+            if (!rec || !Number.isFinite(Number(rec.chunkKey)) || !rec.payload) continue;
+            const dim = rec.dimension || DEFAULT_DIMENSION;
+            const cKey = Number(rec.chunkKey);
+            chunkStore.put({
+                id: makeWorldChunkId(newWorldUid, dim, cKey),
+                worldUid: newWorldUid,
+                dimension: dim,
+                chunkKey: cKey,
+                payload: clonePlainData(rec.payload)
+            });
+        }
+
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("ワールドの複製に失敗しました"));
+        tx.onabort = () => reject(tx.error || new Error("ワールドの複製が中断されました"));
+    });
+
+    return {
+        worldUid: newWorldUid,
+        name: newName,
+        chunkCount: source.chunks.length,
+        savedAt: now
+    };
+}
+
+/**
+ * 指定ワールドを全ディメンション込みの単一ファイル Blob としてエクスポートする
+ */
+export async function exportWorldToBlob(worldUid, options = {}) {
+    if (!worldUid) throw new Error("エクスポート元のワールドIDが指定されていません");
+    const { compress = true } = options;
+    const db = await getDB();
+
+    const source = await readWorldWithAllChunks(db, worldUid);
+    if (!source) throw new Error("エクスポート元のワールドが見つかりません");
+
+    const exportedChunks = [];
+    for (let i = 0; i < source.chunks.length; i++) {
+        const rec = source.chunks[i];
+        if (!rec || !Number.isFinite(Number(rec.chunkKey)) || !rec.payload) continue;
+
+        let payload = rec.payload;
+        // 旧形式チャンクが残っていた場合は v2 パレット＋RLE へ正規化してから書き出す
+        if (!(payload.v === 2 && Array.isArray(payload.palette) && payload.rle instanceof Uint16Array)) {
+            const decoded = decodeChunkPayload(payload);
+            if (!decoded) continue;
+            payload = encodeChunkPaletteRLE(decoded);
+        }
+
+        exportedChunks.push({
+            dimension: rec.dimension || DEFAULT_DIMENSION,
+            chunkKey: Number(rec.chunkKey),
+            v: SAVE_FORMAT_VERSION,
+            len: payload.len || TOTAL_CELLS,
+            palette: payload.palette,
+            rleB64: encodeUint16ToBase64(payload.rle)
+        });
+    }
+
+    const worldMeta = clonePlainData(source.world);
+    delete worldMeta.worldUid;
+
+    const exportPackage = {
+        format: WORLD_EXPORT_FORMAT,
+        exportVersion: WORLD_EXPORT_VERSION,
+        exportedAt: Date.now(),
+        world: {
+            ...worldMeta,
+            chunkCount: exportedChunks.length,
+            saveVersion: SAVE_FORMAT_VERSION
+        },
+        chunks: exportedChunks
+    };
+
+    const jsonText = JSON.stringify(exportPackage);
+    const out = compress
+        ? await compressTextGzipIfSupported(jsonText)
+        : {
+            blob: new Blob([jsonText], { type: "application/json" }),
+            compressed: false,
+            byteLength: new TextEncoder().encode(jsonText).byteLength
+        };
+
+    const safeBase = sanitizeExportFilename(source.world.name);
+    const ext = out.compressed ? ".mcjsworld" : ".mcjsworld.json";
+
+    return {
+        blob: out.blob,
+        filename: `${safeBase}${ext}`,
+        worldName: source.world.name || "新しい世界",
+        chunkCount: exportedChunks.length,
+        byteLength: out.byteLength,
+        compressed: out.compressed
+    };
+}
+
+/**
+ * エクスポート済みファイル (.mcjsworld / .mcjsworld.json) を新しいワールドとしてインポートする
+ */
+export async function importWorldFromFile(input, options = {}) {
+    const { customName = null } = options;
+    const rawText = await readImportInputAsText(input);
+
+    let parsed;
+    try {
+        parsed = JSON.parse(rawText);
+    } catch (_) {
+        throw new Error("ワールドファイルの JSON 解析に失敗しました");
+    }
+
+    if (!parsed || typeof parsed !== "object" || parsed.format !== WORLD_EXPORT_FORMAT) {
+        throw new Error("対応していないワールドファイル形式です");
+    }
+    if (!parsed.world || typeof parsed.world !== "object") {
+        throw new Error("ワールドのメタデータが見つかりません");
+    }
+    if (!Array.isArray(parsed.chunks)) {
+        throw new Error("チャンクデータ配列が見つかりません");
+    }
+
+    const restoredChunks = [];
+    for (let i = 0; i < parsed.chunks.length; i++) {
+        const ch = parsed.chunks[i];
+        if (!ch || typeof ch !== "object") continue;
+        const cKey = Number(ch.chunkKey);
+        if (!Number.isFinite(cKey)) continue;
+        if (!Array.isArray(ch.palette) || typeof ch.rleB64 !== "string") {
+            throw new Error(`チャンク #${i} のデータ形式が破損しています`);
+        }
+
+        const rle = decodeBase64ToUint16(ch.rleB64);
+        const dim = (typeof ch.dimension === "string" && ch.dimension) ? ch.dimension : DEFAULT_DIMENSION;
+        const len = (Number.isInteger(ch.len) && ch.len > 0 && ch.len <= TOTAL_CELLS) ? ch.len : TOTAL_CELLS;
+
+        restoredChunks.push({
+            dimension: dim,
+            chunkKey: cKey,
+            payload: {
+                v: SAVE_FORMAT_VERSION,
+                len,
+                palette: ch.palette.map((p) => String(p)),
+                rle
+            }
+        });
+    }
+
+    const db = await getDB();
+    const existingWorlds = await listWorlds();
+    const existingNames = existingWorlds.map((w) => w.name);
+
+    const rawName = (typeof customName === "string" && customName.trim())
+        ? customName.trim()
+        : (typeof parsed.world.name === "string" ? parsed.world.name.trim() : "インポートした世界");
+    const finalName = makeUniqueWorldName(rawName, existingNames, "");
+
+    const newWorldUid = generateWorldUid();
+    const now = Date.now();
+    const w = parsed.world;
+
+    const newWorldRecord = {
+        worldUid: newWorldUid,
+        name: finalName,
+        seed: w.seed ?? 0,
+        gameMode: normalizeSavedGameMode(
+            w.worldEntitiesState?.playerData?.playerGameType,
+            w.gameMode,
+            w.worldEntitiesState?.playerData?.gameMode
+        ),
+        dimension: (typeof w.dimension === "string" && w.dimension) ? w.dimension : DEFAULT_DIMENSION,
+        worldType: (typeof w.worldType === "string" && w.worldType) ? w.worldType : DEFAULT_WORLD_TYPE,
+        dimensionStates: w.dimensionStates ?? null,
+        pos: w.pos ?? null,
+        gameTime: Number.isFinite(w.gameTime) ? w.gameTime : 6000,
+        playerState: w.playerState ?? null,
+        simulationState: w.simulationState ?? null,
+        worldEntitiesState: w.worldEntitiesState ?? null,
+        createdAt: now,
+        savedAt: now,
+        chunkCount: restoredChunks.length,
+        saveVersion: SAVE_FORMAT_VERSION
+    };
+
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction(["worlds", "world_chunks"], "readwrite");
+        const worldsStore = tx.objectStore("worlds");
+        const chunkStore = tx.objectStore("world_chunks");
+
+        worldsStore.put(newWorldRecord);
+
+        for (let i = 0; i < restoredChunks.length; i++) {
+            const ch = restoredChunks[i];
+            chunkStore.put({
+                id: makeWorldChunkId(newWorldUid, ch.dimension, ch.chunkKey),
+                worldUid: newWorldUid,
+                dimension: ch.dimension,
+                chunkKey: ch.chunkKey,
+                payload: ch.payload
+            });
+        }
+
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("ワールドのインポート保存に失敗しました"));
+        tx.onabort = () => reject(tx.error || new Error("ワールドのインポート保存が中断されました"));
+    });
+
+    return {
+        worldUid: newWorldUid,
+        name: finalName,
+        chunkCount: restoredChunks.length,
+        savedAt: now
+    };
 }

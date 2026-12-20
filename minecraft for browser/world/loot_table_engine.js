@@ -554,12 +554,18 @@ export function createLootTableEngine(deps) {
             bid === BLOCK_TYPES.LAVA ||
             bid === BLOCK_TYPES.FIRE ||
             bid === BLOCK_TYPES.PISTON_HEAD ||
+            (BLOCK_TYPES.MOB_SPAWNER && bid === BLOCK_TYPES.MOB_SPAWNER) ||
+            (BLOCK_TYPES.END_PORTAL_FRAME && bid === BLOCK_TYPES.END_PORTAL_FRAME) ||
             (BLOCK_TYPES.NETHER_PORTAL && bid === BLOCK_TYPES.NETHER_PORTAL) ||
             (BLOCK_TYPES.END_PORTAL && bid === BLOCK_TYPES.END_PORTAL)
         ) {
             return [];
         }
-        if (bid === BLOCK_TYPES.GLASS || bid === BLOCK_TYPES.GLASS_PANE) {
+        if (
+            bid === BLOCK_TYPES.GLASS ||
+            bid === BLOCK_TYPES.GLASS_PANE ||
+            (BLOCK_TYPES.ICE && bid === BLOCK_TYPES.ICE)
+        ) {
             return silkTouch ? [{ blockId: bid, key: idToKey(bid), count: 1 }] : [];
         }
         const cfg = getBlockConfiguration(bid);

@@ -1343,6 +1343,17 @@ canvas,
     text-shadow: 1px 1px 0px #000;
 }
 
+.world-select-status {
+    width: min(92vw, 520px);
+    min-height: 18px;
+    margin: -6px 0 8px 0;
+    color: #ffff88;
+    font-size: 13px;
+    text-align: center;
+    text-shadow: 1px 1px 0px #000;
+    word-break: break-word;
+}
+
 .world-select-actions {
     display: flex;
     flex-direction: column;
@@ -1354,6 +1365,10 @@ canvas,
     width: 100%;
 }
 
+.world-btn-row .mc-button {
+    margin: 0;
+}
+
 .world-btn-row .mc-button.half {
     flex: 1;
     width: auto;
@@ -1363,7 +1378,25 @@ canvas,
 .world-btn-row .mc-button.third {
     flex: 1;
     width: auto;
-    font-size: 15px;
+    font-size: 14px;
+    padding: 0 4px;
+}
+
+@media (max-height: 560px) {
+    .world-list-box {
+        height: min(40vh, 210px);
+        margin-bottom: 10px;
+    }
+
+    .world-select-status {
+        margin: -4px 0 6px 0;
+        font-size: 12px;
+    }
+
+    .world-btn-row .mc-button {
+        height: 34px;
+        font-size: 13px;
+    }
 }
 
 .modal-backdrop {

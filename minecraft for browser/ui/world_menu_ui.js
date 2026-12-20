@@ -5,7 +5,10 @@ import {
     loadWorldData,
     listWorlds,
     renameWorld,
-    deleteWorld
+    deleteWorld,
+    duplicateWorld,
+    exportWorldToBlob,
+    importWorldFromFile
 } from '../world/save_manager.js';
 import {
     WORLD_TYPE_IDS,
@@ -71,8 +74,13 @@ export function createWorldMenuUI(deps) {
         seedInput: document.getElementById("world-seed"),
         btnConfigGameMode: document.getElementById("btn-config-gamemode"),
         btnConfigWorldType: document.getElementById("btn-config-worldtype"),
+        worldSelectStatus: document.getElementById("world-select-status"),
         btnPlaySelected: document.getElementById("btn-play-selected"),
         btnWorldCreateNew: document.getElementById("btn-world-create-new"),
+        btnDuplicateWorld: document.getElementById("btn-duplicate-world"),
+        btnExportWorld: document.getElementById("btn-export-world"),
+        btnImportWorld: document.getElementById("btn-import-world"),
+        worldImportInput: document.getElementById("world-import-input"),
         btnRenameWorld: document.getElementById("btn-rename-world"),
         btnDeleteWorld: document.getElementById("btn-delete-world"),
         btnWorldSelectBack: document.getElementById("btn-world-select-back"),
@@ -83,6 +91,7 @@ export function createWorldMenuUI(deps) {
     };
 
     let isLaunchingWorld = false;
+    let isBusyWorldAction = false;
     let configSelectedGameMode = GAME_MODES.CREATIVE;
     let configSelectedWorldType = WORLD_TYPE_IDS.DEFAULT;
     let configReturnTarget = "menu"; // "menu" | "world-select"
@@ -116,12 +125,24 @@ export function createWorldMenuUI(deps) {
         if (ui.config) ui.config.style.display = "flex";
     }
 
+    function setWorldSelectStatus(message = "", color = "#ffff88") {
+        if (!ui.worldSelectStatus) return;
+        ui.worldSelectStatus.textContent = message;
+        ui.worldSelectStatus.style.color = color;
+    }
+
     function updateWorldSelectButtons() {
         const hasSelection = !!selectedWorldUid && cachedWorldList.some((w) => w.worldUid === selectedWorldUid);
         if (!hasSelection) selectedWorldUid = null;
-        if (ui.btnPlaySelected) ui.btnPlaySelected.disabled = !hasSelection;
-        if (ui.btnRenameWorld) ui.btnRenameWorld.disabled = !hasSelection;
-        if (ui.btnDeleteWorld) ui.btnDeleteWorld.disabled = !hasSelection;
+        const locked = isBusyWorldAction || isLaunchingWorld;
+        if (ui.btnPlaySelected) ui.btnPlaySelected.disabled = locked || !hasSelection;
+        if (ui.btnWorldCreateNew) ui.btnWorldCreateNew.disabled = locked;
+        if (ui.btnDuplicateWorld) ui.btnDuplicateWorld.disabled = locked || !hasSelection;
+        if (ui.btnExportWorld) ui.btnExportWorld.disabled = locked || !hasSelection;
+        if (ui.btnImportWorld) ui.btnImportWorld.disabled = locked;
+        if (ui.btnRenameWorld) ui.btnRenameWorld.disabled = locked || !hasSelection;
+        if (ui.btnDeleteWorld) ui.btnDeleteWorld.disabled = locked || !hasSelection;
+        if (ui.btnWorldSelectBack) ui.btnWorldSelectBack.disabled = locked;
     }
 
     function renderWorldListUI() {
@@ -131,7 +152,7 @@ export function createWorldMenuUI(deps) {
         if (cachedWorldList.length === 0) {
             const emptyEl = document.createElement("div");
             emptyEl.className = "world-list-empty";
-            emptyEl.textContent = "保存された世界はまだありません。「新しい世界を作成」から始められます。";
+            emptyEl.textContent = "保存された世界はまだありません。「新しい世界を作成」または「インポート」から始められます。";
             ui.worldList.appendChild(emptyEl);
             updateWorldSelectButtons();
             return;
@@ -193,6 +214,7 @@ export function createWorldMenuUI(deps) {
         if (ui.menu) ui.menu.style.display = "none";
         if (ui.config) ui.config.style.display = "none";
         if (ui.worldSelect) ui.worldSelect.style.display = "flex";
+        setWorldSelectStatus("");
         if (ui.worldList) {
             ui.worldList.innerHTML = '<div class="world-list-empty">読み込み中...</div>';
         }
@@ -241,20 +263,119 @@ export function createWorldMenuUI(deps) {
     }
 
     async function deleteSelectedWorld() {
-        if (!selectedWorldUid) return;
+        if (!selectedWorldUid || isBusyWorldAction) return;
         const target = cachedWorldList.find((w) => w.worldUid === selectedWorldUid);
         if (!target) return;
 
         const ok = confirm(`ワールド「${target.name}」を完全に削除しますか？\nこの操作は取り消せません。`);
         if (!ok) return;
 
+        isBusyWorldAction = true;
+        updateWorldSelectButtons();
+        setWorldSelectStatus(`「${target.name}」を削除中...`, "#ffaa88");
+
         try {
             await deleteWorld(selectedWorldUid);
             selectedWorldUid = null;
             await refreshWorldList();
+            setWorldSelectStatus(`「${target.name}」を削除しました`, "#aaffaa");
         } catch (error) {
             console.error("ワールドの削除に失敗しました:", error);
+            setWorldSelectStatus("ワールドの削除に失敗しました", "#ff8888");
             alert("ワールドの削除に失敗しました。");
+        } finally {
+            isBusyWorldAction = false;
+            updateWorldSelectButtons();
+        }
+    }
+
+    async function duplicateSelectedWorld() {
+        if (!selectedWorldUid || isBusyWorldAction) return;
+        const target = cachedWorldList.find((w) => w.worldUid === selectedWorldUid);
+        if (!target) return;
+
+        isBusyWorldAction = true;
+        updateWorldSelectButtons();
+        setWorldSelectStatus(`「${target.name}」を複製中...`, "#ffff88");
+
+        try {
+            const copied = await duplicateWorld(selectedWorldUid);
+            selectedWorldUid = copied.worldUid;
+            await refreshWorldList();
+            if (ui.worldList) ui.worldList.scrollTop = 0;
+            setWorldSelectStatus(
+                `「${copied.name}」を作成しました (${copied.chunkCount} チャンク)`,
+                "#88ff88"
+            );
+        } catch (error) {
+            console.error("ワールドの複製に失敗しました:", error);
+            setWorldSelectStatus("ワールドの複製に失敗しました", "#ff8888");
+            alert(`ワールドの複製に失敗しました。\n${error?.message || ""}`);
+        } finally {
+            isBusyWorldAction = false;
+            updateWorldSelectButtons();
+        }
+    }
+
+    async function exportSelectedWorld() {
+        if (!selectedWorldUid || isBusyWorldAction) return;
+        const target = cachedWorldList.find((w) => w.worldUid === selectedWorldUid);
+        if (!target) return;
+
+        isBusyWorldAction = true;
+        updateWorldSelectButtons();
+        setWorldSelectStatus(`「${target.name}」をエクスポート中...`, "#ffff88");
+
+        try {
+            const exported = await exportWorldToBlob(selectedWorldUid);
+            const url = URL.createObjectURL(exported.blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = exported.filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            // Safari / モバイルブラウザでのダウンロード中断を防ぐため遅延解放
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+            const sizeKB = (exported.byteLength / 1024).toFixed(1);
+            setWorldSelectStatus(
+                `「${exported.filename}」を出力しました (${sizeKB} KB / ${exported.chunkCount} チャンク)`,
+                "#88ddff"
+            );
+        } catch (error) {
+            console.error("ワールドのエクスポートに失敗しました:", error);
+            setWorldSelectStatus("エクスポートに失敗しました", "#ff8888");
+            alert(`ワールドのエクスポートに失敗しました。\n${error?.message || ""}`);
+        } finally {
+            isBusyWorldAction = false;
+            updateWorldSelectButtons();
+        }
+    }
+
+    async function importWorldFile(file) {
+        if (!file || isBusyWorldAction) return;
+
+        isBusyWorldAction = true;
+        updateWorldSelectButtons();
+        setWorldSelectStatus(`「${file.name}」をインポート中...`, "#ffff88");
+
+        try {
+            const imported = await importWorldFromFile(file);
+            selectedWorldUid = imported.worldUid;
+            await refreshWorldList();
+            if (ui.worldList) ui.worldList.scrollTop = 0;
+            setWorldSelectStatus(
+                `「${imported.name}」をインポートしました (${imported.chunkCount} チャンク)`,
+                "#88ff88"
+            );
+        } catch (error) {
+            console.error("ワールドのインポートに失敗しました:", error);
+            setWorldSelectStatus("インポートに失敗しました", "#ff8888");
+            alert(`ワールドのインポートに失敗しました。\n${error?.message || "ファイル形式を確認してください。"}`);
+        } finally {
+            isBusyWorldAction = false;
+            updateWorldSelectButtons();
         }
     }
 
@@ -376,6 +497,24 @@ export function createWorldMenuUI(deps) {
             ui.btnWorldSelectBack.onclick = () => {
                 if (ui.worldSelect) ui.worldSelect.style.display = "none";
                 if (ui.menu) ui.menu.style.display = "flex";
+            };
+        }
+        if (ui.btnDuplicateWorld) ui.btnDuplicateWorld.onclick = duplicateSelectedWorld;
+        if (ui.btnExportWorld) ui.btnExportWorld.onclick = exportSelectedWorld;
+        if (ui.btnImportWorld) {
+            ui.btnImportWorld.onclick = () => {
+                if (isBusyWorldAction || isLaunchingWorld || !ui.worldImportInput) return;
+                ui.worldImportInput.value = "";
+                ui.worldImportInput.click();
+            };
+        }
+        if (ui.worldImportInput) {
+            ui.worldImportInput.onchange = async (e) => {
+                const file = e.target && e.target.files ? e.target.files[0] : null;
+                e.target.value = "";
+                if (file) {
+                    await importWorldFile(file);
+                }
             };
         }
         if (ui.btnRenameWorld) ui.btnRenameWorld.onclick = openRenameModal;

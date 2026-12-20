@@ -1419,6 +1419,7 @@ export function createChunkWorkerPools(deps) {
                     }
                     if (!changedAny) continue;
 
+                    invalidateSparseRelay(u.key);
                     if (typeof invalidateVoxelReadCache === "function") invalidateVoxelReadCache(u.key);
                     if (typeof bumpChunkEditVersion === "function") bumpChunkEditVersion(u.key);
                     ChunkSaveManager._markByKey(u.key, u.minY);

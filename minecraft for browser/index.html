@@ -193,6 +193,7 @@
       <h2 class="mc-title" style="font-size: 32px; margin-bottom: 14px;">世界を選択</h2>
 
       <div id="world-list" class="world-list-box"></div>
+      <div id="world-select-status" class="world-select-status" aria-live="polite"></div>
 
       <div class="world-select-actions">
         <div class="mc-button-row world-btn-row">
@@ -200,11 +201,17 @@
           <button id="btn-world-create-new" class="mc-button half">新しい世界を作成</button>
         </div>
         <div class="mc-button-row world-btn-row">
+          <button id="btn-duplicate-world" class="mc-button third" disabled>複製</button>
+          <button id="btn-export-world" class="mc-button third" disabled>エクスポート</button>
+          <button id="btn-import-world" class="mc-button third">インポート</button>
+        </div>
+        <div class="mc-button-row world-btn-row">
           <button id="btn-rename-world" class="mc-button third" disabled>名前を変更</button>
           <button id="btn-delete-world" class="mc-button third" disabled>削除</button>
           <button id="btn-world-select-back" class="mc-button third">戻る</button>
         </div>
       </div>
+      <input type="file" id="world-import-input" style="display:none;">
     </div>
 
     <div id="world-rename-modal" class="overlay-screen modal-backdrop" style="display:none;">

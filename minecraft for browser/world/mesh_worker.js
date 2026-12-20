@@ -625,6 +625,7 @@ function buildChunkInWorker(msg) {
         let translucentPayload = null;
         let waterPayload = null;
         const accumulateMerged = mergeFar && sy >= MERGE_SURFACE_START_SY;
+        const cullFarUnderground = accumulateMerged && !(biomeIds && (biomeIds[0] === 9 || biomeIds[0] === 10));
 
         if (hasAnyGreedy || hasAnySnow || hasAnyLiquid || rotLogCount > 0 || bakedCount > 0 || (!skipPlants && crossCount > 0)) {
             const vertsBeforeSec = accumulateMerged ? countUsedBatchVerts() : 0;
@@ -977,7 +978,7 @@ function buildChunkInWorker(msg) {
                             const myCs = (fl & FLAG_CULL_SAME);
 
                             const showUp = !upBlocked && shouldShowFace(myType, myOp, myCs, upRaw, x, y + 1, z);
-                            const showDn = (!accumulateMerged || y > 62) && !dnBlocked && shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z);
+                            const showDn = (!cullFarUnderground || y > 62) && !dnBlocked && shouldShowFace(myType, myOp, myCs, dnRaw, x, y - 1, z);
                             if (!showUp && !showDn) continue;
 
                             const cellIdx = rowOff | x;
@@ -992,7 +993,7 @@ function buildChunkInWorker(msg) {
 
                             if (showUp) {
                                 const upLight = (y < H_MAX) ? lightMap[vIdx + 1] : 0xF0;
-                                if (!accumulateMerged || y >= 62 || upLight !== 0 || (rawFlags[upRaw] & FLAG_LIQUID) !== 0) {
+                                if (!cullFarUnderground || y >= 62 || upLight !== 0 || (rawFlags[upRaw] & FLAG_LIQUID) !== 0) {
                                     const mId = matTable[matBase + 2];
                                     if (mId > 0) {
                                         const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1078,7 +1079,7 @@ function buildChunkInWorker(msg) {
 
                             if (showPx) {
                                 const pxLight = (x < 15) ? lightMap[vIdx + STRIDE_X] : getLightPadded(16, y, z);
-                                if (!accumulateMerged || y >= 62 || pxLight !== 0 || (rawFlags[pxRaw] & FLAG_LIQUID) !== 0) {
+                                if (!cullFarUnderground || y >= 62 || pxLight !== 0 || (rawFlags[pxRaw] & FLAG_LIQUID) !== 0) {
                                     const mId = matTable[matBase + 0];
                                     if (mId > 0) {
                                         const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1096,7 +1097,7 @@ function buildChunkInWorker(msg) {
 
                             if (showNx) {
                                 const nxLight = (x > 0) ? lightMap[vIdx - STRIDE_X] : getLightPadded(-1, y, z);
-                                if (!accumulateMerged || y >= 62 || nxLight !== 0 || (rawFlags[nxRaw] & FLAG_LIQUID) !== 0) {
+                                if (!cullFarUnderground || y >= 62 || nxLight !== 0 || (rawFlags[nxRaw] & FLAG_LIQUID) !== 0) {
                                     const mId = matTable[matBase + 1];
                                     if (mId > 0) {
                                         const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1165,7 +1166,7 @@ function buildChunkInWorker(msg) {
 
                             if (showPz) {
                                 const pzLight = (z < 15) ? lightMap[vIdx + STRIDE_Z] : getLightPadded(x, y, 16);
-                                if (!accumulateMerged || y >= 62 || pzLight !== 0 || (rawFlags[pzRaw] & FLAG_LIQUID) !== 0) {
+                                if (!cullFarUnderground || y >= 62 || pzLight !== 0 || (rawFlags[pzRaw] & FLAG_LIQUID) !== 0) {
                                     const mId = matTable[matBase + 4];
                                     if (mId > 0) {
                                         const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
@@ -1183,7 +1184,7 @@ function buildChunkInWorker(msg) {
 
                             if (showNz) {
                                 const nzLight = (z > 0) ? lightMap[vIdx - STRIDE_Z] : getLightPadded(x, y, -1);
-                                if (!accumulateMerged || y >= 62 || nzLight !== 0 || (rawFlags[nzRaw] & FLAG_LIQUID) !== 0) {
+                                if (!cullFarUnderground || y >= 62 || nzLight !== 0 || (rawFlags[nzRaw] & FLAG_LIQUID) !== 0) {
                                     const mId = matTable[matBase + 5];
                                     if (mId > 0) {
                                         const bShift = matBiomeMode[mId] > 0 ? cellBiomeShift : 0;
