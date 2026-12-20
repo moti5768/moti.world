@@ -146,8 +146,18 @@ export function createEntityManager(deps) {
         getStrongholdTarget = null,
         getFireAnimationTexture = null,
         spawnEffectParticle = null,
-        getSpawners = null
+        getSpawners = null,
+        getSoundEngine = null
     } = deps;
+
+    const playSfx = (eventId, opts = null) => {
+        const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (se) se.play(eventId, opts);
+    };
+    const playMobSfx = (mobType, action, x, y, z, extra = null) => {
+        const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (se) se.playMobSound(mobType, action, x, y, z, extra);
+    };
 
     const entities = [];
     const projectiles = [];
@@ -545,6 +555,7 @@ export function createEntityManager(deps) {
         mesh.rotation.y = Math.atan2(vx, vz);
         mesh.rotation.x = -Math.atan2(vy, Math.hypot(vx, vz));
         scene.add(mesh);
+        playSfx("entity.arrow.shoot", { x: ox, y: oy, z: oz });
 
         projectiles.push({
             ownerUuid: shooter.uuid,
@@ -1149,6 +1160,7 @@ export function createEntityManager(deps) {
                     pr.inGround = true;
                     pr.shakeTime = 7;
                     pr.prevShakeTime = 7;
+                    playSfx("entity.arrow.hit", { x: pr.x, y: pr.y, z: pr.z });
                     if (typeof onProjectileTouchBlock === "function") {
                         onProjectileTouchBlock(Math.floor(pr.x), Math.floor(pr.y), Math.floor(pr.z));
                     }
@@ -1213,6 +1225,7 @@ export function createEntityManager(deps) {
                                         knockback: 0.45 + Math.min(0.35, curSpeed * 0.12) + (pr.punchLevel || 0) * 0.45,
                                         fireTicks: pr.flameLevel > 0 ? 100 : 0
                                     });
+                                    playSfx(pr.isPlayerArrow ? "entity.arrow.hit_player" : "entity.arrow.hit", { x: ent.x, y: ent.y + 0.5, z: ent.z });
                                     removeProjectileAt(i);
                                     hitMob = true;
                                     hitSomething = true;
@@ -1533,6 +1546,8 @@ export function createEntityManager(deps) {
             inLoveTicks: 0,
             breedCooldown: (saved && Number.isFinite(saved.breedCooldown)) ? Math.max(0, saved.breedCooldown | 0) : 0,
             noActionTime: 0,
+            ambientSoundTimer: 80 + ((Math.random() * 140) | 0),
+            stepDistAccum: 0,
             ridingMinecart: false,
             mountCooldown: 0,
             chunkActive: true,
@@ -1727,13 +1742,16 @@ export function createEntityManager(deps) {
             }
         }
 
+        const voicePitch = ent.isBaby ? 1.5 : 1.0;
         if (ent.health <= 0) {
             ent.diedOnFire = (ent.fireTicks > 0);
             ent.deathTime = 1;
             ent.prevDeathTime = 0;
             ent.fireTicks = 0;
+            playMobSfx(ent.type, "death", ent.x, ent.y + ent.def.height * 0.5, ent.z, { pitch: voicePitch });
             return true;
         }
+        playMobSfx(ent.type, "hurt", ent.x, ent.y + ent.def.height * 0.5, ent.z, { pitch: voicePitch });
 
         if (ent.def.fleeOnHurt) {
             ent.panicTicks = 60 + ((Math.random() * 40) | 0);
@@ -1861,6 +1879,7 @@ export function createEntityManager(deps) {
         ent._lastTintState = -1;
         const woolKey = (SHEEP_COLORS[ent.woolColor] || SHEEP_COLORS[0]).woolKey;
         const dropCount = 1 + ((Math.random() * 3) | 0);
+        playSfx("entity.sheep.shear", { x: ent.x, y: ent.y + 0.6, z: ent.z });
         if (typeof onMobDrop === "function") {
             onMobDrop(woolKey, Math.floor(ent.x), Math.floor(ent.y + 0.5), Math.floor(ent.z), dropCount);
         }
@@ -1890,6 +1909,7 @@ export function createEntityManager(deps) {
             ent.ignited = true;
             ent.swelling = true;
             ent.path = null;
+            playMobSfx(ent.type, "primed", ent.x, ent.y + 0.8, ent.z);
             return { handled: true, action: "ignite_creeper", toolWear: 1, consumeItem: false };
         }
 
@@ -4548,10 +4568,26 @@ export function createEntityManager(deps) {
                 continue;
             }
 
+            // モブの定期鳴き声 (Java Edition Mob#playAmbientSound 準拠: 平均4〜11秒間隔)
+            if (ent.deathTime === 0) {
+                ent.ambientSoundTimer--;
+                if (ent.ambientSoundTimer <= 0) {
+                    ent.ambientSoundTimer = 80 + ((Math.random() * 140) | 0);
+                    if (distSqFromPlayer <= 256.0) {
+                        playMobSfx(ent.type, "ambient", ent.x, ent.y + ent.def.height * 0.5, ent.z, {
+                            pitch: ent.isBaby ? 1.5 : 1.0
+                        });
+                    }
+                }
+            }
+
             // クリーパー起爆カウント＆爆発発火 (Java Edition Creeper#tick 準拠)
             if (ent.def.aiType === "creeper" && ent.deathTime === 0) {
                 const fuseMax = ent.def.fuseTicks || 30;
                 if (ent.swelling) {
+                    if (ent.swell === 0) {
+                        playMobSfx(ent.type, "primed", ent.x, ent.y + 0.8, ent.z);
+                    }
                     ent.swell++;
                     if ((ent.swell % 3) === 0 && typeof spawnEffectParticle === "function") {
                         spawnEffectParticle(
@@ -4586,6 +4622,7 @@ export function createEntityManager(deps) {
                     ent.eggLayTimer--;
                     if (ent.eggLayTimer <= 0) {
                         ent.eggLayTimer = 6000 + ((Math.random() * 6000) | 0);
+                        playMobSfx(ent.type, "egg", ent.x, ent.y + 0.3, ent.z);
                         if (typeof onMobDrop === "function") {
                             onMobDrop("EGG", Math.floor(ent.x), Math.floor(ent.y), Math.floor(ent.z), 1);
                         }
@@ -4596,6 +4633,13 @@ export function createEntityManager(deps) {
             // Minecraft Java Edition LivingEntity#calculateEntityAnimation 完全準拠
             if (ent.deathTime === 0 && !ent.ridingMinecart) {
                 const distXZ = Math.hypot(ent.x - ent.prevX, ent.z - ent.prevZ);
+                if (distXZ > 0.01 && ent.onGround && distSqFromPlayer <= 196.0) {
+                    ent.stepDistAccum += distXZ;
+                    if (ent.stepDistAccum >= 1.6) {
+                        ent.stepDistAccum = 0;
+                        playMobSfx(ent.type, "step", ent.x, ent.y, ent.z);
+                    }
+                }
                 let targetAmount = distXZ * 4.0;
                 if (targetAmount > 1.0) targetAmount = 1.0;
                 ent.limbSwingAmount += (targetAmount - ent.limbSwingAmount) * 0.4;

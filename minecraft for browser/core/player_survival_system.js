@@ -63,7 +63,8 @@ export function createPlayerSurvivalSystem(deps) {
         resolveItemNameToBlockId = null,
         getItemEntityManager = null,
         onSpawnXpOrbs = null,
-        getRenderer = null
+        getRenderer = null,
+        getSoundEngine = null
     } = deps;
 
     const _camDir = new THREE.Vector3();
@@ -215,10 +216,13 @@ export function createPlayerSurvivalSystem(deps) {
             }
         );
         if (fired) {
+            const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+            if (se) se.play("entity.arrow.shoot", { pitch: 1.0 / (Math.random() * 0.4 + 1.2) + power * 0.5 });
             if (pd.data.gameMode === survivalMode && invUI) {
                 const wearRes = invUI.damageSelectedTool(1);
                 if (wearRes && wearRes.broken) {
                     addChatMessage("bow が壊れました", "#ffaa55");
+                    if (se) se.play("entity.item.break");
                 }
             }
         }
@@ -370,6 +374,9 @@ export function createPlayerSurvivalSystem(deps) {
 
         d.foodLevel = Math.min(20, (d.foodLevel | 0) + nutrition);
         d.foodSaturationLevel = Math.min(d.foodLevel, d.foodSaturationLevel + satAdd);
+        const seBurp = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (seBurp) seBurp.play("entity.player.burp");
+        d.foodSaturationLevel = Math.min(d.foodLevel, d.foodSaturationLevel + satAdd);
 
         if (cfg.isGoldenApple === true) {
             // Java Edition 準拠: 金のリンゴ完食で再生 II (5秒 = 100 ticks、25 ticksごとに HP+1)
@@ -408,6 +415,8 @@ export function createPlayerSurvivalSystem(deps) {
         eatState.particleTimer -= delta;
         if (eatState.particleTimer <= 0) {
             eatState.particleTimer = 0.22;
+            const seEat = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+            if (seEat) seEat.play("entity.generic.eat");
             camera.getWorldDirection(_camDir);
             spawnEffectParticle(
                 "smoke",

@@ -120,6 +120,14 @@ function finishMovingBlockBatch(blocks, skipNotify = false) {
         const mb = finalized[i];
         const movedId = getRawBlockId(mb.movedRaw);
         const isPiston = mb.isSourcePiston || isPistonId(movedId);
+        // Java Edition 1.11+ BlockObserver#onBlockAdded 準拠:
+        // 周囲通知より先に onBlockAdded を実行し、powered=true のまま到着したオブザーバーの誤出力を防ぐ
+        if (!mb.isSourcePiston && BLOCK_TYPES.OBSERVER && movedId === BLOCK_TYPES.OBSERVER) {
+            const engine = _deps.getEngine ? _deps.getEngine() : null;
+            if (engine && typeof engine.scheduleObserverPulse === "function") {
+                engine.scheduleObserverPulse(mb.x, mb.y, mb.z);
+            }
+        }
         // Java Edition 1.10 TileEntityPiston#update() 完全準拠:
         // 1. setBlockState 内の BlockPistonBase#onBlockAdded 相当（到着したピストン自身を周囲通知より先に評価）
         if (isPiston) {
@@ -132,14 +140,6 @@ function finishMovingBlockBatch(blocks, skipNotify = false) {
         // 3. TileEntityPiston#update() 末尾の notifyBlockOfStateChange(pos) 相当（周囲更新後の再確認）
         if (isPiston) {
             checkPistonIfExtend(mb.x, mb.y, mb.z);
-        }
-        // 4. Java Edition 1.11+ BlockObserver#onBlockAdded 準拠:
-        //    ピストンで運ばれて到着したオブザーバーは 2gt 後にパルス発火（フライングマシン対応）
-        if (!mb.isSourcePiston && BLOCK_TYPES.OBSERVER && movedId === BLOCK_TYPES.OBSERVER) {
-            const engine = _deps.getEngine ? _deps.getEngine() : null;
-            if (engine && typeof engine.scheduleObserverPulse === "function") {
-                engine.scheduleObserverPulse(mb.x, mb.y, mb.z);
-            }
         }
     }
 }
@@ -537,8 +537,10 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
         getBlockStateProp(BLOCK_TYPES.PISTON_HEAD, getRawLocalState(oldHeadRaw), "facing") === facingName
     );
 
+    // Java Edition 1.10.2 BlockPistonBase#eventReceived(id=1) 完全準拠:
+    // 本体(x,y,z)を 2gt の B36 としてロックし、空引き時のヘッド跡地(hx,hy,hz)は 0gt で即 AIR にする
     setBlock(x, y, z, retBaseRaw, SILENT_WRITE);
-    registerMovingBlock(x, y, z, retBaseRaw, oldBaseRaw, -dx, -dy, -dz, false, true, false, null, selfKey);
+    registerMovingBlock(x, y, z, retBaseRaw, BLOCK_TYPES.SKY, -dx, -dy, -dz, false, true, false, null, selfKey);
 
     let animatedBlocks = [];
     let vacated = [];
@@ -586,7 +588,7 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
         // Java Edition 1.10.2 準拠の通知順:
         // 1. 本体 B36 化通知 -> 2. 2マス先ブロックの即確定＆通知 -> 3. ヘッド空気化＆通知
         if (typeof notifyBlock === "function") {
-            notifyBlock(x, y, z, oldBaseRaw, retBaseRaw);
+            notifyBlock(x, y, z, oldBaseRaw, BLOCK_TYPES.SKY, true);
         }
         finishMovingBlock(spitKey, false);
         if (hasOwnHead) {
@@ -606,7 +608,7 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
     }
 
     if (typeof notifyBlock === "function") {
-        notifyBlock(x, y, z, oldBaseRaw, retBaseRaw);
+        notifyBlock(x, y, z, oldBaseRaw, BLOCK_TYPES.SKY, true);
         for (let i = destroyedList.length - 1; i >= 0; i--) {
             const d = destroyedList[i];
             notifyBlock(d.x, d.y, d.z, d.raw, BLOCK_TYPES.SKY);
@@ -626,6 +628,9 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
 }
 
 function executeBlockEvent(x, y, z, action, expectedFacingIdx) {
+    if (action === ACTION_CONTRACT || action === ACTION_DROP) {
+        _pendingContractKeys.delete(pistonCoordKey(x, y, z));
+    }
     const { getRaw, setBlock, notifyBlock, getEngine } = _deps;
     if (!getRaw || !setBlock || isCoordInTransit(x, y, z)) return;
 

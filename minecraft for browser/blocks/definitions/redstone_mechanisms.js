@@ -382,12 +382,12 @@ defineBlocks({
         requiresTool: true,
         minToolTier: 0,
         onShapeUpdate: ({ blockId, state, dx, dy, dz, hasScheduled, scheduleTick }) => {
-            // 顔(facing)方向のブロック状態変化(PP)のみ検知し、2gt 後に 2gt パルスを予約
+            // 顔(facing)方向のブロック状態変化(PP)のみ検知し、2gt 後に 2gt パルスを予約（Java版優先度 0）
             if (getBlockStateProp(blockId, state, "powered")) return;
             const v = DIRECTION_VECTORS[getBlockStateProp(blockId, state, "facing")];
             if (!v || dx !== v.dx || dy !== v.dy || dz !== v.dz) return;
             if (typeof hasScheduled === "function" && hasScheduled("redstone_device")) return;
-            scheduleTick(2, "redstone_device", -1, 0);
+            scheduleTick(2, "redstone_device", 0, 0);
         }
     },
     NOTE_BLOCK: {

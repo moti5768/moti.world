@@ -3674,7 +3674,7 @@ function notifyNeighborsPP(fx, fy, fz, oldRaw, newRaw) {
                 return typeof TickScheduler.hasScheduled === "function"
                     && TickScheduler.hasScheduled(nx, ny, nz, type);
             };
-            _ppUpdateCtx.scheduleTick = (delay, type = "redstone_device", priority = -1, payload = 0) => {
+            _ppUpdateCtx.scheduleTick = (delay, type = "redstone_device", priority = 0, payload = 0) => {
                 TickScheduler.schedule(nx, ny, nz, delay, type, priority, payload);
             };
             nCfg.onShapeUpdate(_ppUpdateCtx);
@@ -3894,7 +3894,7 @@ function notifyWorldBlockChanged(wx, wy, wz, oldRaw = 0, newRaw = null, forcePP 
         : _getWorldRawLoaded(bx, by, bz);
     if (currentRaw < 0) return;
 
-    const prevMasked = oldRaw & 0xFFFF;
+    const prevMasked = (oldRaw === B36_PP_MARKER) ? B36_PP_MARKER : (oldRaw & 0xFFFF);
     if (forcePP || prevMasked !== currentRaw) {
         requestBlockSectionUpdate(bx, by, bz);
         notifyNeighborsPP(bx, by, bz, prevMasked, forcePP ? B36_PP_MARKER : currentRaw);
@@ -4137,6 +4137,7 @@ const SurvivalSystem = createPlayerSurvivalSystem({
     keyToId,
     resolveItemNameToBlockId: (name) => LootTableEngine.resolveItemNameToBlockId(name),
     getItemEntityManager: () => ItemEntityManager,
+    getSoundEngine: () => SoundEngine,
     onSpawnXpOrbs: (x, y, z, xp) => XpOrbManager.spawn(x, y, z, xp),
     getRenderer: () => renderer
 });
@@ -4169,7 +4170,8 @@ const ExplosionEngine = createExplosionEngine({
     getEntityManager: () => EntityManager,
     getPlayer: () => player,
     damagePlayerFromMob,
-    spawnEffectParticle
+    spawnEffectParticle,
+    getSoundEngine: () => SoundEngine
 });
 
 const igniteTntBlock = ExplosionEngine.igniteTntBlock;
@@ -4835,7 +4837,8 @@ const EntityManager = createEntityManager({
     isThundering: () => WeatherSystem.isThundering(),
     getFireAnimationTexture: getSharedFireAnimationTexture,
     spawnEffectParticle,
-    getSpawners: () => (BlockEntityManager ? BlockEntityManager.getSpawners() : null)
+    getSpawners: () => (BlockEntityManager ? BlockEntityManager.getSpawners() : null),
+    getSoundEngine: () => SoundEngine
 });
 
 const FallingBlockManager = createFallingBlockManager({

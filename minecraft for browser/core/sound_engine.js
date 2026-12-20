@@ -366,7 +366,8 @@ export function createSoundEngine(deps = {}) {
      * モブの鳴き声・被弾・死亡・足音を再生
      */
     function playMobSound(mobType, action, x, y, z, extra = null) {
-        const entry = MOB_SOUND_MAP[mobType];
+        const cleanType = String(mobType || "").replace(/^minecraft:/i, "").toLowerCase();
+        const entry = MOB_SOUND_MAP[cleanType];
         if (!entry || !entry[action]) return false;
         return play(entry[action], {
             x, y, z,

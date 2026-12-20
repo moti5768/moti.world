@@ -1256,8 +1256,8 @@ export function createRedstoneEngine(deps) {
                 setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "powered", false)));
                 resolveFromOrigin(x, y, z, raw);
             } else {
-                // 先に2gt後の消灯を予約してから点灯＆PP通知を飛ばし、顔合わせクロックのFIFO順序を保証
-                tickScheduler.schedule(x, y, z, 2, "redstone_device", -1, 0);
+                // 先に2gt後の消灯を予約してから点灯＆PP通知を飛ばし、顔合わせクロックのFIFO順序を保証（Java版優先度 0）
+                tickScheduler.schedule(x, y, z, 2, "redstone_device", 0, 0);
                 setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "powered", true)));
                 resolveFromOrigin(x, y, z, raw);
             }
@@ -1361,8 +1361,15 @@ export function createRedstoneEngine(deps) {
             const id = getRawBlockId(raw);
             const cfg = blockConfigFastArray[id];
             if (!cfg || cfg.redstoneRole !== "observer") return;
+            const meta = getRawLocalState(raw);
+            // Java Edition BlockObserver#onBlockAdded 準拠:
+            // powered=true のままピストンで運ばれて到着した場合は即座に消灯してから新規 2gt パルスを予約
+            if (getBlockStateProp(id, meta, "powered")) {
+                setBlockFromWorldTick(bx, by, bz, packRawBlock(id, setBlockStateProp(id, meta, "powered", false)));
+                resolveFromOrigin(bx, by, bz, raw);
+            }
             if (!isDeviceScheduled(bx, by, bz)) {
-                tickScheduler.schedule(bx, by, bz, 2, "redstone_device", -1, 0);
+                tickScheduler.schedule(bx, by, bz, 2, "redstone_device", 0, 0);
             }
         },
         evaluateDevice,

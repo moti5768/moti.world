@@ -53,7 +53,8 @@ export function createExplosionEngine(deps) {
         getEntityManager,
         getPlayer,
         damagePlayerFromMob,
-        spawnEffectParticle
+        spawnEffectParticle,
+        getSoundEngine = null
     } = deps;
 
     function getBlastResistance(bid) {
@@ -84,6 +85,8 @@ export function createExplosionEngine(deps) {
         if (!setWorldBlock(bx, by, bz, blockTypes.SKY)) return false;
         const fbm = getFallingBlockManager();
         if (fbm) fbm.spawnPrimedTnt(bx, by, bz, fuseTicks);
+        const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (se) se.play("entity.tnt.primed", { x: bx + 0.5, y: by + 0.5, z: bz + 0.5 });
         return true;
     }
 
@@ -97,6 +100,8 @@ export function createExplosionEngine(deps) {
 
     function triggerExplosion(ex, ey, ez, power, sourceName) {
         const radius = Math.max(1.5, power || 3.0);
+        const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (se) se.play("entity.generic.explode", { x: ex, y: ey, z: ez });
 
         // 1. 事前計算済み 1,352 本レイキャスト（3重ループ・Math.hypot・一時オブジェクト生成ゼロ）
         _destroyVisited.clear();
