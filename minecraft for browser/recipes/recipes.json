@@ -5,7 +5,8 @@
             "prefix": "WOODEN",
             "material": [
                 "PLANKS_OAK",
-                "PLANKS_BIRCH"
+                "PLANKS_BIRCH",
+                "PLANKS_SPRUCE"
             ]
         },
         {
@@ -62,7 +63,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ]
             },
             "result": {
@@ -80,7 +82,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ]
             },
             "result": {
@@ -145,7 +148,8 @@
             "ingredients": [
                 [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ]
             ],
             "result": {
@@ -173,7 +177,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ]
             },
             "result": {
@@ -261,7 +266,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ]
             },
             "result": {
@@ -296,7 +302,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ]
             },
             "result": {
@@ -314,7 +321,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ]
             },
             "result": {
@@ -547,7 +555,10 @@
             ],
             "key": {
                 "T": "REDSTONE_TORCH",
-                "Q": "GLASS",
+                "Q": [
+                    "QUARTZ",
+                    "GLASS"
+                ],
                 "S": "STONE"
             },
             "result": {
@@ -566,7 +577,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ],
                 "C": "COBBLE_STONE",
                 "I": "IRON_INGOT",
@@ -607,7 +619,10 @@
             "key": {
                 "C": "COBBLE_STONE",
                 "R": "REDSTONE_WIRE",
-                "G": "GLASS"
+                "G": [
+                    "QUARTZ",
+                    "GLASS"
+                ]
             },
             "result": {
                 "key": "OBSERVER",
@@ -767,7 +782,7 @@
                 "LAPIS_BLOCK"
             ],
             "result": {
-                "key": "BLUE_DYE",
+                "key": "LAPIS_LAZULI",
                 "count": 9
             }
         },
@@ -1036,7 +1051,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ]
             },
             "result": {
@@ -1124,7 +1140,8 @@
             "key": {
                 "P": [
                     "PLANKS_OAK",
-                    "PLANKS_BIRCH"
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
                 ],
                 "B": "BOOK"
             },
@@ -1191,6 +1208,426 @@
                 "key": "SLIME_BALL",
                 "count": 9
             }
+        },
+        {
+            "id": "spruce_fence_gate",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SPS",
+                "SPS"
+            ],
+            "key": {
+                "S": "STICK",
+                "P": "PLANKS_SPRUCE"
+            },
+            "result": {
+                "key": "SPRUCE_FENCE_GATE",
+                "count": 1
+            }
+        },
+        {
+            "id": "note_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PPP",
+                "PRP",
+                "PPP"
+            ],
+            "key": {
+                "P": [
+                    "PLANKS_OAK",
+                    "PLANKS_BIRCH",
+                    "PLANKS_SPRUCE"
+                ],
+                "R": "REDSTONE_WIRE"
+            },
+            "result": {
+                "key": "NOTE_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "daylight_detector",
+            "type": "crafting_shaped",
+            "pattern": [
+                "GGG",
+                "QQQ",
+                "SSS"
+            ],
+            "key": {
+                "G": "GLASS",
+                "Q": "QUARTZ",
+                "S": [
+                    "PLANKS_OAK_SLAB",
+                    "PLANKS_BIRCH_SLAB",
+                    "PLANKS_SPRUCE_SLAB"
+                ]
+            },
+            "result": {
+                "key": "DAYLIGHT_DETECTOR",
+                "count": 1
+            }
+        },
+        {
+            "id": "coarse_dirt",
+            "type": "crafting_shaped",
+            "pattern": [
+                "DG",
+                "GD"
+            ],
+            "key": {
+                "D": "DIRT",
+                "G": "GRAVEL"
+            },
+            "result": {
+                "key": "COARSE_DIRT",
+                "count": 4
+            }
+        },
+        {
+            "id": "packed_ice",
+            "type": "crafting_shaped",
+            "pattern": [
+                "III",
+                "III",
+                "III"
+            ],
+            "key": {
+                "I": "ICE"
+            },
+            "result": {
+                "key": "PACKED_ICE",
+                "count": 1
+            }
+        },
+        {
+            "id": "smooth_sandstone",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SS",
+                "SS"
+            ],
+            "key": {
+                "S": "SANDSTONE"
+            },
+            "result": {
+                "key": "SMOOTH_SANDSTONE",
+                "count": 4
+            }
+        },
+        {
+            "id": "chiseled_sandstone",
+            "type": "crafting_shaped",
+            "pattern": [
+                "S",
+                "S"
+            ],
+            "key": {
+                "S": "SANDSTONE"
+            },
+            "result": {
+                "key": "CHISELED_SANDSTONE",
+                "count": 2
+            }
+        },
+        {
+            "id": "red_sandstone",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SS",
+                "SS"
+            ],
+            "key": {
+                "S": "RED_SAND"
+            },
+            "result": {
+                "key": "RED_SANDSTONE",
+                "count": 1
+            }
+        },
+        {
+            "id": "smooth_red_sandstone",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SS",
+                "SS"
+            ],
+            "key": {
+                "S": "RED_SANDSTONE"
+            },
+            "result": {
+                "key": "SMOOTH_RED_SANDSTONE",
+                "count": 4
+            }
+        },
+        {
+            "id": "chiseled_red_sandstone",
+            "type": "crafting_shaped",
+            "pattern": [
+                "S",
+                "S"
+            ],
+            "key": {
+                "S": "RED_SANDSTONE"
+            },
+            "result": {
+                "key": "CHISELED_RED_SANDSTONE",
+                "count": 2
+            }
+        },
+        {
+            "id": "chiseled_stone_bricks",
+            "type": "crafting_shaped",
+            "pattern": [
+                "S",
+                "S"
+            ],
+            "key": {
+                "S": "STONE_BRICKS"
+            },
+            "result": {
+                "key": "CHISELED_STONE_BRICKS",
+                "count": 2
+            }
+        },
+        {
+            "id": "quartz_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "QQ",
+                "QQ"
+            ],
+            "key": {
+                "Q": "QUARTZ"
+            },
+            "result": {
+                "key": "QUARTZ_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "quartz_pillar",
+            "type": "crafting_shaped",
+            "pattern": [
+                "Q",
+                "Q"
+            ],
+            "key": {
+                "Q": "QUARTZ_BLOCK"
+            },
+            "result": {
+                "key": "QUARTZ_PILLAR",
+                "count": 2
+            }
+        },
+        {
+            "id": "chiseled_quartz_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "Q",
+                "Q"
+            ],
+            "key": {
+                "Q": "QUARTZ_PILLAR"
+            },
+            "result": {
+                "key": "CHISELED_QUARTZ_BLOCK",
+                "count": 2
+            }
+        },
+        {
+            "id": "brick_from_terracotta",
+            "type": "crafting_shaped",
+            "pattern": [
+                "TT",
+                "TT"
+            ],
+            "key": {
+                "T": "TERRACOTTA"
+            },
+            "result": {
+                "key": "BRICK",
+                "count": 4
+            }
+        },
+        {
+            "id": "end_bricks",
+            "type": "crafting_shaped",
+            "pattern": [
+                "EE",
+                "EE"
+            ],
+            "key": {
+                "E": "END_STONE"
+            },
+            "result": {
+                "key": "END_BRICKS",
+                "count": 4
+            }
+        },
+        {
+            "id": "purpur_pillar",
+            "type": "crafting_shaped",
+            "pattern": [
+                "P",
+                "P"
+            ],
+            "key": {
+                "P": "PURPUR_BLOCK"
+            },
+            "result": {
+                "key": "PURPUR_PILLAR",
+                "count": 2
+            }
+        },
+        {
+            "id": "bone_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "BBB",
+                "BBB",
+                "BBB"
+            ],
+            "key": {
+                "B": "BONE_MEAL"
+            },
+            "result": {
+                "key": "BONE_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "bone_meal_from_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "BONE_BLOCK"
+            ],
+            "result": {
+                "key": "BONE_MEAL",
+                "count": 9
+            }
+        },
+        {
+            "id": "hay_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "WWW",
+                "WWW",
+                "WWW"
+            ],
+            "key": {
+                "W": "WHEAT"
+            },
+            "result": {
+                "key": "HAY_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "wheat_from_hay_block",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "HAY_BLOCK"
+            ],
+            "result": {
+                "key": "WHEAT",
+                "count": 9
+            }
+        },
+        {
+            "id": "melon_block",
+            "type": "crafting_shaped",
+            "pattern": [
+                "MMM",
+                "MMM",
+                "MMM"
+            ],
+            "key": {
+                "M": "MELON"
+            },
+            "result": {
+                "key": "MELON_BLOCK",
+                "count": 1
+            }
+        },
+        {
+            "id": "lit_pumpkin",
+            "type": "crafting_shaped",
+            "pattern": [
+                "P",
+                "T"
+            ],
+            "key": {
+                "P": "PUMPKIN",
+                "T": "TORCH"
+            },
+            "result": {
+                "key": "LIT_PUMPKIN",
+                "count": 1
+            }
+        },
+        {
+            "id": "iron_bars",
+            "type": "crafting_shaped",
+            "pattern": [
+                "III",
+                "III"
+            ],
+            "key": {
+                "I": "IRON_INGOT"
+            },
+            "result": {
+                "key": "IRON_BARS",
+                "count": 16
+            }
+        },
+        {
+            "id": "nether_brick_fence",
+            "type": "crafting_shaped",
+            "pattern": [
+                "NNN",
+                "NNN"
+            ],
+            "key": {
+                "N": "NETHER_BRICK"
+            },
+            "result": {
+                "key": "NETHER_BRICK_FENCE",
+                "count": 6
+            }
+        },
+        {
+            "id": "red_nether_brick",
+            "type": "crafting_shaped",
+            "pattern": [
+                "NW",
+                "WN"
+            ],
+            "key": {
+                "N": "NETHER_BRICK",
+                "W": "NETHER_WART_BLOCK"
+            },
+            "result": {
+                "key": "RED_NETHER_BRICK",
+                "count": 4
+            }
+        },
+        {
+            "id": "dark_prismarine",
+            "type": "crafting_shaped",
+            "pattern": [
+                "PPP",
+                "PBP",
+                "PPP"
+            ],
+            "key": {
+                "P": "PRISMARINE",
+                "B": "BLACK_DYE"
+            },
+            "result": {
+                "key": "DARK_PRISMARINE",
+                "count": 8
+            }
         }
     ],
     "smelting": [
@@ -1203,7 +1640,10 @@
         },
         {
             "id": "glass_from_sand",
-            "ingredient": "SAND",
+            "ingredient": [
+                "SAND",
+                "RED_SAND"
+            ],
             "result": "GLASS",
             "experience": 0.1,
             "cookingtime": 200
@@ -1233,7 +1673,8 @@
             "id": "charcoal_from_log",
             "ingredient": [
                 "LOG_OAK",
-                "LOG_BIRCH"
+                "LOG_BIRCH",
+                "LOG_SPRUCE"
             ],
             "result": "CHARCOAL",
             "experience": 0.15,
@@ -1261,10 +1702,10 @@
             "cookingtime": 200
         },
         {
-            "id": "brick_from_clay",
+            "id": "terracotta_from_clay",
             "ingredient": "CLAY",
-            "result": "BRICK",
-            "experience": 0.3,
+            "result": "TERRACOTTA",
+            "experience": 0.35,
             "cookingtime": 200
         },
         {
@@ -1272,6 +1713,27 @@
             "ingredient": "STONE_SLAB",
             "result": "SMOOTHSTONE_SLAB",
             "experience": 0.1,
+            "cookingtime": 200
+        },
+        {
+            "id": "quartz_from_ore",
+            "ingredient": "QUARTZ_ORE",
+            "result": "QUARTZ",
+            "experience": 0.2,
+            "cookingtime": 200
+        },
+        {
+            "id": "nether_brick_from_netherrack",
+            "ingredient": "NETHERRACK",
+            "result": "NETHER_BRICK",
+            "experience": 0.1,
+            "cookingtime": 200
+        },
+        {
+            "id": "sponge_from_wet_sponge",
+            "ingredient": "WET_SPONGE",
+            "result": "SPONGE",
+            "experience": 0.15,
             "cookingtime": 200
         }
     ],
@@ -1281,16 +1743,24 @@
         "CHARCOAL": 1600,
         "LOG_OAK": 300,
         "LOG_BIRCH": 300,
+        "LOG_SPRUCE": 300,
         "PLANKS_OAK": 300,
         "PLANKS_BIRCH": 300,
+        "PLANKS_SPRUCE": 300,
         "CRAFTING_TABLE": 300,
         "CHEST": 300,
+        "JUKEBOX": 300,
+        "NOTE_BLOCK": 300,
+        "DAYLIGHT_DETECTOR": 300,
         "PLANKS_OAK_FENCE": 300,
         "PLANKS_BIRCH_FENCE": 300,
+        "PLANKS_SPRUCE_FENCE": 300,
         "OAK_FENCE_GATE": 300,
         "BIRCH_FENCE_GATE": 300,
+        "SPRUCE_FENCE_GATE": 300,
         "PLANKS_OAK_STAIRS": 300,
         "PLANKS_BIRCH_STAIRS": 300,
+        "PLANKS_SPRUCE_STAIRS": 300,
         "OAK_TRAPDOOR": 300,
         "OAK_PRESSURE_PLATE": 300,
         "LADDER": 300,
@@ -1303,11 +1773,13 @@
         "WOODEN_HOE": 200,
         "PLANKS_OAK_SLAB": 150,
         "PLANKS_BIRCH_SLAB": 150,
+        "PLANKS_SPRUCE_SLAB": 150,
         "STICK": 100,
         "BOWL": 100,
         "OAK_BUTTON": 100,
         "SAPLING_OAK": 100,
         "SAPLING_BIRCH": 100,
+        "SAPLING_SPRUCE": 100,
         "DEADBUSH": 100,
         "WHITE_WOOL": 100,
         "WHITE_WOOL_CARPET": 67

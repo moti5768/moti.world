@@ -134,6 +134,7 @@ import { createPlayerSurvivalSystem } from './core/player_survival_system.js';
 import { createBlockInteraction } from './core/block_interaction.js';
 import { createExplosionEngine } from './world/explosion_engine.js';
 import { createPhysicsEngine } from './core/physics_engine.js';
+import { createSoundEngine } from './core/sound_engine.js';
 
 // ======================================================
 // 【ブロック属性 高速ルックアップテーブル一元管理】(MAX_BLOCK_IDS = 1024)
@@ -1505,6 +1506,19 @@ const SkySystem = createSkySystem({
     sharedSkyUniform: SHARED_SKY_UNIFORM
 });
 
+const SoundEngine = createSoundEngine({
+    getListenerPosition: () => camera.position,
+    getListenerYaw: () => yaw,
+    getIsPaused: () => isPaused
+});
+
+document.addEventListener("click", (e) => {
+    if (e.target && e.target.closest && e.target.closest(".mc-button:not(:disabled)")) {
+        SoundEngine.unlock();
+        SoundEngine.play("ui.button.click");
+    }
+});
+
 const PhysicsEngine = createPhysicsEngine({
     CHUNK_HEIGHT,
     BLOCK_TYPES,
@@ -1579,7 +1593,7 @@ function initCanvas() {
     InputController.bindCanvasTouchControls();
 
     renderer.domElement.addEventListener("click", (e) => {
-        if (isInventoryOpen || isContainerOpen || SurvivalSystem.isDead() || InputController.pointerLocked || InventoryUI.containsTarget(e.target)) return;
+        if (isInventoryOpen || isContainerOpen || SurvivalSystem.isDead() || SurvivalSystem.isSleeping() || InputController.pointerLocked || InventoryUI.containsTarget(e.target)) return;
         if (e.target === renderer.domElement && !("ontouchstart" in window)) {
             renderer.domElement.requestPointerLock();
         }
@@ -4067,6 +4081,10 @@ const SurvivalSystem = createPlayerSurvivalSystem({
     blockConfigFastArray: _blockConfigFastArray,
     player,
     camera,
+    setLookAngles: (nextYaw, nextPitch) => {
+        yaw = nextYaw;
+        pitch = Math.min(Math.max(nextPitch, -Math.PI / 2), Math.PI / 2);
+    },
     getActiveBlockType: () => activeBlockType,
     getSneakActive: () => sneakActive,
     getIsPaused: () => isPaused,
@@ -4213,6 +4231,7 @@ const BlockInteraction = createBlockInteraction({
     getMinecartManager: () => MinecartManager,
     getBoatManager: () => BoatManager,
     getFishingManager: () => FishingManager,
+    getSoundEngine: () => SoundEngine,
     onSpawnXpOrbs: (x, y, z, xp) => XpOrbManager.spawn(x, y, z, xp),
     growFeature: growFeatureFromSapling,
     tryLightNetherPortal: (wx, wy, wz) => {
@@ -4660,6 +4679,7 @@ function applyArmorMitigation(rawDamage, bypassArmor = false, damageType = "gene
             const brokenKeys = PlayerData.damageArmor(rawDamage);
             for (let i = 0; i < brokenKeys.length; i++) {
                 addChatMessage(`${brokenKeys[i].toLowerCase()} が壊れました`, "#ffaa55");
+                SoundEngine.play("entity.item.break");
             }
             const f = 2.0 + toughness * 0.25;
             const effective = Math.max(defense * 0.2, defense - rawDamage / f);
@@ -4691,6 +4711,7 @@ function damagePlayerFromMob(amount, knockbackX, knockbackZ, sourceName, options
     PlayerData.data.health = Math.max(0, PlayerData.data.health - finalDamage);
     lastTrackedPlayerHealth = PlayerData.data.health;
     triggerHurtCameraShake(knockbackX, knockbackZ);
+    SoundEngine.play("entity.player.hurt");
     EngineEvents.emit("playerDamaged", { amount: finalDamage, rawAmount: amount, sourceName, health: PlayerData.data.health });
     addPlayerExhaustion(0.1);
     const dmgDisp = Math.round(finalDamage * 10) / 10;
@@ -4780,6 +4801,7 @@ const EntityManager = createEntityManager({
         player.prevPosition.copy(player.position);
         player.velocity.set(0, 0, 0);
         PlayerData.data.fallDistance = 0;
+        SoundEngine.play("entity.endermen.teleport", { x: tx, y: ty, z: tz });
         if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL && fallDmg > 0) {
             PlayerData.data.health = Math.max(0, PlayerData.data.health - fallDmg);
             lastTrackedPlayerHealth = PlayerData.data.health;
@@ -4909,11 +4931,14 @@ const ItemEntityManager = createItemEntityManager({
             );
             if (added > 0) {
                 InventoryUI.syncFromPlayerData();
+                SoundEngine.play("entity.item.pickup");
                 return true;
             }
             return false;
         }
-        return InventoryUI.addPickedBlock(blockId, count);
+        const picked = InventoryUI.addPickedBlock(blockId, count);
+        if (picked) SoundEngine.play("entity.item.pickup");
+        return picked;
     },
     spawnEffectParticle
 });
@@ -4930,8 +4955,10 @@ const XpOrbManager = createXpOrbManager({
     canPlayerPickup: () => !SurvivalSystem.isDead() && PlayerData.data.gameMode !== GAME_MODES.SPECTATOR,
     onPickupXp: (points) => {
         const res = PlayerData.addExperience(points);
+        SoundEngine.play("entity.experience_orb.pickup");
         if (res.leveledUp) {
             addChatMessage(`レベルアップ！ Lv.${res.level}`, "#80ff20");
+            SoundEngine.play("entity.player.levelup");
         }
         ContainerUI.updateSurvivalHUD(PlayerData.data, isEyeInWater);
         return true;
@@ -4967,6 +4994,7 @@ const ContainerUI = createContainerUI({
     },
     onAnvilUsed: ({ x, y, z }) => {
         ContainerUI.updateSurvivalHUD(PlayerData.data, isEyeInWater);
+        SoundEngine.play("block.anvil.use", { x: x + 0.5, y: y + 0.5, z: z + 0.5 });
         // Java Edition 1.10 準拠: サバイバルで使用するたび 12% の確率で劣化・破壊
         if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL) return;
         if (!BLOCK_TYPES.ANVIL || Math.random() >= 0.12) return;
@@ -4982,6 +5010,7 @@ const ContainerUI = createContainerUI({
             _particleCenterTmp.set(x + 0.5, y + 0.5, z + 0.5);
             createMinecraftBreakParticles(_particleCenterTmp, BLOCK_TYPES.ANVIL, 1.0, meta);
             setWorldBlock(x, y, z, BLOCK_TYPES.SKY);
+            SoundEngine.play("block.anvil.destroy", { x: x + 0.5, y: y + 0.5, z: z + 0.5 });
             addChatMessage("金床が壊れました", "#ffaa55");
             ContainerUI.close();
         }
@@ -5005,6 +5034,9 @@ const ContainerUI = createContainerUI({
         isContainerOpen = opened;
         if (be && be.type === "minecraft:chest") {
             ChestAnimator.setOpen(be.x, be.y, be.z, opened);
+            SoundEngine.play(opened ? "block.chest.open" : "block.chest.close", {
+                x: be.x + 0.5, y: be.y + 0.5, z: be.z + 0.5
+            });
         }
         if (partnerBE && partnerBE.type === "minecraft:chest") {
             ChestAnimator.setOpen(partnerBE.x, partnerBE.y, partnerBE.z, opened);
@@ -5226,6 +5258,12 @@ const pushEntitiesFromPistonAction = createPistonEntityPusher({
 registerPistonAnimator((action) => {
     PistonAnimator.onPistonAction(action);
     pushEntitiesFromPistonAction(action);
+    if (action) {
+        SoundEngine.play(
+            action.type === "extend" ? "block.piston.extend" : "block.piston.contract",
+            { x: action.x + 0.5, y: action.y + 0.5, z: action.z + 0.5 }
+        );
+    }
 });
 
 const ChestAnimator = createChestAnimator({
@@ -5332,6 +5370,7 @@ const RedstoneEngine = createRedstoneEngine({
     },
     computeDaylightPower: computeDaylightDetectorPower,
     onTorchBurnout: (wx, wy, wz) => {
+        SoundEngine.play("block.redstone_torch.burnout", { x: wx + 0.5, y: wy + 0.5, z: wz + 0.5 });
         for (let i = 0; i < 5; i++) {
             spawnEffectParticle(
                 "smoke",
@@ -5586,6 +5625,7 @@ const FluidEngine = createFluidEngine({
         RedstoneEngine.onBlockChanged(wx, wy, wz);
     },
     onFluidReaction: (wx, wy, wz) => {
+        SoundEngine.play("block.lava.extinguish", { x: wx + 0.5, y: wy + 0.5, z: wz + 0.5 });
         for (let i = 0; i < 8; i++) {
             spawnEffectParticle(
                 "smoke",
@@ -5658,6 +5698,8 @@ const WeatherSystem = createWeatherSystem({
     spawnEffectParticle,
     getSkyLightFactor: () => SHARED_SKY_UNIFORM.value,
     onLightningStrike: (lx, ly, lz) => {
+        SoundEngine.play("entity.lightning.thunder", { x: lx + 0.5, y: ly, z: lz + 0.5 });
+        SoundEngine.play("entity.lightning.impact", { x: lx + 0.5, y: ly, z: lz + 0.5 });
         EntityManager.strikeEntitiesWithLightning(lx, ly, lz);
         if (player && PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
             const dx = player.position.x - (lx + 0.5);
@@ -5949,6 +5991,8 @@ function processRandomTicks(pCx, pCz) {
     _randomTickCursor = (startIdx + step) % totalCandidates;
 }
 
+let _playerStepDistAccum = 0;
+
 /**
  * 固定 20 TPS 物理シミュレーション 1ステップ実行（Minecraft Java Edition 準拠）
  */
@@ -6007,6 +6051,7 @@ function runPhysicsStep() {
 
     // 着水時の水しぶき（Java Edition Entity#doWaterSplashEffect 準拠: 水のみ）
     if (wasUnderwater && !prevUnderwater) {
+        SoundEngine.play("entity.player.splash");
         for (let i = 0; i < 8; i++) {
             spawnEffectParticle(
                 "splash",
@@ -6111,6 +6156,7 @@ function runPhysicsStep() {
                 if (rawFallDmg > 0) {
                     const dmg = applyArmorMitigation(rawFallDmg, true, "fall");
                     PlayerData.data.health = Math.max(0, PlayerData.data.health - dmg);
+                    SoundEngine.play(rawFallDmg > 4 ? "entity.player.big_fall" : "entity.player.small_fall");
                     const dmgDisp = Math.round(dmg * 10) / 10;
                     addChatMessage(`落下ダメージ -${dmgDisp} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
                     if (PlayerData.data.health <= 0) {
@@ -6139,6 +6185,9 @@ function runPhysicsStep() {
                     0, 0.04, 0
                 );
             }
+            if (horizSpd > 0.04 && (physicsStepCounter % 8) === 0) {
+                SoundEngine.play("entity.player.swim", { minIntervalMs: 320 });
+            }
         } else if (wasInLava) {
             if ((physicsStepCounter % 5) === 0) {
                 spawnEffectParticle(
@@ -6165,11 +6214,20 @@ function runPhysicsStep() {
                 Math.floor(player.position.z)
             );
             if (belowId > 0 && belowId !== BLOCK_TYPES.SKY) {
+                const belowCfg = _blockConfigFastArray[belowId];
+                if (horizSpd > 0.01 && !sneakActive) {
+                    _playerStepDistAccum += horizSpd;
+                    if (_playerStepDistAccum >= 1.65) {
+                        _playerStepDistAccum = 0;
+                        SoundEngine.playBlockSound(belowCfg, "step");
+                    }
+                }
                 if (dashActive && horizSpd > 0.14 && (physicsStepCounter & 1) === 0) {
                     spawnBlockSprintParticle(player.position.x, player.position.y, player.position.z, belowId, 1, 0.9);
                 }
                 if (!prevOnGround && (player.prevPosition.y - player.position.y) > 0.28) {
                     spawnBlockSprintParticle(player.position.x, player.position.y, player.position.z, belowId, 6, 1.15);
+                    SoundEngine.playBlockSound(belowCfg, "step");
                 }
             }
         }
@@ -6184,6 +6242,7 @@ function runPhysicsStep() {
             envHurtInvulnTicks = 10; // Java Edition 無敵時間 10 ticks (0.5秒)
             const finalDmg = applyArmorMitigation(amount, bypassArmor, damageType);
             PlayerData.data.health = Math.max(0, PlayerData.data.health - finalDmg);
+            SoundEngine.play("entity.player.hurt");
             const dmgDisp = Math.round(finalDmg * 10) / 10;
             addChatMessage(`${message} -${dmgDisp} (HP: ${Math.ceil(PlayerData.data.health)}/20)`, "#ff5555");
             if (PlayerData.data.health <= 0) {
@@ -6843,6 +6902,7 @@ function animate() {
 
     // 2. -------- 補間済み時間による昼夜サイクル・天体更新 --------
     updateEnchantGlintTime(now);
+    SoundEngine.updateStreamingAudio();
     const worldTickAlpha = isPaused ? 0 : (worldTickAccumulator * WORLD_TPS);
     const renderGameTime = (gameTime + worldTickAlpha * TIME_SPEED) % TICKS_PER_DAY;
     FallingBlockManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha);
@@ -6908,9 +6968,12 @@ function animate() {
     const physicsAlpha = isPaused ? 1.0 : (physicsAccumulator * PHYSICS_TPS);
     _interpPlayerPos.lerpVectors(player.prevPosition, player.position, physicsAlpha);
 
-    // スニーク・トロッコ乗車による目線高さ差分のみを滑らかに補間し、ジャンプ・落下は遅延ゼロで直結（Java Edition 1.62m 準拠）
+    // スニーク・トロッコ乗車・ベッド就寝による目線高さ差分のみを滑らかに補間し、ジャンプ・落下は遅延ゼロで直結（Java Edition 1.62m 準拠）
     const isRidingCart = MinecartManager.isPlayerRiding() || BoatManager.isPlayerRiding();
-    const targetEyeHeight = getPlayerEyeHeight() - (isRidingCart ? 0.38 : 0);
+    const isSleepingNow = SurvivalSystem.isSleeping();
+    const targetEyeHeight = isSleepingNow
+        ? 0.25
+        : (getPlayerEyeHeight() - (isRidingCart ? 0.38 : 0));
     const eyeLerp = 1.0 - Math.exp(-18.0 * delta);
     smoothEyeHeight = THREE.MathUtils.lerp(smoothEyeHeight, targetEyeHeight, eyeLerp);
 
@@ -7023,11 +7086,11 @@ function animate() {
     XpOrbManager.updateRenderInterpolation(isPaused ? 1.0 : worldTickAlpha, camera);
 
     // 9. -------- 最終処理 & レンダリング --------
-    if (isSpectatorMode) {
+    if (isSpectatorMode || isSleepingNow) {
         WorldOverlays.clearSelection();
     }
     updateScreenOverlay();
-    if (!isSpectatorMode) {
+    if (!isSpectatorMode && !isSleepingNow) {
         FirstPersonHand.update({
             delta,
             playerX: _interpPlayerPos.x,
@@ -7043,7 +7106,7 @@ function animate() {
         });
     }
     renderer.render(scene, camera);
-    if (!isSpectatorMode && !isThirdPerson) {
+    if (!isSpectatorMode && !isThirdPerson && !isSleepingNow) {
         FirstPersonHand.render(renderer);
     }
 
@@ -7526,6 +7589,7 @@ async function startGame(
     initCanvas();
     SkySystem.init();
     WeatherSystem.init();
+    SoundEngine.preloadCommonSounds();
 
     // Java Edition 準拠の JSON モデル＆BlockState アセットを並列ロードし高速テーブルを再同期
     const jsonUpdatedBlocks = await loadBlockAssets();
@@ -8032,6 +8096,7 @@ const InputController = createInputController({
     setIsPaused: (v) => { isPaused = v; },
     getIsInventoryOpen: () => isInventoryOpen,
     getIsContainerOpen: () => isContainerOpen,
+    getIsSleeping: () => SurvivalSystem.isSleeping(),
     getCanFly: () => PlayerData.data.abilities.mayfly,
     getFlightMode: () => flightMode,
     setFlightMode: (v) => { flightMode = v; },
@@ -8193,6 +8258,7 @@ window.MinecraftEngine = Object.freeze({
     FluidEngine,
     FlameEngine,
     TextureAnimator,
+    SoundEngine,
     ChunkSaveManager,
     setWorldBlock,
     notifyNeighborsNC,

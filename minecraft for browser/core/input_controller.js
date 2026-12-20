@@ -61,6 +61,7 @@ export function createInputController(deps) {
         setIsPaused,
         getIsInventoryOpen,
         getIsContainerOpen,
+        getIsSleeping = () => false,
         getCanFly,
         getFlightMode,
         setFlightMode,
@@ -492,7 +493,7 @@ export function createInputController(deps) {
     }
 
     function isGameplayInputActive() {
-        return !isLayoutEditing && !!getRenderer() && !getIsPaused() && !getIsInventoryOpen() && !getIsContainerOpen() && isMainMenuHidden();
+        return !isLayoutEditing && !!getRenderer() && !getIsPaused() && !getIsInventoryOpen() && !getIsContainerOpen() && !getIsSleeping() && isMainMenuHidden();
     }
 
     function stopInteraction(key = "default", cancelled = false) {
@@ -911,7 +912,7 @@ export function createInputController(deps) {
         if (pointerLocked) {
             setIsPaused(false);
             updatePauseUI();
-        } else if (!getIsInventoryOpen() && !getIsContainerOpen() && isMainMenuHidden()) {
+        } else if (!getIsInventoryOpen() && !getIsContainerOpen() && !getIsSleeping() && isMainMenuHidden()) {
             setIsPaused(true);
             updatePauseUI();
         }
@@ -1498,7 +1499,7 @@ export function createInputController(deps) {
         const btnPause = document.getElementById("btn-pause");
         if (btnPause) {
             const togglePause = (e) => {
-                if (getIsInventoryOpen() || !isMainMenuHidden()) return;
+                if (getIsInventoryOpen() || getIsSleeping() || !isMainMenuHidden()) return;
                 e.preventDefault(); e.stopPropagation();
                 const next = !getIsPaused();
                 setIsPaused(next);

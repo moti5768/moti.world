@@ -1,5 +1,11 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
+import {
+    getBlockStateProp,
+    hasBlockStateProp,
+    getRawBlockId,
+    getRawLocalState
+} from '../blockstate.js';
 import { getEnchantmentLevel } from '../world/enchantment_engine.js';
 
 /* ======================================================
@@ -23,6 +29,7 @@ export function createPlayerSurvivalSystem(deps) {
         blockConfigFastArray,
         player,
         camera,
+        setLookAngles = null,
         getActiveBlockType,
         getSneakActive,
         getIsPaused,
@@ -468,36 +475,126 @@ export function createPlayerSurvivalSystem(deps) {
     }
 
     // ======================================================
-    // 3. Beta 1.8 ベッド就寝・朝スキップ＆統一リスポーン
+    // 3. Java Edition 1.10 準拠 ベッド就寝 (GuiSleepMP)・朝スキップ＆統一リスポーン
     // ======================================================
     const sleepState = {
         active: false,
         elapsed: 0,
-        duration: 1.4,
-        bedInfo: null
+        duration: 5.0, // Java Edition 1.10 準拠: 100 ticks (5秒)
+        bedInfo: null,
+        startHealth: 20
     };
 
-    const _sleepFadeOverlayEl = (() => {
-        const el = document.createElement("div");
-        el.id = "mc-sleep-fade-overlay";
-        el.style.cssText =
-            "position:fixed;inset:0;background:#000;opacity:0;pointer-events:none;" +
-            "z-index:2200;display:none;align-items:center;justify-content:center;" +
-            "color:#fff;font-family:monospace,sans-serif;font-size:18px;text-shadow:2px 2px 0 #000;";
-        el.textContent = "おやすみなさい...";
-        document.body.appendChild(el);
-        return el;
+    const _sleepOverlay = (() => {
+        const root = document.createElement("div");
+        root.id = "mc-sleep-fade-overlay";
+        root.style.cssText =
+            "position:fixed;inset:0;z-index:6000;display:none;" +
+            "flex-direction:column;align-items:center;justify-content:flex-end;" +
+            "padding-bottom:calc(68px + env(safe-area-inset-bottom));box-sizing:border-box;" +
+            "pointer-events:auto;";
+
+        const backdrop = document.createElement("div");
+        backdrop.style.cssText =
+            "position:absolute;inset:0;background:#000010;opacity:0;pointer-events:none;";
+
+        const leaveBtn = document.createElement("button");
+        leaveBtn.id = "btn-leave-bed";
+        leaveBtn.type = "button";
+        leaveBtn.className = "mc-button";
+        leaveBtn.textContent = "ベッドから出る";
+        leaveBtn.style.cssText =
+            "position:relative;z-index:1;width:min(84vw, 320px);margin:0;touch-action:manipulation;";
+
+        root.appendChild(backdrop);
+        root.appendChild(leaveBtn);
+        document.body.appendChild(root);
+        return { root, backdrop, leaveBtn };
     })();
 
-    function cancelSleepState() {
+    function hideSleepOverlayOnly() {
         sleepState.active = false;
         sleepState.elapsed = 0;
         sleepState.bedInfo = null;
-        if (_sleepFadeOverlayEl.style.display !== "none") {
-            _sleepFadeOverlayEl.style.display = "none";
-            _sleepFadeOverlayEl.style.opacity = "0";
+        if (_sleepOverlay.root.style.display !== "none") {
+            _sleepOverlay.root.style.display = "none";
+            _sleepOverlay.backdrop.style.opacity = "0";
         }
     }
+
+    function wakeUpFromBed(skipToMorning = false, lockPointerOnDesktop = false) {
+        if (!sleepState.active) return;
+        const info = sleepState.bedInfo;
+
+        if (skipToMorning) {
+            if (typeof onWakeClearWeather === "function") {
+                onWakeClearWeather();
+            }
+            const curTime = getGameTime();
+            const rem = ((curTime % ticksPerDay) + ticksPerDay) % ticksPerDay;
+            const nextMorning = curTime + (ticksPerDay - rem);
+            setGameTime(nextMorning);
+            updateGlobalSkyLight(nextMorning);
+            syncSkySystem(nextMorning);
+        }
+
+        if (info) {
+            const wake = findSafeBedWakePos(info.headX, info.headY, info.headZ);
+            player.position.set(wake.x, wake.y, wake.z);
+            player.prevPosition.copy(player.position);
+            player.velocity.set(0, 0, 0);
+        }
+
+        hideSleepOverlayOnly();
+
+        if (lockPointerOnDesktop) {
+            const r = typeof getRenderer === "function" ? getRenderer() : null;
+            if (
+                r && r.domElement &&
+                r.domElement.requestPointerLock &&
+                !(window.matchMedia && window.matchMedia("(pointer: coarse)").matches)
+            ) {
+                const req = r.domElement.requestPointerLock();
+                if (req && typeof req.catch === "function") req.catch(() => { });
+            }
+        }
+    }
+
+    function cancelSleepState() {
+        if (!sleepState.active) {
+            hideSleepOverlayOnly();
+            return;
+        }
+        // 死亡直前のキャンセル時はベッド横へ移動せず、その場へ留める
+        if (deathState.active) {
+            hideSleepOverlayOnly();
+            return;
+        }
+        wakeUpFromBed(false, false);
+    }
+
+    _sleepOverlay.leaveBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        wakeUpFromBed(false, true);
+    };
+
+    // Java Edition GuiSleepMP 準拠: 就寝中の Esc でポーズ画面を開かず即座にベッドから出る
+    window.addEventListener("keydown", (e) => {
+        if (!sleepState.active) return;
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            wakeUpFromBed(false, true);
+            return;
+        }
+        // 就寝中のインベントリ・移動等の誤操作を抑止（F3/F11等のファンクションキーは通す）
+        if (!/^F\d{1,2}$/.test(e.key)) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }
+    }, true);
 
     function isSafeStandPos(wx, wy, wz) {
         if (wy < 1 || wy + 1 >= chunkHeight) return false;
@@ -544,20 +641,18 @@ export function createPlayerSurvivalSystem(deps) {
             return;
         }
 
-        const t = ((getGameTime() % ticksPerDay) + ticksPerDay) % ticksPerDay;
-        const thunderingNow = (typeof isThundering === "function") && !!isThundering();
-        if (!thunderingNow && (t < 12542 || t > 23460)) {
-            addChatMessage("夜または雷雨のときしか眠れません", "#ffff55");
+        const dxBed = Math.abs(player.position.x - (bedInfo.headX + 0.5));
+        const dyBed = Math.abs(player.position.y - bedInfo.headY);
+        const dzBed = Math.abs(player.position.z - (bedInfo.headZ + 0.5));
+        if (dxBed > 3.5 || dzBed > 3.5 || dyBed > 2.5) {
+            addChatMessage("ベッドが遠すぎるため、今は眠れません", "#ffffff");
             return;
         }
 
-        const dBed = Math.hypot(
-            player.position.x - (bedInfo.headX + 0.5),
-            player.position.y - bedInfo.headY,
-            player.position.z - (bedInfo.headZ + 0.5)
-        );
-        if (dBed > 4.2) {
-            addChatMessage("ベッドから離れすぎています", "#ffaa55");
+        const t = ((getGameTime() % ticksPerDay) + ticksPerDay) % ticksPerDay;
+        const thunderingNow = (typeof isThundering === "function") && !!isThundering();
+        if (!thunderingNow && (t < 12542 || t > 23460)) {
+            addChatMessage("夜の間だけ寝ることができます", "#ffffff");
             return;
         }
 
@@ -571,12 +666,13 @@ export function createPlayerSurvivalSystem(deps) {
                 Math.abs(e.z - (bedInfo.headZ + 0.5)) <= 8.0 &&
                 Math.abs(e.y - bedInfo.headY) <= 5.0
             ) {
-                addChatMessage("近くにモンスターがいるため眠れません", "#ffaa55");
+                addChatMessage("近くにモンスターがいるため、今は眠れません", "#ffffff");
                 return;
             }
         }
 
-        getPlayerData().data.spawnPoint = {
+        const pd = getPlayerData();
+        pd.data.spawnPoint = {
             x: bedInfo.headX | 0,
             y: bedInfo.headY | 0,
             z: bedInfo.headZ | 0,
@@ -588,42 +684,114 @@ export function createPlayerSurvivalSystem(deps) {
         resetMiningState();
         releaseAllActiveInputs();
 
+        // ベッドの頭(head)から足(foot)へ向かう実方向ベクトルを特定（壁際・2台並びでも正確に判定）
+        const resolveBedFootDir = () => {
+            if (Number.isFinite(bedInfo.footX) && Number.isFinite(bedInfo.footZ)) {
+                const dx = (bedInfo.footX | 0) - (bedInfo.headX | 0);
+                const dz = (bedInfo.footZ | 0) - (bedInfo.headZ | 0);
+                if (dx !== 0 || dz !== 0) return { dx, dz };
+            }
+
+            const bedId = blockTypes.RED_BED;
+            const hx = bedInfo.headX | 0;
+            const hy = bedInfo.headY | 0;
+            const hz = bedInfo.headZ | 0;
+            const headRaw = getVoxelAtWorld(hx, hy, hz, true);
+            const headState = getRawLocalState(headRaw);
+            const hasFacing = bedId && hasBlockStateProp(bedId, "facing");
+            const hasPart = bedId && hasBlockStateProp(bedId, "part");
+            const headFacing = bedInfo.facing || (hasFacing ? getBlockStateProp(bedId, headState, "facing") : null);
+
+            const facingToVec = {
+                north: { dx: 0, dz: -1 },
+                south: { dx: 0, dz: 1 },
+                east: { dx: 1, dz: 0 },
+                west: { dx: -1, dz: 0 }
+            };
+
+            const isMatchingFoot = (dx, dz, requireSameFacing) => {
+                if (!bedId) return false;
+                const nRaw = getVoxelAtWorld(hx + dx, hy, hz + dz, true);
+                if (getRawBlockId(nRaw) !== bedId) return false;
+                const nState = getRawLocalState(nRaw);
+                if (hasPart && getBlockStateProp(bedId, nState, "part") !== "foot") return false;
+                if (requireSameFacing && headFacing && hasFacing) {
+                    if (getBlockStateProp(bedId, nState, "facing") !== headFacing) return false;
+                }
+                return true;
+            };
+
+            // 1. Java 1.10 標準 (facing の逆方向が foot) → 2. facing と同方向 の順に実ブロック照合
+            if (headFacing && facingToVec[headFacing]) {
+                const fv = facingToVec[headFacing];
+                if (isMatchingFoot(-fv.dx, -fv.dz, true)) return { dx: -fv.dx, dz: -fv.dz };
+                if (isMatchingFoot(fv.dx, fv.dz, true)) return { dx: fv.dx, dz: fv.dz };
+            }
+
+            // 3. 4方向の隣接セルから foot パーツを探索
+            const dirs = [
+                { dx: 0, dz: 1 }, { dx: 0, dz: -1 },
+                { dx: 1, dz: 0 }, { dx: -1, dz: 0 }
+            ];
+            for (let i = 0; i < dirs.length; i++) {
+                if (isMatchingFoot(dirs[i].dx, dirs[i].dz, false)) return dirs[i];
+            }
+
+            // 4. フォールバック（facing の逆方向）
+            if (headFacing && facingToVec[headFacing]) {
+                const fv = facingToVec[headFacing];
+                return { dx: -fv.dx, dz: -fv.dz };
+            }
+            return null;
+        };
+
+        const footDir = resolveBedFootDir();
+        const offX = footDir ? footDir.dx * 0.15 : 0;
+        const offZ = footDir ? footDir.dz * 0.15 : 0;
+
+        // Java Edition GuiSleepMP 準拠: 頭から足元方向へ視線を合わせ、先に就寝フラグを立ててからカーソルを解放
+        player.position.set(bedInfo.headX + 0.5 + offX, bedInfo.headY + 0.5625, bedInfo.headZ + 0.5 + offZ);
+        player.prevPosition.copy(player.position);
+        player.velocity.set(0, 0, 0);
+        if (footDir && typeof setLookAngles === "function") {
+            const sleepYaw = Math.atan2(-footDir.dx, -footDir.dz);
+            setLookAngles(sleepYaw, 0.0);
+        }
+
         sleepState.active = true;
         sleepState.elapsed = 0;
         sleepState.bedInfo = bedInfo;
-        _sleepFadeOverlayEl.style.display = "flex";
-        _sleepFadeOverlayEl.style.opacity = "0";
+        sleepState.startHealth = pd.data.health;
+        _sleepOverlay.root.style.display = "flex";
+        _sleepOverlay.backdrop.style.opacity = "0";
+
+        if (document.pointerLockElement && document.exitPointerLock) {
+            document.exitPointerLock();
+        }
     }
 
     function updateSleeping(delta) {
         if (!sleepState.active) return;
-        sleepState.elapsed += delta;
 
-        const half = sleepState.duration * 0.65;
-        const alpha = Math.min(0.92, (sleepState.elapsed / half) * 0.92);
-        _sleepFadeOverlayEl.style.opacity = alpha.toFixed(3);
+        const info = sleepState.bedInfo;
+        const pd = getPlayerData();
+        // 就寝中にベッドが破壊された、またはダメージを受けたら即座に強制起床
+        if (
+            !info ||
+            (blockTypes.RED_BED && getVoxelAtWorld(info.headX, info.headY, info.headZ, false) !== blockTypes.RED_BED) ||
+            (pd && pd.data.health < sleepState.startHealth - 1e-4)
+        ) {
+            wakeUpFromBed(false, false);
+            return;
+        }
+
+        sleepState.elapsed += delta;
+        const progress = Math.min(1.0, sleepState.elapsed / sleepState.duration);
+        const alpha = progress * 0.88;
+        _sleepOverlay.backdrop.style.opacity = alpha.toFixed(3);
 
         if (sleepState.elapsed >= sleepState.duration) {
-            const info = sleepState.bedInfo;
-            if (typeof onWakeClearWeather === "function") {
-                onWakeClearWeather();
-            }
-            const curTime = getGameTime();
-            const rem = ((curTime % ticksPerDay) + ticksPerDay) % ticksPerDay;
-            const nextMorning = curTime + (ticksPerDay - rem);
-            setGameTime(nextMorning);
-            updateGlobalSkyLight(nextMorning);
-            syncSkySystem(nextMorning);
-
-            if (info) {
-                const wake = findSafeBedWakePos(info.headX, info.headY, info.headZ);
-                player.position.set(wake.x, wake.y, wake.z);
-                player.prevPosition.copy(player.position);
-                player.velocity.set(0, 0, 0);
-            }
-
-            cancelSleepState();
-            addChatMessage("朝になりました（リスポーン地点を設定しました）", "#88ff88");
+            wakeUpFromBed(true, false);
         }
     }
 

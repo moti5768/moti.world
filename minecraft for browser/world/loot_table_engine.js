@@ -302,7 +302,51 @@ const ITEM_NAME_ALIASES = Object.freeze({
     boat: "OAK_BOAT",
     oak_boat: "OAK_BOAT",
     birch_boat: "BIRCH_BOAT",
-    spruce_boat: "SPRUCE_BOAT"
+    spruce_boat: "SPRUCE_BOAT",
+    coarse_dirt: "COARSE_DIRT",
+    podzol: "PODZOL",
+    mycelium: "MYCELIUM",
+    red_sand: "RED_SAND",
+    packed_ice: "PACKED_ICE",
+    quartz_ore: "QUARTZ_ORE",
+    nether_quartz_ore: "QUARTZ_ORE",
+    magma: "MAGMA",
+    magma_block: "MAGMA",
+    hardened_clay: "TERRACOTTA",
+    terracotta: "TERRACOTTA",
+    chiseled_sandstone: "CHISELED_SANDSTONE",
+    smooth_sandstone: "SMOOTH_SANDSTONE",
+    red_sandstone: "RED_SANDSTONE",
+    chiseled_red_sandstone: "CHISELED_RED_SANDSTONE",
+    smooth_red_sandstone: "SMOOTH_RED_SANDSTONE",
+    quartz_block: "QUARTZ_BLOCK",
+    chiseled_quartz_block: "CHISELED_QUARTZ_BLOCK",
+    quartz_pillar: "QUARTZ_PILLAR",
+    prismarine: "PRISMARINE",
+    prismarine_bricks: "PRISMARINE_BRICKS",
+    dark_prismarine: "DARK_PRISMARINE",
+    sea_lantern: "SEA_LANTERN",
+    nether_wart_block: "NETHER_WART_BLOCK",
+    red_nether_brick: "RED_NETHER_BRICK",
+    red_nether_bricks: "RED_NETHER_BRICK",
+    bone_block: "BONE_BLOCK",
+    end_bricks: "END_BRICKS",
+    end_stone_bricks: "END_BRICKS",
+    purpur_block: "PURPUR_BLOCK",
+    purpur_pillar: "PURPUR_PILLAR",
+    hay_block: "HAY_BLOCK",
+    hay_bale: "HAY_BLOCK",
+    sponge: "SPONGE",
+    wet_sponge: "WET_SPONGE",
+    melon_block: "MELON_BLOCK",
+    melon: "MELON",
+    melon_slice: "MELON",
+    iron_bars: "IRON_BARS",
+    nether_brick_fence: "NETHER_BRICK_FENCE",
+    spruce_fence_gate: "SPRUCE_FENCE_GATE",
+    pumpkin: "PUMPKIN",
+    lit_pumpkin: "LIT_PUMPKIN",
+    jack_o_lantern: "LIT_PUMPKIN"
 });
 
 function stripNamespace(str) {
@@ -561,15 +605,19 @@ export function createLootTableEngine(deps) {
         ) {
             return [];
         }
+        const cfg = getBlockConfiguration(bid);
+        if (!cfg) return [];
+        const bName = (cfg.name || "").toLowerCase();
         if (
             bid === BLOCK_TYPES.GLASS ||
             bid === BLOCK_TYPES.GLASS_PANE ||
-            (BLOCK_TYPES.ICE && bid === BLOCK_TYPES.ICE)
+            (BLOCK_TYPES.ICE && bid === BLOCK_TYPES.ICE) ||
+            (BLOCK_TYPES.PACKED_ICE && bid === BLOCK_TYPES.PACKED_ICE) ||
+            bName.endsWith("_stained_glass") ||
+            bName.endsWith("_stained_glass_pane")
         ) {
             return silkTouch ? [{ blockId: bid, key: idToKey(bid), count: 1 }] : [];
         }
-        const cfg = getBlockConfiguration(bid);
-        if (!cfg) return [];
 
         // ドア・2マス植物は上半分破壊時の二重ドロップを防止
         if (hasBlockStateProp(bid, "half") && getBlockStateProp(bid, meta, "half") === "upper") {
@@ -619,16 +667,21 @@ export function createLootTableEngine(deps) {
             const isSilkTarget = (
                 bid === BLOCK_TYPES.STONE ||
                 bid === BLOCK_TYPES.GRASS ||
+                (BLOCK_TYPES.PODZOL && bid === BLOCK_TYPES.PODZOL) ||
+                (BLOCK_TYPES.MYCELIUM && bid === BLOCK_TYPES.MYCELIUM) ||
                 bid === BLOCK_TYPES.GRAVEL ||
                 bid === BLOCK_TYPES.SNOW ||
                 (BLOCK_TYPES.ICE && bid === BLOCK_TYPES.ICE) ||
                 (BLOCK_TYPES.BOOKSHELF && bid === BLOCK_TYPES.BOOKSHELF) ||
                 bid === BLOCK_TYPES.GLOWSTONE ||
+                (BLOCK_TYPES.SEA_LANTERN && bid === BLOCK_TYPES.SEA_LANTERN) ||
                 bid === BLOCK_TYPES.COAL_ORE ||
                 bid === BLOCK_TYPES.REDSTONE_ORE ||
                 (BLOCK_TYPES.DIAMOND_ORE && bid === BLOCK_TYPES.DIAMOND_ORE) ||
                 (BLOCK_TYPES.EMERALD_ORE && bid === BLOCK_TYPES.EMERALD_ORE) ||
                 (BLOCK_TYPES.LAPIS_ORE && bid === BLOCK_TYPES.LAPIS_ORE) ||
+                (BLOCK_TYPES.QUARTZ_ORE && bid === BLOCK_TYPES.QUARTZ_ORE) ||
+                (BLOCK_TYPES.MELON_BLOCK && bid === BLOCK_TYPES.MELON_BLOCK) ||
                 bid === BLOCK_TYPES.MUSHROOM_BLOCK_RED ||
                 bid === BLOCK_TYPES.MUSHROOM_BLOCK_BROWN ||
                 bid === BLOCK_TYPES.MUSHROOM_STEM ||
@@ -643,7 +696,11 @@ export function createLootTableEngine(deps) {
             const cobble = BLOCK_TYPES.COBBLE_STONE;
             return [{ blockId: cobble, key: idToKey(cobble), count: 1 }];
         }
-        if (bid === BLOCK_TYPES.GRASS) {
+        if (
+            bid === BLOCK_TYPES.GRASS ||
+            (BLOCK_TYPES.PODZOL && bid === BLOCK_TYPES.PODZOL) ||
+            (BLOCK_TYPES.MYCELIUM && bid === BLOCK_TYPES.MYCELIUM)
+        ) {
             const dirt = BLOCK_TYPES.DIRT;
             return [{ blockId: dirt, key: idToKey(dirt), count: 1 }];
         }
@@ -785,6 +842,15 @@ export function createLootTableEngine(deps) {
             const baseCount = 4 + ((Math.random() * 6) | 0); // Java 1.10: 4..9 * fortune乗数
             return [{ blockId: dropId, key: dropKey, count: applyFortuneOreCount(baseCount, fortune) }];
         }
+        if (BLOCK_TYPES.QUARTZ_ORE && bid === BLOCK_TYPES.QUARTZ_ORE && BLOCK_TYPES.QUARTZ) {
+            return [{ blockId: BLOCK_TYPES.QUARTZ, key: "QUARTZ", count: applyFortuneOreCount(1, fortune) }];
+        }
+        if (BLOCK_TYPES.MELON_BLOCK && bid === BLOCK_TYPES.MELON_BLOCK && BLOCK_TYPES.MELON) {
+            // Java Edition 1.10 BlockMelon 準拠: 3..7個 + 幸運(0..fortune)、上限9個
+            const baseCount = 3 + ((Math.random() * 5) | 0);
+            const bonus = fortune > 0 ? ((Math.random() * (fortune + 1)) | 0) : 0;
+            return [{ blockId: BLOCK_TYPES.MELON, key: "MELON", count: Math.min(9, baseCount + bonus) }];
+        }
 
         return [{ blockId: bid, key: idToKey(bid), count: 1 }];
     }
@@ -864,7 +930,10 @@ export function createLootTableEngine(deps) {
         if (BLOCK_TYPES.REDSTONE_ORE && bid === BLOCK_TYPES.REDSTONE_ORE) {
             return 1 + ((Math.random() * 5) | 0); // 1〜5
         }
-        if (BLOCK_TYPES.LAPIS_ORE && bid === BLOCK_TYPES.LAPIS_ORE) {
+        if (
+            (BLOCK_TYPES.LAPIS_ORE && bid === BLOCK_TYPES.LAPIS_ORE) ||
+            (BLOCK_TYPES.QUARTZ_ORE && bid === BLOCK_TYPES.QUARTZ_ORE)
+        ) {
             return 2 + ((Math.random() * 4) | 0); // 2〜5
         }
         if (

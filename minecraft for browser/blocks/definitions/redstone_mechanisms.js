@@ -86,7 +86,8 @@ defineBlocks({
         canHandOpen: false
     }),
     OAK_FENCE_GATE: fenceGateBlock("oak_fence_gate", "textures/blocks/planks_oak.png"),
-    BIRCH_FENCE_GATE: fenceGateBlock("birch_fence_gate", "textures/blocks/planks_birch.png")
+    BIRCH_FENCE_GATE: fenceGateBlock("birch_fence_gate", "textures/blocks/planks_birch.png"),
+    SPRUCE_FENCE_GATE: fenceGateBlock("spruce_fence_gate", "textures/blocks/planks_spruce.png")
 });
 
 // ======================================================

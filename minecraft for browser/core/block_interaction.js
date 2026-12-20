@@ -97,6 +97,7 @@ export function createBlockInteraction(deps) {
         getMinecartManager = null,
         getBoatManager = null,
         getFishingManager = null,
+        getSoundEngine = null,
         onSpawnXpOrbs = null,
         growFeature = null,
         tryLightNetherPortal = null,
@@ -131,6 +132,8 @@ export function createBlockInteraction(deps) {
         const wearRes = getInventoryUI().damageSelectedTool(cost);
         if (wearRes && wearRes.broken) {
             addChatMessage(`${itemName} が壊れました`, "#ffaa55");
+            const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+            if (se) se.play("entity.item.break");
         }
     }
 
@@ -266,6 +269,13 @@ export function createBlockInteraction(deps) {
         lastThrowTimeMs = nowMs;
         if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
             invUI.consumeSelectedSlot(1);
+        }
+        const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (se) {
+            const throwEv = heldCfg.throwType === "ender_pearl"
+                ? "entity.enderpearl.throw"
+                : (heldCfg.throwType === "egg" ? "entity.egg.throw" : "entity.snowball.throw");
+            se.play(throwEv);
         }
         getFirstPersonHand().triggerSwing();
         return true;
@@ -484,6 +494,8 @@ export function createBlockInteraction(deps) {
 
         _center.set(bx + 0.5, by + 0.5, bz + 0.5);
         createMinecraftBreakParticles(_center, voxelIdOnly, 1.0, voxelMeta);
+        const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (se) se.playBlockSound(cfg, "break", bx + 0.5, by + 0.5, bz + 0.5);
         getFirstPersonHand().triggerSwing();
 
         const activeBlockType = getActiveBlockType();
@@ -656,6 +668,8 @@ export function createBlockInteraction(deps) {
         miningState.swingTimer -= delta;
         if (miningState.swingTimer <= 0) {
             getFirstPersonHand().triggerSwing();
+            const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+            if (se) se.playBlockSound(cfg, "hit", hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
             miningState.swingTimer = 0.22;
         }
 
@@ -763,6 +777,14 @@ export function createBlockInteraction(deps) {
         });
 
         getFirstPersonHand().triggerSwing();
+        if (hitApplied) {
+            const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+            if (se) {
+                se.play(isCritical ? "entity.player.attack.crit" : "entity.player.attack.strong", {
+                    x: ent.x, y: ent.y + 0.5, z: ent.z
+                });
+            }
+        }
 
         if (hitApplied && PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
             addPlayerExhaustion(0.1);
@@ -880,6 +902,12 @@ export function createBlockInteraction(deps) {
                 if (filledId <= 0) return false;
 
                 if (!setWorldBlock(bx, by, bz, blockTypes.SKY)) return false;
+                const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                if (se) {
+                    se.play(bid === blockTypes.LAVA ? "item.bucket.fill_lava" : "item.bucket.fill", {
+                        x: bx + 0.5, y: by + 0.5, z: bz + 0.5
+                    });
+                }
 
                 if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
                     const slotIdx = getSelectedHotbarIndex();
@@ -926,6 +954,15 @@ export function createBlockInteraction(deps) {
             if (equipped) {
                 getInventoryUI().syncFromPlayerData();
                 getFirstPersonHand().triggerSwing();
+                const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                if (se) {
+                    const an = String(heldCfgForPlace.name || "").toLowerCase();
+                    const equipEv = an.includes("diamond") ? "item.armor.equip_diamond"
+                        : (an.includes("iron") ? "item.armor.equip_iron"
+                            : (an.includes("gold") ? "item.armor.equip_gold"
+                                : (an.includes("leather") ? "item.armor.equip_leather" : "item.armor.equip_generic")));
+                    se.play(equipEv);
+                }
                 addChatMessage(
                     `${heldCfgForPlace.name} を装備しました (防御力: ${equipped.summary.defense}/20)`,
                     "#55ff88"
@@ -1210,6 +1247,27 @@ export function createBlockInteraction(deps) {
                 ChunkSaveManager.setBlock(hCx, hCz, hit.x & 15, hit.y, hit.z & 15, updatedRaw);
                 updateLightAtBlockChange(hit.x, hit.y, hit.z, hitRaw, updatedRaw, lightDirtySet);
                 finalizeBlockEditAndNotify(hit.x, hit.y, hit.z, hitRaw, updatedRaw, false);
+                const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                if (se) {
+                    const role = hitCfg.redstoneRole;
+                    const sx = hit.x + 0.5, sy = hit.y + 0.5, sz = hit.z + 0.5;
+                    if (role === "door" || role === "trapdoor" || role === "fence_gate") {
+                        const isOpen = !!getBlockStateProp(hitId, nextState, "open");
+                        const prefix = role === "door" ? "block.wooden_door"
+                            : (role === "trapdoor" ? "block.wooden_trapdoor" : "block.fence_gate");
+                        se.play(`${prefix}.${isOpen ? "open" : "close"}`, { x: sx, y: sy, z: sz });
+                    } else if (role === "lever") {
+                        const isPow = !!getBlockStateProp(hitId, nextState, "powered");
+                        se.play("block.lever.click", { x: sx, y: sy, z: sz, pitch: isPow ? 0.6 : 0.5 });
+                    } else if (role === "button") {
+                        const isWood = String(hitCfg.name || "").includes("oak");
+                        se.play(isWood ? "block.wood_button.click_on" : "block.stone_button.click_on", { x: sx, y: sy, z: sz });
+                    } else if (role === "repeater" || role === "comparator") {
+                        se.play("block.comparator.click", { x: sx, y: sy, z: sz });
+                    } else if (hitId === blockTypes.END_PORTAL_FRAME) {
+                        se.play("block.end_portal_frame.fill", { x: sx, y: sy, z: sz });
+                    }
+                }
                 hand.triggerSwing();
                 stopPlaceInteractions();
                 return;
@@ -1345,8 +1403,10 @@ export function createBlockInteraction(deps) {
 
         // 火打石と打ち金: TNT直接着火 または 炎ブロック設置（炎の配置側で黒曜石枠があればゲート起動）
         if (newBlockCfg.isFlintAndSteel === true) {
+            const seFlint = typeof getSoundEngine === "function" ? getSoundEngine() : null;
             if (blockTypes.TNT && hit.blockId === blockTypes.TNT) {
                 if (igniteTntBlock(hit.x, hit.y, hit.z, 80)) {
+                    if (seFlint) seFlint.play("item.flintandsteel.use", { x: hit.x + 0.5, y: hit.y + 0.5, z: hit.z + 0.5 });
                     hand.triggerSwing();
                     applySelectedToolWear(1, "flint_and_steel");
                 }
@@ -1373,6 +1433,7 @@ export function createBlockInteraction(deps) {
                         }
                     }
                     if (lit) {
+                        if (seFlint) seFlint.play("item.flintandsteel.use", { x: bx + 0.5, y: by + 0.5, z: bz + 0.5 });
                         hand.triggerSwing();
                         applySelectedToolWear(1, "flint_and_steel");
                     } else if (targetId !== blockTypes.SKY && prevRawForFire > 0) {
@@ -1435,6 +1496,12 @@ export function createBlockInteraction(deps) {
                         }
                     }
                     if (setWorldBlock(fx, fy, fz, packRawBlock(fluidId, 0))) {
+                        const seBucket = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                        if (seBucket) {
+                            seBucket.play(fluidId === blockTypes.LAVA ? "item.bucket.empty_lava" : "item.bucket.empty", {
+                                x: fx + 0.5, y: fy + 0.5, z: fz + 0.5
+                            });
+                        }
                         hand.triggerSwing();
                         if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
                             PlayerData.setSlot(getSelectedHotbarIndex(), "BUCKET", 1);
@@ -1458,6 +1525,8 @@ export function createBlockInteraction(deps) {
                 if (setWorldBlock(hit.x, hit.y, hit.z, packRawBlock(blockTypes.FARMLAND, 0))) {
                     _center.set(hit.x + 0.5, hit.y + 0.95, hit.z + 0.5);
                     createMinecraftBreakParticles(_center, blockTypes.DIRT, 0.55, 0);
+                    const seHoe = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                    if (seHoe) seHoe.playBlockSound(blockConfigFastArray[blockTypes.DIRT], "place", hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
                     hand.triggerSwing();
                     applySelectedToolWear(1, newBlockCfg.name);
                 }
@@ -1645,6 +1714,8 @@ export function createBlockInteraction(deps) {
             invUI.consumeSelectedSlot(1);
         }
 
+        const sePlace = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (sePlace) sePlace.playBlockSound(newBlockCfg, "place", bx + 0.5, by + 0.5, bz + 0.5);
         hand.triggerSwing();
         lastPlacedKey = candidateHash;
         if (isSlabMerge || isSnowLayerStack) {

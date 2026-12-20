@@ -752,5 +752,178 @@ defineBlocks({
         minToolTier: 3,
         pistonPushReaction: "block",
         redstoneConductive: true
+    },
+
+    COARSE_DIRT: {
+        name: "coarse_dirt",
+        creativeTab: "natural",
+        hardness: 0.5,
+        harvestTool: "shovel",
+        requiresTool: false,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/coarse_dirt.png" },
+        fallbackTexture: "textures/blocks/dirt.png"
+    },
+
+    PODZOL: {
+        name: "podzol",
+        creativeTab: "natural",
+        hardness: 0.5,
+        harvestTool: "shovel",
+        requiresTool: false,
+        minToolTier: 0,
+        properties: { snowy: false },
+        textures: {
+            top: "textures/blocks/dirt_podzol_top.png",
+            side: "textures/blocks/dirt_podzol_side.png",
+            bottom: "textures/blocks/dirt.png"
+        },
+        stateVariants: {
+            "snowy=false": {
+                textures: {
+                    top: "textures/blocks/dirt_podzol_top.png",
+                    side: "textures/blocks/dirt_podzol_side.png",
+                    bottom: "textures/blocks/dirt.png"
+                }
+            },
+            "snowy=true": {
+                textures: {
+                    top: "textures/blocks/snow.png",
+                    side: "textures/blocks/grass_side_snowed.png",
+                    bottom: "textures/blocks/dirt.png"
+                }
+            }
+        },
+        fallbackTexture: "textures/blocks/dirt.png",
+        onPlace: ({ x, y, z, blockId, state, getBlockId }) =>
+            setBlockStateProp(blockId, state, "snowy", isSnowBlock(getBlockId(x, y + 1, z))),
+        onNeighborChange: ({ x, y, z, blockId, state, getBlockId }) => {
+            const snowy = isSnowBlock(getBlockId(x, y + 1, z));
+            return getBlockStateProp(blockId, state, "snowy") !== snowy
+                ? setBlockStateProp(blockId, state, "snowy", snowy)
+                : null;
+        }
+    },
+
+    MYCELIUM: {
+        name: "mycelium",
+        creativeTab: "natural",
+        hardness: 0.6,
+        harvestTool: "shovel",
+        requiresTool: false,
+        minToolTier: 0,
+        properties: { snowy: false },
+        textures: {
+            top: "textures/blocks/mycelium_top.png",
+            side: "textures/blocks/mycelium_side.png",
+            bottom: "textures/blocks/dirt.png"
+        },
+        stateVariants: {
+            "snowy=false": {
+                textures: {
+                    top: "textures/blocks/mycelium_top.png",
+                    side: "textures/blocks/mycelium_side.png",
+                    bottom: "textures/blocks/dirt.png"
+                }
+            },
+            "snowy=true": {
+                textures: {
+                    top: "textures/blocks/snow.png",
+                    side: "textures/blocks/grass_side_snowed.png",
+                    bottom: "textures/blocks/dirt.png"
+                }
+            }
+        },
+        fallbackTexture: "textures/blocks/dirt.png",
+        onPlace: ({ x, y, z, blockId, state, getBlockId }) =>
+            setBlockStateProp(blockId, state, "snowy", isSnowBlock(getBlockId(x, y + 1, z))),
+        onNeighborChange: ({ x, y, z, blockId, state, getBlockId }) => {
+            const snowy = isSnowBlock(getBlockId(x, y + 1, z));
+            return getBlockStateProp(blockId, state, "snowy") !== snowy
+                ? setBlockStateProp(blockId, state, "snowy", snowy)
+                : null;
+        },
+        onRandomTick: ({ x, y, z, blockId, state, skyDarken, getBlockId, getLightOpacity, getLightLevel, setBlock, nextRng, chunkHeight }) => {
+            const aboveId = getBlockId(x, y + 1, z);
+            if (aboveId < 0) return;
+
+            if (isSnowBlock(aboveId)) {
+                if (!getBlockStateProp(blockId, state, "snowy")) {
+                    setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", true)));
+                }
+                return;
+            }
+            if (getLightOpacity(aboveId) >= 15 || aboveId === BLOCK_TYPES.WATER || aboveId === BLOCK_TYPES.LAVA) {
+                setBlock(x, y, z, BLOCK_TYPES.DIRT);
+                return;
+            }
+            if (getBlockStateProp(blockId, state, "snowy")) {
+                setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", false)));
+            }
+            if (getMaxLight(getLightLevel, x, y + 1, z, skyDarken) < 9) return;
+
+            const r = nextRng();
+            const tx = x + ((r % 3) - 1);
+            const tz = z + ((((r >>> 4) | 0) % 3) - 1);
+            const ty = y + ((((r >>> 8) | 0) % 4) - 1);
+            if (ty <= 0 || ty >= chunkHeight - 1 || getBlockId(tx, ty, tz) !== BLOCK_TYPES.DIRT) return;
+
+            const targetAboveId = getBlockId(tx, ty + 1, tz);
+            if (targetAboveId < 0) return;
+            const isTargetSnow = isSnowBlock(targetAboveId);
+            if (!isTargetSnow && getLightOpacity(targetAboveId) >= 2) return;
+            if (getMaxLight(getLightLevel, tx, ty + 1, tz, skyDarken) < 4) return;
+
+            setBlock(tx, ty, tz, packRawBlock(BLOCK_TYPES.MYCELIUM, setBlockStateProp(BLOCK_TYPES.MYCELIUM, 0, "snowy", isTargetSnow)));
+        }
+    },
+
+    RED_SAND: {
+        name: "red_sand",
+        creativeTab: "natural",
+        hardness: 0.5,
+        harvestTool: "shovel",
+        requiresTool: false,
+        minToolTier: 0,
+        isFallingBlock: true,
+        textures: { all: "textures/blocks/red_sand.png" },
+        fallbackTexture: "textures/blocks/sand.png"
+    },
+
+    PACKED_ICE: {
+        name: "packed_ice",
+        creativeTab: "natural",
+        hardness: 0.5,
+        harvestTool: "pickaxe",
+        requiresTool: false,
+        minToolTier: 0,
+        slipperiness: 0.98,
+        textures: { all: "textures/blocks/ice_packed.png" },
+        fallbackTexture: "textures/blocks/ice.png"
+    },
+
+    QUARTZ_ORE: {
+        name: "quartz_ore",
+        creativeTab: "natural",
+        hardness: 3.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: { all: "textures/blocks/quartz_ore.png" },
+        fallbackTexture: "textures/blocks/netherrack.png"
+    },
+
+    MAGMA: {
+        name: "magma",
+        creativeTab: "natural",
+        hardness: 0.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        lightLevel: 3,
+        isLightSource: true,
+        animated: { frameTime: 4 },
+        textures: { all: "textures/blocks/magma.png" },
+        fallbackTexture: "textures/blocks/netherrack.png"
     }
 });

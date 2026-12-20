@@ -742,3 +742,344 @@ defineBlocks({
         fallbackTexture: "textures/blocks/obsidian.png"
     }
 });
+
+// ======================================================
+// 追加建築・装飾ブロック（砂岩／赤い砂岩・クォーツ・プリズマリン・1.10 ネザー＆エンド・鉄格子等）
+// ======================================================
+defineBlocks({
+    CHISELED_SANDSTONE: {
+        name: "chiseled_sandstone",
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/sandstone_top.png",
+            bottom: "textures/blocks/sandstone_bottom.png",
+            side: "textures/blocks/sandstone_carved.png"
+        },
+        fallbackTexture: "textures/blocks/sandstone_normal.png"
+    },
+    SMOOTH_SANDSTONE: {
+        name: "smooth_sandstone",
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/sandstone_top.png",
+            bottom: "textures/blocks/sandstone_bottom.png",
+            side: "textures/blocks/sandstone_smooth.png"
+        },
+        fallbackTexture: "textures/blocks/sandstone_normal.png"
+    },
+    RED_SANDSTONE: {
+        name: "red_sandstone",
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/red_sandstone_top.png",
+            bottom: "textures/blocks/red_sandstone_bottom.png",
+            side: "textures/blocks/red_sandstone_normal.png"
+        },
+        fallbackTexture: "textures/blocks/sandstone_normal.png"
+    },
+    CHISELED_RED_SANDSTONE: {
+        name: "chiseled_red_sandstone",
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/red_sandstone_top.png",
+            bottom: "textures/blocks/red_sandstone_bottom.png",
+            side: "textures/blocks/red_sandstone_carved.png"
+        },
+        fallbackTexture: "textures/blocks/red_sandstone_normal.png"
+    },
+    SMOOTH_RED_SANDSTONE: {
+        name: "smooth_red_sandstone",
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/red_sandstone_top.png",
+            bottom: "textures/blocks/red_sandstone_bottom.png",
+            side: "textures/blocks/red_sandstone_smooth.png"
+        },
+        fallbackTexture: "textures/blocks/red_sandstone_normal.png"
+    },
+
+    QUARTZ_BLOCK: {
+        name: "quartz_block",
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/quartz_block_top.png",
+            bottom: "textures/blocks/quartz_block_bottom.png",
+            side: "textures/blocks/quartz_block_side.png"
+        },
+        fallbackTexture: "textures/blocks/snow.png"
+    },
+    CHISELED_QUARTZ_BLOCK: {
+        name: "chiseled_quartz_block",
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/quartz_block_chiseled_top.png",
+            bottom: "textures/blocks/quartz_block_chiseled_top.png",
+            side: "textures/blocks/quartz_block_chiseled.png"
+        },
+        fallbackTexture: "textures/blocks/quartz_block_side.png"
+    },
+    QUARTZ_PILLAR: {
+        name: "quartz_pillar",
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/quartz_block_lines_top.png",
+            bottom: "textures/blocks/quartz_block_lines_top.png",
+            side: "textures/blocks/quartz_block_lines.png"
+        },
+        fallbackTexture: "textures/blocks/quartz_block_side.png"
+    },
+
+    PRISMARINE: cube("prismarine", "textures/blocks/prismarine_rough.png", {
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        animated: { frameTime: 20, interpolate: true },
+        fallbackTexture: "textures/blocks/cobblestone.png"
+    }),
+    PRISMARINE_BRICKS: cube("prismarine_bricks", "textures/blocks/prismarine_bricks.png", {
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/stonebrick.png"
+    }),
+    DARK_PRISMARINE: cube("dark_prismarine", "textures/blocks/prismarine_dark.png", {
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/stonebrick.png"
+    }),
+    SEA_LANTERN: cube("sea_lantern", "textures/blocks/sea_lantern.png", {
+        hardness: 0.3,
+        lightLevel: 15,
+        isLightSource: true,
+        animated: { frameTime: 2 },
+        fallbackTexture: "textures/blocks/glowstone.png"
+    }),
+
+    NETHER_WART_BLOCK: cube("nether_wart_block", "textures/blocks/nether_wart_block.png", {
+        hardness: 1.0,
+        fallbackTexture: "textures/blocks/netherrack.png"
+    }),
+    RED_NETHER_BRICK: cube("red_nether_brick", "textures/blocks/red_nether_brick.png", {
+        hardness: 2.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/nether_brick.png"
+    }),
+    BONE_BLOCK: {
+        name: "bone_block",
+        hardness: 2.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/bone_block_top.png",
+            bottom: "textures/blocks/bone_block_top.png",
+            side: "textures/blocks/bone_block_side.png"
+        },
+        fallbackTexture: "textures/blocks/quartz_block_side.png"
+    },
+    END_BRICKS: cube("end_bricks", "textures/blocks/end_bricks.png", {
+        hardness: 0.8,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/end_stone.png"
+    }),
+    PURPUR_BLOCK: cube("purpur_block", "textures/blocks/purpur_block.png", {
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/wool_colored_purple.png"
+    }),
+    PURPUR_PILLAR: {
+        name: "purpur_pillar",
+        hardness: 1.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/purpur_pillar_top.png",
+            bottom: "textures/blocks/purpur_pillar_top.png",
+            side: "textures/blocks/purpur_pillar.png"
+        },
+        fallbackTexture: "textures/blocks/purpur_block.png"
+    },
+
+    HAY_BLOCK: {
+        name: "hay_block",
+        hardness: 0.5,
+        textures: {
+            top: "textures/blocks/hay_block_top.png",
+            bottom: "textures/blocks/hay_block_top.png",
+            side: "textures/blocks/hay_block_side.png"
+        },
+        fallbackTexture: "textures/blocks/wool_colored_yellow.png"
+    },
+    SPONGE: cube("sponge", "textures/blocks/sponge.png", {
+        hardness: 0.6,
+        fallbackTexture: "textures/blocks/wool_colored_yellow.png"
+    }),
+    WET_SPONGE: cube("wet_sponge", "textures/blocks/sponge_wet.png", {
+        hardness: 0.6,
+        fallbackTexture: "textures/blocks/sponge.png"
+    }),
+    MELON_BLOCK: {
+        name: "melon_block",
+        hardness: 1.0,
+        harvestTool: "axe",
+        requiresTool: false,
+        minToolTier: 0,
+        textures: {
+            top: "textures/blocks/melon_top.png",
+            bottom: "textures/blocks/melon_top.png",
+            side: "textures/blocks/melon_side.png"
+        },
+        fallbackTexture: "textures/blocks/wool_colored_lime.png"
+    },
+    IRON_BARS: {
+        name: "iron_bars",
+        textures: {
+            top: "textures/blocks/iron_bars.png",
+            bottom: "textures/blocks/iron_bars.png",
+            side: "textures/blocks/iron_bars.png"
+        },
+        fallbackTexture: "textures/blocks/iron_block.png",
+        geometryType: "pane",
+        transparent: true,
+        alphaCutout: true,
+        lightOpacity: 0,
+        customCollision: (meta) => getPaneCollisionBoxes(meta),
+        cullAdjacentFaces: false,
+        screenFill: false,
+        previewType: "2D",
+        hardness: 5.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0
+    },
+    NETHER_BRICK_FENCE: {
+        ...fenceBlock("nether_brick_fence", "textures/blocks/nether_brick.png"),
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/nether_brick.png"
+    }
+});
+
+// ======================================================
+// テラコッタ（無染色＋16色）・16色色付きガラス・16色色付き板ガラス一括量産
+// ======================================================
+const COLOR_BLOCK_SPECS = [
+    ["WHITE", "white", "white"],
+    ["ORANGE", "orange", "orange"],
+    ["MAGENTA", "magenta", "magenta"],
+    ["LIGHT_BLUE", "light_blue", "light_blue"],
+    ["YELLOW", "yellow", "yellow"],
+    ["LIME", "lime", "lime"],
+    ["PINK", "pink", "pink"],
+    ["GRAY", "gray", "gray"],
+    ["LIGHT_GRAY", "light_gray", "silver"],
+    ["CYAN", "cyan", "cyan"],
+    ["PURPLE", "purple", "purple"],
+    ["BLUE", "blue", "blue"],
+    ["BROWN", "brown", "brown"],
+    ["GREEN", "green", "green"],
+    ["RED", "red", "red"],
+    ["BLACK", "black", "black"]
+];
+
+const COLORED_BUILDING_DEFS = {
+    TERRACOTTA: cube("terracotta", "textures/blocks/hardened_clay.png", {
+        hardness: 1.25,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        fallbackTexture: "textures/blocks/clay.png"
+    })
+};
+
+for (let i = 0; i < COLOR_BLOCK_SPECS.length; i++) {
+    const [keyPrefix, namePrefix, texColor] = COLOR_BLOCK_SPECS[i];
+    const woolFallback = `textures/blocks/wool_colored_${texColor}.png`;
+    const glassTex = `textures/blocks/glass_${texColor}.png`;
+    const glassPaneTopTex = `textures/blocks/glass_pane_top_${texColor}.png`;
+
+    COLORED_BUILDING_DEFS[`${keyPrefix}_TERRACOTTA`] = cube(
+        `${namePrefix}_terracotta`,
+        `textures/blocks/hardened_clay_stained_${texColor}.png`,
+        {
+            hardness: 1.25,
+            harvestTool: "pickaxe",
+            requiresTool: true,
+            minToolTier: 0,
+            fallbackTexture: woolFallback
+        }
+    );
+
+    COLORED_BUILDING_DEFS[`${keyPrefix}_STAINED_GLASS`] = cube(
+        `${namePrefix}_stained_glass`,
+        glassTex,
+        {
+            hardness: 0.3,
+            transparent: true,
+            isTranslucent: true,
+            opacity: 1.0,
+            lightOpacity: 0,
+            cullAdjacentFaces: true,
+            screenFill: false,
+            fallbackTexture: "textures/blocks/glass.png"
+        }
+    );
+
+    COLORED_BUILDING_DEFS[`${keyPrefix}_STAINED_GLASS_PANE`] = {
+        name: `${namePrefix}_stained_glass_pane`,
+        textures: {
+            top: glassPaneTopTex,
+            bottom: glassPaneTopTex,
+            side: glassTex
+        },
+        fallbackTexture: "textures/blocks/glass.png",
+        geometryType: "pane",
+        transparent: true,
+        isTranslucent: true,
+        opacity: 1.0,
+        lightOpacity: 0,
+        customCollision: (meta) => getPaneCollisionBoxes(meta),
+        cullAdjacentFaces: false,
+        screenFill: false,
+        previewType: "2D",
+        hardness: 0.3
+    };
+}
+
+defineBlocks(COLORED_BUILDING_DEFS);

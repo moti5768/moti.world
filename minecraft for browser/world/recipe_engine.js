@@ -466,7 +466,7 @@ export function createRecipeEngine(deps) {
             })) added++;
         }
 
-        // 7. 16色羊毛染色レシピ（任意の色の羊毛 + 染料 -> 対象色の羊毛 ×1）
+        // 7. 16色羊毛・カーペット・テラコッタ・色付きガラス・色付き板ガラス一括登録
         const woolColors = [
             "WHITE", "ORANGE", "MAGENTA", "LIGHT_BLUE",
             "YELLOW", "LIME", "PINK", "GRAY",
@@ -480,12 +480,20 @@ export function createRecipeEngine(deps) {
             const lower = c.toLowerCase();
             const targetWool = `${c}_WOOL`;
             const targetCarpet = `${c}_WOOL_CARPET`;
+            const targetTerracotta = `${c}_TERRACOTTA`;
+            const targetGlass = `${c}_STAINED_GLASS`;
+            const targetGlassPane = `${c}_STAINED_GLASS_PANE`;
+
+            // Java 1.10 準拠: 白は骨粉、青はラピスラズリも直接染色素材として受理
+            const dyeSpec = (c === "WHITE")
+                ? ["WHITE_DYE", "BONE_MEAL"]
+                : (c === "BLUE" ? ["BLUE_DYE", "LAPIS_LAZULI"] : `${c}_DYE`);
 
             const sourceWools = allWoolKeys.filter((wk) => wk !== targetWool);
             if (registerRecipe({
                 id: `builtin_dye_wool_${lower}`,
                 type: "crafting_shapeless",
-                ingredients: [sourceWools, `${c}_DYE`],
+                ingredients: [sourceWools, dyeSpec],
                 result: { key: targetWool, count: 1 }
             })) added++;
 
@@ -508,8 +516,35 @@ export function createRecipeEngine(deps) {
             if (registerRecipe({
                 id: `builtin_dye_carpet_${lower}`,
                 type: "crafting_shapeless",
-                ingredients: [sourceCarpets, `${c}_DYE`],
+                ingredients: [sourceCarpets, dyeSpec],
                 result: { key: targetCarpet, count: 1 }
+            })) added++;
+
+            // 9.5. 16色テラコッタ染色 (無染色テラコッタ×8 + 染料×1 -> 対象色テラコッタ×8)
+            if (registerRecipe({
+                id: `builtin_dye_terracotta_${lower}`,
+                type: "crafting_shaped",
+                pattern: ["TTT", "TDT", "TTT"],
+                key: { T: "TERRACOTTA", D: dyeSpec },
+                result: { key: targetTerracotta, count: 8 }
+            })) added++;
+
+            // 9.6. 16色色付きガラス染色 (ガラス×8 + 染料×1 -> 対象色ガラス×8)
+            if (registerRecipe({
+                id: `builtin_dye_stained_glass_${lower}`,
+                type: "crafting_shaped",
+                pattern: ["GGG", "GDG", "GGG"],
+                key: { G: "GLASS", D: dyeSpec },
+                result: { key: targetGlass, count: 8 }
+            })) added++;
+
+            // 9.7. 16色色付き板ガラス (同色色付きガラス×6 -> 対象色板ガラス×16)
+            if (registerRecipe({
+                id: `builtin_stained_glass_pane_${lower}`,
+                type: "crafting_shaped",
+                pattern: ["GGG", "GGG"],
+                key: { G: targetGlass },
+                result: { key: targetGlassPane, count: 16 }
             })) added++;
 
             // 10. 羊毛(100 ticks)＆カーペット(67 ticks)燃料 (Java Edition 準拠)
@@ -681,36 +716,38 @@ export function createRecipeEngine(deps) {
                 key: { P: "PLANKS_SPRUCE", S: "STICK" },
                 result: { key: "PLANKS_SPRUCE_FENCE", count: 3 }
             },
-            {
+            ...(!recipeIds.has("stick") ? [{
                 id: "builtin_stick_from_spruce",
                 type: "crafting_shaped",
                 pattern: ["P", "P"],
                 key: { P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"] },
                 result: { key: "STICK", count: 4 }
-            },
-            {
+            }] : []),
+            ...(!recipeIds.has("crafting_table") ? [{
                 id: "builtin_crafting_table_spruce",
                 type: "crafting_shaped",
                 pattern: ["PP", "PP"],
                 key: { P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"] },
                 result: { key: "CRAFTING_TABLE", count: 1 }
-            },
-            {
+            }] : []),
+            ...(!recipeIds.has("chest") ? [{
                 id: "builtin_chest_spruce",
                 type: "crafting_shaped",
                 pattern: ["PPP", "P P", "PPP"],
                 key: { P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"] },
                 result: { key: "CHEST", count: 1 }
-            }
+            }] : [])
         ];
         for (let i = 0; i < spruceCraftRecipes.length; i++) {
             if (registerRecipe(spruceCraftRecipes[i])) added++;
         }
-        added += registerToolSet({
-            id: "builtin_wood_spruce",
-            prefix: "WOODEN",
-            material: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"]
-        });
+        if (!recipeIds.has("wooden_pickaxe")) {
+            added += registerToolSet({
+                id: "builtin_wood_spruce",
+                prefix: "WOODEN",
+                material: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"]
+            });
+        }
 
         if (!smeltingMap.has("LOG_SPRUCE")) {
             if (registerSmeltingRecipe({

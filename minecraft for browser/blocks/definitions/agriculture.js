@@ -178,5 +178,73 @@ defineBlocks({
         foodNutrition: 5,
         foodSaturation: 6.0,
         eatDuration: 1.6
+    }),
+    MELON: simpleItem("melon", "tools", "textures/items/melon.png", {
+        isFood: true,
+        foodNutrition: 2,
+        foodSaturation: 1.2,
+        eatDuration: 1.6
     })
+});
+
+const PUMPKIN_FACINGS = ['west', 'south', 'east', 'north'];
+
+function buildPumpkinFaceVariants(frontTex, lightLevel = 0) {
+    const variants = {};
+    for (let i = 0; i < PUMPKIN_FACINGS.length; i++) {
+        const f = PUMPKIN_FACINGS[i];
+        variants[`facing=${f}`] = {
+            textures: {
+                top: "textures/blocks/pumpkin_top.png",
+                bottom: "textures/blocks/pumpkin_top.png",
+                side: "textures/blocks/pumpkin_side.png",
+                [f]: frontTex
+            },
+            lightLevel,
+            isLightSource: lightLevel > 0
+        };
+    }
+    return variants;
+}
+
+defineBlocks({
+    PUMPKIN: {
+        name: "pumpkin",
+        creativeTab: "natural",
+        hardness: 1.0,
+        harvestTool: "axe",
+        requiresTool: false,
+        minToolTier: 0,
+        properties: { facing: PUMPKIN_FACINGS },
+        previewState: { facing: "south" },
+        placementRule: "facing_horizontal",
+        fallbackTexture: "textures/blocks/wool_colored_orange.png",
+        textures: {
+            top: "textures/blocks/pumpkin_top.png",
+            bottom: "textures/blocks/pumpkin_top.png",
+            side: "textures/blocks/pumpkin_side.png"
+        },
+        stateVariants: buildPumpkinFaceVariants("textures/blocks/pumpkin_face_off.png", 0)
+    },
+
+    LIT_PUMPKIN: {
+        name: "lit_pumpkin",
+        creativeTab: "building",
+        hardness: 1.0,
+        harvestTool: "axe",
+        requiresTool: false,
+        minToolTier: 0,
+        lightLevel: 15,
+        isLightSource: true,
+        properties: { facing: PUMPKIN_FACINGS },
+        previewState: { facing: "south" },
+        placementRule: "facing_horizontal",
+        fallbackTexture: "textures/blocks/wool_colored_orange.png",
+        textures: {
+            top: "textures/blocks/pumpkin_top.png",
+            bottom: "textures/blocks/pumpkin_top.png",
+            side: "textures/blocks/pumpkin_side.png"
+        },
+        stateVariants: buildPumpkinFaceVariants("textures/blocks/pumpkin_face_on.png", 15)
+    }
 });
