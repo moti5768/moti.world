@@ -24,7 +24,9 @@ import {
     AO_CURVE,
     computeFaceAOPackCore,
     computeCustomVertexAOCore,
-    computeFaceSmoothLightsCore
+    computeFaceSmoothLightsCore,
+    writeFaceBiomeColorCore,
+    emitLiquidQuadCore
 } from './mesher_core.js';
 
 /* ======================================================
@@ -263,13 +265,25 @@ export function createChunkMesher(deps) {
     const _boundaryVoxelGrid = new Array(9).fill(null);
     const _boundaryLightGrid = new Array(9).fill(null);
 
-    // 液体（水・溶岩）の水平面 (+Y / -Y) 2D Greedy Meshing 用再利用バッファ（ゼロGC）
+    // 液体（水・溶岩）の水平面 (+Y / -Y) 2D Greedy Meshing ＆ コーナー高さキャッシュ用再利用バッファ（ゼロGC）
     const _liquidTopMask = new Int32Array(4096); // (ly << 8) | (z << 4) | x
     const _liquidBotMask = new Int32Array(4096);
     const _liquidStyleMap = new Map();
     const _liquidStyles = [null]; // 1-based（0 は「面なし」予約）
+    const _syncLiqCornerH = new Float32Array(289);
+    const _syncLiqCornerKey = new Int32Array(289);
     const _smoothS = new Uint8Array(4);
     const _smoothB = new Uint8Array(4);
+
+    // 半透明マテリアルの深度書き込み方針を一本化（水=false / 氷・色付きガラス等=true）
+    function syncTranslucentDepthWrite(mat, isWaterBucket) {
+        if (!mat || !mat.transparent) return;
+        const wantDepthWrite = !isWaterBucket;
+        if (mat.depthWrite !== wantDepthWrite) {
+            mat.depthWrite = wantDepthWrite;
+            mat.needsUpdate = true;
+        }
+    }
 
     // 葉ブロックの内側コア判定用スタンプキャッシュ（完全ゼロGC）
     const _secInnerLeafState = new Uint32Array(4096);
@@ -641,91 +655,18 @@ export function createChunkMesher(deps) {
                     const biomeIdx = (key >>> 8) & 15;
                     if (style) {
                         const batch = getOrAcquireBatch(style.isWaterBatch ? _waterBatchMap : _opaqueBatchMap, style.mat);
-                        ensureBatchCapacity(batch, 4, 6);
-
-                        const light = key & 0xFF;
-                        let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
-                        let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
-                        let fwByte = (style.fw255 + 0.5) | 0;
-                        if (sByte > 255) sByte = 255;
-                        if (bByte > 255) bByte = 255;
-                        if (fwByte > 255) fwByte = 255;
-
-                        const vBase = batch.vCount;
-                        const p0 = vBase * 3;
-                        const u0 = vBase * 2;
-                        const i0 = batch.iCount;
-                        const pos = batch.pos;
-                        const col = batch.col;
-                        const bCol = batch.bCol;
-                        const uv = batch.uv;
-                        const idx = batch.idx;
-                        const x0 = baseX + x;
-                        const z0 = baseZ + z;
-                        const yPos = yWorldBase + style.yOff;
-
-                        if (isTop) {
-                            pos[p0] = x0; pos[p0 + 1] = yPos; pos[p0 + 2] = z0 + h;
-                            pos[p0 + 3] = x0 + w; pos[p0 + 4] = yPos; pos[p0 + 5] = z0 + h;
-                            pos[p0 + 6] = x0 + w; pos[p0 + 7] = yPos; pos[p0 + 8] = z0;
-                            pos[p0 + 9] = x0; pos[p0 + 10] = yPos; pos[p0 + 11] = z0;
-                        } else {
-                            pos[p0] = x0; pos[p0 + 1] = yPos; pos[p0 + 2] = z0;
-                            pos[p0 + 3] = x0 + w; pos[p0 + 4] = yPos; pos[p0 + 5] = z0;
-                            pos[p0 + 6] = x0 + w; pos[p0 + 7] = yPos; pos[p0 + 8] = z0 + h;
-                            pos[p0 + 9] = x0; pos[p0 + 10] = yPos; pos[p0 + 11] = z0 + h;
-                        }
-
-                        for (let k = 0; k < 12; k += 3) {
-                            col[p0 + k] = sByte;
-                            col[p0 + k + 1] = bByte;
-                            col[p0 + k + 2] = fwByte;
-                        }
-
-                        if (biomeIdx === 15 && biomeTintTable && biomeTintTable.waterVerts) {
-                            const wv = biomeTintTable.waterVerts;
-                            const k00 = (z * 17 + x) * 3;
-                            const k10 = k00 + 3;
-                            const k01 = ((z + 1) * 17 + x) * 3;
-                            const k11 = k01 + 3;
-                            if (isTop) {
-                                bCol[p0] = wv[k01]; bCol[p0 + 1] = wv[k01 + 1]; bCol[p0 + 2] = wv[k01 + 2];
-                                bCol[p0 + 3] = wv[k11]; bCol[p0 + 4] = wv[k11 + 1]; bCol[p0 + 5] = wv[k11 + 2];
-                                bCol[p0 + 6] = wv[k10]; bCol[p0 + 7] = wv[k10 + 1]; bCol[p0 + 8] = wv[k10 + 2];
-                                bCol[p0 + 9] = wv[k00]; bCol[p0 + 10] = wv[k00 + 1]; bCol[p0 + 11] = wv[k00 + 2];
-                            } else {
-                                bCol[p0] = wv[k00]; bCol[p0 + 1] = wv[k00 + 1]; bCol[p0 + 2] = wv[k00 + 2];
-                                bCol[p0 + 3] = wv[k10]; bCol[p0 + 4] = wv[k10 + 1]; bCol[p0 + 5] = wv[k10 + 2];
-                                bCol[p0 + 6] = wv[k11]; bCol[p0 + 7] = wv[k11 + 1]; bCol[p0 + 8] = wv[k11 + 2];
-                                bCol[p0 + 9] = wv[k01]; bCol[p0 + 10] = wv[k01 + 1]; bCol[p0 + 11] = wv[k01 + 2];
-                            }
-                        } else {
-                            let br = 255, bg = 255, bb = 255;
-                            if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
-                                const pi = (biomeIdx - 1) * 3;
-                                if (pi + 2 < biomeTintTable.waterPalette.length) {
-                                    br = biomeTintTable.waterPalette[pi];
-                                    bg = biomeTintTable.waterPalette[pi + 1];
-                                    bb = biomeTintTable.waterPalette[pi + 2];
-                                }
-                            }
-                            for (let k = 0; k < 12; k += 3) {
-                                bCol[p0 + k] = br;
-                                bCol[p0 + k + 1] = bg;
-                                bCol[p0 + k + 2] = bb;
-                            }
-                        }
-
-                        uv[u0] = 0; uv[u0 + 1] = 0;
-                        uv[u0 + 2] = w; uv[u0 + 3] = 0;
-                        uv[u0 + 4] = w; uv[u0 + 5] = h;
-                        uv[u0 + 6] = 0; uv[u0 + 7] = h;
-
-                        idx[i0] = vBase; idx[i0 + 1] = vBase + 1; idx[i0 + 2] = vBase + 2;
-                        idx[i0 + 3] = vBase; idx[i0 + 4] = vBase + 2; idx[i0 + 5] = vBase + 3;
-
-                        batch.vCount = vBase + 4;
-                        batch.iCount = i0 + 6;
+                        const faceIdx = isTop ? 2 : 3;
+                        ensureBatchCapacity(batch, 4, 12);
+                        emitLiquidQuadCore(
+                            batch, faceIdx, style.yOff, biomeIdx, key & 0xFF,
+                            baseX + x, yWorldBase, baseZ + z, w, h,
+                            style.yOff, style.yOff, style.yOff,
+                            0, 0, x, z,
+                            LIGHT_LEVEL_FACTORS,
+                            biomeTintTable ? biomeTintTable.waterVerts : null,
+                            biomeTintTable ? biomeTintTable.waterPalette : null,
+                            true
+                        );
                     }
 
                     x += w;
@@ -795,9 +736,8 @@ export function createChunkMesher(deps) {
                     finalIdx[iOffset + k] = srcIdx[k] + vOffset;
                 }
 
-                if ((renderOrder === 10 || renderOrder === 11) && originMat.transparent && !originMat.depthWrite) {
-                    originMat.depthWrite = true;
-                    originMat.needsUpdate = true;
+                if (renderOrder === 10 || renderOrder === 11) {
+                    syncTranslucentDepthWrite(originMat, renderOrder === 10);
                 }
                 const matIndex = materials.length;
                 materials.push(originMat);
@@ -1198,73 +1138,19 @@ export function createChunkMesher(deps) {
             col[p0 + 6] = s2; col[p0 + 7] = b2; col[p0 + 8] = sh2;
             col[p0 + 9] = s3; col[p0 + 10] = b3; col[p0 + 11] = sh3;
 
-            if (biomeIdx === 15 && biomeTintTable) {
+            if (biomeIdx > 0 && biomeTintTable) {
                 const su = mat.userData && mat.userData.shaderUniforms;
                 const tintType = su && su.biomeTintType;
-                const verts = (tintType === "water" && biomeTintTable.waterVerts)
+                const isFoliage = (tintType === "foliage" || (su && su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F));
+                const bVerts = (tintType === "water" && biomeTintTable.waterVerts)
                     ? biomeTintTable.waterVerts
-                    : ((tintType === "foliage" || (su && su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F))
-                        ? biomeTintTable.foliageVerts
-                        : biomeTintTable.grassVerts);
-                const lx = x0 - baseX;
-                const lz = z0 - baseZ;
-                let k0, k1, k2, k3;
-                if (faceIdx === 2) {
-                    k0 = ((lz + 1) * 17 + lx) * 3;
-                    k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                    k2 = (lz * 17 + (lx + 1)) * 3;
-                    k3 = (lz * 17 + lx) * 3;
-                } else if (faceIdx === 3) {
-                    k0 = (lz * 17 + lx) * 3;
-                    k1 = (lz * 17 + (lx + 1)) * 3;
-                    k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                    k3 = ((lz + 1) * 17 + lx) * 3;
-                } else if (faceIdx === 0) {
-                    k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                    k1 = (lz * 17 + (lx + 1)) * 3;
-                    k2 = k1;
-                    k3 = k0;
-                } else if (faceIdx === 1) {
-                    k0 = (lz * 17 + lx) * 3;
-                    k1 = ((lz + 1) * 17 + lx) * 3;
-                    k2 = k1;
-                    k3 = k0;
-                } else if (faceIdx === 4) {
-                    k0 = ((lz + 1) * 17 + lx) * 3;
-                    k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                    k2 = k1;
-                    k3 = k0;
-                } else {
-                    k0 = (lz * 17 + (lx + 1)) * 3;
-                    k1 = (lz * 17 + lx) * 3;
-                    k2 = k1;
-                    k3 = k0;
-                }
-                bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
-                bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
-                bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
-                bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
+                    : (isFoliage ? biomeTintTable.foliageVerts : biomeTintTable.grassVerts);
+                const bPalette = (tintType === "water" && biomeTintTable.waterPalette)
+                    ? biomeTintTable.waterPalette
+                    : (isFoliage ? biomeTintTable.foliagePalette : biomeTintTable.grassPalette);
+                writeFaceBiomeColorCore(bCol, p0, faceIdx, biomeIdx, x0 - baseX, z0 - baseZ, bVerts, bPalette);
             } else {
-                let br = 255, bg = 255, bb = 255;
-                if (biomeIdx > 0 && biomeTintTable) {
-                    const su = mat.userData && mat.userData.shaderUniforms;
-                    const tintType = su && su.biomeTintType;
-                    const palette = (tintType === "water" && biomeTintTable.waterPalette)
-                        ? biomeTintTable.waterPalette
-                        : ((tintType === "foliage" || (su && su.defaultBiomeTint && su.defaultBiomeTint.getHex() === 0x77AB2F))
-                            ? biomeTintTable.foliagePalette
-                            : biomeTintTable.grassPalette);
-                    const pi = (biomeIdx - 1) * 3;
-                    if (palette && pi + 2 < palette.length) {
-                        br = palette[pi];
-                        bg = palette[pi + 1];
-                        bb = palette[pi + 2];
-                    }
-                }
-                bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
-                bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
-                bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
-                bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
+                writeFaceBiomeColorCore(bCol, p0, faceIdx, 0, 0, 0, null, null);
             }
 
             uv[u0] = 0; uv[u0 + 1] = 0;
@@ -1961,130 +1847,32 @@ export function createChunkMesher(deps) {
             return count > 0 ? (sum / count) : 0.88;
         };
 
-        const emitLiquidQuadSync = (batchMap, targetMat, faceIdx, hVal, biomeIdx, light, x0, y0, z0, h1 = hVal, h2 = hVal, h3 = hVal) => {
+        let syncLiqCacheY = -1;
+        const getLiquidCornerHeightSyncCached = (cxCorner, yVal, czCorner, myType) => {
+            if (yVal !== syncLiqCacheY) {
+                _syncLiqCornerKey.fill(-1);
+                syncLiqCacheY = yVal;
+            }
+            const cIdx = czCorner * 17 + cxCorner;
+            if (_syncLiqCornerKey[cIdx] === myType) return _syncLiqCornerH[cIdx];
+            const h = computeLiquidCornerHeightSync(cxCorner, yVal, czCorner, myType);
+            _syncLiqCornerKey[cIdx] = myType;
+            _syncLiqCornerH[cIdx] = h;
+            return h;
+        };
+
+        const emitLiquidQuadSync = (batchMap, targetMat, faceIdx, hVal, biomeIdx, light, x0, y0, z0, h1 = hVal, h2 = hVal, h3 = hVal, flowX = 0, flowZ = 0) => {
             const batch = getOrAcquireBatch(batchMap, targetMat);
-            ensureBatchCapacity(batch, 4, 6);
-
-            let sByte = (LIGHT_LEVEL_FACTORS[(light >> 4) & 15] * 255.0 + 0.5) | 0;
-            let bByte = (LIGHT_LEVEL_FACTORS[light & 15] * 255.0 + 0.5) | 0;
-            let fwByte = (FACE_FW[faceIdx] * 255.0 + 0.5) | 0;
-            if (sByte > 255) sByte = 255;
-            if (bByte > 255) bByte = 255;
-            if (fwByte > 255) fwByte = 255;
-
-            const vBase = batch.vCount;
-            const p0 = vBase * 3;
-            const u0 = vBase * 2;
-            const i0 = batch.iCount;
-            const pos = batch.pos;
-            const col = batch.col;
-            const bCol = batch.bCol;
-            const uv = batch.uv;
-            const idx = batch.idx;
-            const uvH2 = (faceIdx === 2 || faceIdx === 3) ? 1.0 : hVal;
-            const uvH3 = (faceIdx === 2 || faceIdx === 3) ? 1.0 : h1;
-
-            if (faceIdx === 2) {
-                pos[p0] = x0; pos[p0 + 1] = y0 + h3; pos[p0 + 2] = z0 + 1;
-                pos[p0 + 3] = x0 + 1; pos[p0 + 4] = y0 + h2; pos[p0 + 5] = z0 + 1;
-                pos[p0 + 6] = x0 + 1; pos[p0 + 7] = y0 + h1; pos[p0 + 8] = z0;
-                pos[p0 + 9] = x0; pos[p0 + 10] = y0 + hVal; pos[p0 + 11] = z0;
-            } else if (faceIdx === 0) {
-                const xRight = x0 + 1;
-                pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + 1;
-                pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
-                pos[p0 + 6] = xRight; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
-                pos[p0 + 9] = xRight; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0 + 1;
-            } else if (faceIdx === 1) {
-                pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
-                pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + 1;
-                pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0 + 1;
-                pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
-            } else if (faceIdx === 4) {
-                const zFront = z0 + 1;
-                pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
-                pos[p0 + 3] = x0 + 1; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
-                pos[p0 + 6] = x0 + 1; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = zFront;
-                pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = zFront;
-            } else {
-                pos[p0] = x0 + 1; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
-                pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
-                pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
-                pos[p0 + 9] = x0 + 1; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
-            }
-
-            for (let k = 0; k < 12; k += 3) {
-                col[p0 + k] = sByte;
-                col[p0 + k + 1] = bByte;
-                col[p0 + k + 2] = fwByte;
-            }
-
-            if (biomeIdx === 15 && biomeTintTable && biomeTintTable.waterVerts) {
-                const wv = biomeTintTable.waterVerts;
-                const lx = x0 - baseX;
-                const lz = z0 - baseZ;
-                let k0, k1, k2, k3;
-                if (faceIdx === 2) {
-                    k0 = ((lz + 1) * 17 + lx) * 3;
-                    k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                    k2 = (lz * 17 + (lx + 1)) * 3;
-                    k3 = (lz * 17 + lx) * 3;
-                } else if (faceIdx === 0) {
-                    k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                    k1 = (lz * 17 + (lx + 1)) * 3;
-                    k2 = k1;
-                    k3 = k0;
-                } else if (faceIdx === 1) {
-                    k0 = (lz * 17 + lx) * 3;
-                    k1 = ((lz + 1) * 17 + lx) * 3;
-                    k2 = k1;
-                    k3 = k0;
-                } else if (faceIdx === 4) {
-                    k0 = ((lz + 1) * 17 + lx) * 3;
-                    k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                    k2 = k1;
-                    k3 = k0;
-                } else {
-                    k0 = (lz * 17 + (lx + 1)) * 3;
-                    k1 = (lz * 17 + lx) * 3;
-                    k2 = k1;
-                    k3 = k0;
-                }
-                bCol[p0] = wv[k0]; bCol[p0 + 1] = wv[k0 + 1]; bCol[p0 + 2] = wv[k0 + 2];
-                bCol[p0 + 3] = wv[k1]; bCol[p0 + 4] = wv[k1 + 1]; bCol[p0 + 5] = wv[k1 + 2];
-                bCol[p0 + 6] = wv[k2]; bCol[p0 + 7] = wv[k2 + 1]; bCol[p0 + 8] = wv[k2 + 2];
-                bCol[p0 + 9] = wv[k3]; bCol[p0 + 10] = wv[k3 + 1]; bCol[p0 + 11] = wv[k3 + 2];
-            } else {
-                let br = 255, bg = 255, bb = 255;
-                if (biomeIdx > 0 && biomeTintTable && biomeTintTable.waterPalette) {
-                    const pi = (biomeIdx - 1) * 3;
-                    if (pi + 2 < biomeTintTable.waterPalette.length) {
-                        br = biomeTintTable.waterPalette[pi];
-                        bg = biomeTintTable.waterPalette[pi + 1];
-                        bb = biomeTintTable.waterPalette[pi + 2];
-                    }
-                }
-                for (let k = 0; k < 12; k += 3) {
-                    bCol[p0 + k] = br;
-                    bCol[p0 + k + 1] = bg;
-                    bCol[p0 + k + 2] = bb;
-                }
-            }
-
-            uv[u0] = 0; uv[u0 + 1] = 0;
-            uv[u0 + 2] = 1; uv[u0 + 3] = 0;
-            uv[u0 + 4] = 1; uv[u0 + 5] = uvH2;
-            uv[u0 + 6] = 0; uv[u0 + 7] = uvH3;
-
-            idx[i0] = vBase;
-            idx[i0 + 1] = vBase + 1;
-            idx[i0 + 2] = vBase + 2;
-            idx[i0 + 3] = vBase;
-            idx[i0 + 4] = vBase + 2;
-            idx[i0 + 5] = vBase + 3;
-
-            batch.vCount = vBase + 4;
-            batch.iCount = i0 + 6;
+            ensureBatchCapacity(batch, 4, 12);
+            emitLiquidQuadCore(
+                batch, faceIdx, hVal, biomeIdx, light,
+                x0, y0, z0, 1, 1, h1, h2, h3,
+                flowX, flowZ, x0 - baseX, z0 - baseZ,
+                LIGHT_LEVEL_FACTORS,
+                biomeTintTable ? biomeTintTable.waterVerts : null,
+                biomeTintTable ? biomeTintTable.waterPalette : null,
+                true
+            );
         };
 
         // PASS 2: カスタム形状＆横向き原木（PASS 1 で収集した対象セルのみピンポイント処理）
@@ -2110,8 +1898,9 @@ export function createChunkMesher(deps) {
                 const isLiquid = (gType === "water");
                 if (isLiquid) {
                     const allMats = getBlockMaterialsFast(type, meta);
-                    const targetMat = allMats ? allMats[0] : null;
-                    if (!targetMat) continue;
+                    const stillMat = allMats ? (allMats[2] || allMats[0]) : null;
+                    const flowMat = allMats ? (allMats[0] || stillMat) : null;
+                    if (!stillMat || !flowMat) continue;
 
                     const isWaterBlock = (type === BLOCK_TYPES.WATER || cfg.isWater === true);
                     const targetBatchMap = isWaterBlock ? _waterBatchMap : _opaqueBatchMap;
@@ -2135,10 +1924,10 @@ export function createChunkMesher(deps) {
                     if (upSame) {
                         h00 = h10 = h11 = h01 = 1.0;
                     } else {
-                        h00 = computeLiquidCornerHeightSync(x, y, z, type);
-                        h10 = computeLiquidCornerHeightSync(x + 1, y, z, type);
-                        h11 = computeLiquidCornerHeightSync(x + 1, y, z + 1, type);
-                        h01 = computeLiquidCornerHeightSync(x, y, z + 1, type);
+                        h00 = getLiquidCornerHeightSyncCached(x, y, z, type);
+                        h10 = getLiquidCornerHeightSyncCached(x + 1, y, z, type);
+                        h11 = getLiquidCornerHeightSyncCached(x + 1, y, z + 1, type);
+                        h01 = getLiquidCornerHeightSyncCached(x, y, z + 1, type);
 
                         const topLight = upOpaque ? lightMap[vIdx] : getLightLevel(x, y + 1, z);
                         const flatRef = LIQUID_HEIGHTS[myRank] || 0.88;
@@ -2148,12 +1937,16 @@ export function createChunkMesher(deps) {
                             Math.abs(h11 - flatRef) < 1e-4 &&
                             Math.abs(h01 - flatRef) < 1e-4
                         );
+                        const isSource = ((meta & 15) === 0);
+                        const topMat = isSource ? stillMat : flowMat;
+                        const flowX = isSource ? 0 : ((h00 + h01) - (h10 + h11));
+                        const flowZ = isSource ? 0 : ((h00 + h10) - (h01 + h11));
                         if (isFlatTop) {
-                            const sid = getLiquidStyleId(targetMat, flatRef, FACE_FW[2] * 255.0, isWaterBlock);
+                            const sid = getLiquidStyleId(topMat, flatRef, FACE_FW[2] * 255.0, isWaterBlock);
                             _liquidTopMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | topLight;
                             liquidTopLayerMask |= (1 << lySec);
                         } else {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 2, h00, bIdxVal, topLight, wx, wy, wz, h10, h11, h01);
+                            emitLiquidQuadSync(targetBatchMap, topMat, 2, h00, bIdxVal, topLight, wx, wy, wz, h10, h11, h01, flowX, flowZ);
                         }
                     }
 
@@ -2161,7 +1954,7 @@ export function createChunkMesher(deps) {
                         ? get(x, y - 1, z)
                         : ((y > 0) ? getRawBlockId(voxelData[vIdx - 1]) : 0);
                     if (belowType !== type && !isLiquidFaceOccludedById(belowType)) {
-                        const sid = getLiquidStyleId(targetMat, 0.0, FACE_FW[3] * 255.0, isWaterBlock);
+                        const sid = getLiquidStyleId(stillMat, 0.0, FACE_FW[3] * 255.0, isWaterBlock);
                         _liquidBotMask[(lySec << 8) | (z << 4) | x] = (sid << 12) | (bIdxVal << 8) | getLightLevel(x, y - 1, z);
                         liquidBotLayerMask |= (1 << lySec);
                     }
@@ -2170,41 +1963,41 @@ export function createChunkMesher(deps) {
                     if (x < 15) {
                         const pxId = hasPistonAnim ? get(x + 1, y, z) : getRawBlockId(voxelData[vIdx + STRIDE_X]);
                         if (showSide(pxId)) {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(x + 1, y, z), wx, wy, wz, h11);
+                            emitLiquidQuadSync(targetBatchMap, flowMat, 0, h10, bIdxVal, getLightLevel(x + 1, y, z), wx, wy, wz, h11);
                         }
                     } else if (_boundaryVoxelGrid[7] !== null) {
                         if (showSide(get(16, y, z))) {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 0, h10, bIdxVal, getLightLevel(16, y, z), wx, wy, wz, h11);
+                            emitLiquidQuadSync(targetBatchMap, flowMat, 0, h10, bIdxVal, getLightLevel(16, y, z), wx, wy, wz, h11);
                         }
                     }
                     if (x > 0) {
                         const nxId = hasPistonAnim ? get(x - 1, y, z) : getRawBlockId(voxelData[vIdx - STRIDE_X]);
                         if (showSide(nxId)) {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 1, h01, bIdxVal, getLightLevel(x - 1, y, z), wx, wy, wz, h00);
+                            emitLiquidQuadSync(targetBatchMap, flowMat, 1, h01, bIdxVal, getLightLevel(x - 1, y, z), wx, wy, wz, h00);
                         }
                     } else if (_boundaryVoxelGrid[1] !== null) {
                         if (showSide(get(-1, y, z))) {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 1, h01, bIdxVal, getLightLevel(-1, y, z), wx, wy, wz, h00);
+                            emitLiquidQuadSync(targetBatchMap, flowMat, 1, h01, bIdxVal, getLightLevel(-1, y, z), wx, wy, wz, h00);
                         }
                     }
                     if (z < 15) {
                         const pzId = hasPistonAnim ? get(x, y, z + 1) : getRawBlockId(voxelData[vIdx + STRIDE_Z]);
                         if (showSide(pzId)) {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 4, h11, bIdxVal, getLightLevel(x, y, z + 1), wx, wy, wz, h01);
+                            emitLiquidQuadSync(targetBatchMap, flowMat, 4, h11, bIdxVal, getLightLevel(x, y, z + 1), wx, wy, wz, h01);
                         }
                     } else if (_boundaryVoxelGrid[5] !== null) {
                         if (showSide(get(x, y, 16))) {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 4, h11, bIdxVal, getLightLevel(x, y, 16), wx, wy, wz, h01);
+                            emitLiquidQuadSync(targetBatchMap, flowMat, 4, h11, bIdxVal, getLightLevel(x, y, 16), wx, wy, wz, h01);
                         }
                     }
                     if (z > 0) {
                         const nzId = hasPistonAnim ? get(x, y, z - 1) : getRawBlockId(voxelData[vIdx - STRIDE_Z]);
                         if (showSide(nzId)) {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 5, h00, bIdxVal, getLightLevel(x, y, z - 1), wx, wy, wz, h10);
+                            emitLiquidQuadSync(targetBatchMap, flowMat, 5, h00, bIdxVal, getLightLevel(x, y, z - 1), wx, wy, wz, h10);
                         }
                     } else if (_boundaryVoxelGrid[3] !== null) {
                         if (showSide(get(x, y, -1))) {
-                            emitLiquidQuadSync(targetBatchMap, targetMat, 5, h00, bIdxVal, getLightLevel(x, y, -1), wx, wy, wz, h10);
+                            emitLiquidQuadSync(targetBatchMap, flowMat, 5, h00, bIdxVal, getLightLevel(x, y, -1), wx, wy, wz, h10);
                         }
                     }
                     continue;
@@ -2264,8 +2057,12 @@ export function createChunkMesher(deps) {
                     const targetMat = allMats[grp.matIdx] || allMats[0];
                     if (!targetMat) continue;
 
-                    const customAtlasBind = getRuntimeAtlasBinding(targetMat);
-                    const batch = getOrAcquireBatch(_opaqueBatchMap, customAtlasBind ? customAtlasBind.atlasMat : targetMat);
+                    const isTransMat = (targetMat.transparent === true && !(targetMat.alphaTest > 0));
+                    const customAtlasBind = isTransMat ? null : getRuntimeAtlasBinding(targetMat);
+                    const batch = getOrAcquireBatch(
+                        isTransMat ? _translucentBatchMap : _opaqueBatchMap,
+                        customAtlasBind ? customAtlasBind.atlasMat : targetMat
+                    );
                     const vc = grp.vertCount;
                     const ic = grp.idxCount;
                     ensureBatchCapacity(batch, vc, ic);
@@ -2561,6 +2358,7 @@ export function createChunkMesher(deps) {
         const matIsCutoutList = [0];
         const matGroupMatIdList = [0];
         const matAtlasInfoList = [0, 0, 0, 0];
+        const matFlowMatMap = new Map();
 
         // matIsTranslucentList の値: 0=不透明(renderOrder 0), 1=半透明キューブ(氷等・renderOrder 11), 2=水(renderOrder 10)
         const registerMat = (mat, bucketOverride = -1) => {
@@ -2569,9 +2367,8 @@ export function createChunkMesher(deps) {
             if (id !== undefined) {
                 if (bucketOverride >= 0) {
                     matIsTranslucentList[id] = bucketOverride;
-                    if ((bucketOverride === 1 || bucketOverride === 2) && mat.transparent && !mat.depthWrite) {
-                        mat.depthWrite = true;
-                        mat.needsUpdate = true;
+                    if (bucketOverride === 1 || bucketOverride === 2) {
+                        syncTranslucentDepthWrite(mat, bucketOverride === 2);
                     }
                 }
                 return id;
@@ -2588,9 +2385,8 @@ export function createChunkMesher(deps) {
                 else bMode = 1;
             }
             const bucket = bucketOverride >= 0 ? bucketOverride : (mat.transparent === true ? 1 : 0);
-            if ((bucket === 1 || bucket === 2) && mat.transparent && !mat.depthWrite) {
-                mat.depthWrite = true;
-                mat.needsUpdate = true;
+            if (bucket === 1 || bucket === 2) {
+                syncTranslucentDepthWrite(mat, bucket === 2);
             }
 
             const atlasBind = (bucket === 0) ? getRuntimeAtlasBinding(mat) : null;
@@ -2797,20 +2593,33 @@ export function createChunkMesher(deps) {
                 }
             }
 
-            // 水・溶岩（geometryType === "water"）も Worker 内 2D Greedy Meshing 対象へ登録
+            // 水・溶岩（geometryType === "water"）も Worker 内 2D Greedy Meshing 対象へ登録（静止/流水マテリアル分離）
             const canWorkerLiquid = (!cfg.customGeometry && cfg.geometryType === "water");
             let liquidMatId = 0;
             if (canWorkerLiquid) {
                 const lMats = getBlockMaterialsFast(id, cfg.hasStateMaterials ? meta : 0);
-                const lMat = Array.isArray(lMats) ? lMats[0] : lMats;
-                if (lMat) {
-                    if (lMat.map && (lMat.map.wrapS !== THREE.RepeatWrapping || lMat.map.wrapT !== THREE.RepeatWrapping)) {
-                        lMat.map.wrapS = THREE.RepeatWrapping;
-                        lMat.map.wrapT = THREE.RepeatWrapping;
-                        lMat.map.needsUpdate = true;
+                const stillMat = Array.isArray(lMats) ? (lMats[2] || lMats[0]) : lMats;
+                const flowMat = Array.isArray(lMats) ? (lMats[0] || stillMat) : stillMat;
+                if (stillMat) {
+                    if (stillMat.map && (stillMat.map.wrapS !== THREE.RepeatWrapping || stillMat.map.wrapT !== THREE.RepeatWrapping)) {
+                        stillMat.map.wrapS = THREE.RepeatWrapping;
+                        stillMat.map.wrapT = THREE.RepeatWrapping;
+                        stillMat.map.needsUpdate = true;
                     }
                     const isWaterBlock = (id === BLOCK_TYPES.WATER || cfg.isWater === true);
-                    liquidMatId = registerMat(lMat, isWaterBlock ? 2 : 0);
+                    const liqBucket = isWaterBlock ? 2 : 0;
+                    liquidMatId = registerMat(stillMat, liqBucket);
+                    if (flowMat && flowMat !== stillMat) {
+                        if (flowMat.map && (flowMat.map.wrapS !== THREE.RepeatWrapping || flowMat.map.wrapT !== THREE.RepeatWrapping)) {
+                            flowMat.map.wrapS = THREE.RepeatWrapping;
+                            flowMat.map.wrapT = THREE.RepeatWrapping;
+                            flowMat.map.needsUpdate = true;
+                        }
+                        const flowMatId = registerMat(flowMat, liqBucket);
+                        if (liquidMatId > 0 && flowMatId > 0) {
+                            matFlowMatMap.set(liquidMatId, flowMatId);
+                        }
+                    }
                 }
             }
 
@@ -2932,6 +2741,11 @@ export function createChunkMesher(deps) {
 
         _workerMatRegistry = matList;
 
+        const matFlowMatId = new Uint16Array(matList.length);
+        for (const [sId, fId] of matFlowMatMap.entries()) {
+            matFlowMatId[sId] = fId;
+        }
+
         _rawAOBitsReady = false;
         const rawAOBitsCopy = new Uint8Array(ensureRawAOBits());
 
@@ -2958,6 +2772,7 @@ export function createChunkMesher(deps) {
             matIsCutout: new Uint8Array(matIsCutoutList),
             matGroupMatId: new Uint16Array(matGroupMatIdList),
             matAtlasInfo: new Uint8Array(matAtlasInfoList),
+            matFlowMatId,
             rawToBakedModel,
             bakedModelMeta: bakedModelCount > 0 ? new Int32Array(bakedModelMetaList) : null,
             bakedGroupMeta: bakedModelCount > 0 ? new Int32Array(bakedGroupMetaList) : null,

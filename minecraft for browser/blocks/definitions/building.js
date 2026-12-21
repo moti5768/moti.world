@@ -301,7 +301,7 @@ defineBlocks({
         blastResistance: 0.0,
         redstoneDevice: true,
         redstoneRole: "tnt",
-        redstoneConductive: true,
+        redstoneConductive: false,
         textures: {
             top: "textures/blocks/tnt_top.png",
             bottom: "textures/blocks/tnt_bottom.png",
@@ -325,7 +325,7 @@ defineBlocks({
         noDrop: true,
         transparent: true,
         alphaCutout: true,
-        lightOpacity: 1,
+        lightOpacity: 0,
         cullAdjacentFaces: false,
         screenFill: false,
         textures: { all: "textures/blocks/mob_spawner.png" },
@@ -488,6 +488,7 @@ defineBlocks({
         harvestTool: "axe",
         requiresTool: false,
         minToolTier: 0,
+        pistonPushReaction: "block",
         textures: {
             top: "textures/blocks/jukebox_top.png",
             bottom: "textures/blocks/jukebox_side.png",
@@ -713,7 +714,7 @@ defineBlocks({
         lightOpacity: 0,
         cullAdjacentFaces: false,
         screenFill: { enabled: true, opacity: 0.45 },
-        animated: { frameTime: 2 },
+        animated: { frameTime: 1 },
         textures: { all: "textures/blocks/portal.png" },
         fallbackTexture: "textures/blocks/wool_colored_purple.png",
         onDestroy: ({ x, y, z, blockId, state, getRaw, setBlock }) => {
@@ -858,7 +859,11 @@ defineBlocks({
         harvestTool: "pickaxe",
         requiresTool: true,
         minToolTier: 0,
-        animated: { frameTime: 20, interpolate: true },
+        animated: {
+            frameTime: 300,
+            interpolate: true,
+            frames: [0, 1, 0, 2, 0, 3, 0, 1, 2, 1, 3, 1, 2, 0, 2, 1, 3, 2, 0, 3, 1, 3]
+        },
         fallbackTexture: "textures/blocks/cobblestone.png"
     }),
     PRISMARINE_BRICKS: cube("prismarine_bricks", "textures/blocks/prismarine_bricks.png", {
@@ -879,10 +884,13 @@ defineBlocks({
         hardness: 0.3,
         lightLevel: 15,
         isLightSource: true,
-        animated: { frameTime: 2 },
+        transparent: true,
+        lightOpacity: 15,
+        screenFill: false,
+        redstoneConductive: false,
+        animated: { frameTime: 5 },
         fallbackTexture: "textures/blocks/glowstone.png"
     }),
-
     NETHER_WART_BLOCK: cube("nether_wart_block", "textures/blocks/nether_wart_block.png", {
         hardness: 1.0,
         fallbackTexture: "textures/blocks/netherrack.png"
@@ -959,6 +967,7 @@ defineBlocks({
         harvestTool: "axe",
         requiresTool: false,
         minToolTier: 0,
+        pistonPushReaction: "destroy",
         textures: {
             top: "textures/blocks/melon_top.png",
             bottom: "textures/blocks/melon_top.png",

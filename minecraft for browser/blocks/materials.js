@@ -834,9 +834,6 @@ export function createMaterialsFromBlockConfig(config, stateOverride = null) {
     const isTranslucent = config.isTranslucent === true;
     const effOpacity = (stateOverride && stateOverride.opacity !== undefined) ? stateOverride.opacity : (config.opacity ?? 1.0);
     const isBlendTransparent = isTranslucent || (isWater && (effOpacity < 1.0));
-    // cross / ladder / wire / vine はジオメトリ側で表裏出力し、cutout 1マテリアルへ完全統一
-    const isDoubleSide = false;
-
     const isAlphaCutout = !isWater && !isTranslucent && (
         config.alphaCutout === true ||
         gType === "cross" ||
@@ -847,10 +844,11 @@ export function createMaterialsFromBlockConfig(config, stateOverride = null) {
         (gType === "cube" && config.transparent === true)
     );
 
+    // cross / ladder / wire / vine / 液体上面はジオメトリ側で表裏出力し、全ブロックを FrontSide へ統一
     const props = {
         isBlendTransparent,
         isAlphaCutout,
-        side: (isDoubleSide || isWater) ? THREE.DoubleSide : THREE.FrontSide
+        side: THREE.FrontSide
     };
 
     // Java Edition JSON モデル由来: modelTextures 配列があれば各 materialIndex 分の共有マテリアル配列を生成

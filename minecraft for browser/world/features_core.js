@@ -318,8 +318,23 @@ export function createFeaturesEngine({
     const ID_SAPLING_BIRCH = bt.SAPLING_BIRCH | 0;
     const ID_SAPLING_SPRUCE = bt.SAPLING_SPRUCE | 0;
 
-    // WorldGenLakes 用 16x16x8 再利用マスク（ゼロGC）
+    // WorldGenLakes / BIG_OAK_TREE 用再利用バッファ（ゼロGC）
     const _lakeGrid = new Uint8Array(16 * 16 * 8);
+    const _bigOakNodesX = new Int8Array(8);
+    const _bigOakNodesY = new Int8Array(8);
+    const _bigOakNodesZ = new Int8Array(8);
+    const _bigOakNodesBaseY = new Int8Array(8);
+
+    function isLakeGridAdjacent(gx, gy, gz, colIdx) {
+        return (
+            (gx < 15 && _lakeGrid[colIdx + 128 + gy] !== 0) ||
+            (gx > 0 && _lakeGrid[colIdx - 128 + gy] !== 0) ||
+            (gz < 15 && _lakeGrid[colIdx + 8 + gy] !== 0) ||
+            (gz > 0 && _lakeGrid[colIdx - 8 + gy] !== 0) ||
+            (gy < 7 && _lakeGrid[colIdx | (gy + 1)] !== 0) ||
+            (gy > 0 && _lakeGrid[colIdx | (gy - 1)] !== 0)
+        );
+    }
 
     const PLAINS_FLOWER_POOL = [
         ID_FLOWER, ID_ROSE, ID_FLOWER_HOUSTONIA, ID_FLOWER_OXEYE_DAISY,
@@ -657,10 +672,10 @@ export function createFeaturesEngine({
 
             const branchCount = 4 + (next() % 4);
             const nodeCount = 1 + branchCount;
-            const nodesX = new Int8Array(nodeCount);
-            const nodesY = new Int8Array(nodeCount);
-            const nodesZ = new Int8Array(nodeCount);
-            const nodesBaseY = new Int8Array(nodeCount);
+            const nodesX = _bigOakNodesX;
+            const nodesY = _bigOakNodesY;
+            const nodesZ = _bigOakNodesZ;
+            const nodesBaseY = _bigOakNodesBaseY;
 
             nodesX[0] = 0;
             nodesY[0] = height - 1;
@@ -1502,16 +1517,7 @@ export function createFeaturesEngine({
                 for (let gz = 0; gz < 16; gz++) {
                     const colIdx = ((gx << 4) | gz) << 3;
                     for (let gy = 0; gy < 8; gy++) {
-                        if (_lakeGrid[colIdx | gy] !== 0) continue;
-                        const adj = (
-                            (gx < 15 && _lakeGrid[colIdx + 128 + gy] !== 0) ||
-                            (gx > 0 && _lakeGrid[colIdx - 128 + gy] !== 0) ||
-                            (gz < 15 && _lakeGrid[colIdx + 8 + gy] !== 0) ||
-                            (gz > 0 && _lakeGrid[colIdx - 8 + gy] !== 0) ||
-                            (gy < 7 && _lakeGrid[colIdx | (gy + 1)] !== 0) ||
-                            (gy > 0 && _lakeGrid[colIdx | (gy - 1)] !== 0)
-                        );
-                        if (!adj) continue;
+                        if (_lakeGrid[colIdx | gy] !== 0 || !isLakeGridAdjacent(gx, gy, gz, colIdx)) continue;
 
                         const bid = getBlock(ox + gx, oy + gy, oz + gz) & 0xFFF;
                         const isLiq = (bid === ID_WATER || bid === ID_LAVA);
@@ -1557,16 +1563,7 @@ export function createFeaturesEngine({
                         const wz = oz + gz;
                         const colIdx = ((gx << 4) | gz) << 3;
                         for (let gy = 0; gy < 8; gy++) {
-                            if (_lakeGrid[colIdx | gy] !== 0) continue;
-                            const adj = (
-                                (gx < 15 && _lakeGrid[colIdx + 128 + gy] !== 0) ||
-                                (gx > 0 && _lakeGrid[colIdx - 128 + gy] !== 0) ||
-                                (gz < 15 && _lakeGrid[colIdx + 8 + gy] !== 0) ||
-                                (gz > 0 && _lakeGrid[colIdx - 8 + gy] !== 0) ||
-                                (gy < 7 && _lakeGrid[colIdx | (gy + 1)] !== 0) ||
-                                (gy > 0 && _lakeGrid[colIdx | (gy - 1)] !== 0)
-                            );
-                            if (!adj) continue;
+                            if (_lakeGrid[colIdx | gy] !== 0 || !isLakeGridAdjacent(gx, gy, gz, colIdx)) continue;
                             if (gy < 4 || rng.nextInt(2) !== 0) {
                                 const bid = getBlock(wx, oy + gy, wz) & 0xFFF;
                                 if (isOpaqueFn && isOpaqueFn(bid)) {

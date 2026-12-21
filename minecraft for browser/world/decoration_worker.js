@@ -156,6 +156,17 @@ function ensureFlatData(entry) {
     return buf;
 }
 
+function ensureEntryBiome24(entry) {
+    let biome24 = entry.biome24;
+    if (!biome24) {
+        const area = terrainEngine.getBiomeArea((entry.cx << 4) - 4, (entry.cz << 4) - 4, 24, 24);
+        biome24 = new Uint8Array(576);
+        biome24.set(area);
+        entry.biome24 = biome24;
+    }
+    return biome24;
+}
+
 function getOrCreateChunkEntry(cx, cz) {
     const key = encodeChunkKey(cx, cz);
     let entry = chunkMap.get(key);
@@ -243,7 +254,8 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
             const packed = bid & 0xFFFF;
             if (((lx | lz) & ~15) === 0) {
                 const idx = wy | (lz << 8) | (lx << 12);
-                if (allowOw || getRawBlockId(nCenterData[idx]) === ID_SKY) {
+                const oldRaw = nCenterData[idx];
+                if (oldRaw !== packed && (allowOw || getRawBlockId(oldRaw) === ID_SKY)) {
                     nCenterData[idx] = packed;
                     entry.flatDirty = true;
                     const sy = wy >> 4;
@@ -255,7 +267,8 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
             if (ne.playerMod) return;
             const nd = ensureFlatData(ne);
             const idx = wy | ((wz & 15) << 8) | ((wx & 15) << 12);
-            if (allowOw || getRawBlockId(nd[idx]) === ID_SKY) {
+            const oldRaw = nd[idx];
+            if (oldRaw !== packed && (allowOw || getRawBlockId(oldRaw) === ID_SKY)) {
                 nd[idx] = packed;
                 ne.flatDirty = true;
                 const sy = wy >> 4;
@@ -285,12 +298,7 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
         scanMaxSy = 7;
     } else {
         centerData = ensureFlatData(entry);
-        if (!biome24) {
-            const area = terrainEngine.getBiomeArea(baseX - 4, baseZ - 4, 24, 24);
-            biome24 = new Uint8Array(576);
-            for (let i = 0; i < 576; i++) biome24[i] = area[i];
-            entry.biome24 = biome24;
-        }
+        biome24 = ensureEntryBiome24(entry);
         scanMaxSy = entry.maxSy;
     }
     const getLocalBiomeId = (lx, lz) => biome24[((lz + 4) * 24) + (lx + 4)];
@@ -339,9 +347,11 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
     const topYArr = _decoTopY;
     const landYArr = _decoLandY;
     let hasAnyLand = false;
+    let maxTopY = seaLevel;
 
     const scanHeights = () => {
         hasAnyLand = false;
+        maxTopY = seaLevel;
         const maxScanY = Math.min(191, ((scanMaxSy + 1) << 4) - 1);
         for (let lz = 0; lz < 16; lz++) {
             const zOff = lz << 8;
@@ -379,6 +389,7 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
                 }
                 topYArr[rowOff | lx] = topY;
                 landYArr[rowOff | lx] = landY;
+                if (topY > maxTopY) maxTopY = topY;
             }
         }
     };
@@ -400,7 +411,9 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
                     const sy = wy >> 4;
                     if (sy > scanMaxSy) scanMaxSy = sy;
                     const cIdx = (lzLocal << 4) | lxLocal;
-                    if ((wy + 1) > topYArr[cIdx]) topYArr[cIdx] = wy + 1;
+                    const nextTop = wy + 1;
+                    if (nextTop > topYArr[cIdx]) topYArr[cIdx] = nextTop;
+                    if (nextTop > maxTopY) maxTopY = nextTop;
                 }
                 if (!replayOnly) {
                     entry.flatDirty = true;
@@ -545,13 +558,10 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
             }
         };
 
-        let maxDungeonY = seaLevel;
-        for (let i = 0; i < 256; i++) {
-            if (topYArr[i] > maxDungeonY) maxDungeonY = topYArr[i];
-        }
+        const maxDungeonY = maxTopY - 4;
         for (let d = 0; d < 8; d++) {
             const lx = geoRng.nextInt(16), ly = geoRng.nextInt(256), lz = geoRng.nextInt(16);
-            if (ly <= 6 || ly >= maxDungeonY - 4) continue;
+            if (ly <= 6 || ly >= maxDungeonY) continue;
             Features.JAVA_DUNGEON(baseX + lx, ly, baseZ + lz, setBlockStructure, geoRng, getBlockWorld, isOpaqueForLake, dungeonCallbacks);
         }
     }
@@ -757,10 +767,7 @@ function applyFeaturesOnlyWorker(cx, cz, outFeaturesDoneKeys, outBlockEntities, 
     // 10. 湧き水・溶岩の滝パス
     if (ID_WATER || ID_LAVA) {
         const springRng = createJavaChunkRandom((currentSeed ^ 0x59A176) >>> 0, cx, cz);
-        let maxSpringY = seaLevel;
-        for (let i = 0; i < 256; i++) {
-            if (topYArr[i] > maxSpringY) maxSpringY = topYArr[i];
-        }
+        const maxSpringY = maxTopY;
         if (ID_WATER) {
             for (let i = 0; i < 50; i++) {
                 const lx = springRng.nextInt(16);
@@ -806,21 +813,18 @@ function applySnowLayerWorker(entry) {
     const baseZ = (entry.cz << 4) | 0;
     const seaLevel = SEA_LEVEL | 0;
 
-    let biome24 = entry.biome24;
-    if (!biome24) {
-        const area = terrainEngine.getBiomeArea(baseX - 4, baseZ - 4, 24, 24);
-        biome24 = new Uint8Array(576);
-        for (let i = 0; i < 576; i++) biome24[i] = area[i];
-        entry.biome24 = biome24;
-    }
+    const biome24 = ensureEntryBiome24(entry);
+    const maxScanY = Math.min(192, ((entry.maxSy + 1) << 4) - 1);
+    // biome_climate.js の最高高度における最大気温低下量から、積雪・凍結し得る基礎気温上限を厳密算出
+    const maxSnowBaseTemp = 0.167 + Math.max(0, (maxScanY + 1) - 64) * (0.05 / 30.0);
 
-    // 温暖バイオームのみのチャンクは展開前に即スキップ
+    // 積雪・凍結の可能性ゼロのチャンク（海・川・温暖地・低山）は疎展開前に即スキップ
     let hasPotentialSnow = false;
     for (let lz = 0; lz < 16 && !hasPotentialSnow; lz++) {
         const row = (lz + 4) * 24 + 4;
         for (let lx = 0; lx < 16; lx++) {
             const bCfg = BIOME_LIST[biome24[row + lx]];
-            if (bCfg && bCfg.hasPrecipitation !== false && (bCfg.temperature ?? 0.8) <= 0.55) {
+            if (bCfg && bCfg.hasPrecipitation !== false && (bCfg.temperature ?? 0.8) <= maxSnowBaseTemp) {
                 hasPotentialSnow = true;
                 break;
             }
@@ -829,7 +833,6 @@ function applySnowLayerWorker(entry) {
     if (!hasPotentialSnow) return;
 
     const centerData = ensureFlatData(entry);
-    const maxScanY = Math.min(192, ((entry.maxSy + 1) << 4) - 1);
 
     for (let lz = 0; lz < 16; lz++) {
         const wz = baseZ + lz;
@@ -837,7 +840,7 @@ function applySnowLayerWorker(entry) {
         for (let lx = 0; lx < 16; lx++) {
             const bCfg = BIOME_LIST[biome24[bRow + lx]];
             if (!bCfg || bCfg.hasPrecipitation === false) continue;
-            if ((bCfg.temperature ?? 0.8) > 0.55) continue;
+            if ((bCfg.temperature ?? 0.8) > maxSnowBaseTemp) continue;
 
             const wx = baseX + lx;
             const colBase = (lz << 8) | (lx << 12);

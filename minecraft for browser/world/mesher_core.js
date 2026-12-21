@@ -318,3 +318,165 @@ export function computeFaceSmoothLightsCore(
     v = ((cB + bUm + bVp + lightLevelFactors[lC3 & 15]) * 63.75 + 0.5) | 0; outSmoothB[3] = v > 255 ? 255 : v;
     return true;
 }
+
+/**
+ * 1クワッド(4頂点)分のバイオーム着色カラーを bCol (Uint8Array) へ書き込む共通関数
+ */
+export function writeFaceBiomeColorCore(bCol, p0, faceIdx, biomeIdx, lx, lz, verts, palette) {
+    if (biomeIdx === 15 && verts) {
+        let k0, k1, k2, k3;
+        if (faceIdx === 2) {
+            k0 = ((lz + 1) * 17 + lx) * 3;
+            k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+            k2 = (lz * 17 + (lx + 1)) * 3;
+            k3 = (lz * 17 + lx) * 3;
+        } else if (faceIdx === 3) {
+            k0 = (lz * 17 + lx) * 3;
+            k1 = (lz * 17 + (lx + 1)) * 3;
+            k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
+            k3 = ((lz + 1) * 17 + lx) * 3;
+        } else if (faceIdx === 0) {
+            k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
+            k1 = (lz * 17 + (lx + 1)) * 3;
+            k2 = k1;
+            k3 = k0;
+        } else if (faceIdx === 1) {
+            k0 = (lz * 17 + lx) * 3;
+            k1 = ((lz + 1) * 17 + lx) * 3;
+            k2 = k1;
+            k3 = k0;
+        } else if (faceIdx === 4) {
+            k0 = ((lz + 1) * 17 + lx) * 3;
+            k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
+            k2 = k1;
+            k3 = k0;
+        } else {
+            k0 = (lz * 17 + (lx + 1)) * 3;
+            k1 = (lz * 17 + lx) * 3;
+            k2 = k1;
+            k3 = k0;
+        }
+        bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
+        bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
+        bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
+        bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
+        return;
+    }
+
+    let br = 255, bg = 255, bb = 255;
+    if (biomeIdx > 0 && biomeIdx < 15 && palette) {
+        const pi = (biomeIdx - 1) * 3;
+        if (pi + 2 < palette.length) {
+            br = palette[pi];
+            bg = palette[pi + 1];
+            bb = palette[pi + 2];
+        }
+    }
+    bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
+    bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
+    bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
+    bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
+}
+
+/**
+ * 液体（水・溶岩）1面分の頂点・カラー・バイオーム色・流れ方向UV・インデックスを書き込む共通関数
+ * ※呼び出し前に batch の容量を (4頂点, doubleSided ? 12 : 6 インデックス) 確保しておくこと
+ */
+export function emitLiquidQuadCore(
+    batch, faceIdx, hVal, biomeIdx, light,
+    x0, y0, z0, w, h, h1, h2, h3,
+    flowX, flowZ, lx, lz,
+    lightLevelFactors, verts, palette, doubleSided
+) {
+    let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
+    let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
+    let fwByte = (FACE_FW[faceIdx] * 255.0 + 0.5) | 0;
+    if (sByte > 255) sByte = 255;
+    if (bByte > 255) bByte = 255;
+    if (fwByte > 255) fwByte = 255;
+
+    const vBase = batch.vCount;
+    const p0 = vBase * 3;
+    const u0 = vBase * 2;
+    const i0 = batch.iCount;
+    const pos = batch.pos;
+    const col = batch.col;
+    const uv = batch.uv;
+    const idx = batch.idx;
+    const uvH2 = (faceIdx === 2 || faceIdx === 3) ? h : hVal;
+    const uvH3 = (faceIdx === 2 || faceIdx === 3) ? h : h1;
+
+    if (faceIdx === 2) {
+        pos[p0] = x0; pos[p0 + 1] = y0 + h3; pos[p0 + 2] = z0 + h;
+        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0 + h2; pos[p0 + 5] = z0 + h;
+        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0 + h1; pos[p0 + 8] = z0;
+        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + hVal; pos[p0 + 11] = z0;
+    } else if (faceIdx === 3) {
+        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0; pos[p0 + 8] = z0 + h;
+        pos[p0 + 9] = x0; pos[p0 + 10] = y0; pos[p0 + 11] = z0 + h;
+    } else if (faceIdx === 0) {
+        const xRight = x0 + 1;
+        pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + 1;
+        pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+        pos[p0 + 6] = xRight; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
+        pos[p0 + 9] = xRight; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0 + 1;
+    } else if (faceIdx === 1) {
+        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + 1;
+        pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0 + 1;
+        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
+    } else if (faceIdx === 4) {
+        const zFront = z0 + 1;
+        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
+        pos[p0 + 3] = x0 + 1; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
+        pos[p0 + 6] = x0 + 1; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = zFront;
+        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = zFront;
+    } else {
+        pos[p0] = x0 + 1; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
+        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
+        pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
+        pos[p0 + 9] = x0 + 1; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
+    }
+
+    col[p0] = sByte; col[p0 + 1] = bByte; col[p0 + 2] = fwByte;
+    col[p0 + 3] = sByte; col[p0 + 4] = bByte; col[p0 + 5] = fwByte;
+    col[p0 + 6] = sByte; col[p0 + 7] = bByte; col[p0 + 8] = fwByte;
+    col[p0 + 9] = sByte; col[p0 + 10] = bByte; col[p0 + 11] = fwByte;
+
+    writeFaceBiomeColorCore(batch.bCol, p0, faceIdx, biomeIdx, lx, lz, verts, palette);
+
+    if (faceIdx === 2 && (Math.abs(flowX) > 1e-4 || Math.abs(flowZ) > 1e-4)) {
+        const fLen = Math.hypot(flowX, flowZ);
+        const fx = flowX / fLen;
+        const fz = flowZ / fLen;
+        uv[u0] = 0.5 + 0.5 * fz + 0.5 * fx; uv[u0 + 1] = 0.5 + 0.5 * fx - 0.5 * fz;
+        uv[u0 + 2] = 0.5 - 0.5 * fz + 0.5 * fx; uv[u0 + 3] = 0.5 - 0.5 * fx - 0.5 * fz;
+        uv[u0 + 4] = 0.5 - 0.5 * fz - 0.5 * fx; uv[u0 + 5] = 0.5 - 0.5 * fx + 0.5 * fz;
+        uv[u0 + 6] = 0.5 + 0.5 * fz - 0.5 * fx; uv[u0 + 7] = 0.5 + 0.5 * fx + 0.5 * fz;
+    } else {
+        uv[u0] = 0; uv[u0 + 1] = 0;
+        uv[u0 + 2] = w; uv[u0 + 3] = 0;
+        uv[u0 + 4] = w; uv[u0 + 5] = uvH2;
+        uv[u0 + 6] = 0; uv[u0 + 7] = uvH3;
+    }
+
+    idx[i0] = vBase;
+    idx[i0 + 1] = vBase + 1;
+    idx[i0 + 2] = vBase + 2;
+    idx[i0 + 3] = vBase;
+    idx[i0 + 4] = vBase + 2;
+    idx[i0 + 5] = vBase + 3;
+    if (doubleSided) {
+        idx[i0 + 6] = vBase;
+        idx[i0 + 7] = vBase + 2;
+        idx[i0 + 8] = vBase + 1;
+        idx[i0 + 9] = vBase;
+        idx[i0 + 10] = vBase + 3;
+        idx[i0 + 11] = vBase + 2;
+    }
+
+    batch.vCount = vBase + 4;
+    batch.iCount = i0 + (doubleSided ? 12 : 6);
+}

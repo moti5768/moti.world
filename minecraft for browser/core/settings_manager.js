@@ -42,6 +42,17 @@ export const KEYBIND_ACTIONS = Object.freeze([
     { id: "camera", label: "視点切替" }
 ]);
 
+const SOUND_SLIDERS = Object.freeze([
+    { key: "soundMaster", rangeId: "range-sound-master", labelId: "soundMasterVal" },
+    { key: "soundRecords", rangeId: "range-sound-records", labelId: "soundRecordsVal" },
+    { key: "soundWeather", rangeId: "range-sound-weather", labelId: "soundWeatherVal" },
+    { key: "soundBlock", rangeId: "range-sound-block", labelId: "soundBlockVal" },
+    { key: "soundHostile", rangeId: "range-sound-hostile", labelId: "soundHostileVal" },
+    { key: "soundNeutral", rangeId: "range-sound-neutral", labelId: "soundNeutralVal" },
+    { key: "soundPlayer", rangeId: "range-sound-player", labelId: "soundPlayerVal" },
+    { key: "soundAmbient", rangeId: "range-sound-ambient", labelId: "soundAmbientVal" }
+]);
+
 export const DEFAULT_SETTINGS = Object.freeze({
     // ビデオ＆表示
     renderDistance: 6,
@@ -57,6 +68,15 @@ export const DEFAULT_SETTINGS = Object.freeze({
     highDpi: true,
     showDebugHud: true,
     showCrosshair: true,
+    // サウンド（0〜100%）
+    soundMaster: 100,
+    soundRecords: 100,
+    soundWeather: 100,
+    soundBlock: 100,
+    soundHostile: 100,
+    soundNeutral: 100,
+    soundPlayer: 100,
+    soundAmbient: 100,
     // タッチ操作（最新統合版準拠）
     touchMode: "joystick_crosshair",
     touchVisibility: "auto",
@@ -148,6 +168,14 @@ function sanitizeSettings(raw) {
         highDpi: (typeof src.highDpi === "boolean") ? src.highDpi : DEFAULT_SETTINGS.highDpi,
         showDebugHud: (typeof src.showDebugHud === "boolean") ? src.showDebugHud : DEFAULT_SETTINGS.showDebugHud,
         showCrosshair: (typeof src.showCrosshair === "boolean") ? src.showCrosshair : DEFAULT_SETTINGS.showCrosshair,
+        soundMaster: clampInt(src.soundMaster, 0, 100, DEFAULT_SETTINGS.soundMaster),
+        soundRecords: clampInt(src.soundRecords, 0, 100, DEFAULT_SETTINGS.soundRecords),
+        soundWeather: clampInt(src.soundWeather, 0, 100, DEFAULT_SETTINGS.soundWeather),
+        soundBlock: clampInt(src.soundBlock, 0, 100, DEFAULT_SETTINGS.soundBlock),
+        soundHostile: clampInt(src.soundHostile, 0, 100, DEFAULT_SETTINGS.soundHostile),
+        soundNeutral: clampInt(src.soundNeutral, 0, 100, DEFAULT_SETTINGS.soundNeutral),
+        soundPlayer: clampInt(src.soundPlayer, 0, 100, DEFAULT_SETTINGS.soundPlayer),
+        soundAmbient: clampInt(src.soundAmbient, 0, 100, DEFAULT_SETTINGS.soundAmbient),
         touchMode,
         touchVisibility,
         touchSensitivity: clampInt(src.touchSensitivity, 20, 200, DEFAULT_SETTINGS.touchSensitivity),
@@ -210,6 +238,10 @@ function formatBrightnessLabel(val) {
     if (val === 0) return "0% (暗い)";
     if (val === 100) return "100% (明るい)";
     return `${val}%`;
+}
+
+function formatVolumeLabel(val) {
+    return (val | 0) <= 0 ? "OFF" : `${val | 0}%`;
 }
 
 function formatCloudModeLabel(mode) {
@@ -282,6 +314,12 @@ export function createSettingsManager(callbacks = {}) {
         }
     }
 
+    function notifySoundSettings() {
+        if (typeof callbacks.onSoundSettingsChanged === "function") {
+            callbacks.onSoundSettingsChanged(settings);
+        }
+    }
+
     function applyAllCallbacks() {
         if (typeof callbacks.onRenderDistance === "function") callbacks.onRenderDistance(settings.renderDistance);
         if (typeof callbacks.onSimulationDistance === "function") callbacks.onSimulationDistance(settings.simulationDistance);
@@ -298,6 +336,7 @@ export function createSettingsManager(callbacks = {}) {
         if (typeof callbacks.onHighDpi === "function") callbacks.onHighDpi(settings.highDpi);
         if (typeof callbacks.onShowDebugHud === "function") callbacks.onShowDebugHud(settings.showDebugHud);
         if (typeof callbacks.onShowCrosshair === "function") callbacks.onShowCrosshair(settings.showCrosshair);
+        notifySoundSettings();
         notifyTouchSettings();
         notifyControlSettings();
     }
@@ -392,6 +431,16 @@ export function createSettingsManager(callbacks = {}) {
         const btnCrosshair = document.getElementById("btn-toggle-crosshair");
         if (btnCrosshair) btnCrosshair.textContent = `クロスヘア: ${settings.showCrosshair ? "ON" : "OFF"}`;
 
+        // サウンド設定UI
+        for (let i = 0; i < SOUND_SLIDERS.length; i++) {
+            const item = SOUND_SLIDERS[i];
+            const rangeEl = document.getElementById(item.rangeId);
+            const labelEl = document.getElementById(item.labelId);
+            const v = settings[item.key];
+            if (rangeEl) rangeEl.value = String(v);
+            if (labelEl) labelEl.textContent = formatVolumeLabel(v);
+        }
+
         // タッチ設定UI
         const btnTouchMode = document.getElementById("btn-toggle-touch-mode");
         if (btnTouchMode) btnTouchMode.textContent = `操作モード: ${formatTouchModeLabel(settings.touchMode)}`;
@@ -447,6 +496,7 @@ export function createSettingsManager(callbacks = {}) {
         const tabBtns = tabsContainer.querySelectorAll(".settings-tab-btn");
         const panels = {
             video: document.getElementById("settings-panel-video"),
+            sound: document.getElementById("settings-panel-sound"),
             touch: document.getElementById("settings-panel-touch"),
             keyboard: document.getElementById("settings-panel-keyboard")
         };
@@ -645,6 +695,26 @@ export function createSettingsManager(callbacks = {}) {
                 saveToStorage();
                 syncUI();
                 if (typeof callbacks.onShowCrosshair === "function") callbacks.onShowCrosshair(settings.showCrosshair);
+            });
+        }
+
+        // --- サウンドタブ ---
+        for (let i = 0; i < SOUND_SLIDERS.length; i++) {
+            const item = SOUND_SLIDERS[i];
+            const rangeEl = document.getElementById(item.rangeId);
+            if (!rangeEl) continue;
+            rangeEl.addEventListener("input", (e) => {
+                const val = clampInt(e.target.value, 0, 100, settings[item.key]);
+                settings[item.key] = val;
+                const labelEl = document.getElementById(item.labelId);
+                if (labelEl) labelEl.textContent = formatVolumeLabel(val);
+                saveToStorage();
+                notifySoundSettings();
+            });
+            rangeEl.addEventListener("change", () => {
+                if (typeof callbacks.onSoundTestClick === "function") {
+                    callbacks.onSoundTestClick();
+                }
             });
         }
 

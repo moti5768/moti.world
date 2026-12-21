@@ -580,6 +580,7 @@ function carveCavesAndRavinesForChunk(
     skyId, stoneId, dirtId, grassId, sandId, sandstoneId, waterId, lavaId,
     snowId = 0, gravelId = 0, carveOriginCache = null
 ) {
+    if (!carveOriginCache) return;
     const baseX = cx << 4;
     const baseZ = cz << 4;
     const baseXEnd = baseX + 16;
@@ -606,11 +607,6 @@ function carveCavesAndRavinesForChunk(
             }
         }
     }
-}
-
-function fade(t) {
-    const t3 = t * t * t;
-    return t3 * (t * (t * 6 - 15) + 10);
 }
 
 function lerp(a, b, t) {
@@ -927,6 +923,11 @@ export function createBeta18TerrainEngine() {
                 const colBase = colIdx25 * D_SY;
 
                 for (let gy = 0; gy < D_SY; gy++) {
+                    // gy=16 は天井収束で topT=1.0 となり -10.0 で確定するため 3D ノイズ計算をスキップ
+                    if (gy === 16) {
+                        densityGrid[colBase + gy] = -10.0;
+                        continue;
+                    }
                     const wy = gy << 3; // 0, 8, 16, ..., 128
 
                     // 隣接4セル全8隅で同符号が数学的に確定する帯域は 3D ノイズ計算を省略（地形ビット完全一致）
@@ -1166,33 +1167,33 @@ export function createBeta18TerrainEngine() {
             SNOW | 0, GRAVEL | 0, carveOriginCache
         );
 
-        // 6. Java Edition WorldGenMinable 準拠の鉱脈＆地下ポケット生成（クロージャゼロ・XYZ厳密境界スキップ）
+        // 6. Java Edition WorldGenMinable 準拠の鉱脈＆地下ポケット生成（鉱石種を外側にして不変値を1回のみ算出）
         if (chunkMaxStoneY >= 1) {
             const baseXMax = baseX + 15;
             const baseZMax = baseZ + 15;
-            for (let ox = -1; ox <= 1; ox++) {
-                const ncx = cx + ox;
-                const nBaseX = ncx << 4;
-                for (let oz = -1; oz <= 1; oz++) {
-                    const ncz = cz + oz;
-                    const nBaseZ = ncz << 4;
+            for (let sIdx = 0; sIdx < ORE_VEIN_SPECS.length; sIdx++) {
+                const spec = ORE_VEIN_SPECS[sIdx];
+                const oreId = blockIds[spec.key];
+                if (!oreId) continue;
+                if (spec.minY > chunkMaxStoneY + 2) continue;
 
-                    for (let sIdx = 0; sIdx < ORE_VEIN_SPECS.length; sIdx++) {
-                        const spec = ORE_VEIN_SPECS[sIdx];
-                        const oreId = blockIds[spec.key];
-                        if (!oreId) continue;
-                        if (spec.minY > chunkMaxStoneY + 2) continue;
+                const margin = Math.floor(spec.size * 0.1875 + 1.5);
+                const minReachX = baseX - margin;
+                const maxReachX = baseXMax + margin;
+                const minReachZ = baseZ - margin;
+                const maxReachZ = baseZMax + margin;
+                const maxReachY = chunkMaxStoneY + (spec.size * 0.0625 + 3.0);
+                const spanY = spec.maxY - spec.minY;
 
-                        const margin = Math.floor(spec.size * 0.1875 + 1.5);
-                        const minReachX = baseX - margin;
-                        const maxReachX = baseXMax + margin;
-                        const minReachZ = baseZ - margin;
-                        const maxReachZ = baseZMax + margin;
-                        const maxReachY = chunkMaxStoneY + (spec.size * 0.0625 + 3.0);
-                        const spanY = spec.maxY - spec.minY;
+                for (let ox = -1; ox <= 1; ox++) {
+                    const ncx = cx + ox;
+                    const nBaseX = ncx << 4;
+                    for (let oz = -1; oz <= 1; oz++) {
+                        const ncz = cz + oz;
+                        const nBaseZ = ncz << 4;
 
                         for (let v = 0; v < spec.count; v++) {
-                            // 鉱脈ごとに独立シードを使うため、範囲外スキップしても境界で100%一致
+                            // 鉱脈ごとに独立シードを使うため、範囲外スキップしても境界で一致
                             seedVeinRng(ncx, ncz, seedMix, spec.salt + Math.imul(v, 977));
                             const startX = nBaseX + (nextVeinRng() & 15);
                             const startZ = nBaseZ + (nextVeinRng() & 15);

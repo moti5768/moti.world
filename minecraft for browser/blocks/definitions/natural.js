@@ -405,7 +405,7 @@ defineBlocks({
         transparent: true,
         isTranslucent: true,
         opacity: 0.85,
-        lightOpacity: 2,
+        lightOpacity: 3,
         cullAdjacentFaces: true,
         screenFill: false,
         onDestroy: ({ x, y, z, isSurvival, getRaw, setBlock }) => {
@@ -686,13 +686,20 @@ defineBlocks({
         name: "water",
         biomeTint: "water",
         properties: { level: { min: 0, max: 7, default: 0 }, falling: false },
-        textures: { all: "textures/blocks/water_still_grey.png" },
-        animated: { frameTime: 2 },
+        textures: {
+            top: "textures/blocks/water_still_grey.png",
+            bottom: "textures/blocks/water_still_grey.png",
+            side: "textures/blocks/water_flow_grey.png"
+        },
+        animated: {
+            frameTime: 2,
+            side: { frameTime: 1, cropHalf: true }
+        },
         collision: false,
         transparent: true,
         opacity: 0.8,
         targetblock: false,
-        lightOpacity: 2,
+        lightOpacity: 3,
         overwrite: true,
         cullAdjacentFaces: true,
         screenFill: { enabled: true, opacity: 0.5 },
@@ -703,12 +710,22 @@ defineBlocks({
     LAVA: {
         name: "lava",
         properties: { level: { min: 0, max: 7, default: 0 }, falling: false },
-        textures: { all: "textures/blocks/lava_still.png" },
-        animated: { frameTime: 10, interpolate: true, pingPong: true },
+        textures: {
+            top: "textures/blocks/lava_still.png",
+            bottom: "textures/blocks/lava_still.png",
+            side: "textures/blocks/lava_flow.png"
+        },
+        animated: {
+            frameTime: 4,
+            interpolate: true,
+            pingPong: true,
+            side: { frameTime: 3, interpolate: true, cropHalf: true }
+        },
         collision: false,
         transparent: true,
         opacity: 1,
         targetblock: false,
+        lightOpacity: 15,
         overwrite: true,
         cullAdjacentFaces: true,
         screenFill: { enabled: true, opacity: 0.85 },
@@ -922,7 +939,7 @@ defineBlocks({
         minToolTier: 0,
         lightLevel: 3,
         isLightSource: true,
-        animated: { frameTime: 4 },
+        animated: { frameTime: 8, interpolate: true, frames: [0, 1, 2] },
         textures: { all: "textures/blocks/magma.png" },
         fallbackTexture: "textures/blocks/netherrack.png"
     }

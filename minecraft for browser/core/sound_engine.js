@@ -18,14 +18,14 @@ import {
 const MAX_ACTIVE_VOICES = 32;
 const DEFAULT_VOLUMES = Object.freeze({
     [SOUND_CATEGORIES.MASTER]: 1.0,
-    [SOUND_CATEGORIES.RECORDS]: 0.7,
-    [SOUND_CATEGORIES.WEATHER]: 0.8,
+    [SOUND_CATEGORIES.RECORDS]: 1.0,
+    [SOUND_CATEGORIES.WEATHER]: 1.0,
     [SOUND_CATEGORIES.BLOCK]: 1.0,
     [SOUND_CATEGORIES.HOSTILE]: 1.0,
     [SOUND_CATEGORIES.NEUTRAL]: 1.0,
     [SOUND_CATEGORIES.PLAYER]: 1.0,
-    [SOUND_CATEGORIES.AMBIENT]: 0.8,
-    [SOUND_CATEGORIES.UI]: 0.8
+    [SOUND_CATEGORIES.AMBIENT]: 1.0,
+    [SOUND_CATEGORIES.UI]: 1.0
 });
 
 export function createSoundEngine(deps = {}) {
@@ -103,7 +103,7 @@ export function createSoundEngine(deps = {}) {
         }
     }
 
-    // 初回ユーザー操作で Web Audio API を自動解錠
+    // 初回ユーザー操作で Web Audio API を自動解錠 ＋ タブ非表示時の省電力サスペンド
     if (typeof window !== "undefined") {
         const onFirstGesture = () => {
             unlockAudio();
@@ -116,6 +116,19 @@ export function createSoundEngine(deps = {}) {
         window.addEventListener("pointerdown", onFirstGesture, true);
         window.addEventListener("keydown", onFirstGesture, true);
         window.addEventListener("touchstart", onFirstGesture, true);
+
+        if (typeof document !== "undefined") {
+            document.addEventListener("visibilitychange", () => {
+                if (!audioCtx) return;
+                if (document.hidden) {
+                    if (audioCtx.state === "running") audioCtx.suspend().catch(() => { });
+                    if (recordAudio && !recordAudio.paused) recordAudio.pause();
+                } else if (unlocked) {
+                    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => { });
+                    updateStreamingAudio();
+                }
+            });
+        }
     }
 
     function getCategoryGainNode(category) {
@@ -256,6 +269,9 @@ export function createSoundEngine(deps = {}) {
         const def = SOUND_EVENTS[eventId];
         if (!def || def.stream) return false;
 
+        const isUiSound = def.category === SOUND_CATEGORIES.UI;
+        if (!isUiSound && getIsPaused()) return false;
+
         const masterVol = volumes[SOUND_CATEGORIES.MASTER];
         const catVol = volumes[def.category] ?? 1.0;
         if (masterVol <= 0.001 || catVol <= 0.001) return false;
@@ -272,23 +288,27 @@ export function createSoundEngine(deps = {}) {
             lastPlayedAt.set(eventId, nowMs);
         }
 
+        const baseVol = (opts && Number.isFinite(opts.volume)) ? opts.volume : def.volume;
         const hasPos = !!(opts && Number.isFinite(opts.x) && Number.isFinite(opts.y) && Number.isFinite(opts.z));
-        const maxDist = (opts && Number.isFinite(opts.maxDistance)) ? opts.maxDistance : def.maxDistance;
+        const defMaxDist = (opts && Number.isFinite(opts.maxDistance)) ? opts.maxDistance : def.maxDistance;
+        // Java Edition SoundManager 準拠: volume > 1.0 は減衰距離を 16 * volume へ拡張し、実効ゲインは 1.0 上限
+        const maxDist = baseVol > 1.0 ? Math.max(defMaxDist || 16, 16 * baseVol) : defMaxDist;
         const spatial = hasPos
             ? computeSpatial(opts.x, opts.y, opts.z, maxDist)
             : { attenuation: 1.0, pan: 0.0, audible: true };
         if (!spatial.audible || spatial.attenuation <= 0.005) return false;
 
-        const baseVol = (opts && Number.isFinite(opts.volume)) ? opts.volume : def.volume;
-        const finalGain = Math.min(1.5, Math.max(0.0, baseVol * spatial.attenuation));
+        const finalGain = Math.min(1.0, Math.max(0.0, Math.min(1.0, baseVol) * spatial.attenuation));
         if (finalGain <= 0.005) return false;
 
         const basePitch = (opts && Number.isFinite(opts.pitch)) ? opts.pitch : def.pitch;
         const jitter = (opts && Number.isFinite(opts.pitchJitter)) ? opts.pitchJitter : def.pitchJitter;
-        const pitchRate = Math.max(0.25, Math.min(3.0, basePitch + (Math.random() * 2 - 1) * jitter));
+        // Java Edition 準拠: (rand - rand) の三角分布ランダムピッチ＋[0.5, 2.0] クランプ
+        const pitchRate = Math.max(0.5, Math.min(2.0, basePitch + (Math.random() - Math.random()) * jitter));
 
         const startBuffer = (buffer) => {
             if (!buffer || !audioCtx || audioCtx.state !== "running") return;
+            if (!isUiSound && getIsPaused()) return;
             if (activeVoices >= MAX_ACTIVE_VOICES) return;
             try {
                 const src = audioCtx.createBufferSource();
@@ -339,19 +359,23 @@ export function createSoundEngine(deps = {}) {
     function playBlockSound(blockCfg, action, x, y, z) {
         if (!blockCfg) return false;
         const st = resolveBlockSoundType(blockCfg);
-        const eventId = st[action] || st.break;
+        const eventId = (action === "fall") ? st.step : (st[action] || st.break);
         if (!eventId) return false;
 
+        // Java Edition 1.11 SoundType 準拠のアクション別音量・ピッチ補正
         let volScale = st.volume;
         let pitchScale = st.pitch;
-        if (action === "place") {
-            volScale *= 0.9;
-            pitchScale *= 0.8;
+        if (action === "break" || action === "place") {
+            volScale = (st.volume + 1.0) * 0.5;
+            pitchScale = st.pitch * 0.8;
         } else if (action === "hit") {
-            volScale *= 0.25;
-            pitchScale *= 0.5;
+            volScale = (st.volume + 1.0) * 0.125;
+            pitchScale = st.pitch * 0.5;
         } else if (action === "step") {
-            volScale *= 0.15;
+            volScale = st.volume * 0.15;
+        } else if (action === "fall") {
+            volScale = st.volume * 0.5;
+            pitchScale = st.pitch * 0.75;
         }
 
         return play(eventId, {

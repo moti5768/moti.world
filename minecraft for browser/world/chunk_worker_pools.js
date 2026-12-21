@@ -13,6 +13,7 @@ import {
     unpackSparseVoxels,
     unpackSparseLight
 } from './sparse_chunk.js';
+import { LIGHT_LEVEL_FACTORS } from './lighting_engine.js';
 
 /* ======================================================
    【チャンク非同期 Web Worker プール統合管理】(world/chunk_worker_pools.js)
@@ -65,6 +66,9 @@ export function createChunkWorkerPools(deps) {
         farPlantChunkRadius = 6,
         isSmoothLightingEnabled = () => true
     } = deps;
+
+    const CARDINAL_DX = new Int8Array([1, -1, 0, 0]);
+    const CARDINAL_DZ = new Int8Array([0, 0, 1, -1]);
 
     // DecorationWorker / LightWorker から届いた疎パック配列を MeshWorker へそのままゼロコピー中継する短命キャッシュ
     const MAX_SPARSE_RELAY = 512;
@@ -294,6 +298,10 @@ export function createChunkWorkerPools(deps) {
             }
 
             const pPos = getPlayerPosition();
+            if (!pPos) {
+                pumpQueue();
+                return;
+            }
             const pCx = getChunkCoord(pPos.x);
             const pCz = getChunkCoord(pPos.z);
 
@@ -301,20 +309,21 @@ export function createChunkWorkerPools(deps) {
                 pumpQueue();
                 return;
             }
-            let biome24ForDeco = null;
+
+            let b24 = null;
             if (msg.biome24Buffer) {
-                const b24 = new Uint8Array(msg.biome24Buffer);
+                b24 = new Uint8Array(msg.biome24Buffer);
                 if (ChunkSaveManager.workerBiomeAreaCache) {
                     ChunkSaveManager.workerBiomeAreaCache.set(key, b24);
-                }
-                if (DecorationWorkerPool.isAvailable()) {
-                    biome24ForDeco = new Uint8Array(b24).buffer;
                 }
             }
 
             // 上書き禁止ガード: 待機中に同期生成・プレイヤー編集されたチャンクは既存データを絶対優先
             if (!ChunkSaveManager.modifiedChunks.has(key) && !ChunkSaveManager.playerModifiedKeys.has(key)) {
                 if (DecorationWorkerPool.isAvailable()) {
+                    const biome24ForDeco = (b24 && !DecorationWorkerPool.hasBase(key))
+                        ? new Uint8Array(b24).buffer
+                        : null;
                     DecorationWorkerPool.ingestBase(msg.cx, msg.cz, key, msg.buffer, biome24ForDeco, !!msg.isSparse);
                 } else {
                     ChunkSaveManager.workerBaseCache.set(key, new Uint16Array(msg.buffer));
@@ -573,6 +582,7 @@ export function createChunkWorkerPools(deps) {
             if (!forceRecompute && chunkLightCache.has(key)) return;
 
             const pPos = getPlayerPosition();
+            if (!pPos) return;
             const pCx = getChunkCoord(pPos.x);
             const pCz = getChunkCoord(pPos.z);
             if (!isChunkWithinDataRetainDistance(msg.cx, msg.cz, pCx, pCz)) {
@@ -650,13 +660,9 @@ export function createChunkWorkerPools(deps) {
                     const dcx = msg.cx - pCx;
                     const dcz = msg.cz - pCz;
                     if ((dcx * dcx + dcz * dcz) <= (farMergeChunkRadius * farMergeChunkRadius)) {
-                        const nCoords = [
-                            [msg.cx + 1, msg.cz], [msg.cx - 1, msg.cz],
-                            [msg.cx, msg.cz + 1], [msg.cx, msg.cz - 1]
-                        ];
                         for (let ni = 0; ni < 4; ni++) {
-                            const ncx = nCoords[ni][0];
-                            const ncz = nCoords[ni][1];
+                            const ncx = msg.cx + CARDINAL_DX[ni];
+                            const ncz = msg.cz + CARDINAL_DZ[ni];
                             if (!isChunkWithinRenderDistance(ncx, ncz, pCx, pCz)) continue;
                             const nKey = encodeChunkKey(ncx, ncz);
                             if (!chunkLightCache.has(nKey) || LightWorkerPool.isPending(nKey)) {
@@ -829,6 +835,7 @@ export function createChunkWorkerPools(deps) {
 
             const loadedChunks = getLoadedChunks();
             const pPos = getPlayerPosition();
+            if (!pPos) return;
             const pCx = getChunkCoord(pPos.x);
             const pCz = getChunkCoord(pPos.z);
             if (isRebuild) {
@@ -881,105 +888,63 @@ export function createChunkWorkerPools(deps) {
                 palettes.foliage,
                 palettes.water
             );
+            const lastIdx = workers.length - 1;
+            const hasCross = !!(initData.crossTemplatePos && initData.crossTemplateUv && initData.crossTemplateIdx);
+            const hasBaked = !!(
+                initData.bakedModelMeta &&
+                initData.bakedGroupMeta &&
+                initData.bakedPos &&
+                initData.bakedUv &&
+                initData.bakedIdx
+            );
+
             for (let i = 0; i < workers.length; i++) {
-                const cLight = new Float32Array(initData.lightLevelFactors);
-                const cGrass = new Uint8Array(initData.grassPalette);
-                const cFol = new Uint8Array(initData.foliagePalette);
-                const cWater = new Uint8Array(initData.waterPalette);
-                const cRawId = new Uint16Array(initData.rawToBlockId);
-                const cRawFl = new Uint8Array(initData.rawFlags);
-                const cAoBits = new Uint8Array(initData.rawAOBits);
-                const cStyle = new Uint16Array(initData.rawToCubeStyle);
-                const cSnowL = new Uint8Array(initData.rawToSnowLayers);
-                const cCrossMat = new Uint16Array(initData.rawToCrossMat);
-                const cFace = new Uint16Array(initData.styleFaceMats);
-                const cLeaf = new Uint16Array(initData.styleLeafCoreMats);
-                const cBiome = new Uint8Array(initData.matBiomeMode);
-                const cTrans = new Uint8Array(initData.matIsTranslucent);
-                const cCutout = new Uint8Array(initData.matIsCutout);
-                const cGroupMat = new Uint16Array(initData.matGroupMatId);
-                const cAtlasInfo = new Uint8Array(initData.matAtlasInfo);
-                const cRawBaked = new Uint16Array(initData.rawToBakedModel);
-                const cRawConn = new Uint8Array(initData.rawConnectMask);
-                let cConnBakedBuf = null;
-
-                const transferList = [
-                    cLight.buffer, cGrass.buffer, cFol.buffer, cWater.buffer,
-                    cRawId.buffer, cRawFl.buffer, cAoBits.buffer, cStyle.buffer, cSnowL.buffer, cCrossMat.buffer,
-                    cFace.buffer, cLeaf.buffer, cBiome.buffer, cTrans.buffer, cCutout.buffer,
-                    cGroupMat.buffer, cAtlasInfo.buffer, cRawBaked.buffer, cRawConn.buffer
-                ];
-                if (initData.connectBakedModels) {
-                    const cb = new Uint16Array(initData.connectBakedModels);
-                    cConnBakedBuf = cb.buffer;
-                    transferList.push(cConnBakedBuf);
-                }
-                let cCrossPosBuf = null;
-                let cCrossUvBuf = null;
-                let cCrossIdxBuf = null;
-                if (initData.crossTemplatePos && initData.crossTemplateUv && initData.crossTemplateIdx) {
-                    const cp = new Float32Array(initData.crossTemplatePos);
-                    const cu = new Float32Array(initData.crossTemplateUv);
-                    const ci = new Uint16Array(initData.crossTemplateIdx);
-                    cCrossPosBuf = cp.buffer;
-                    cCrossUvBuf = cu.buffer;
-                    cCrossIdxBuf = ci.buffer;
-                    transferList.push(cCrossPosBuf, cCrossUvBuf, cCrossIdxBuf);
-                }
-
-                let cBakedModelMetaBuf = null;
-                let cBakedGroupMetaBuf = null;
-                let cBakedPosBuf = null;
-                let cBakedUvBuf = null;
-                let cBakedIdxBuf = null;
-                if (initData.bakedModelMeta && initData.bakedGroupMeta && initData.bakedPos && initData.bakedUv && initData.bakedIdx) {
-                    const bm = new Int32Array(initData.bakedModelMeta);
-                    const bg = new Int32Array(initData.bakedGroupMeta);
-                    const bp = new Float32Array(initData.bakedPos);
-                    const bu = new Float32Array(initData.bakedUv);
-                    const bi = new Uint16Array(initData.bakedIdx);
-                    cBakedModelMetaBuf = bm.buffer;
-                    cBakedGroupMetaBuf = bg.buffer;
-                    cBakedPosBuf = bp.buffer;
-                    cBakedUvBuf = bu.buffer;
-                    cBakedIdxBuf = bi.buffer;
-                    transferList.push(cBakedModelMetaBuf, cBakedGroupMetaBuf, cBakedPosBuf, cBakedUvBuf, cBakedIdxBuf);
-                }
+                const isLast = (i === lastIdx);
+                const transferList = [];
+                // 最終 Worker へは buildWorkerInitData が新規生成した ArrayBuffer を直接 Transfer してコピーを削減
+                const packBuf = (arr) => {
+                    if (!arr) return null;
+                    const canDirectTransfer = isLast && arr.byteOffset === 0 && arr.byteLength === arr.buffer.byteLength;
+                    const buf = canDirectTransfer ? arr.buffer : arr.slice().buffer;
+                    transferList.push(buf);
+                    return buf;
+                };
 
                 workers[i].postMessage(
                     {
                         type: "init",
                         gen: generation,
                         bedrockLevel: initData.bedrockLevel,
-                        lightLevelFactors: cLight.buffer,
-                        grassPalette: cGrass.buffer,
-                        foliagePalette: cFol.buffer,
-                        waterPalette: cWater.buffer,
-                        rawToBlockId: cRawId.buffer,
-                        rawFlags: cRawFl.buffer,
-                        rawAOBits: cAoBits.buffer,
-                        rawToCubeStyle: cStyle.buffer,
-                        rawToSnowLayers: cSnowL.buffer,
-                        rawToCrossMat: cCrossMat.buffer,
-                        crossTemplatePos: cCrossPosBuf,
-                        crossTemplateUv: cCrossUvBuf,
-                        crossTemplateIdx: cCrossIdxBuf,
+                        lightLevelFactors: packBuf(initData.lightLevelFactors),
+                        grassPalette: packBuf(initData.grassPalette),
+                        foliagePalette: packBuf(initData.foliagePalette),
+                        waterPalette: packBuf(initData.waterPalette),
+                        rawToBlockId: packBuf(initData.rawToBlockId),
+                        rawFlags: packBuf(initData.rawFlags),
+                        rawAOBits: packBuf(initData.rawAOBits),
+                        rawToCubeStyle: packBuf(initData.rawToCubeStyle),
+                        rawToSnowLayers: packBuf(initData.rawToSnowLayers),
+                        rawToCrossMat: packBuf(initData.rawToCrossMat),
+                        crossTemplatePos: hasCross ? packBuf(initData.crossTemplatePos) : null,
+                        crossTemplateUv: hasCross ? packBuf(initData.crossTemplateUv) : null,
+                        crossTemplateIdx: hasCross ? packBuf(initData.crossTemplateIdx) : null,
                         snowMatId: initData.snowMatId | 0,
-                        styleFaceMats: cFace.buffer,
-                        styleLeafCoreMats: cLeaf.buffer,
-                        matBiomeMode: cBiome.buffer,
-                        matIsTranslucent: cTrans.buffer,
-                        matIsCutout: cCutout.buffer,
-                        matGroupMatId: cGroupMat.buffer,
-                        matAtlasInfo: cAtlasInfo.buffer,
-                        rawToBakedModel: cRawBaked.buffer,
-                        bakedModelMeta: cBakedModelMetaBuf,
-                        bakedGroupMeta: cBakedGroupMetaBuf,
-                        bakedPos: cBakedPosBuf,
-                        bakedUv: cBakedUvBuf,
-                        bakedIdx: cBakedIdxBuf,
-                        rawConnectMask: cRawConn.buffer,
-                        connectBakedModels: cConnBakedBuf
+                        styleFaceMats: packBuf(initData.styleFaceMats),
+                        styleLeafCoreMats: packBuf(initData.styleLeafCoreMats),
+                        matBiomeMode: packBuf(initData.matBiomeMode),
+                        matIsTranslucent: packBuf(initData.matIsTranslucent),
+                        matIsCutout: packBuf(initData.matIsCutout),
+                        matGroupMatId: packBuf(initData.matGroupMatId),
+                        matAtlasInfo: packBuf(initData.matAtlasInfo),
+                        matFlowMatId: packBuf(initData.matFlowMatId),
+                        rawToBakedModel: packBuf(initData.rawToBakedModel),
+                        bakedModelMeta: hasBaked ? packBuf(initData.bakedModelMeta) : null,
+                        bakedGroupMeta: hasBaked ? packBuf(initData.bakedGroupMeta) : null,
+                        bakedPos: hasBaked ? packBuf(initData.bakedPos) : null,
+                        bakedUv: hasBaked ? packBuf(initData.bakedUv) : null,
+                        bakedIdx: hasBaked ? packBuf(initData.bakedIdx) : null,
+                        rawConnectMask: packBuf(initData.rawConnectMask),
+                        connectBakedModels: packBuf(initData.connectBakedModels)
                     },
                     transferList
                 );
@@ -1002,9 +967,12 @@ export function createChunkWorkerPools(deps) {
                     ? ChunkMesher.getTemplateVersion()
                     : -1;
                 if (lastInitTemplateVer >= 0 && curVer === lastInitTemplateVer) {
-                    const resetMsg = { type: "resetGen", gen: generation };
                     for (let i = 0; i < workers.length; i++) {
-                        workers[i].postMessage(resetMsg);
+                        const cLight = new Float32Array(LIGHT_LEVEL_FACTORS);
+                        workers[i].postMessage(
+                            { type: "resetGen", gen: generation, lightLevelFactors: cLight.buffer },
+                            [cLight.buffer]
+                        );
                     }
                     return;
                 }

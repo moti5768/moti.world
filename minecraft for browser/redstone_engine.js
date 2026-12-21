@@ -100,7 +100,8 @@ export function createRedstoneEngine(deps) {
         getBlockEntity = null,
         ensureBlockEntity = null,
         getContainerAnalogSignal = null,
-        computeDaylightPower = null
+        computeDaylightPower = null,
+        getSoundEngine = null
     } = deps;
 
     const _torchToggleHistory = new Map(); // Map<coordKey, { x, y, z, ticks: number[] }>
@@ -1271,6 +1272,13 @@ export function createRedstoneEngine(deps) {
                     tickScheduler.schedule(x, y, z, holdTicks, "redstone_device", 0, 0);
                 } else {
                     setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "powered", false)));
+                    const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                    if (se) {
+                        const isWood = String(cfg.name || "").includes("oak");
+                        se.play(isWood ? "block.wood_button.click_off" : "block.stone_button.click_off", {
+                            x: x + 0.5, y: y + 0.5, z: z + 0.5
+                        });
+                    }
                     resolveFromOrigin(x, y, z, raw);
                 }
             }
@@ -1283,6 +1291,13 @@ export function createRedstoneEngine(deps) {
                     tickScheduler.schedule(x, y, z, cfg.plateHoldTicks ?? 20, "redstone_device", 0, 0);
                 } else {
                     setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "powered", false)));
+                    const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                    if (se) {
+                        const isWood = String(cfg.name || "").includes("oak");
+                        se.play(isWood ? "block.wood_pressureplate.click_off" : "block.stone_pressureplate.click_off", {
+                            x: x + 0.5, y: y + 0.5, z: z + 0.5
+                        });
+                    }
                     resolveFromOrigin(x, y, z, raw);
                 }
             }

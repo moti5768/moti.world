@@ -18,7 +18,7 @@ function encodeRegionKey(rx, rz) {
 }
 
 function wrapPayloadBucket(b) {
-    if (!b || !b.groups || b.groups.length === 0) return null;
+    if (!b || !b.groups || b.groups.length === 0 || !b.pos || !b.col || !b.bCol || !b.uv || !b.idx) return null;
     const pos = new Float32Array(b.pos);
     return {
         pos,

@@ -10,7 +10,9 @@ import {
     AO_CURVE,
     computeFaceAOPackCore,
     computeCustomVertexAOCore,
-    computeFaceSmoothLightsCore
+    computeFaceSmoothLightsCore,
+    writeFaceBiomeColorCore,
+    emitLiquidQuadCore
 } from './mesher_core.js';
 
 /* ======================================================
@@ -62,6 +64,7 @@ let matIsTranslucent = null;
 let matIsCutout = null;
 let matGroupMatId = null;
 let matAtlasInfo = null;
+let matFlowMatId = null;
 let rawToBakedModel = null;
 let bakedModelMeta = null;
 let bakedGroupMeta = null;
@@ -794,67 +797,13 @@ function buildChunkInWorker(msg) {
                     col[p0 + 6] = s2; col[p0 + 7] = b2; col[p0 + 8] = sh2;
                     col[p0 + 9] = s3; col[p0 + 10] = b3; col[p0 + 11] = sh3;
 
-                    if (biomeIdx === 15) {
+                    if (biomeIdx > 0) {
                         const bm = matBiomeMode[matId];
                         const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
-                        if (verts) {
-                            const lx = x0 - baseX;
-                            const lz = z0 - baseZ;
-                            let k0, k1, k2, k3;
-                            if (faceIdx === 2) {
-                                k0 = ((lz + 1) * 17 + lx) * 3;
-                                k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                                k2 = (lz * 17 + (lx + 1)) * 3;
-                                k3 = (lz * 17 + lx) * 3;
-                            } else if (faceIdx === 3) {
-                                k0 = (lz * 17 + lx) * 3;
-                                k1 = (lz * 17 + (lx + 1)) * 3;
-                                k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                                k3 = ((lz + 1) * 17 + lx) * 3;
-                            } else if (faceIdx === 0) {
-                                k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                                k1 = (lz * 17 + (lx + 1)) * 3;
-                                k2 = k1;
-                                k3 = k0;
-                            } else if (faceIdx === 1) {
-                                k0 = (lz * 17 + lx) * 3;
-                                k1 = ((lz + 1) * 17 + lx) * 3;
-                                k2 = k1;
-                                k3 = k0;
-                            } else if (faceIdx === 4) {
-                                k0 = ((lz + 1) * 17 + lx) * 3;
-                                k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                                k2 = k1;
-                                k3 = k0;
-                            } else {
-                                k0 = (lz * 17 + (lx + 1)) * 3;
-                                k1 = (lz * 17 + lx) * 3;
-                                k2 = k1;
-                                k3 = k0;
-                            }
-                            bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
-                            bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
-                            bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
-                            bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
-                        } else {
-                            for (let k = 0; k < 12; k++) bCol[p0 + k] = 255;
-                        }
+                        const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
+                        writeFaceBiomeColorCore(bCol, p0, faceIdx, biomeIdx, x0 - baseX, z0 - baseZ, verts, palette);
                     } else {
-                        let br = 255, bg = 255, bb = 255;
-                        if (biomeIdx > 0) {
-                            const bm = matBiomeMode[matId];
-                            const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
-                            const pi = (biomeIdx - 1) * 3;
-                            if (palette && pi + 2 < palette.length) {
-                                br = palette[pi];
-                                bg = palette[pi + 1];
-                                bb = palette[pi + 2];
-                            }
-                        }
-                        bCol[p0] = br; bCol[p0 + 1] = bg; bCol[p0 + 2] = bb;
-                        bCol[p0 + 3] = br; bCol[p0 + 4] = bg; bCol[p0 + 5] = bb;
-                        bCol[p0 + 6] = br; bCol[p0 + 7] = bg; bCol[p0 + 8] = bb;
-                        bCol[p0 + 9] = br; bCol[p0 + 10] = bg; bCol[p0 + 11] = bb;
+                        writeFaceBiomeColorCore(bCol, p0, faceIdx, 0, 0, 0, null, null);
                     }
 
                     uv[u0] = 0; uv[u0 + 1] = 0;
@@ -1480,147 +1429,18 @@ function buildChunkInWorker(msg) {
 
             // 1-E. 水・溶岩 (FLAG_LIQUID) 専用 2D Greedy Meshing（上面・底面）＋側面構築（Worker 完結）
             if (hasAnyLiquid && rawToSnowLayers && rawToCrossMat) {
-                const emitLiquidQuad = (faceIdx, matId, hVal, biomeIdx, light, x0, y0, z0, w, h, h1 = hVal, h2 = hVal, h3 = hVal) => {
+                const emitLiquidQuad = (faceIdx, matId, hVal, biomeIdx, light, x0, y0, z0, w, h, h1 = hVal, h2 = hVal, h3 = hVal, flowX = 0, flowZ = 0) => {
                     const batch = getOrAcquireMatBatch(matId);
-                    ensureBatchCap(batch, 4, 6);
-
-                    let sByte = (lightLevelFactors[(light >> 4) & 15] * 255.0 + 0.5) | 0;
-                    let bByte = (lightLevelFactors[light & 15] * 255.0 + 0.5) | 0;
-                    let fwByte = (FACE_FW[faceIdx] * 255.0 + 0.5) | 0;
-                    if (sByte > 255) sByte = 255;
-                    if (bByte > 255) bByte = 255;
-                    if (fwByte > 255) fwByte = 255;
-
-                    const vBase = batch.vCount;
-                    const p0 = vBase * 3;
-                    const u0 = vBase * 2;
-                    const i0 = batch.iCount;
-                    const pos = batch.pos;
-                    const col = batch.col;
-                    const bCol = batch.bCol;
-                    const uv = batch.uv;
-                    const idx = batch.idx;
-                    const uvH2 = (faceIdx === 2 || faceIdx === 3) ? h : hVal;
-                    const uvH3 = (faceIdx === 2 || faceIdx === 3) ? h : h1;
-
-                    if (faceIdx === 2) {
-                        pos[p0] = x0; pos[p0 + 1] = y0 + h3; pos[p0 + 2] = z0 + h;
-                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0 + h2; pos[p0 + 5] = z0 + h;
-                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0 + h1; pos[p0 + 8] = z0;
-                        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + hVal; pos[p0 + 11] = z0;
-                    } else if (faceIdx === 3) {
-                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
-                        pos[p0 + 3] = x0 + w; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
-                        pos[p0 + 6] = x0 + w; pos[p0 + 7] = y0; pos[p0 + 8] = z0 + h;
-                        pos[p0 + 9] = x0; pos[p0 + 10] = y0; pos[p0 + 11] = z0 + h;
-                    } else if (faceIdx === 0) {
-                        const xRight = x0 + 1;
-                        pos[p0] = xRight; pos[p0 + 1] = y0; pos[p0 + 2] = z0 + 1;
-                        pos[p0 + 3] = xRight; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
-                        pos[p0 + 6] = xRight; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
-                        pos[p0 + 9] = xRight; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0 + 1;
-                    } else if (faceIdx === 1) {
-                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
-                        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0 + 1;
-                        pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0 + 1;
-                        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
-                    } else if (faceIdx === 4) {
-                        const zFront = z0 + 1;
-                        pos[p0] = x0; pos[p0 + 1] = y0; pos[p0 + 2] = zFront;
-                        pos[p0 + 3] = x0 + 1; pos[p0 + 4] = y0; pos[p0 + 5] = zFront;
-                        pos[p0 + 6] = x0 + 1; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = zFront;
-                        pos[p0 + 9] = x0; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = zFront;
-                    } else {
-                        pos[p0] = x0 + 1; pos[p0 + 1] = y0; pos[p0 + 2] = z0;
-                        pos[p0 + 3] = x0; pos[p0 + 4] = y0; pos[p0 + 5] = z0;
-                        pos[p0 + 6] = x0; pos[p0 + 7] = y0 + hVal; pos[p0 + 8] = z0;
-                        pos[p0 + 9] = x0 + 1; pos[p0 + 10] = y0 + h1; pos[p0 + 11] = z0;
-                    }
-
-                    for (let k = 0; k < 12; k += 3) {
-                        col[p0 + k] = sByte;
-                        col[p0 + k + 1] = bByte;
-                        col[p0 + k + 2] = fwByte;
-                    }
-
-                    if (biomeIdx === 15) {
-                        const bm = matBiomeMode[matId];
-                        const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
-                        if (verts) {
-                            const lx = x0 - baseX;
-                            const lz = z0 - baseZ;
-                            let k0, k1, k2, k3;
-                            if (faceIdx === 2) {
-                                k0 = ((lz + 1) * 17 + lx) * 3;
-                                k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                                k2 = (lz * 17 + (lx + 1)) * 3;
-                                k3 = (lz * 17 + lx) * 3;
-                            } else if (faceIdx === 3) {
-                                k0 = (lz * 17 + lx) * 3;
-                                k1 = (lz * 17 + (lx + 1)) * 3;
-                                k2 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                                k3 = ((lz + 1) * 17 + lx) * 3;
-                            } else if (faceIdx === 0) {
-                                k0 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                                k1 = (lz * 17 + (lx + 1)) * 3;
-                                k2 = k1;
-                                k3 = k0;
-                            } else if (faceIdx === 1) {
-                                k0 = (lz * 17 + lx) * 3;
-                                k1 = ((lz + 1) * 17 + lx) * 3;
-                                k2 = k1;
-                                k3 = k0;
-                            } else if (faceIdx === 4) {
-                                k0 = ((lz + 1) * 17 + lx) * 3;
-                                k1 = ((lz + 1) * 17 + (lx + 1)) * 3;
-                                k2 = k1;
-                                k3 = k0;
-                            } else {
-                                k0 = (lz * 17 + (lx + 1)) * 3;
-                                k1 = (lz * 17 + lx) * 3;
-                                k2 = k1;
-                                k3 = k0;
-                            }
-                            bCol[p0] = verts[k0]; bCol[p0 + 1] = verts[k0 + 1]; bCol[p0 + 2] = verts[k0 + 2];
-                            bCol[p0 + 3] = verts[k1]; bCol[p0 + 4] = verts[k1 + 1]; bCol[p0 + 5] = verts[k1 + 2];
-                            bCol[p0 + 6] = verts[k2]; bCol[p0 + 7] = verts[k2 + 1]; bCol[p0 + 8] = verts[k2 + 2];
-                            bCol[p0 + 9] = verts[k3]; bCol[p0 + 10] = verts[k3 + 1]; bCol[p0 + 11] = verts[k3 + 2];
-                        } else {
-                            for (let k = 0; k < 12; k++) bCol[p0 + k] = 255;
-                        }
-                    } else {
-                        let br = 255, bg = 255, bb = 255;
-                        if (biomeIdx > 0) {
-                            const bm = matBiomeMode[matId];
-                            const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
-                            const pi = (biomeIdx - 1) * 3;
-                            if (palette && pi + 2 < palette.length) {
-                                br = palette[pi];
-                                bg = palette[pi + 1];
-                                bb = palette[pi + 2];
-                            }
-                        }
-                        for (let k = 0; k < 12; k += 3) {
-                            bCol[p0 + k] = br;
-                            bCol[p0 + k + 1] = bg;
-                            bCol[p0 + k + 2] = bb;
-                        }
-                    }
-
-                    uv[u0] = 0; uv[u0 + 1] = 0;
-                    uv[u0 + 2] = w; uv[u0 + 3] = 0;
-                    uv[u0 + 4] = w; uv[u0 + 5] = uvH2;
-                    uv[u0 + 6] = 0; uv[u0 + 7] = uvH3;
-
-                    idx[i0] = vBase;
-                    idx[i0 + 1] = vBase + 1;
-                    idx[i0 + 2] = vBase + 2;
-                    idx[i0 + 3] = vBase;
-                    idx[i0 + 4] = vBase + 2;
-                    idx[i0 + 5] = vBase + 3;
-
-                    batch.vCount = vBase + 4;
-                    batch.iCount = i0 + 6;
+                    ensureBatchCap(batch, 4, 12);
+                    const bm = matBiomeMode[matId];
+                    const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
+                    const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
+                    emitLiquidQuadCore(
+                        batch, faceIdx, hVal, biomeIdx, light,
+                        x0, y0, z0, w, h, h1, h2, h3,
+                        flowX, flowZ, x0 - baseX, z0 - baseZ,
+                        lightLevelFactors, verts, palette, true
+                    );
                 };
 
                 const runLiquidSlice2D = (mask, faceIdx, yVal) => {
@@ -1749,20 +1569,24 @@ function buildChunkInWorker(msg) {
                                 continue;
                             }
 
-                            const matId = rawToCrossMat[raw];
-                            if (matId <= 0) {
+                            const stillMatId = rawToCrossMat[raw];
+                            if (stillMatId <= 0) {
                                 _greedyMaskPos[cellIdx] = 0;
                                 _greedyMaskNeg[cellIdx] = 0;
                                 continue;
                             }
+                            const flowMatId = (matFlowMatId && matFlowMatId[stillMatId] > 0)
+                                ? matFlowMatId[stillMatId]
+                                : stillMatId;
 
                             const myType = rawToBlockId[raw];
                             const upRaw = (y < H_MAX) ? voxelData[vIdx + 1] : 0;
                             const upSame = (upRaw !== 0 && rawToBlockId[upRaw] === myType);
                             const upOpaque = isLiquidFaceOccluded(upRaw);
-                            const myRank = upSame ? 9 : rawToSnowLayers[raw];
+                            const rawRank = rawToSnowLayers[raw];
+                            const myRank = upSame ? 9 : rawRank;
 
-                            const bIdxVal = (matBiomeMode[matId] > 0 && biomeIds)
+                            const bIdxVal = (matBiomeMode[stillMatId] > 0 && biomeIds)
                                 ? ((biomePure && biomePure[cellIdx] === 0) ? 15 : ((biomeIds[cellIdx] + 1) & 15))
                                 : 0;
 
@@ -1789,19 +1613,23 @@ function buildChunkInWorker(msg) {
                                     Math.abs(h11 - flatRef) < 1e-4 &&
                                     Math.abs(h01 - flatRef) < 1e-4
                                 );
+                                const isSource = (rawRank === 8);
+                                const topMatId = isSource ? stillMatId : flowMatId;
+                                const flowX = isSource ? 0 : ((h00 + h01) - (h10 + h11));
+                                const flowZ = isSource ? 0 : ((h00 + h10) - (h01 + h11));
                                 if (isFlatTop) {
-                                    _greedyMaskPos[cellIdx] = ((matId << 16) | (myRank << 12) | (bIdxVal << 8) | topLight) >>> 0;
+                                    _greedyMaskPos[cellIdx] = ((topMatId << 16) | (myRank << 12) | (bIdxVal << 8) | topLight) >>> 0;
                                     hasTop = true;
                                 } else {
                                     _greedyMaskPos[cellIdx] = 0;
-                                    emitLiquidQuad(2, matId, h00, bIdxVal, topLight, wxWorld, wyWorld, wzWorld, 1, 1, h10, h11, h01);
+                                    emitLiquidQuad(2, topMatId, h00, bIdxVal, topLight, wxWorld, wyWorld, wzWorld, 1, 1, h10, h11, h01, flowX, flowZ);
                                 }
                             }
 
                             // 底面 (-Y)
                             const dnRaw = (y > 0) ? voxelData[vIdx - 1] : 0;
                             if (!accumulateMerged && (dnRaw === 0 || (!isLiquidFaceOccluded(dnRaw) && rawToBlockId[dnRaw] !== myType))) {
-                                _greedyMaskNeg[cellIdx] = ((matId << 16) | (myRank << 12) | (bIdxVal << 8) | getLightPadded(x, y - 1, z)) >>> 0;
+                                _greedyMaskNeg[cellIdx] = ((stillMatId << 16) | (myRank << 12) | (bIdxVal << 8) | getLightPadded(x, y - 1, z)) >>> 0;
                                 hasBot = true;
                             } else {
                                 _greedyMaskNeg[cellIdx] = 0;
@@ -1810,41 +1638,41 @@ function buildChunkInWorker(msg) {
                             // 水平4側面（隣接チャンク未ロード境界は壁を出さない）
                             if (x < 15) {
                                 if (shouldShowLiquidSide(myType, voxelData[vIdx + STRIDE_X])) {
-                                    emitLiquidQuad(0, matId, h10, bIdxVal, getLightPadded(x + 1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h11);
+                                    emitLiquidQuad(0, flowMatId, h10, bIdxVal, getLightPadded(x + 1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h11);
                                 }
                             } else if (offVoxPX >= 0) {
                                 if (shouldShowLiquidSide(myType, getRawPadded(16, y, z))) {
-                                    emitLiquidQuad(0, matId, h10, bIdxVal, getLightPadded(16, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h11);
+                                    emitLiquidQuad(0, flowMatId, h10, bIdxVal, getLightPadded(16, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h11);
                                 }
                             }
 
                             if (x > 0) {
                                 if (shouldShowLiquidSide(myType, voxelData[vIdx - STRIDE_X])) {
-                                    emitLiquidQuad(1, matId, h01, bIdxVal, getLightPadded(x - 1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h00);
+                                    emitLiquidQuad(1, flowMatId, h01, bIdxVal, getLightPadded(x - 1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h00);
                                 }
                             } else if (offVoxNX >= 0) {
                                 if (shouldShowLiquidSide(myType, getRawPadded(-1, y, z))) {
-                                    emitLiquidQuad(1, matId, h01, bIdxVal, getLightPadded(-1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h00);
+                                    emitLiquidQuad(1, flowMatId, h01, bIdxVal, getLightPadded(-1, y, z), wxWorld, wyWorld, wzWorld, 1, 1, h00);
                                 }
                             }
 
                             if (z < 15) {
                                 if (shouldShowLiquidSide(myType, voxelData[vIdx + STRIDE_Z])) {
-                                    emitLiquidQuad(4, matId, h11, bIdxVal, getLightPadded(x, y, z + 1), wxWorld, wyWorld, wzWorld, 1, 1, h01);
+                                    emitLiquidQuad(4, flowMatId, h11, bIdxVal, getLightPadded(x, y, z + 1), wxWorld, wyWorld, wzWorld, 1, 1, h01);
                                 }
                             } else if (offVoxPZ >= 0) {
                                 if (shouldShowLiquidSide(myType, getRawPadded(x, y, 16))) {
-                                    emitLiquidQuad(4, matId, h11, bIdxVal, getLightPadded(x, y, 16), wxWorld, wyWorld, wzWorld, 1, 1, h01);
+                                    emitLiquidQuad(4, flowMatId, h11, bIdxVal, getLightPadded(x, y, 16), wxWorld, wyWorld, wzWorld, 1, 1, h01);
                                 }
                             }
 
                             if (z > 0) {
                                 if (shouldShowLiquidSide(myType, voxelData[vIdx - STRIDE_Z])) {
-                                    emitLiquidQuad(5, matId, h00, bIdxVal, getLightPadded(x, y, z - 1), wxWorld, wyWorld, wzWorld, 1, 1, h10);
+                                    emitLiquidQuad(5, flowMatId, h00, bIdxVal, getLightPadded(x, y, z - 1), wxWorld, wyWorld, wzWorld, 1, 1, h10);
                                 }
                             } else if (offVoxNZ >= 0) {
                                 if (shouldShowLiquidSide(myType, getRawPadded(x, y, -1))) {
-                                    emitLiquidQuad(5, matId, h00, bIdxVal, getLightPadded(x, y, -1), wxWorld, wyWorld, wzWorld, 1, 1, h10);
+                                    emitLiquidQuad(5, flowMatId, h00, bIdxVal, getLightPadded(x, y, -1), wxWorld, wyWorld, wzWorld, 1, 1, h10);
                                 }
                             }
                         }
@@ -2411,6 +2239,7 @@ self.onmessage = function (e) {
         matIsCutout = msg.matIsCutout ? new Uint8Array(msg.matIsCutout) : null;
         matGroupMatId = msg.matGroupMatId ? new Uint16Array(msg.matGroupMatId) : null;
         matAtlasInfo = msg.matAtlasInfo ? new Uint8Array(msg.matAtlasInfo) : null;
+        matFlowMatId = msg.matFlowMatId ? new Uint16Array(msg.matFlowMatId) : null;
         rawToBakedModel = msg.rawToBakedModel ? new Uint16Array(msg.rawToBakedModel) : null;
         bakedModelMeta = msg.bakedModelMeta ? new Int32Array(msg.bakedModelMeta) : null;
         bakedGroupMeta = msg.bakedGroupMeta ? new Int32Array(msg.bakedGroupMeta) : null;
@@ -2430,6 +2259,9 @@ self.onmessage = function (e) {
     if (msg.type === "resetGen") {
         meshGen = (msg.gen !== undefined) ? (msg.gen | 0) : -1;
         hasMeshCenter = false;
+        if (msg.lightLevelFactors) {
+            lightLevelFactors = new Float32Array(msg.lightLevelFactors);
+        }
         return;
     }
 

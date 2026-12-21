@@ -135,9 +135,8 @@ function evaluateBlockFaceSturdy(cfg, meta, hasMeta, face, supportType, allowTra
         return face === "up" && supportType === SUPPORT_TYPES.CENTER;
     }
 
-    // 3. 基本フルブロック判定（不透明フルブロック / グロウストーン / 透過フルキューブ）
+    // 3. 基本フルブロック判定（不透明フルブロック / 透過フルキューブ: ガラス・グロウストーン・シーランタン等）
     if (cfg.isOpaqueCube === true) return true;
-    if (BLOCK_TYPES.GLOWSTONE && cfg.id === BLOCK_TYPES.GLOWSTONE) return true;
     if (allowTransparentCube && isTransparentFullCube(cfg)) return true;
 
     // 4. 非フルブロックの特殊支持（ホッパー上面 = RIGID、フェンス・板ガラス上面 = CENTER）

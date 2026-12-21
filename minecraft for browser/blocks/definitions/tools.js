@@ -342,4 +342,60 @@ for (let t = 0; t < ARMOR_TIER_SPECS.length; t++) {
     }
 }
 
+// --- 追加素材・ドロップ・道具アイテム (Java Edition 1.10〜1.11 準拠) ---
+Object.assign(TOOL_AND_MATERIAL_DEFS, {
+    CLAY_BALL: makeMaterialItem("clay_ball", "textures/items/clay_ball.png"),
+    BRICK_ITEM: makeMaterialItem("brick_item", "textures/items/brick.png"),
+    NETHER_BRICK_ITEM: makeMaterialItem("nether_brick_item", "textures/items/netherbrick.png"),
+    GLOWSTONE_DUST: makeMaterialItem("glowstone_dust", "textures/items/glowstone_dust.png"),
+    PRISMARINE_SHARD: makeMaterialItem("prismarine_shard", "textures/items/prismarine_shard.png"),
+    PRISMARINE_CRYSTALS: makeMaterialItem("prismarine_crystals", "textures/items/prismarine_crystals.png"),
+    GOLD_NUGGET: makeMaterialItem("gold_nugget", "textures/items/gold_nugget.png"),
+    BLAZE_ROD: makeMaterialItem("blaze_rod", "textures/items/blaze_rod.png", { isHandheld: true }),
+    BLAZE_POWDER: makeMaterialItem("blaze_powder", "textures/items/blaze_powder.png"),
+    MAGMA_CREAM: makeMaterialItem("magma_cream", "textures/items/magma_cream.png"),
+    GHAST_TEAR: makeMaterialItem("ghast_tear", "textures/items/ghast_tear.png"),
+    NETHER_STAR: makeMaterialItem("nether_star", "textures/items/nether_star.png"),
+    GLASS_BOTTLE: makeMaterialItem("glass_bottle", "textures/items/potion_bottle_empty.png"),
+    MILK_BUCKET: makeMaterialItem("milk_bucket", "textures/items/bucket_milk.png", { maxStackSize: 1 }),
+    FERMENTED_SPIDER_EYE: makeMaterialItem("fermented_spider_eye", "textures/items/spider_eye_fermented.png"),
+    SPECKLED_MELON: makeMaterialItem("speckled_melon", "textures/items/melon_speckled.png"),
+    SADDLE: makeMaterialItem("saddle", "textures/items/saddle.png", { maxStackSize: 1 }),
+    NAME_TAG: makeMaterialItem("name_tag", "textures/items/name_tag.png"),
+    LEAD: makeMaterialItem("lead", "textures/items/lead.png"),
+
+    // --- 追加食料 (Java Edition 1.10 FoodStats 準拠: nutrition, saturationModifier) ---
+    MUTTON: makeFoodItem("mutton", "textures/items/mutton_raw.png", 2, 0.3),
+    COOKED_MUTTON: makeFoodItem("cooked_mutton", "textures/items/mutton_cooked.png", 6, 0.8),
+    RABBIT: makeFoodItem("rabbit", "textures/items/rabbit_raw.png", 3, 0.3),
+    COOKED_RABBIT: makeFoodItem("cooked_rabbit", "textures/items/rabbit_cooked.png", 5, 0.6),
+    CARROT: makeFoodItem("carrot", "textures/items/carrot.png", 3, 0.6),
+    GOLDEN_CARROT: makeFoodItem("golden_carrot", "textures/items/carrot_golden.png", 6, 1.2),
+    POTATO: makeFoodItem("potato", "textures/items/potato.png", 1, 0.3),
+    BAKED_POTATO: makeFoodItem("baked_potato", "textures/items/potato_baked.png", 5, 0.6),
+    POISONOUS_POTATO: makeFoodItem("poisonous_potato", "textures/items/potato_poisonous.png", 2, 0.3, { hungerEffectChance: 0.6 }),
+    BEETROOT: makeFoodItem("beetroot", "textures/items/beetroot.png", 1, 0.6),
+    COOKIE: makeFoodItem("cookie", "textures/items/cookie.png", 2, 0.1),
+    PUMPKIN_PIE: makeFoodItem("pumpkin_pie", "textures/items/pumpkin_pie.png", 8, 0.3),
+    SPIDER_EYE: makeFoodItem("spider_eye", "textures/items/spider_eye.png", 2, 0.8, { hungerEffectChance: 1.0 })
+});
+
+// --- ミュージックディスク 12 種 (core/sounds.js の record.* と 1対1 対応) ---
+const MUSIC_DISC_NAMES = [
+    "13", "cat", "blocks", "chirp", "far", "mall",
+    "mellohi", "stal", "strad", "ward", "11", "wait"
+];
+for (let i = 0; i < MUSIC_DISC_NAMES.length; i++) {
+    const disc = MUSIC_DISC_NAMES[i];
+    TOOL_AND_MATERIAL_DEFS[`RECORD_${disc.toUpperCase()}`] = makeMaterialItem(
+        `record_${disc}`,
+        `textures/items/record_${disc}.png`,
+        {
+            isMusicDisc: true,
+            recordSoundEvent: `record.${disc}`,
+            maxStackSize: 1
+        }
+    );
+}
+
 defineBlocks(TOOL_AND_MATERIAL_DEFS);

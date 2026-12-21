@@ -174,21 +174,10 @@ function dispenserMachineBlock(name, role, blockEntityType, frontHorizTex, front
     };
 }
 
-let _noteAudioCtx = null;
+let _noteBlockSoundHandler = null;
 
-function getNoteAudioContext() {
-    if (_noteAudioCtx) {
-        if (_noteAudioCtx.state === "suspended") _noteAudioCtx.resume().catch(() => { });
-        return _noteAudioCtx;
-    }
-    const Ctx = (typeof window !== "undefined") && (window.AudioContext || window.webkitAudioContext);
-    if (!Ctx) return null;
-    try {
-        _noteAudioCtx = new Ctx();
-    } catch (_) {
-        return null;
-    }
-    return _noteAudioCtx;
+export function registerNoteBlockSoundHandler(fn) {
+    _noteBlockSoundHandler = (typeof fn === "function") ? fn : null;
 }
 
 function resolveNoteInstrument(belowId) {
@@ -217,73 +206,17 @@ function resolveNoteInstrument(belowId) {
 }
 
 function playNoteBlockSoundAt(wx, wy, wz, note, getRaw) {
-    if (typeof getRaw !== "function") return;
+    if (typeof getRaw !== "function" || typeof _noteBlockSoundHandler !== "function") return;
     // Java Edition 準拠: 直上が空気でない場合は発音しない（状態変化・オブザーバー検知は維持）
     if (wy + 1 < WORLD_HEIGHT) {
         const aboveRaw = getRaw(wx, wy + 1, wz);
         if (aboveRaw > 0 && getRawBlockId(aboveRaw) !== BLOCK_TYPES.SKY) return;
     }
 
-    const ctx = getNoteAudioContext();
-    if (!ctx) return;
-
     const belowRaw = wy > 0 ? getRaw(wx, wy - 1, wz) : 0;
     const belowId = belowRaw > 0 ? getRawBlockId(belowRaw) : 0;
     const instrument = resolveNoteInstrument(belowId);
-    const pitchMult = Math.pow(2, ((note | 0) - 12) / 12);
-    const now = ctx.currentTime;
-
-    if (instrument === "snare" || instrument === "hat") {
-        const dur = instrument === "hat" ? 0.06 : 0.14;
-        const bufLen = Math.max(1, Math.floor(ctx.sampleRate * dur));
-        const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
-        const ch = buf.getChannelData(0);
-        for (let i = 0; i < bufLen; i++) ch[i] = Math.random() * 2 - 1;
-
-        const src = ctx.createBufferSource();
-        src.buffer = buf;
-        const filter = ctx.createBiquadFilter();
-        filter.type = instrument === "hat" ? "highpass" : "bandpass";
-        filter.frequency.setValueAtTime((instrument === "hat" ? 4200 : 1200) * pitchMult, now);
-
-        const gain = ctx.createGain();
-        gain.gain.setValueAtTime(instrument === "hat" ? 0.14 : 0.20, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
-
-        src.connect(filter);
-        filter.connect(gain);
-        gain.connect(ctx.destination);
-        src.start(now);
-        src.stop(now + dur);
-        return;
-    }
-
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-
-    if (instrument === "basedrum") {
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(140 * pitchMult, now);
-        osc.frequency.exponentialRampToValueAtTime(42 * pitchMult, now + 0.16);
-        gain.gain.setValueAtTime(0.32, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.19);
-        return;
-    }
-
-    const baseFreq = (instrument === "bass") ? 185.0 : 370.0; // Java Edition F#3 / F#4 基準
-    osc.type = (instrument === "bass") ? "triangle" : "sine";
-    osc.frequency.setValueAtTime(baseFreq * pitchMult, now);
-    gain.gain.setValueAtTime(0.24, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.36);
+    _noteBlockSoundHandler(instrument, note | 0, wx + 0.5, wy + 0.5, wz + 0.5);
 }
 
 registerPlacementRule("hopper", (cfg, camDir, rawNormal) => {
@@ -926,8 +859,14 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
         isWaterVaporized,
         growFeatureFromSapling,
         tryEquipArmorAt,
-        spawnEffectParticle
+        spawnEffectParticle,
+        getSoundEngine = null
     } = deps;
+
+    const playMachineSfx = (eventId, wx, wy, wz) => {
+        const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+        if (se) se.play(eventId, { x: wx + 0.5, y: wy + 0.5, z: wz + 0.5 });
+    };
 
     function buildItemMeta(item) {
         if (!item || typeof item !== "object") return null;
@@ -986,7 +925,10 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
 
         const slots = be.data.slots;
         const slotIdx = pickRandomDispenserSlot(slots);
-        if (slotIdx < 0) return;
+        if (slotIdx < 0) {
+            playMachineSfx("block.dispenser.fail", wx, wy, wz);
+            return;
+        }
 
         const item = slots[slotIdx];
         const facing = getBlockStateProp(id, meta, "facing");
@@ -1041,6 +983,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                 }
             }
             if (moved > 0) {
+                playMachineSfx("block.dispenser.dispense", wx, wy, wz);
                 consumeOne();
                 return;
             }
@@ -1049,6 +992,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
             const bid = keyToId(item.key);
             if (bid > 0) {
                 ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.22, itemMeta);
+                playMachineSfx("block.dispenser.dispense", wx, wy, wz);
                 consumeOne();
             }
             return;
@@ -1063,6 +1007,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
         if (BLOCK_TYPES.TNT && bid === BLOCK_TYPES.TNT && targetId === BLOCK_TYPES.SKY) {
             setWorldBlock(tx, ty, tz, BLOCK_TYPES.TNT);
             igniteTntBlock(tx, ty, tz, 80);
+            playMachineSfx("block.dispenser.dispense", wx, wy, wz);
             consumeOne();
             return;
         }
@@ -1085,6 +1030,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                             1.0
                         );
                     }
+                    playMachineSfx("block.lava.extinguish", tx, ty, tz);
                     replaceOneWith("BUCKET");
                     return;
                 }
@@ -1096,7 +1042,10 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                 );
                 if (targetId === BLOCK_TYPES.SKY || isOverwriteable || isFlowingSameFluid) {
                     setWorldBlock(tx, ty, tz, packRawBlock(fluidId, 0));
+                    playMachineSfx(fluidId === BLOCK_TYPES.LAVA ? "item.bucket.empty_lava" : "item.bucket.empty", tx, ty, tz);
                     replaceOneWith("BUCKET");
+                } else {
+                    playMachineSfx("block.dispenser.fail", wx, wy, wz);
                 }
             }
             return;
@@ -1105,11 +1054,13 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
         if (item.key === "BUCKET" && targetRaw > 0 && (getRawLocalState(targetRaw) & 15) === 0) {
             if (targetId === BLOCK_TYPES.WATER && keyToId("WATER_BUCKET") > 0) {
                 setWorldBlock(tx, ty, tz, BLOCK_TYPES.SKY);
+                playMachineSfx("item.bucket.fill", tx, ty, tz);
                 replaceOneWith("WATER_BUCKET");
                 return;
             }
             if (targetId === BLOCK_TYPES.LAVA && keyToId("LAVA_BUCKET") > 0) {
                 setWorldBlock(tx, ty, tz, BLOCK_TYPES.SKY);
+                playMachineSfx("item.bucket.fill_lava", tx, ty, tz);
                 replaceOneWith("LAVA_BUCKET");
                 return;
             }
@@ -1136,6 +1087,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                 }
             }
             if (used) {
+                playMachineSfx("item.flintandsteel.use", tx, ty, tz);
                 const maxDur = cfg.maxDurability || 64;
                 const curDur = Number.isInteger(item.durability) ? item.durability : maxDur;
                 if (curDur <= 1) {
@@ -1144,6 +1096,8 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                     item.durability = curDur - 1;
                     markDirty();
                 }
+            } else {
+                playMachineSfx("block.dispenser.fail", wx, wy, wz);
             }
             return;
         }
@@ -1165,6 +1119,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                 });
             }
             if (applied) {
+                playMachineSfx("block.dispenser.dispense", wx, wy, wz);
                 const pBaseY = (targetId === BLOCK_TYPES.GRASS) ? (ty + 1.05) : (ty + 0.25);
                 for (let p = 0; p < 6; p++) {
                     spawnEffectParticle(
@@ -1176,12 +1131,15 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                     );
                 }
                 consumeOne();
+            } else {
+                playMachineSfx("block.dispenser.fail", wx, wy, wz);
             }
             return;
         }
 
         if (cfg && cfg.spawnMobType && targetId === BLOCK_TYPES.SKY) {
             if (entityManager.spawn(cfg.spawnMobType, tx + 0.5, ty, tz + 0.5)) {
+                playMachineSfx("block.dispenser.dispense", wx, wy, wz);
                 consumeOne();
                 return;
             }
@@ -1192,6 +1150,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
             const oy = wy + 0.5 + dy * 0.7;
             const oz = wz + 0.5 + dz * 0.7;
             if (entityManager.spawnDispenserArrow(ox, oy, oz, dx, dy, dz)) {
+                playMachineSfx("entity.arrow.shoot", wx, wy, wz);
                 consumeOne();
                 return;
             }
@@ -1206,6 +1165,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                 speed: 1.1,
                 spread: 0.06
             })) {
+                playMachineSfx(cfg.throwType === "egg" ? "entity.egg.throw" : "entity.snowball.throw", wx, wy, wz);
                 consumeOne();
                 return;
             }
@@ -1235,6 +1195,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                     yaw: initYaw,
                     cartType: cfg.minecartType || "rideable"
                 });
+                playMachineSfx("block.dispenser.dispense", wx, wy, wz);
                 consumeOne();
                 return;
             }
@@ -1247,6 +1208,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                 woodType: cfg.boatWoodType || "oak",
                 yaw: initYaw
             });
+            playMachineSfx("block.dispenser.dispense", wx, wy, wz);
             consumeOne();
             return;
         }
@@ -1270,12 +1232,15 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                         0, 0.03, 0, 0.7
                     );
                 }
+            } else {
+                playMachineSfx("block.dispenser.fail", wx, wy, wz);
             }
             return;
         }
 
         if (cfg && cfg.isArmor === true && Number.isInteger(cfg.armorSlot)) {
             if (typeof tryEquipArmorAt === "function" && tryEquipArmorAt(tx, ty, tz, item, cfg)) {
+                playMachineSfx("block.dispenser.dispense", wx, wy, wz);
                 consumeOne();
                 return;
             }
@@ -1283,6 +1248,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
 
         if (bid > 0) {
             ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.34, buildItemMeta(item));
+            playMachineSfx("block.dispenser.dispense", wx, wy, wz);
             consumeOne();
         }
     }

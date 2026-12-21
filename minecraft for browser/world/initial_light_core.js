@@ -30,6 +30,9 @@ const _colTopY = new Int16Array(256);
  * @returns {Uint8Array} outLightData
  */
 export function computeChunkInternalLightMap(voxelData, outLightData, opacityByRaw, emissionByRaw) {
+    if (!outLightData || outLightData.length < TOTAL_CELLS) {
+        return outLightData;
+    }
     outLightData.fill(0);
     if (!opacityByRaw || !emissionByRaw || !voxelData || voxelData.length < TOTAL_CELLS) {
         return outLightData;

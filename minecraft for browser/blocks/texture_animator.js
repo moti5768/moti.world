@@ -19,8 +19,9 @@ export function createTextureAnimator() {
         const ft = Math.max(1, (opts?.frameTime | 0) || 1);
         const interp = opts?.interpolate === true ? 1 : 0;
         const pp = opts?.pingPong === true ? 1 : 0;
+        const ch = opts?.cropHalf === true ? 1 : 0;
         const framesSig = Array.isArray(opts?.frames) ? opts.frames.join(",") : "";
-        return `${texturePath}|${ft}|${interp}|${pp}|${framesSig}`;
+        return `${texturePath}|${ft}|${interp}|${pp}|${ch}|${framesSig}`;
     }
 
     function resolveFrameIndex(entry, stepIdx) {
@@ -65,7 +66,7 @@ export function createTextureAnimator() {
 
     function drawEntryFrame(entry) {
         if (!entry.ready || !entry.img || !entry.ctx) return;
-        const { ctx, img, frameSize, frameCount, sequence, frameTime, interpolate, pingPong } = entry;
+        const { ctx, img, frameSize, frameStep, frameCount, sequence, frameTime, interpolate, pingPong } = entry;
         const seqLen = sequence
             ? sequence.length
             : ((pingPong && frameCount > 2) ? (frameCount * 2 - 2) : frameCount);
@@ -81,7 +82,7 @@ export function createTextureAnimator() {
             entry.lastSubTick = -1;
             ctx.globalAlpha = 1.0;
             ctx.clearRect(0, 0, frameSize, frameSize);
-            ctx.drawImage(img, 0, curFrame * frameSize, frameSize, frameSize, 0, 0, frameSize, frameSize);
+            ctx.drawImage(img, 0, curFrame * frameStep, frameSize, frameSize, 0, 0, frameSize, frameSize);
             entry.texture.needsUpdate = true;
             syncRuntimeAtlasAnimatedTile(entry.texturePath, entry.canvas);
             return;
@@ -93,10 +94,10 @@ export function createTextureAnimator() {
 
         ctx.clearRect(0, 0, frameSize, frameSize);
         ctx.globalAlpha = 1.0;
-        ctx.drawImage(img, 0, curFrame * frameSize, frameSize, frameSize, 0, 0, frameSize, frameSize);
+        ctx.drawImage(img, 0, curFrame * frameStep, frameSize, frameSize, 0, 0, frameSize, frameSize);
         if (alpha > 0.001 && nextFrame !== curFrame) {
             ctx.globalAlpha = alpha;
-            ctx.drawImage(img, 0, nextFrame * frameSize, frameSize, frameSize, 0, 0, frameSize, frameSize);
+            ctx.drawImage(img, 0, nextFrame * frameStep, frameSize, frameSize, 0, 0, frameSize, frameSize);
         }
         ctx.globalAlpha = 1.0;
         entry.lastDrawnFrame = curFrame;
@@ -135,7 +136,9 @@ export function createTextureAnimator() {
             img: null,
             ready: false,
             frameSize: 16,
+            frameStep: 16,
             frameCount: 1,
+            cropHalf: opts.cropHalf === true,
             frameTime: Math.max(1, (opts.frameTime | 0) || 1),
             interpolate: opts.interpolate === true,
             pingPong: opts.pingPong === true,
@@ -150,14 +153,16 @@ export function createTextureAnimator() {
             const fw = Math.max(1, img.width | 0);
             const fh = Math.max(fw, img.height | 0);
             const fCount = Math.max(1, Math.floor(fh / fw));
+            const drawSize = (entry.cropHalf && fw >= 32) ? (fw >> 1) : fw;
 
-            if (canvas.width !== fw || canvas.height !== fw) {
-                canvas.width = fw;
-                canvas.height = fw;
+            if (canvas.width !== drawSize || canvas.height !== drawSize) {
+                canvas.width = drawSize;
+                canvas.height = drawSize;
                 if (entry.ctx) entry.ctx.imageSmoothingEnabled = false;
             }
             entry.img = img;
-            entry.frameSize = fw;
+            entry.frameSize = drawSize;
+            entry.frameStep = fw;
             entry.frameCount = fCount;
             entry.ready = true;
             entry.lastDrawnFrame = -1;
@@ -242,10 +247,13 @@ export function createTextureAnimator() {
             for (let f = 0; f < matList.length; f++) {
                 const mat = matList[f];
                 if (!mat) continue;
-                const texPath = animCfg.texture || facePaths[f] || cfg.textures?.all;
+                const faceAnimCfg = (f !== 2 && f !== 3 && animCfg.side && typeof animCfg.side === "object")
+                    ? animCfg.side
+                    : animCfg;
+                const texPath = faceAnimCfg.texture || facePaths[f] || cfg.textures?.all;
                 if (!texPath) continue;
 
-                const animTex = getOrCreateTexture(texPath, animCfg);
+                const animTex = getOrCreateTexture(texPath, faceAnimCfg);
                 if (!animTex) continue;
 
                 mat.map = animTex;

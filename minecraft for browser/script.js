@@ -48,7 +48,8 @@ import { PistonEngine, registerPistonAnimator, createPistonEntityPusher } from '
 import {
     clearPoweredNormalRails,
     registerRailRedstoneRoles,
-    registerDispenserRedstoneRoles
+    registerDispenserRedstoneRoles,
+    registerNoteBlockSoundHandler
 } from './blocks/definitions/redstone_mechanisms.js';
 import { createLootTableEngine } from './world/loot_table_engine.js';
 import { createRecipeEngine } from './world/recipe_engine.js';
@@ -5372,6 +5373,7 @@ const RedstoneEngine = createRedstoneEngine({
         return -1;
     },
     computeDaylightPower: computeDaylightDetectorPower,
+    getSoundEngine: () => SoundEngine,
     onTorchBurnout: (wx, wy, wz) => {
         SoundEngine.play("block.redstone_torch.burnout", { x: wx + 0.5, y: wy + 0.5, z: wz + 0.5 });
         for (let i = 0; i < 5; i++) {
@@ -5592,7 +5594,12 @@ registerDispenserRedstoneRoles(RedstoneEngine, {
         ContainerUI.updateSurvivalHUD(PlayerData.data, isEyeInWater);
         return true;
     },
-    spawnEffectParticle
+    spawnEffectParticle,
+    getSoundEngine: () => SoundEngine
+});
+
+registerNoteBlockSoundHandler((instrument, note, x, y, z) => {
+    SoundEngine.playNoteSound(instrument, note, x, y, z);
 });
 
 /* ======================================================
@@ -5738,6 +5745,46 @@ function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP 
     if (oldRaw === packed) return false;
 
     dataArray[idx] = packed;
+    const oldBlockId = getRawBlockId(oldRaw);
+    const newBlockId = getRawBlockId(packed);
+    if (oldBlockId === newBlockId && newBlockId > 0) {
+        const bCfg = _blockConfigFastArray[newBlockId];
+        const role = bCfg ? bCfg.redstoneRole : null;
+        if (role === "door" || role === "trapdoor" || role === "fence_gate") {
+            const oldMeta = getRawLocalState(oldRaw);
+            const newMeta = getRawLocalState(packed);
+            const isUpperDoor = (role === "door" && hasBlockStateProp(newBlockId, "half") && getBlockStateProp(newBlockId, newMeta, "half") === "upper");
+            if (!isUpperDoor && hasBlockStateProp(newBlockId, "open")) {
+                const wasOpen = !!getBlockStateProp(newBlockId, oldMeta, "open");
+                const isOpen = !!getBlockStateProp(newBlockId, newMeta, "open");
+                if (wasOpen !== isOpen) {
+                    const isIron = String(bCfg.name || "").includes("iron");
+                    const evPrefix = role === "door"
+                        ? (isIron ? "block.iron_door" : "block.wooden_door")
+                        : (role === "trapdoor" ? (isIron ? "block.iron_trapdoor" : "block.wooden_trapdoor") : "block.fence_gate");
+                    SoundEngine.play(`${evPrefix}.${isOpen ? "open" : "close"}`, {
+                        x: wx + 0.5, y: wy + 0.5, z: wz + 0.5
+                    });
+                }
+            }
+        } else if (role === "tripwire_hook") {
+            const oldMeta = getRawLocalState(oldRaw);
+            const newMeta = getRawLocalState(packed);
+            const wasPow = !!getBlockStateProp(newBlockId, oldMeta, "powered");
+            const isPow = !!getBlockStateProp(newBlockId, newMeta, "powered");
+            const wasAtt = !!getBlockStateProp(newBlockId, oldMeta, "attached");
+            const isAtt = !!getBlockStateProp(newBlockId, newMeta, "attached");
+            if (wasPow !== isPow) {
+                SoundEngine.play(isPow ? "block.tripwire.click_on" : "block.tripwire.click_off", {
+                    x: wx + 0.5, y: wy + 0.5, z: wz + 0.5
+                });
+            } else if (!wasAtt && isAtt) {
+                SoundEngine.play("block.tripwire.attach", {
+                    x: wx + 0.5, y: wy + 0.5, z: wz + 0.5
+                });
+            }
+        }
+    }
     if (_isOpaqueBlock[getRawBlockId(oldRaw)] !== _isOpaqueBlock[getRawBlockId(packed)]) {
         markChunkSectionVisDirty(key, wy >> 4);
     }
@@ -6230,7 +6277,7 @@ function runPhysicsStep() {
                 }
                 if (!prevOnGround && (player.prevPosition.y - player.position.y) > 0.28) {
                     spawnBlockSprintParticle(player.position.x, player.position.y, player.position.z, belowId, 6, 1.15);
-                    SoundEngine.playBlockSound(belowCfg, "step");
+                    SoundEngine.playBlockSound(belowCfg, "fall");
                 }
             }
         }
@@ -6478,6 +6525,12 @@ function triggerEntityStepAt(x, y, z) {
     _entityStepCtx.setState = (nextMeta) => {
         const packed = packRawBlock(id, nextMeta);
         if (setBlockFromWorldTick(x, y, z, packed, true)) {
+            if (cfg.redstoneRole === "pressure_plate" && getBlockStateProp(id, nextMeta, "powered")) {
+                const isWood = String(cfg.name || "").includes("oak");
+                SoundEngine.play(isWood ? "block.wood_pressureplate.click_on" : "block.stone_pressureplate.click_on", {
+                    x: x + 0.5, y: y + 0.5, z: z + 0.5
+                });
+            }
             RedstoneEngine.onBlockChanged(x, y, z);
         }
     };
@@ -6574,6 +6627,7 @@ function triggerArrowButtonAt(x, y, z) {
     if (!getBlockStateProp(id, meta, "powered")) {
         const nextMeta = setBlockStateProp(id, meta, "powered", true);
         if (setBlockFromWorldTick(x, y, z, packRawBlock(id, nextMeta), true)) {
+            SoundEngine.play("block.wood_button.click_on", { x: x + 0.5, y: y + 0.5, z: z + 0.5 });
             RedstoneEngine.onBlockChanged(x, y, z, raw);
         }
     }
@@ -8038,6 +8092,22 @@ const SettingsManager = createSettingsManager({
     onSmoothLighting: applySmoothLightingSetting,
     onShowDebugHud: applyShowDebugHudSetting,
     onShowCrosshair: applyShowCrosshairSetting,
+    onSoundSettingsChanged: (s) => {
+        SoundEngine.setAllVolumes({
+            master: s.soundMaster / 100,
+            records: s.soundRecords / 100,
+            weather: s.soundWeather / 100,
+            block: s.soundBlock / 100,
+            hostile: s.soundHostile / 100,
+            neutral: s.soundNeutral / 100,
+            player: s.soundPlayer / 100,
+            ambient: s.soundAmbient / 100
+        });
+    },
+    onSoundTestClick: () => {
+        SoundEngine.unlock();
+        SoundEngine.play("ui.button.click");
+    },
     onTouchSettingsChanged: (s) => {
         if (_inputControllerReady) {
             InputController.applyTouchSettings(s);

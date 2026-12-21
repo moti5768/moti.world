@@ -9,8 +9,12 @@ import { DIMENSION_IDS, WORLD_TYPE_IDS } from './dimensions.js';
    - The End (Java 1.10 準拠): エンドストーン中央島＋黒曜石の柱10本＋外島
    ====================================================== */
 
-const NETHER_HEIGHT = 128;
 const NETHER_LAVA_LEVEL = 31;
+
+// ネザー装飾用の方向オフセット（0..4: +Y以外の5方向 / 0..5: 全6方向・ゼロGC）
+const NETHER_DIR_X = new Int8Array([1, -1, 0, 0, 0, 0]);
+const NETHER_DIR_Y = new Int8Array([0, 0, 0, 0, -1, 1]);
+const NETHER_DIR_Z = new Int8Array([0, 0, 1, -1, 0, 0]);
 
 // 3D ハッシュ補間ノイズ（Worker / メインスレッド完全決定論・ゼロGC）
 function hash3(ix, iy, iz, seed) {
@@ -114,9 +118,7 @@ function generateFlatChunk(worldType, cx, cz, outData, blockIds, outBiome24) {
                 outData[col | 1] = STONE;
                 outData[col | 2] = STONE;
                 outData[col | 3] = STONE;
-                for (let y = 4; y <= 55; y++) {
-                    outData[col | y] = SANDSTONE;
-                }
+                outData.fill(SANDSTONE, col + 4, col + 56);
             }
         }
         return outData;
@@ -180,11 +182,13 @@ function generateOldNetherChunk(cx, cz, seed, outData, blockIds, outBiome24) {
         }
     }
 
-    // 2. 4x8x4 ブロックごとにトリリニア補間してネザーラック・溶岩海を充填
+    // 2. 4x8x4 ブロックごとにトリリニア補間してネザーラック・溶岩海を充填（凸包早期スキップ＋一括充填）
     for (let gx = 0; gx < 4; gx++) {
         const gx0 = gx * 5;
         const gx1 = (gx + 1) * 5;
+        const xBase = gx << 2;
         for (let gz = 0; gz < 4; gz++) {
+            const zBase = gz << 2;
             const i00 = (gx0 + gz) * 17;
             const i10 = (gx1 + gz) * 17;
             const i01 = (gx0 + gz + 1) * 17;
@@ -201,6 +205,35 @@ function generateOldNetherChunk(cx, cz, seed, outData, blockIds, outBiome24) {
                 const d111 = _netherDensityGrid[i11 + gy + 1];
 
                 const yBase = gy << 3;
+
+                // 8隅すべてが > 0 なら内部 128 ブロックすべて NETHERRACK で確定
+                if (d000 > 0.0 && d100 > 0.0 && d010 > 0.0 && d110 > 0.0 && d001 > 0.0 && d101 > 0.0 && d011 > 0.0 && d111 > 0.0) {
+                    const yEndFill = yBase + 8;
+                    for (let sx = 0; sx < 4; sx++) {
+                        const xShift = (xBase + sx) << 12;
+                        for (let sz = 0; sz < 4; sz++) {
+                            const colStart = xShift | ((zBase + sz) << 8);
+                            outData.fill(NETHERRACK, colStart + yBase, colStart + yEndFill);
+                        }
+                    }
+                    continue;
+                }
+
+                // 8隅すべてが <= 0 なら非固体確定（溶岩海面超は完全スキップ、以下は LAVA 一括充填）
+                if (d000 <= 0.0 && d100 <= 0.0 && d010 <= 0.0 && d110 <= 0.0 && d001 <= 0.0 && d101 <= 0.0 && d011 <= 0.0 && d111 <= 0.0) {
+                    if (yBase <= NETHER_LAVA_LEVEL) {
+                        const yEndLava = (yBase + 8 <= NETHER_LAVA_LEVEL + 1) ? (yBase + 8) : (NETHER_LAVA_LEVEL + 1);
+                        for (let sx = 0; sx < 4; sx++) {
+                            const xShift = (xBase + sx) << 12;
+                            for (let sz = 0; sz < 4; sz++) {
+                                const colStart = xShift | ((zBase + sz) << 8);
+                                outData.fill(LAVA, colStart + yBase, colStart + yEndLava);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 for (let sy = 0; sy < 8; sy++) {
                     const fy = sy * 0.125;
                     const c00 = d000 + (d010 - d000) * fy;
@@ -213,14 +246,12 @@ function generateOldNetherChunk(cx, cz, seed, outData, blockIds, outBiome24) {
                         const fx = sx * 0.25;
                         const a0 = c00 + (c10 - c00) * fx;
                         const a1 = c01 + (c11 - c01) * fx;
-                        const lx = (gx << 2) + sx;
-                        const xOff = lx << 12;
+                        const xOff = ((xBase + sx) << 12) | wy;
 
                         for (let sz = 0; sz < 4; sz++) {
                             const fz = sz * 0.25;
                             const density = a0 + (a1 - a0) * fz;
-                            const lz = (gz << 2) + sz;
-                            const idx = xOff | (lz << 8) | wy;
+                            const idx = xOff | ((zBase + sz) << 8);
 
                             if (density > 0.0) {
                                 outData[idx] = NETHERRACK;
@@ -294,18 +325,21 @@ function generateEndChunk(cx, cz, seed, outData, blockIds, outBiome24) {
     const sEnd = (seed ^ 0x454E4431) | 0;
 
     // 1. 中央本島 (半径 ~64m) または外島 (距離 > 1000m)
-    const distCenter = Math.hypot(baseX + 8, baseZ + 8);
-    if (distCenter < 96) {
+    const cxMid = baseX + 8;
+    const czMid = baseZ + 8;
+    const distCenterSq = cxMid * cxMid + czMid * czMid;
+    if (distCenterSq < 9216) {
         for (let lx = 0; lx < 16; lx++) {
             const wx = baseX + lx;
+            const wx2 = wx * wx;
             const xOff = lx << 12;
             for (let lz = 0; lz < 16; lz++) {
                 const wz = baseZ + lz;
-                const r = Math.hypot(wx, wz);
-                if (r > 72) continue;
+                const rSq = wx2 + wz * wz;
+                if (rSq > 5184) continue;
 
                 const edgeNoise = valueNoise3D(wx * 0.04, 0.0, wz * 0.04, sEnd) * 7.0;
-                const effR = r + edgeNoise;
+                const effR = Math.sqrt(rSq) + edgeNoise;
                 if (effR > 62.0) continue;
 
                 const norm = 1.0 - (effR / 62.0);
@@ -314,9 +348,9 @@ function generateEndChunk(cx, cz, seed, outData, blockIds, outBiome24) {
                 const topY = Math.min(68, Math.floor(56 + Math.pow(norm, 0.45) * 8 + topN));
                 const botY = Math.max(20, Math.floor(56 - Math.pow(norm, 0.65) * 24 + botN));
 
-                const col = xOff | (lz << 8);
-                for (let y = botY; y <= topY; y++) {
-                    outData[col | y] = END_STONE;
+                if (botY <= topY) {
+                    const col = xOff | (lz << 8);
+                    outData.fill(END_STONE, col + botY, col + topY + 1);
                 }
             }
         }
@@ -336,16 +370,14 @@ function generateEndChunk(cx, cz, seed, outData, blockIds, outBiome24) {
                     const dz = (baseZ + lz) - pil.z;
                     if (dx * dx + dz * dz > r2) continue;
                     const col = xOff | (lz << 8);
-                    for (let y = 36; y <= pil.topY; y++) {
-                        outData[col | y] = OBSIDIAN;
-                    }
+                    outData.fill(OBSIDIAN, col + 36, col + pil.topY + 1);
                     if (dx === 0 && dz === 0 && pil.topY + 1 < 128) {
                         outData[col | (pil.topY + 1)] = BEDROCK;
                     }
                 }
             }
         }
-    } else if (distCenter > 1000) {
+    } else if (distCenterSq > 1000000) {
         // 外縁エンド島
         for (let lx = 0; lx < 16; lx++) {
             const wx = baseX + lx;
@@ -357,9 +389,9 @@ function generateEndChunk(cx, cz, seed, outData, blockIds, outBiome24) {
                 const thickness = (islandN - 0.28) * 32.0;
                 const topY = Math.min(72, Math.floor(56 + thickness * 0.45));
                 const botY = Math.max(32, Math.floor(56 - thickness * 0.85));
-                const col = xOff | (lz << 8);
-                for (let y = botY; y <= topY; y++) {
-                    outData[col | y] = END_STONE;
+                if (botY <= topY) {
+                    const col = xOff | (lz << 8);
+                    outData.fill(END_STONE, col + botY, col + topY + 1);
                 }
             }
         }
@@ -408,9 +440,6 @@ export function applyNetherChunkDecorations(cx, cz, seed, blockTypes, setBlockFn
 
     // 1. 天井のグロウストーン塊（Java WorldGenGlowStone1 準拠: 10回試行）
     if (ID_GLOWSTONE) {
-        const d6x = [1, -1, 0, 0, 0, 0];
-        const d6y = [0, 0, 1, -1, 0, 0];
-        const d6z = [0, 0, 0, 0, 1, -1];
         for (let g = 0; g < 10; g++) {
             const ox = baseX + rng.nextInt(16);
             const oy = 4 + rng.nextInt(120);
@@ -428,7 +457,9 @@ export function applyNetherChunkDecorations(cx, cz, seed, blockTypes, setBlockFn
 
                 let adjGlow = 0;
                 for (let d = 0; d < 6; d++) {
-                    if (getBlockFn(gx + d6x[d], gy + d6y[d], gz + d6z[d]) === ID_GLOWSTONE) adjGlow++;
+                    if (getBlockFn(gx + NETHER_DIR_X[d], gy + NETHER_DIR_Y[d], gz + NETHER_DIR_Z[d]) === ID_GLOWSTONE) {
+                        if (++adjGlow > 1) break;
+                    }
                 }
                 if (adjGlow === 1) {
                     setBlockFn(gx, gy, gz, ID_GLOWSTONE, true);
@@ -487,11 +518,8 @@ export function applyNetherChunkDecorations(cx, cz, seed, blockTypes, setBlockFn
 
             let nCount = 0;
             let aCount = 0;
-            const checks = [
-                [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, -1, 0]
-            ];
             for (let c = 0; c < 5; c++) {
-                const b = getBlockFn(lx + checks[c][0], ly + checks[c][1], lz + checks[c][2]);
+                const b = getBlockFn(lx + NETHER_DIR_X[c], ly + NETHER_DIR_Y[c], lz + NETHER_DIR_Z[c]);
                 if (b === ID_NETHERRACK) nCount++;
                 else if (b === ID_SKY) aCount++;
             }

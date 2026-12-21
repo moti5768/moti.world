@@ -125,10 +125,10 @@ export const SOUND_EVENTS = Object.freeze({
     "block.tripwire.attach": ev(SOUND_CATEGORIES.BLOCK, ["random/click"], { volume: 0.4, pitch: 0.9, pitchJitter: 0.0 }),
     "block.tripwire.click_on": ev(SOUND_CATEGORIES.BLOCK, ["random/click"], { volume: 0.4, pitch: 0.6, pitchJitter: 0.0 }),
     "block.tripwire.click_off": ev(SOUND_CATEGORIES.BLOCK, ["random/click"], { volume: 0.4, pitch: 0.5, pitchJitter: 0.0 }),
-    "block.redstone_torch.burnout": ev(SOUND_CATEGORIES.BLOCK, ["random/fizz"], { volume: 0.5, pitch: 2.2 }),
-    "block.fire.extinguish": ev(SOUND_CATEGORIES.BLOCK, ["random/fizz"], { volume: 0.5, pitch: 2.2 }),
+    "block.redstone_torch.burnout": ev(SOUND_CATEGORIES.BLOCK, ["random/fizz"], { volume: 0.5, pitch: 2.0, pitchJitter: 0.15 }),
+    "block.fire.extinguish": ev(SOUND_CATEGORIES.BLOCK, ["random/fizz"], { volume: 0.5, pitch: 2.0, pitchJitter: 0.15 }),
     "block.fire.ambient": ev(SOUND_CATEGORIES.AMBIENT, ["fire/fire"], { volume: 0.6, maxDistance: 14 }),
-    "block.lava.extinguish": ev(SOUND_CATEGORIES.BLOCK, ["random/fizz"], { volume: 0.5, pitch: 2.2 }),
+    "block.lava.extinguish": ev(SOUND_CATEGORIES.BLOCK, ["random/fizz"], { volume: 0.5, pitch: 2.0, pitchJitter: 0.15 }),
     "block.lava.pop": ev(SOUND_CATEGORIES.AMBIENT, ["liquid/lavapop"], { volume: 0.25, maxDistance: 14 }),
     "block.lava.ambient": ev(SOUND_CATEGORIES.AMBIENT, ["liquid/lava"], { volume: 0.25, maxDistance: 14 }),
     "block.water.ambient": ev(SOUND_CATEGORIES.AMBIENT, ["liquid/water"], { volume: 0.25, maxDistance: 12 }),
@@ -142,12 +142,12 @@ export const SOUND_EVENTS = Object.freeze({
     "block.anvil.destroy": ev(SOUND_CATEGORIES.BLOCK, ["random/anvil_break"], { volume: 0.8 }),
 
     // --- 音符ブロック (note/) ---
-    "block.note.harp": ev(SOUND_CATEGORIES.BLOCK, ["note/harp"], { volume: 0.9, pitchJitter: 0.0, maxDistance: 48 }),
-    "block.note.basedrum": ev(SOUND_CATEGORIES.BLOCK, ["note/bd"], { volume: 0.9, pitchJitter: 0.0, maxDistance: 48 }),
-    "block.note.snare": ev(SOUND_CATEGORIES.BLOCK, ["note/snare"], { volume: 0.9, pitchJitter: 0.0, maxDistance: 48 }),
-    "block.note.hat": ev(SOUND_CATEGORIES.BLOCK, ["note/hat"], { volume: 0.9, pitchJitter: 0.0, maxDistance: 48 }),
-    "block.note.bass": ev(SOUND_CATEGORIES.BLOCK, ["note/bassattack"], { volume: 0.9, pitchJitter: 0.0, maxDistance: 48 }),
-    "block.note.pling": ev(SOUND_CATEGORIES.BLOCK, ["note/pling"], { volume: 0.9, pitchJitter: 0.0, maxDistance: 48 }),
+    "block.note.harp": ev(SOUND_CATEGORIES.RECORDS, ["note/harp"], { volume: 1.0, pitchJitter: 0.0, maxDistance: 48 }),
+    "block.note.basedrum": ev(SOUND_CATEGORIES.RECORDS, ["note/bd"], { volume: 1.0, pitchJitter: 0.0, maxDistance: 48 }),
+    "block.note.snare": ev(SOUND_CATEGORIES.RECORDS, ["note/snare"], { volume: 1.0, pitchJitter: 0.0, maxDistance: 48 }),
+    "block.note.hat": ev(SOUND_CATEGORIES.RECORDS, ["note/hat"], { volume: 1.0, pitchJitter: 0.0, maxDistance: 48 }),
+    "block.note.bass": ev(SOUND_CATEGORIES.RECORDS, ["note/bassattack"], { volume: 1.0, pitchJitter: 0.0, maxDistance: 48 }),
+    "block.note.pling": ev(SOUND_CATEGORIES.RECORDS, ["note/pling"], { volume: 1.0, pitchJitter: 0.0, maxDistance: 48 }),
 
     // --- プレイヤー・戦闘・行動 (damage/, entity/, liquid/, random/) ---
     "entity.player.hurt": ev(SOUND_CATEGORIES.PLAYER, seq("damage/hit", 3)),
@@ -185,8 +185,9 @@ export const SOUND_EVENTS = Object.freeze({
     "entity.minecart.inside": ev(SOUND_CATEGORIES.PLAYER, ["minecart/inside"], { volume: 0.35, pitchJitter: 0.04 }),
     "entity.generic.explode": ev(SOUND_CATEGORIES.BLOCK, seq("random/explode", 4), {
         volume: 1.0,
-        pitch: 0.85,
-        maxDistance: 48
+        pitch: 0.7,
+        pitchJitter: 0.14,
+        maxDistance: 64
     }),
     "entity.tnt.primed": ev(SOUND_CATEGORIES.BLOCK, ["random/fuse"], { volume: 0.8, maxDistance: 24 }),
 
@@ -236,7 +237,7 @@ export const SOUND_EVENTS = Object.freeze({
     "entity.skeleton.death": ev(SOUND_CATEGORIES.HOSTILE, ["mob/skeleton/death"], { volume: 0.9 }),
     "entity.skeleton.step": ev(SOUND_CATEGORIES.HOSTILE, seq("mob/skeleton/step", 4), { volume: 0.15 }),
 
-    "entity.creeper.primed": ev(SOUND_CATEGORIES.HOSTILE, ["random/fuse"], { volume: 0.9, pitch: 0.5, maxDistance: 24 }),
+    "entity.creeper.primed": ev(SOUND_CATEGORIES.HOSTILE, ["random/fuse"], { volume: 1.0, pitch: 0.5, pitchJitter: 0.0, maxDistance: 24 }),
     "entity.creeper.hurt": ev(SOUND_CATEGORIES.HOSTILE, seq("mob/creeper/say", 4), { volume: 0.85 }),
     "entity.creeper.death": ev(SOUND_CATEGORIES.HOSTILE, ["mob/creeper/death"], { volume: 0.9 }),
 

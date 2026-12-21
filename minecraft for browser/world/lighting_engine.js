@@ -67,6 +67,8 @@ export function createLightingEngine(deps) {
     const chunkLightCache = new Map();
     const sparseLightArchive = new Map(); // ロード済み遠景チャンクのライトマップを疎セクション圧縮(約10〜14KB)で退避
     const _localLightCoord = { cx: 0, cz: 0 };
+    const _borderNMaps = new Array(6).fill(null);
+    const _borderNVoxels = new Array(6).fill(null);
 
     function getOrHydrateLightMap(chunkKey) {
         let lightData = chunkLightCache.get(chunkKey);
@@ -575,20 +577,16 @@ export function createLightingEngine(deps) {
         const baseX = cx << 4;
         const baseZ = cz << 4;
 
-        const nMaps = [
-            getOrHydrateLightMap(encodeChunkKey(cx + 1, cz)),
-            getOrHydrateLightMap(encodeChunkKey(cx - 1, cz)),
-            null, null,
-            getOrHydrateLightMap(encodeChunkKey(cx, cz + 1)),
-            getOrHydrateLightMap(encodeChunkKey(cx, cz - 1))
-        ];
-        const nVoxels = [
-            getLoadedVoxelData(cx + 1, cz),
-            getLoadedVoxelData(cx - 1, cz),
-            null, null,
-            getLoadedVoxelData(cx, cz + 1),
-            getLoadedVoxelData(cx, cz - 1)
-        ];
+        const nMaps = _borderNMaps;
+        const nVoxels = _borderNVoxels;
+        nMaps[0] = getOrHydrateLightMap(encodeChunkKey(cx + 1, cz));
+        nMaps[1] = getOrHydrateLightMap(encodeChunkKey(cx - 1, cz));
+        nMaps[4] = getOrHydrateLightMap(encodeChunkKey(cx, cz + 1));
+        nMaps[5] = getOrHydrateLightMap(encodeChunkKey(cx, cz - 1));
+        nVoxels[0] = getLoadedVoxelData(cx + 1, cz);
+        nVoxels[1] = getLoadedVoxelData(cx - 1, cz);
+        nVoxels[4] = getLoadedVoxelData(cx, cz + 1);
+        nVoxels[5] = getLoadedVoxelData(cx, cz - 1);
 
         let skyTail = 0;
         let blkTail = 0;
@@ -717,6 +715,8 @@ export function createLightingEngine(deps) {
             _runBlockLightAddBFS(0, blkTail, outDirtyChunks);
         }
 
+        nMaps[0] = nMaps[1] = nMaps[4] = nMaps[5] = null;
+        nVoxels[0] = nVoxels[1] = nVoxels[4] = nVoxels[5] = null;
         _resetChunkCache();
     }
 

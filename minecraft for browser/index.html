@@ -46,6 +46,7 @@
 
         <div id="settings-tabs" class="settings-tabs" role="tablist">
           <button type="button" class="mc-button settings-tab-btn active" data-settings-tab="video">ビデオ</button>
+          <button type="button" class="mc-button settings-tab-btn" data-settings-tab="sound">サウンド</button>
           <button type="button" class="mc-button settings-tab-btn" data-settings-tab="touch">タッチ操作</button>
           <button type="button" class="mc-button settings-tab-btn" data-settings-tab="keyboard">キーボード</button>
         </div>
@@ -91,7 +92,52 @@
             </div>
           </div>
 
-          <!-- タブ2: タッチ操作（最新統合版準拠） -->
+          <!-- タブ2: サウンド（Java Edition 準拠） -->
+          <div id="settings-panel-sound" class="settings-tab-panel">
+            <div class="menu-buttons settings-grid">
+              <div class="setting-item setting-item-wide">
+                <span>マスター音量: <span id="soundMasterVal">100%</span></span>
+                <input type="range" id="range-sound-master" min="0" max="100" value="100">
+              </div>
+
+              <div class="setting-item">
+                <span>ジュークボックス / 音符: <span id="soundRecordsVal">100%</span></span>
+                <input type="range" id="range-sound-records" min="0" max="100" value="100">
+              </div>
+
+              <div class="setting-item">
+                <span>天候: <span id="soundWeatherVal">100%</span></span>
+                <input type="range" id="range-sound-weather" min="0" max="100" value="100">
+              </div>
+
+              <div class="setting-item">
+                <span>ブロック: <span id="soundBlockVal">100%</span></span>
+                <input type="range" id="range-sound-block" min="0" max="100" value="100">
+              </div>
+
+              <div class="setting-item">
+                <span>敵対的生物: <span id="soundHostileVal">100%</span></span>
+                <input type="range" id="range-sound-hostile" min="0" max="100" value="100">
+              </div>
+
+              <div class="setting-item">
+                <span>友好的な生物: <span id="soundNeutralVal">100%</span></span>
+                <input type="range" id="range-sound-neutral" min="0" max="100" value="100">
+              </div>
+
+              <div class="setting-item">
+                <span>プレイヤー: <span id="soundPlayerVal">100%</span></span>
+                <input type="range" id="range-sound-player" min="0" max="100" value="100">
+              </div>
+
+              <div class="setting-item">
+                <span>環境音: <span id="soundAmbientVal">100%</span></span>
+                <input type="range" id="range-sound-ambient" min="0" max="100" value="100">
+              </div>
+            </div>
+          </div>
+
+          <!-- タブ3: タッチ操作（最新統合版準拠） -->
           <div id="settings-panel-touch" class="settings-tab-panel">
             <div class="menu-buttons settings-grid">
               <button id="btn-toggle-touch-mode" class="mc-button setting-toggle-btn setting-item-wide"

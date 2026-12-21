@@ -50,7 +50,10 @@ self.onmessage = (e) => {
     }
 
     if (msg.type === "generate") {
-        if (!BLOCK_IDS || !BIOME_LIST || msg.gen !== currentGen) return;
+        if (!BLOCK_IDS || !BIOME_LIST || msg.gen !== currentGen) {
+            self.postMessage({ type: "cancelled", gen: msg.gen, key: msg.key });
+            return;
+        }
         const cx = msg.cx | 0;
         const cz = msg.cz | 0;
 
@@ -86,8 +89,13 @@ self.onmessage = (e) => {
                 biome24
             );
         }
-        // ベース地形は Y=0..127 (sy=0..7) のみ生成するため、空確定の sy=8..15 を走査スキップ
-        const packed = packSparseVoxels(_terrainScratch, 7);
+        // ワールドタイプごとの最高生成セクションまでに絞って空セクション走査を省略
+        let maxPackSy = 7;
+        if (currentDimension === "overworld") {
+            if (currentWorldType === "flat") maxPackSy = 0;
+            else if (currentWorldType === "flat_redstone" || currentWorldType === "void") maxPackSy = 3;
+        }
+        const packed = packSparseVoxels(_terrainScratch, maxPackSy);
         self.postMessage({
             type: "chunk",
             gen: msg.gen,
