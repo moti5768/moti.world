@@ -766,21 +766,99 @@ export function createRedstoneEngine(deps) {
             devCount++;
         };
 
-        const addDevice = (x, y, z, allowUnlitTorch = true) => {
+        const addDevice = (x, y, z) => {
             if (y < 0 || y >= chunkHeight || devCount >= 512) return;
             const raw = getRaw(x, y, z);
             const id = getRawBlockId(raw);
             const cfg = blockConfigFastArray[id];
             if (!cfg || !cfg.redstoneDevice) return;
             const role = cfg.redstoneRole;
-            // Java Edition 1.10 準拠: ピストン・ドロッパー・ディスペンサーは距離3の一括収集から除外し、
-            // 実際のブロック更新範囲(evalPistonsByRole / onBlockUpdate)のみでQC・BUD発火させる
-            if (role === "piston" || role === "dropper" || role === "dispenser") return;
-            // 焼き切れ消灯中のトーチは、関係ない遠方(距離2〜3)の通常ブロック更新では復帰させない
-            if (!allowUnlitTorch && role === "torch" && !getBlockStateProp(id, getRawLocalState(raw), "lit")) {
+            // Java Edition 1.10.2 準拠: ピストン・ドロッパー・ディスペンサー・トーチは距離3一括収集から除外し、
+            // 実際のブロック更新(NC)到達範囲のみで評価する（焼き切れトーチの誤復帰・BUD破壊を防止）
+            if (role === "piston" || role === "dropper" || role === "dispenser" || role === "torch") return;
+            pushDevice(x, y, z);
+        };
+
+        const addTorchAt = (x, y, z) => {
+            if (y < 0 || y >= chunkHeight || devCount >= 512) return;
+            const cfg = blockConfigFastArray[getRawBlockId(getRaw(x, y, z))];
+            if (!cfg || cfg.redstoneRole !== "torch") return;
+            pushDevice(x, y, z);
+        };
+
+        const addTorchesAround = (cx, cy, cz, includeCenter = false) => {
+            if (includeCenter) addTorchAt(cx, cy, cz);
+            for (let i = 0; i < 6; i++) {
+                addTorchAt(cx + DIR6_DX[i], cy + DIR6_DY[i], cz + DIR6_DZ[i]);
+            }
+        };
+
+        // Java Edition 1.10.2 の各ブロック別 notifyNeighborsOfStateChange 到達範囲をトーチへ厳密適用
+        const addTorchesForOrigin = (bx, by, bz, curRaw, oldRaw) => {
+            addTorchesAround(bx, by, bz, true);
+
+            const cId = getRawBlockId(curRaw);
+            const cRole = blockConfigFastArray[cId]?.redstoneRole || null;
+            const pId = oldRaw > 0 ? getRawBlockId(oldRaw) : 0;
+            const pRole = pId > 0 ? (blockConfigFastArray[pId]?.redstoneRole || null) : null;
+
+            const activeRaw = (cId === BLOCK_TYPES.SKY && pRole) ? oldRaw : curRaw;
+            const activeId = getRawBlockId(activeRaw);
+            const activeMeta = getRawLocalState(activeRaw);
+            const role = (cId === BLOCK_TYPES.SKY && pRole) ? pRole : cRole;
+
+            if (role === "torch" || role === "wire") {
+                for (let i = 0; i < 6; i++) {
+                    addTorchesAround(bx + FACING6_DX[i], by + FACING6_DY[i], bz + FACING6_DZ[i], false);
+                }
                 return;
             }
-            pushDevice(x, y, z);
+            if (role === "repeater") {
+                // 遅延クリックのみ(cId === pId)は本体周囲6マスのみ、設置/破壊/ON-OFF変化時は出力先周囲6マスへも通知
+                if (cId !== pId) {
+                    const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                    addTorchesAround(bx + REPEATER_OUT_DX[rot], by, bz + REPEATER_OUT_DZ[rot], false);
+                }
+                return;
+            }
+            if (role === "comparator") {
+                // モード切替のみ(compare⇔subtract)は本体周囲6マスのみ、出力変化・設置/破壊時は出力先周囲6マスへも通知
+                const modeOnly = (cId === pId) && (
+                    getBlockStateProp(cId, getRawLocalState(curRaw), "mode") !==
+                    getBlockStateProp(pId, getRawLocalState(oldRaw), "mode")
+                );
+                if (!modeOnly) {
+                    const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                    addTorchesAround(bx + REPEATER_OUT_DX[rot], by, bz + REPEATER_OUT_DZ[rot], false);
+                }
+                return;
+            }
+            if (role === "observer") {
+                const v = DIRECTION_VECTORS[getBlockStateProp(activeId, activeMeta, "facing")];
+                if (v) addTorchesAround(bx - v.dx, by - v.dy, bz - v.dz, false);
+                return;
+            }
+            if (role === "lever" || role === "button") {
+                const mount = Math.min(getBlockStateRawProp(activeId, activeMeta, "mount"), 5);
+                addTorchesAround(bx + MOUNT_SUPPORT_DX[mount], by + MOUNT_SUPPORT_DY[mount], bz + MOUNT_SUPPORT_DZ[mount], false);
+                return;
+            }
+            if (role === "pressure_plate" || role === "detector_rail") {
+                addTorchesAround(bx, by - 1, bz, false);
+                return;
+            }
+            if (role === "powered_rail" || role === "activator_rail") {
+                addTorchesAround(bx, by - 1, bz, false);
+                const shape = getBlockStateProp(activeId, activeMeta, "shape");
+                if (typeof shape === "string" && shape.startsWith("ascending_")) {
+                    addTorchesAround(bx, by + 1, bz, false);
+                }
+                return;
+            }
+            if (role === "tripwire_hook") {
+                const fIdx = getBlockStateRawProp(activeId, activeMeta, "facing") & 3;
+                addTorchesAround(bx + HOOK_BACK_DX[fIdx], by, bz + HOOK_BACK_DZ[fIdx], false);
+            }
         };
 
         const evalPistonAt = (x, y, z, visitedSet = _pistonWaveVisited) => {
@@ -977,31 +1055,15 @@ export function createRedstoneEngine(deps) {
             return idx;
         };
 
-        const originCurId = getRawBlockId(getRaw(originX, originY, originZ));
-        const originPrevId = prevRaw > 0 ? getRawBlockId(prevRaw) : 0;
-        const originRole =
-            blockConfigFastArray[originCurId]?.redstoneRole ||
-            blockConfigFastArray[originPrevId]?.redstoneRole ||
-            null;
-        const originDist2TorchUpdate =
-            originRole === "torch" || originRole === "wire" ||
-            originRole === "repeater" || originRole === "comparator" ||
-            originRole === "observer" ||
-            originRole === "lever" || originRole === "button" ||
-            originRole === "pressure_plate" || originRole === "detector_rail" ||
-            originRole === "powered_rail" || originRole === "activator_rail" ||
-            originRole === "tripwire_hook";
+        const originCurRaw = getRaw(originX, originY, originZ);
+        addTorchesForOrigin(originX, originY, originZ, originCurRaw, prevRaw);
 
         for (let i = 0; i < MANHATTAN_DIST3.length; i += 3) {
-            const dx = MANHATTAN_DIST3[i];
-            const dy = MANHATTAN_DIST3[i + 1];
-            const dz = MANHATTAN_DIST3[i + 2];
-            const dist = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
-            const x = originX + dx;
-            const y = originY + dy;
-            const z = originZ + dz;
+            const x = originX + MANHATTAN_DIST3[i];
+            const y = originY + MANHATTAN_DIST3[i + 1];
+            const z = originZ + MANHATTAN_DIST3[i + 2];
             addWire(x, y, z);
-            addDevice(x, y, z, dist <= (originDist2TorchUpdate ? 2 : 1));
+            addDevice(x, y, z);
         }
 
         for (let idx = 0; idx < wireCount; idx++) {
@@ -1074,7 +1136,11 @@ export function createRedstoneEngine(deps) {
             if (newP !== oldP || nearOrigin) {
                 const wireChanged = (newP !== oldP);
                 for (let i = 0; i < MANHATTAN_DIST2.length; i += 3) {
-                    addDevice(wx + MANHATTAN_DIST2[i], wy + MANHATTAN_DIST2[i + 1], wz + MANHATTAN_DIST2[i + 2], wireChanged);
+                    const tx = wx + MANHATTAN_DIST2[i];
+                    const ty = wy + MANHATTAN_DIST2[i + 1];
+                    const tz = wz + MANHATTAN_DIST2[i + 2];
+                    addDevice(tx, ty, tz);
+                    if (wireChanged) addTorchAt(tx, ty, tz);
                 }
             }
         }
