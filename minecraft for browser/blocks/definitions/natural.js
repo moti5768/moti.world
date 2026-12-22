@@ -29,6 +29,58 @@ function isSnowBlock(id) {
     return id === BLOCK_TYPES.SNOW || (BLOCK_TYPES.SNOW_LAYER && id === BLOCK_TYPES.SNOW_LAYER);
 }
 
+// 草ブロック・ポドゾル・菌糸の snowy 状態同期共通フック
+function snowyOnPlace({ x, y, z, blockId, state, getBlockId }) {
+    return setBlockStateProp(blockId, state, "snowy", isSnowBlock(getBlockId(x, y + 1, z)));
+}
+
+function snowyOnNeighborChange({ x, y, z, blockId, state, getBlockId }) {
+    const snowy = isSnowBlock(getBlockId(x, y + 1, z));
+    return getBlockStateProp(blockId, state, "snowy") !== snowy
+        ? setBlockStateProp(blockId, state, "snowy", snowy)
+        : null;
+}
+
+// 草ブロック・菌糸共通の土伝播＆遮蔽枯死ランダムTick（Java Edition SpreadingSnowyDirtBlock 準拠）
+function createSpreadingDirtRandomTick(targetKey) {
+    return ({ x, y, z, blockId, state, skyDarken, getBlockId, getLightOpacity, getLightLevel, setBlock, nextRng, chunkHeight }) => {
+        const aboveId = getBlockId(x, y + 1, z);
+        if (aboveId < 0) return;
+
+        if (isSnowBlock(aboveId)) {
+            if (!getBlockStateProp(blockId, state, "snowy")) {
+                setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", true)));
+            }
+            return;
+        }
+        if (getLightOpacity(aboveId) >= 15 || aboveId === BLOCK_TYPES.WATER || aboveId === BLOCK_TYPES.LAVA) {
+            setBlock(x, y, z, BLOCK_TYPES.DIRT);
+            return;
+        }
+        if (getBlockStateProp(blockId, state, "snowy")) {
+            setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", false)));
+        }
+        if (getMaxLight(getLightLevel, x, y + 1, z, skyDarken) < 9) return;
+
+        const r = nextRng();
+        const tx = x + ((r % 3) - 1);
+        const tz = z + ((((r >>> 4) | 0) % 3) - 1);
+        const ty = y + ((((r >>> 8) | 0) % 4) - 1);
+        if (ty <= 0 || ty >= chunkHeight - 1 || getBlockId(tx, ty, tz) !== BLOCK_TYPES.DIRT) return;
+
+        const targetAboveId = getBlockId(tx, ty + 1, tz);
+        if (targetAboveId < 0) return;
+        const isTargetSnow = isSnowBlock(targetAboveId);
+        if (!isTargetSnow && getLightOpacity(targetAboveId) >= 2) return;
+        if (getMaxLight(getLightLevel, tx, ty + 1, tz, skyDarken) < 4) return;
+
+        const targetId = BLOCK_TYPES[targetKey];
+        if (targetId) {
+            setBlock(tx, ty, tz, packRawBlock(targetId, setBlockStateProp(targetId, 0, "snowy", isTargetSnow)));
+        }
+    };
+}
+
 function isCactusBlockedByNeighbor(blockId) {
     if (blockId === BLOCK_TYPES.SKY || blockId === BLOCK_TYPES.WATER) return false;
     if (blockId === BLOCK_TYPES.LAVA) return true;
@@ -315,14 +367,8 @@ defineBlocks({
                 }
             }
         },
-        onPlace: ({ x, y, z, blockId, state, getBlockId }) =>
-            setBlockStateProp(blockId, state, "snowy", isSnowBlock(getBlockId(x, y + 1, z))),
-        onNeighborChange: ({ x, y, z, blockId, state, getBlockId }) => {
-            const snowy = isSnowBlock(getBlockId(x, y + 1, z));
-            return getBlockStateProp(blockId, state, "snowy") !== snowy
-                ? setBlockStateProp(blockId, state, "snowy", snowy)
-                : null;
-        },
+        onPlace: snowyOnPlace,
+        onNeighborChange: snowyOnNeighborChange,
         onBoneMeal: ({ x, y, z, chunkHeight = WORLD_HEIGHT, getBlockId, setWorldBlock }) => {
             if (y + 1 >= chunkHeight || getBlockId(x, y + 1, z) !== BLOCK_TYPES.SKY) return false;
             let placedAny = false;
@@ -345,39 +391,7 @@ defineBlocks({
             }
             return placedAny;
         },
-        onRandomTick: ({ x, y, z, blockId, state, skyDarken, getBlockId, getLightOpacity, getLightLevel, setBlock, nextRng, chunkHeight }) => {
-            const aboveId = getBlockId(x, y + 1, z);
-            if (aboveId < 0) return;
-
-            if (isSnowBlock(aboveId)) {
-                if (!getBlockStateProp(blockId, state, "snowy")) {
-                    setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", true)));
-                }
-                return;
-            }
-            if (getLightOpacity(aboveId) >= 15 || aboveId === BLOCK_TYPES.WATER || aboveId === BLOCK_TYPES.LAVA) {
-                setBlock(x, y, z, BLOCK_TYPES.DIRT);
-                return;
-            }
-            if (getBlockStateProp(blockId, state, "snowy")) {
-                setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", false)));
-            }
-            if (getMaxLight(getLightLevel, x, y + 1, z, skyDarken) < 9) return;
-
-            const r = nextRng();
-            const tx = x + ((r % 3) - 1);
-            const tz = z + ((((r >>> 4) | 0) % 3) - 1);
-            const ty = y + ((((r >>> 8) | 0) % 4) - 1);
-            if (ty <= 0 || ty >= chunkHeight - 1 || getBlockId(tx, ty, tz) !== BLOCK_TYPES.DIRT) return;
-
-            const targetAboveId = getBlockId(tx, ty + 1, tz);
-            if (targetAboveId < 0) return;
-            const isTargetSnow = isSnowBlock(targetAboveId);
-            if (!isTargetSnow && getLightOpacity(targetAboveId) >= 2) return;
-            if (getMaxLight(getLightLevel, tx, ty + 1, tz, skyDarken) < 4) return;
-
-            setBlock(tx, ty, tz, packRawBlock(BLOCK_TYPES.GRASS, setBlockStateProp(BLOCK_TYPES.GRASS, 0, "snowy", isTargetSnow)));
-        }
+        onRandomTick: createSpreadingDirtRandomTick("GRASS")
     },
 
     DIRT: { name: "dirt", hardness: 0.5, textures: { all: "textures/blocks/dirt.png" } },
@@ -812,14 +826,8 @@ defineBlocks({
             }
         },
         fallbackTexture: "textures/blocks/dirt.png",
-        onPlace: ({ x, y, z, blockId, state, getBlockId }) =>
-            setBlockStateProp(blockId, state, "snowy", isSnowBlock(getBlockId(x, y + 1, z))),
-        onNeighborChange: ({ x, y, z, blockId, state, getBlockId }) => {
-            const snowy = isSnowBlock(getBlockId(x, y + 1, z));
-            return getBlockStateProp(blockId, state, "snowy") !== snowy
-                ? setBlockStateProp(blockId, state, "snowy", snowy)
-                : null;
-        }
+        onPlace: snowyOnPlace,
+        onNeighborChange: snowyOnNeighborChange
     },
 
     MYCELIUM: {
@@ -852,47 +860,9 @@ defineBlocks({
             }
         },
         fallbackTexture: "textures/blocks/dirt.png",
-        onPlace: ({ x, y, z, blockId, state, getBlockId }) =>
-            setBlockStateProp(blockId, state, "snowy", isSnowBlock(getBlockId(x, y + 1, z))),
-        onNeighborChange: ({ x, y, z, blockId, state, getBlockId }) => {
-            const snowy = isSnowBlock(getBlockId(x, y + 1, z));
-            return getBlockStateProp(blockId, state, "snowy") !== snowy
-                ? setBlockStateProp(blockId, state, "snowy", snowy)
-                : null;
-        },
-        onRandomTick: ({ x, y, z, blockId, state, skyDarken, getBlockId, getLightOpacity, getLightLevel, setBlock, nextRng, chunkHeight }) => {
-            const aboveId = getBlockId(x, y + 1, z);
-            if (aboveId < 0) return;
-
-            if (isSnowBlock(aboveId)) {
-                if (!getBlockStateProp(blockId, state, "snowy")) {
-                    setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", true)));
-                }
-                return;
-            }
-            if (getLightOpacity(aboveId) >= 15 || aboveId === BLOCK_TYPES.WATER || aboveId === BLOCK_TYPES.LAVA) {
-                setBlock(x, y, z, BLOCK_TYPES.DIRT);
-                return;
-            }
-            if (getBlockStateProp(blockId, state, "snowy")) {
-                setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "snowy", false)));
-            }
-            if (getMaxLight(getLightLevel, x, y + 1, z, skyDarken) < 9) return;
-
-            const r = nextRng();
-            const tx = x + ((r % 3) - 1);
-            const tz = z + ((((r >>> 4) | 0) % 3) - 1);
-            const ty = y + ((((r >>> 8) | 0) % 4) - 1);
-            if (ty <= 0 || ty >= chunkHeight - 1 || getBlockId(tx, ty, tz) !== BLOCK_TYPES.DIRT) return;
-
-            const targetAboveId = getBlockId(tx, ty + 1, tz);
-            if (targetAboveId < 0) return;
-            const isTargetSnow = isSnowBlock(targetAboveId);
-            if (!isTargetSnow && getLightOpacity(targetAboveId) >= 2) return;
-            if (getMaxLight(getLightLevel, tx, ty + 1, tz, skyDarken) < 4) return;
-
-            setBlock(tx, ty, tz, packRawBlock(BLOCK_TYPES.MYCELIUM, setBlockStateProp(BLOCK_TYPES.MYCELIUM, 0, "snowy", isTargetSnow)));
-        }
+        onPlace: snowyOnPlace,
+        onNeighborChange: snowyOnNeighborChange,
+        onRandomTick: createSpreadingDirtRandomTick("MYCELIUM")
     },
 
     RED_SAND: {

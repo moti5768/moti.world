@@ -378,6 +378,7 @@ defineBlocks({
 // トリップワイヤーフック＆トリップワイヤー (Java Edition 1.10 準拠)
 // ======================================================
 const TRIPWIRE_MAX_SPAN = 42; // 間に最大40個の糸 + 41マス目に対向フック
+const _tripwireMetas = new Int16Array(TRIPWIRE_MAX_SPAN);
 
 registerPlacementRule("tripwire_hook", (cfg, camDir, rawNormal) => {
     if (!rawNormal || Math.abs(rawNormal.y) > 0.5) return -1;
@@ -428,7 +429,7 @@ function calculateTripwireHookState(hx, hy, hz, hookId, hookMeta, opts = null) {
     let canAttach = !beingRemoved;
     let shouldPower = false;
     let otherDist = 0;
-    const wireMetas = new Int16Array(TRIPWIRE_MAX_SPAN);
+    const wireMetas = _tripwireMetas;
     wireMetas.fill(-1);
 
     for (let dist = 1; dist < TRIPWIRE_MAX_SPAN; dist++) {
@@ -469,26 +470,7 @@ function calculateTripwireHookState(hx, hy, hz, hookId, hookMeta, opts = null) {
     const nextAttached = canAttach && (otherDist > 1);
     const nextPowered = (shouldPower && nextAttached) || (triggeredByBreak && wasAttached);
 
-    // 1. 対向フックの状態同期
-    if (otherDist > 1) {
-        const ox = hx + dx * otherDist;
-        const oz = hz + dz * otherDist;
-        const otherRaw = getRaw(ox, hy, oz);
-        if (otherRaw > 0 && getRawBlockId(otherRaw) === hookId) {
-            const otherOldMeta = getRawLocalState(otherRaw);
-            let otherNewMeta = setBlockStateProp(hookId, otherOldMeta, "attached", nextAttached);
-            otherNewMeta = setBlockStateProp(hookId, otherNewMeta, "powered", nextPowered);
-            if (otherNewMeta !== otherOldMeta) {
-                writeTripwireBlockSilent(ox, hy, oz, packRawBlock(hookId, otherNewMeta), setBlock);
-                notifyHookNeighbors(ox, hy, oz, oppIdx, otherRaw, notifyRedstone);
-            }
-            if (nextPowered && typeof scheduleTick === "function") {
-                scheduleTick(ox, hy, oz, 10, "redstone_device", 0, 0);
-            }
-        }
-    }
-
-    // 2. 間の糸の attached フラグを同期
+    // 1. 間の糸の attached フラグを先に同期（レッドストーン通知前に _tripwireMetas の読み取りを完了）
     const maxWireDist = otherDist > 0 ? otherDist : TRIPWIRE_MAX_SPAN;
     for (let dist = 1; dist < maxWireDist; dist++) {
         const wMeta = wireMetas[dist];
@@ -502,17 +484,49 @@ function calculateTripwireHookState(hx, hy, hz, hookId, hookMeta, opts = null) {
         }
     }
 
+    // 2. 対向フックの状態同期
+    let otherNotify = false;
+    let ox = 0, oz = 0, otherOldRaw = 0;
+    let hasOtherHook = false;
+    if (otherDist > 1) {
+        ox = hx + dx * otherDist;
+        oz = hz + dz * otherDist;
+        otherOldRaw = getRaw(ox, hy, oz);
+        if (otherOldRaw > 0 && getRawBlockId(otherOldRaw) === hookId) {
+            hasOtherHook = true;
+            const otherOldMeta = getRawLocalState(otherOldRaw);
+            let otherNewMeta = setBlockStateProp(hookId, otherOldMeta, "attached", nextAttached);
+            otherNewMeta = setBlockStateProp(hookId, otherNewMeta, "powered", nextPowered);
+            if (otherNewMeta !== otherOldMeta) {
+                writeTripwireBlockSilent(ox, hy, oz, packRawBlock(hookId, otherNewMeta), setBlock);
+                otherNotify = true;
+            }
+        }
+    }
+
     // 3. 自身フックの状態同期
+    let selfNotify = false;
+    const selfOldRaw = packRawBlock(hookId, hookMeta);
     if (!beingRemoved) {
         let selfNewMeta = setBlockStateProp(hookId, hookMeta, "attached", nextAttached);
         selfNewMeta = setBlockStateProp(hookId, selfNewMeta, "powered", nextPowered);
-        const selfOldRaw = packRawBlock(hookId, hookMeta);
         if (selfNewMeta !== hookMeta) {
             writeTripwireBlockSilent(hx, hy, hz, packRawBlock(hookId, selfNewMeta), setBlock);
-            notifyHookNeighbors(hx, hy, hz, fIdx, selfOldRaw, notifyRedstone);
+            selfNotify = true;
         } else if (wasPowered && !nextPowered) {
-            notifyHookNeighbors(hx, hy, hz, fIdx, selfOldRaw, notifyRedstone);
+            selfNotify = true;
         }
+    }
+
+    // 4. 全ブロック状態を一貫反映してからレッドストーン通知＆解放Tick予約を実行
+    if (hasOtherHook) {
+        if (otherNotify) notifyHookNeighbors(ox, hy, oz, oppIdx, otherOldRaw, notifyRedstone);
+        if (nextPowered && typeof scheduleTick === "function") {
+            scheduleTick(ox, hy, oz, 10, "redstone_device", 0, 0);
+        }
+    }
+    if (!beingRemoved) {
+        if (selfNotify) notifyHookNeighbors(hx, hy, hz, fIdx, selfOldRaw, notifyRedstone);
         if (nextPowered && typeof scheduleTick === "function") {
             scheduleTick(hx, hy, hz, 10, "redstone_device", 0, 0);
         }
@@ -528,11 +542,11 @@ function notifyHooksFromWire(wx, wy, wz, opts) {
 
     // 対向する1軸につき片側のフックを1回計算すれば、対向フックと間の糸すべてが同期される
     // （両側から2回呼ぶと、糸破壊時の2回目で wasAttached=false になり powered=true が打ち消される）
-    const handledAxis = [false, false]; // 0: north-south (d=0,2), 1: east-west (d=1,3)
+    let handledAxisMask = 0; // bit0: north-south (d=0,2), bit1: east-west (d=1,3)
 
     for (let d = 0; d < 4; d++) {
-        const axis = d & 1;
-        if (handledAxis[axis]) continue;
+        const axisBit = 1 << (d & 1);
+        if ((handledAxisMask & axisBit) !== 0) continue;
         const dx = DIR4_DX[d];
         const dz = DIR4_DZ[d];
         const oppIdx = (d + 2) & 3;
@@ -546,7 +560,7 @@ function notifyHooksFromWire(wx, wy, wz, opts) {
                 const hMeta = getRawLocalState(raw);
                 if ((hMeta & 3) === oppIdx) {
                     calculateTripwireHookState(nx, wy, nz, hookId, hMeta, opts);
-                    handledAxis[axis] = true;
+                    handledAxisMask |= axisBit;
                 }
                 break;
             }

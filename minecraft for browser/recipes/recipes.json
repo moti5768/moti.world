@@ -1628,6 +1628,282 @@
                 "key": "DARK_PRISMARINE",
                 "count": 8
             }
+        },
+        {
+            "id": "cauldron",
+            "type": "crafting_shaped",
+            "pattern": [
+                "I I",
+                "I I",
+                "III"
+            ],
+            "key": {
+                "I": "IRON_INGOT"
+            },
+            "result": {
+                "key": "CAULDRON",
+                "count": 1
+            }
+        },
+        {
+            "id": "glass_bottle",
+            "type": "crafting_shaped",
+            "pattern": [
+                "G G",
+                " G "
+            ],
+            "key": {
+                "G": "GLASS"
+            },
+            "result": {
+                "key": "GLASS_BOTTLE",
+                "count": 3
+            }
+        },
+        {
+            "id": "blaze_powder",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "BLAZE_ROD"
+            ],
+            "result": {
+                "key": "BLAZE_POWDER",
+                "count": 2
+            }
+        },
+        {
+            "id": "ender_eye",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "ENDER_PEARL",
+                "BLAZE_POWDER"
+            ],
+            "result": {
+                "key": "ENDER_EYE",
+                "count": 1
+            }
+        },
+        {
+            "id": "magma_cream",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "SLIME_BALL",
+                "BLAZE_POWDER"
+            ],
+            "result": {
+                "key": "MAGMA_CREAM",
+                "count": 1
+            }
+        },
+        {
+            "id": "fermented_spider_eye",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "SPIDER_EYE",
+                "MUSHROOM_BROWN",
+                "SUGAR"
+            ],
+            "result": {
+                "key": "FERMENTED_SPIDER_EYE",
+                "count": 1
+            }
+        },
+        {
+            "id": "gold_nugget_from_ingot",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "GOLD_INGOT"
+            ],
+            "result": {
+                "key": "GOLD_NUGGET",
+                "count": 9
+            }
+        },
+        {
+            "id": "gold_ingot_from_nuggets",
+            "type": "crafting_shaped",
+            "pattern": [
+                "NNN",
+                "NNN",
+                "NNN"
+            ],
+            "key": {
+                "N": "GOLD_NUGGET"
+            },
+            "result": {
+                "key": "GOLD_INGOT",
+                "count": 1
+            }
+        },
+        {
+            "id": "golden_carrot",
+            "type": "crafting_shaped",
+            "pattern": [
+                "NNN",
+                "NCN",
+                "NNN"
+            ],
+            "key": {
+                "N": "GOLD_NUGGET",
+                "C": "CARROT"
+            },
+            "result": {
+                "key": "GOLDEN_CARROT",
+                "count": 1
+            }
+        },
+        {
+            "id": "speckled_melon",
+            "type": "crafting_shaped",
+            "pattern": [
+                "NNN",
+                "NMN",
+                "NNN"
+            ],
+            "key": {
+                "N": "GOLD_NUGGET",
+                "M": "MELON"
+            },
+            "result": {
+                "key": "SPECKLED_MELON",
+                "count": 1
+            }
+        },
+        {
+            "id": "cookie",
+            "type": "crafting_shaped",
+            "pattern": [
+                "WBW"
+            ],
+            "key": {
+                "W": "WHEAT",
+                "B": "BROWN_DYE"
+            },
+            "result": {
+                "key": "COOKIE",
+                "count": 8
+            }
+        },
+        {
+            "id": "pumpkin_pie",
+            "type": "crafting_shapeless",
+            "ingredients": [
+                "PUMPKIN",
+                "SUGAR",
+                "EGG"
+            ],
+            "result": {
+                "key": "PUMPKIN_PIE",
+                "count": 1
+            }
+        },
+        {
+            "id": "clay_from_balls",
+            "type": "crafting_shaped",
+            "pattern": [
+                "CC",
+                "CC"
+            ],
+            "key": {
+                "C": "CLAY_BALL"
+            },
+            "result": {
+                "key": "CLAY",
+                "count": 1
+            }
+        },
+        {
+            "id": "brick_from_items",
+            "type": "crafting_shaped",
+            "pattern": [
+                "BB",
+                "BB"
+            ],
+            "key": {
+                "B": "BRICK_ITEM"
+            },
+            "result": {
+                "key": "BRICK",
+                "count": 1
+            }
+        },
+        {
+            "id": "nether_brick_from_items",
+            "type": "crafting_shaped",
+            "pattern": [
+                "NN",
+                "NN"
+            ],
+            "key": {
+                "N": "NETHER_BRICK_ITEM"
+            },
+            "result": {
+                "key": "NETHER_BRICK",
+                "count": 1
+            }
+        },
+        {
+            "id": "glowstone_from_dust",
+            "type": "crafting_shaped",
+            "pattern": [
+                "GG",
+                "GG"
+            ],
+            "key": {
+                "G": "GLOWSTONE_DUST"
+            },
+            "result": {
+                "key": "GLOWSTONE",
+                "count": 1
+            }
+        },
+        {
+            "id": "prismarine_from_shards",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SS",
+                "SS"
+            ],
+            "key": {
+                "S": "PRISMARINE_SHARD"
+            },
+            "result": {
+                "key": "PRISMARINE",
+                "count": 1
+            }
+        },
+        {
+            "id": "prismarine_bricks_from_shards",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SSS",
+                "SSS",
+                "SSS"
+            ],
+            "key": {
+                "S": "PRISMARINE_SHARD"
+            },
+            "result": {
+                "key": "PRISMARINE_BRICKS",
+                "count": 1
+            }
+        },
+        {
+            "id": "sea_lantern",
+            "type": "crafting_shaped",
+            "pattern": [
+                "SCS",
+                "CCC",
+                "SCS"
+            ],
+            "key": {
+                "S": "PRISMARINE_SHARD",
+                "C": "PRISMARINE_CRYSTALS"
+            },
+            "result": {
+                "key": "SEA_LANTERN",
+                "count": 1
+            }
         }
     ],
     "smelting": [
@@ -1735,10 +2011,39 @@
             "result": "SPONGE",
             "experience": 0.15,
             "cookingtime": 200
+        },
+        {
+            "id": "brick_from_clay_ball",
+            "ingredient": "CLAY_BALL",
+            "result": "BRICK_ITEM",
+            "experience": 0.3,
+            "cookingtime": 200
+        },
+        {
+            "id": "cooked_mutton",
+            "ingredient": "MUTTON",
+            "result": "COOKED_MUTTON",
+            "experience": 0.35,
+            "cookingtime": 200
+        },
+        {
+            "id": "cooked_rabbit",
+            "ingredient": "RABBIT",
+            "result": "COOKED_RABBIT",
+            "experience": 0.35,
+            "cookingtime": 200
+        },
+        {
+            "id": "baked_potato",
+            "ingredient": "POTATO",
+            "result": "BAKED_POTATO",
+            "experience": 0.35,
+            "cookingtime": 200
         }
     ],
     "fuels": {
         "COAL_BLOCK": 16000,
+        "BLAZE_ROD": 2400,
         "COAL": 1600,
         "CHARCOAL": 1600,
         "LOG_OAK": 300,

@@ -1,6 +1,6 @@
 "use strict";
 import { defineBlocks } from '../registry.js';
-import { simpleItem } from './shared.js';
+import { COLOR_SPECS_16, simpleItem } from './shared.js';
 
 /* ======================================================
    【サバイバル用素材・ツール定義】(blocks/definitions/tools.js)
@@ -223,31 +223,16 @@ for (const tierKey of Object.keys(TIER_SPECS)) {
 }
 
 // 16色染料アイテム (DyeColor 0..15 / 羊の右クリック染色・羊毛染色クラフト対応)
-const DYE_SPECS = [
-    [0, "WHITE_DYE", "white_dye", "dye_powder_white_new.png"],
-    [1, "ORANGE_DYE", "orange_dye", "dye_powder_orange.png"],
-    [2, "MAGENTA_DYE", "magenta_dye", "dye_powder_magenta.png"],
-    [3, "LIGHT_BLUE_DYE", "light_blue_dye", "dye_powder_light_blue.png"],
-    [4, "YELLOW_DYE", "yellow_dye", "dye_powder_yellow.png"],
-    [5, "LIME_DYE", "lime_dye", "dye_powder_lime.png"],
-    [6, "PINK_DYE", "pink_dye", "dye_powder_pink.png"],
-    [7, "GRAY_DYE", "gray_dye", "dye_powder_gray.png"],
-    [8, "LIGHT_GRAY_DYE", "light_gray_dye", "dye_powder_silver.png"],
-    [9, "CYAN_DYE", "cyan_dye", "dye_powder_cyan.png"],
-    [10, "PURPLE_DYE", "purple_dye", "dye_powder_purple.png"],
-    [11, "BLUE_DYE", "blue_dye", "dye_powder_blue_new.png"],
-    [12, "BROWN_DYE", "brown_dye", "dye_powder_brown_new.png"],
-    [13, "GREEN_DYE", "green_dye", "dye_powder_green.png"],
-    [14, "RED_DYE", "red_dye", "dye_powder_red.png"],
-    [15, "BLACK_DYE", "black_dye", "dye_powder_black_new.png"]
-];
-
-for (let i = 0; i < DYE_SPECS.length; i++) {
-    const [dyeColor, key, name, texFile] = DYE_SPECS[i];
-    TOOL_AND_MATERIAL_DEFS[key] = makeMaterialItem(name, `textures/items/${texFile}`, {
-        isDye: true,
-        dyeColor
-    });
+for (let i = 0; i < COLOR_SPECS_16.length; i++) {
+    const [dyeColor, keyPrefix, namePrefix, , texFile] = COLOR_SPECS_16[i];
+    TOOL_AND_MATERIAL_DEFS[`${keyPrefix}_DYE`] = makeMaterialItem(
+        `${namePrefix}_dye`,
+        `textures/items/${texFile}`,
+        {
+            isDye: true,
+            dyeColor
+        }
+    );
 }
 
 TOOL_AND_MATERIAL_DEFS.FLINT_AND_STEEL = makeMaterialItem("flint_and_steel", "textures/items/flint_and_steel.png", {
@@ -356,8 +341,40 @@ Object.assign(TOOL_AND_MATERIAL_DEFS, {
     MAGMA_CREAM: makeMaterialItem("magma_cream", "textures/items/magma_cream.png"),
     GHAST_TEAR: makeMaterialItem("ghast_tear", "textures/items/ghast_tear.png"),
     NETHER_STAR: makeMaterialItem("nether_star", "textures/items/nether_star.png"),
-    GLASS_BOTTLE: makeMaterialItem("glass_bottle", "textures/items/potion_bottle_empty.png"),
-    MILK_BUCKET: makeMaterialItem("milk_bucket", "textures/items/bucket_milk.png", { maxStackSize: 1 }),
+    GLASS_BOTTLE: makeMaterialItem("glass_bottle", "textures/items/potion_bottle_empty.png", {
+        isGlassBottle: true
+    }),
+    WATER_BOTTLE: makeMaterialItem(
+        "water_bottle",
+        {
+            texture: "textures/items/potion_overlay.png",
+            color: 0x385DC6,
+            overlay: "textures/items/potion_bottle_drinkable.png"
+        },
+        {
+            isWaterBottle: true,
+            isDrink: true,
+            isFood: true,
+            foodNutrition: 0,
+            foodSaturation: 0,
+            eatDuration: 1.6,
+            alwaysEdible: true,
+            returnItemKey: "GLASS_BOTTLE",
+            maxStackSize: 1,
+            fallbackTexture: "textures/items/potion_bottle_empty.png"
+        }
+    ),
+    MILK_BUCKET: makeMaterialItem("milk_bucket", "textures/items/bucket_milk.png", {
+        isMilkBucket: true,
+        isDrink: true,
+        isFood: true,
+        foodNutrition: 0,
+        foodSaturation: 0,
+        eatDuration: 1.6,
+        alwaysEdible: true,
+        returnItemKey: "BUCKET",
+        maxStackSize: 1
+    }),
     FERMENTED_SPIDER_EYE: makeMaterialItem("fermented_spider_eye", "textures/items/spider_eye_fermented.png"),
     SPECKLED_MELON: makeMaterialItem("speckled_melon", "textures/items/melon_speckled.png"),
     SADDLE: makeMaterialItem("saddle", "textures/items/saddle.png", { maxStackSize: 1 }),

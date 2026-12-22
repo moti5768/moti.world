@@ -285,6 +285,71 @@ function createPartialHeightBoxGeometry(height) {
     return geom;
 }
 
+/**
+ * 0..16 ピクセル座標から BoxGeometry を生成し、ワールド座標基準 UV と面別 materialIndex を設定する共通ヘルパー
+ * （hopper / anvil / flower_pot / tripwire_hook / cauldron 共通）
+ */
+function createPixelBoxGeometry(x0, y0, z0, x1, y1, z1, opts = null) {
+    const sideMat = (opts && opts.sideMat !== undefined) ? opts.sideMat : 0;
+    const topMat = (opts && opts.topMat !== undefined) ? opts.topMat : sideMat;
+    const bottomMat = (opts && opts.bottomMat !== undefined) ? opts.bottomMat : sideMat;
+
+    const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
+    b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
+
+    const pos = b.attributes.position;
+    const norm = b.attributes.normal;
+    const uv = b.attributes.uv;
+    const idx = b.index;
+    const uniformMat = (topMat === sideMat && bottomMat === sideMat);
+
+    for (let i = 0; i < pos.count; i++) {
+        const nx = Math.abs(norm.getX(i));
+        const ny = Math.abs(norm.getY(i));
+        const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+        if (ny > 0.5) uv.setXY(i, vx, 1.0 - vz);
+        else if (nx > 0.5) uv.setXY(i, vz, vy);
+        else uv.setXY(i, vx, vy);
+    }
+    uv.needsUpdate = true;
+
+    if (opts && opts.rotX) {
+        const py = (opts.pivotY || 0) / 16;
+        const pz = (opts.pivotZ || 0) / 16;
+        b.translate(0, -py, -pz);
+        b.rotateX(opts.rotX);
+        b.translate(0, py, pz);
+    }
+
+    b.clearGroups();
+    if (uniformMat) {
+        b.addGroup(0, idx.count, sideMat);
+    } else {
+        for (let i = 0; i < idx.count; i += 6) {
+            const ny = norm.array[idx.array[i] * 3 + 1];
+            const matIdx = ny > 0.5 ? topMat : (ny < -0.5 ? bottomMat : sideMat);
+            b.addGroup(i, 6, matIdx);
+        }
+    }
+    return b;
+}
+
+/**
+ * ブロック中心 (0.5, 0, 0.5) を軸に水平4方向 (north/0, east/1, south/2, west/3) へ回転する共通ヘルパー
+ */
+function rotateGeometryHorizontal(geom, facingOrIdx) {
+    let rotY = 0;
+    if (facingOrIdx === "east" || facingOrIdx === 1) rotY = -Math.PI / 2;
+    else if (facingOrIdx === "south" || facingOrIdx === 2) rotY = Math.PI;
+    else if (facingOrIdx === "west" || facingOrIdx === 3) rotY = Math.PI / 2;
+    if (rotY !== 0) {
+        geom.translate(-0.5, 0, -0.5);
+        geom.rotateY(rotY);
+        geom.translate(0.5, 0, 0.5);
+    }
+    return geom;
+}
+
 // 形状ごとのビルダー関数マップ（ストラテジーパターン）
 const GEOMETRY_BUILDERS = {
     cube: () => {
@@ -470,16 +535,7 @@ const GEOMETRY_BUILDERS = {
         }
         uvAttr.needsUpdate = true;
 
-        let rotY = 0;
-        if (facingName === "east") rotY = -Math.PI / 2;
-        else if (facingName === "south") rotY = Math.PI;
-        else if (facingName === "west") rotY = Math.PI / 2;
-        if (rotY !== 0) {
-            geom.translate(-0.5, 0, -0.5);
-            geom.rotateY(rotY);
-            geom.translate(0.5, 0, 0.5);
-        }
-
+        rotateGeometryHorizontal(geom, facingName);
         geom.clearGroups();
         geom.addGroup(0, geom.index.count, 0);
         return splitGroupsByFaceNormal(geom);
@@ -1102,67 +1158,24 @@ const GEOMETRY_BUILDERS = {
         // meta: facing インデックス (0:down, 1:north, 2:east, 3:south, 4:west)
         // matIdx: 0=hopper_outside(side), 2=hopper_top(top), 3=hopper_inside(bottom)
         const facingIdx = meta & 7;
-        const parts = [];
-
-        const addPxBox = (x0, y0, z0, x1, y1, z1, topMatIdx = 0) => {
-            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
-            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
-
-            const pos = b.attributes.position;
-            const norm = b.attributes.normal;
-            const uv = b.attributes.uv;
-            const idx = b.index;
-            b.clearGroups();
-
-            for (let i = 0; i < idx.count; i += 6) {
-                const vi = idx.array[i] * 3;
-                const nx = norm.array[vi];
-                const ny = norm.array[vi + 1];
-                const nz = norm.array[vi + 2];
-                const matIdx = ny > 0.5 ? topMatIdx : 0;
-                b.addGroup(i, 6, matIdx);
-
-                for (let f = 0; f < 6; f++) {
-                    const k = idx.array[i + f];
-                    const vx = pos.array[k * 3];
-                    const vy = pos.array[k * 3 + 1];
-                    const vz = pos.array[k * 3 + 2];
-                    let u = 0, v = 0;
-                    if (Math.abs(ny) > 0.5) { u = vx; v = 1.0 - vz; }
-                    else if (Math.abs(nx) > 0.5) { u = vz; v = vy; }
-                    else { u = vx; v = vy; }
-                    uv.array[k * 2] = u;
-                    uv.array[k * 2 + 1] = v;
-                }
-            }
-            uv.needsUpdate = true;
-            parts.push(b);
-        };
-
-        // 1. 上部4辺のリム壁 (y = 10..16, 上面は hopper_top = matIdx 2)
-        addPxBox(0, 10, 0, 16, 16, 2, 2);
-        addPxBox(0, 10, 14, 16, 16, 16, 2);
-        addPxBox(0, 10, 2, 2, 16, 14, 2);
-        addPxBox(14, 10, 2, 16, 16, 14, 2);
-
-        // 2. 内底板 (y = 10..11, 上面は hopper_inside = matIdx 3)
-        addPxBox(2, 10, 2, 14, 11, 14, 3);
-
-        // 3. 中段漏斗ボディ (y = 4..10)
-        addPxBox(4, 4, 4, 12, 10, 12, 0);
+        const parts = [
+            // 1. 上部4辺のリム壁 (y = 10..16, 上面は hopper_top = matIdx 2)
+            createPixelBoxGeometry(0, 10, 0, 16, 16, 2, { sideMat: 0, topMat: 2 }),
+            createPixelBoxGeometry(0, 10, 14, 16, 16, 16, { sideMat: 0, topMat: 2 }),
+            createPixelBoxGeometry(0, 10, 2, 2, 16, 14, { sideMat: 0, topMat: 2 }),
+            createPixelBoxGeometry(14, 10, 2, 16, 16, 14, { sideMat: 0, topMat: 2 }),
+            // 2. 内底板 (y = 10..11, 上面は hopper_inside = matIdx 3)
+            createPixelBoxGeometry(2, 10, 2, 14, 11, 14, { sideMat: 0, topMat: 3 }),
+            // 3. 中段漏斗ボディ (y = 4..10)
+            createPixelBoxGeometry(4, 4, 4, 12, 10, 12, { sideMat: 0 })
+        ];
 
         // 4. 注ぎ口 (0:down, 1:north[-Z], 2:east[+X], 3:south[+Z], 4:west[-X])
-        if (facingIdx === 1) {
-            addPxBox(6, 4, 0, 10, 8, 4, 0);
-        } else if (facingIdx === 2) {
-            addPxBox(12, 4, 6, 16, 8, 10, 0);
-        } else if (facingIdx === 3) {
-            addPxBox(6, 4, 12, 10, 8, 16, 0);
-        } else if (facingIdx === 4) {
-            addPxBox(0, 4, 6, 4, 8, 10, 0);
-        } else {
-            addPxBox(6, 0, 6, 10, 4, 10, 0);
-        }
+        if (facingIdx === 1) parts.push(createPixelBoxGeometry(6, 4, 0, 10, 8, 4));
+        else if (facingIdx === 2) parts.push(createPixelBoxGeometry(12, 4, 6, 16, 8, 10));
+        else if (facingIdx === 3) parts.push(createPixelBoxGeometry(6, 4, 12, 10, 8, 16));
+        else if (facingIdx === 4) parts.push(createPixelBoxGeometry(0, 4, 6, 4, 8, 10));
+        else parts.push(createPixelBoxGeometry(6, 0, 6, 10, 4, 10));
 
         const merged = mergeGeometriesPreservingGroups(parts);
         for (let i = 0; i < parts.length; i++) parts[i].dispose();
@@ -1356,18 +1369,7 @@ const GEOMETRY_BUILDERS = {
         geom.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
         geom.setIndex(new THREE.BufferAttribute(idxArr, 1));
 
-        // ブロック中心 (0.5, 0, 0.5) 基準で bedDir 方向へ回転（法線も自動で回転）
-        let rotY = 0;
-        if (dirName === "east") rotY = -Math.PI / 2;
-        else if (dirName === "south") rotY = Math.PI;
-        else if (dirName === "west") rotY = Math.PI / 2;
-
-        if (rotY !== 0) {
-            geom.translate(-0.5, 0, -0.5);
-            geom.rotateY(rotY);
-            geom.translate(0.5, 0, 0.5);
-        }
-        return geom;
+        return rotateGeometryHorizontal(geom, dirName);
     },
     bed_item: () => {
         // インベントリ・ホットバー・手持ち・ドロップ専用の 2マス長フルベッドモデル (1.0 x 9/16 x 2.0)
@@ -1701,36 +1703,16 @@ const GEOMETRY_BUILDERS = {
     flower_pot: (config, meta = 0) => {
         // Java Edition models/block/flower_pot.json 準拠:
         // matIdx: 0=side(flower_pot), 2=top(植えた植物テクスチャ), 3=bottom(dirt)
-        const parts = [];
-        const addWorldUvBox = (x0, y0, z0, x1, y1, z1, matIdx) => {
-            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
-            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
-            const pos = b.getAttribute('position');
-            const norm = b.getAttribute('normal');
-            const uv = b.getAttribute('uv');
-            for (let i = 0; i < pos.count; i++) {
-                const nx = Math.abs(norm.getX(i));
-                const ny = Math.abs(norm.getY(i));
-                const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
-                if (ny > 0.5) uv.setXY(i, vx, 1.0 - vz);
-                else if (nx > 0.5) uv.setXY(i, vz, vy);
-                else uv.setXY(i, vx, vy);
-            }
-            uv.needsUpdate = true;
-            b.clearGroups();
-            b.addGroup(0, b.index.count, matIdx);
-            parts.push(b);
-        };
-
-        // 1. 鉢の外壁4枚 (5..11 x 0..6 x 5..11) + 底板 (6..10 x 0..1 x 6..10)
-        addWorldUvBox(5, 0, 5, 6, 6, 11, 0);
-        addWorldUvBox(10, 0, 5, 11, 6, 11, 0);
-        addWorldUvBox(6, 0, 5, 10, 6, 6, 0);
-        addWorldUvBox(6, 0, 10, 10, 6, 11, 0);
-        addWorldUvBox(6, 0, 6, 10, 1, 10, 0);
-
-        // 2. 内底の土 (6..10 x 1..4 x 6..10)
-        addWorldUvBox(6, 1, 6, 10, 4, 10, 3);
+        const parts = [
+            // 1. 鉢の外壁4枚 (5..11 x 0..6 x 5..11) + 底板 (6..10 x 0..1 x 6..10)
+            createPixelBoxGeometry(5, 0, 5, 6, 6, 11, { sideMat: 0 }),
+            createPixelBoxGeometry(10, 0, 5, 11, 6, 11, { sideMat: 0 }),
+            createPixelBoxGeometry(6, 0, 5, 10, 6, 6, { sideMat: 0 }),
+            createPixelBoxGeometry(6, 0, 10, 10, 6, 11, { sideMat: 0 }),
+            createPixelBoxGeometry(6, 0, 6, 10, 1, 10, { sideMat: 0 }),
+            // 2. 内底の土 (6..10 x 1..4 x 6..10)
+            createPixelBoxGeometry(6, 1, 6, 10, 4, 10, { sideMat: 3 })
+        ];
 
         // 3. 植えられた植物 (meta: 0=empty, 1..17=cross植物, 18=cactus)
         const contentIdx = meta & 31;
@@ -1768,46 +1750,21 @@ const GEOMETRY_BUILDERS = {
         const isAttached = ((meta >> 2) & 1) !== 0;
         const isPowered = ((meta >> 3) & 1) !== 0;
 
-        const parts = [];
-        const addBoxPx = (x0, y0, z0, x1, y1, z1, matIdx, rotX = 0, pivotY = 0, pivotZ = 0) => {
-            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
-            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
-            const pos = b.attributes.position;
-            const norm = b.attributes.normal;
-            const uv = b.attributes.uv;
-            for (let i = 0; i < pos.count; i++) {
-                const nx = Math.abs(norm.getX(i));
-                const ny = Math.abs(norm.getY(i));
-                const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
-                if (ny > 0.5) uv.setXY(i, vx, 1.0 - vz);
-                else if (nx > 0.5) uv.setXY(i, vz, vy);
-                else uv.setXY(i, vx, vy);
-            }
-            uv.needsUpdate = true;
-            if (rotX !== 0) {
-                b.translate(0, -pivotY / 16, -pivotZ / 16);
-                b.rotateX(rotX);
-                b.translate(0, pivotY / 16, pivotZ / 16);
-            }
-            b.clearGroups();
-            b.addGroup(0, b.index.count, matIdx);
-            parts.push(b);
-        };
-
         // 基準向き north(-Z突き出し): 壁は +Z (z=16px) 側、選択枠は [5..11, 0..10, 10..16]
-        // 1. 木製ベース (4x8x2 px・Java Edition 準拠 y=1..9)
-        addBoxPx(6, 1, 14, 10, 9, 16, 0);
-
-        // 2. 木製レバー軸 + 先端の中抜き3D鉄リング（同じ支点 (8, 5.5, 14) で一体回転）
         // 全状態とも下向き角度（未接続 -0.25 -> 接続 -0.45 -> 起動 -0.68）
         const leverTilt = isPowered ? -0.68 : (isAttached ? -0.45 : -0.25);
-        addBoxPx(7.4, 4.9, 11.0, 8.6, 6.1, 14.5, 0, leverTilt, 5.5, 14);
-
-        // 中央に 1.4x1.1 px の穴が開いた鉄リング（外寸 2.6x2.3 px, 厚み 0.7 px）
-        addBoxPx(6.7, 5.15, 10.5, 9.3, 5.85, 11.1, 2, leverTilt, 5.5, 14); // 根元辺
-        addBoxPx(6.7, 5.15, 8.8, 9.3, 5.85, 9.4, 2, leverTilt, 5.5, 14);   // 先端辺
-        addBoxPx(6.7, 5.15, 9.4, 7.3, 5.85, 10.5, 2, leverTilt, 5.5, 14);  // 左辺
-        addBoxPx(8.7, 5.15, 9.4, 9.3, 5.85, 10.5, 2, leverTilt, 5.5, 14);  // 右辺
+        const leverWood = { sideMat: 0, rotX: leverTilt, pivotY: 5.5, pivotZ: 14 };
+        const leverIron = { sideMat: 2, rotX: leverTilt, pivotY: 5.5, pivotZ: 14 };
+        const parts = [
+            // 1. 木製ベース (4x8x2 px・Java Edition 準拠 y=1..9)
+            createPixelBoxGeometry(6, 1, 14, 10, 9, 16, { sideMat: 0 }),
+            // 2. 木製レバー軸 + 先端の中抜き3D鉄リング（同じ支点 (8, 5.5, 14) で一体回転）
+            createPixelBoxGeometry(7.4, 4.9, 11.0, 8.6, 6.1, 14.5, leverWood),
+            createPixelBoxGeometry(6.7, 5.15, 10.5, 9.3, 5.85, 11.1, leverIron), // 根元辺
+            createPixelBoxGeometry(6.7, 5.15, 8.8, 9.3, 5.85, 9.4, leverIron),   // 先端辺
+            createPixelBoxGeometry(6.7, 5.15, 9.4, 7.3, 5.85, 10.5, leverIron),  // 左辺
+            createPixelBoxGeometry(8.7, 5.15, 9.4, 9.3, 5.85, 10.5, leverIron)   // 右辺
+        ];
 
         // 3. 接続時はリング先端からブロック前端 (z=0, y=1.5/16) へ糸を隙間なく接続
         if (isAttached) {
@@ -1857,15 +1814,7 @@ const GEOMETRY_BUILDERS = {
         const merged = mergeGeometriesPreservingGroups(parts);
         for (let i = 0; i < parts.length; i++) parts[i].dispose();
 
-        let rotY = 0;
-        if (facingIdx === 1) rotY = -Math.PI / 2;     // east
-        else if (facingIdx === 2) rotY = Math.PI;     // south
-        else if (facingIdx === 3) rotY = Math.PI / 2; // west
-        if (rotY !== 0) {
-            merged.translate(-0.5, 0, -0.5);
-            merged.rotateY(rotY);
-            merged.translate(0.5, 0, 0.5);
-        }
+        rotateGeometryHorizontal(merged, facingIdx);
         return splitGroupsByFaceNormal(merged);
     },
     tripwire: (config, meta = 0) => {
@@ -1998,56 +1947,59 @@ const GEOMETRY_BUILDERS = {
     },
     anvil: () => {
         // Java Edition 1.10 models/block/anvil.json 準拠（4段構造・matIdx 0:anvil_base / 2:anvil_top_damaged_*）
-        const parts = [];
-        const addAnvilBox = (x0, y0, z0, x1, y1, z1, topMatIdx = 0) => {
-            const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
-            b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
+        const parts = [
+            createPixelBoxGeometry(2, 0, 2, 14, 4, 14, { sideMat: 0 }),
+            createPixelBoxGeometry(4, 4, 3, 12, 5, 13, { sideMat: 0 }),
+            createPixelBoxGeometry(6, 5, 4, 10, 10, 12, { sideMat: 0 }),
+            createPixelBoxGeometry(3, 10, 0, 13, 16, 16, { sideMat: 0, topMat: 2 })
+        ];
 
-            const pos = b.attributes.position;
-            const norm = b.attributes.normal;
-            const uv = b.attributes.uv;
-            const idx = b.index;
-            b.clearGroups();
+        const merged = mergeGeometriesPreservingGroups(parts);
+        for (let i = 0; i < parts.length; i++) parts[i].dispose();
+        return splitGroupsByFaceNormal(merged);
+    },
+    cauldron: (config, meta = 0) => {
+        // Java Edition 1.10 models/block/cauldron_*.json 準拠:
+        // meta: level (0=空, 1=9px, 2=12px, 3=15px)
+        // matIdx: 0=cauldron_side(側面), 2=cauldron_top(リム上面), 3=cauldron_bottom(底面/脚),
+        //         4=水面(water), 5=cauldron_inner(内底面)
+        const level = meta & 3;
+        const wallOpts = { sideMat: 0, topMat: 2, bottomMat: 3 };
+        const legOpts = { sideMat: 0, topMat: 0, bottomMat: 3 };
+        const parts = [
+            // 1. 四隅のL字脚 (y = 0..3)
+            createPixelBoxGeometry(0, 0, 0, 4, 3, 2, legOpts),
+            createPixelBoxGeometry(0, 0, 2, 2, 3, 4, legOpts),
+            createPixelBoxGeometry(12, 0, 0, 16, 3, 2, legOpts),
+            createPixelBoxGeometry(14, 0, 2, 16, 3, 4, legOpts),
+            createPixelBoxGeometry(0, 0, 14, 4, 3, 16, legOpts),
+            createPixelBoxGeometry(0, 0, 12, 2, 3, 14, legOpts),
+            createPixelBoxGeometry(12, 0, 14, 16, 3, 16, legOpts),
+            createPixelBoxGeometry(14, 0, 12, 16, 3, 14, legOpts),
+            // 2. 外周4壁 (y = 3..16, 厚み 2px)
+            createPixelBoxGeometry(0, 3, 0, 16, 16, 2, wallOpts),
+            createPixelBoxGeometry(0, 3, 14, 16, 16, 16, wallOpts),
+            createPixelBoxGeometry(0, 3, 2, 2, 16, 14, wallOpts),
+            createPixelBoxGeometry(14, 3, 2, 16, 16, 14, wallOpts),
+            // 3. 内底板 (y = 3..4, 上面は cauldron_inner = matIdx 5)
+            createPixelBoxGeometry(2, 3, 2, 14, 4, 14, { sideMat: 0, topMat: 5, bottomMat: 3 })
+        ];
 
-            for (let i = 0; i < idx.count; i += 6) {
-                const vi = idx.array[i] * 3;
-                const nx = norm.array[vi];
-                const ny = norm.array[vi + 1];
-                const matIdx = (ny > 0.5) ? topMatIdx : 0;
-                b.addGroup(i, 6, matIdx);
-
-                for (let f = 0; f < 6; f++) {
-                    const k = idx.array[i + f];
-                    const vx = pos.array[k * 3];
-                    const vy = pos.array[k * 3 + 1];
-                    const vz = pos.array[k * 3 + 2];
-                    let u = 0, v = 0;
-                    if (Math.abs(ny) > 0.5) {
-                        u = vx;
-                        v = 1.0 - vz;
-                    } else if (Math.abs(nx) > 0.5) {
-                        u = vz;
-                        v = vy;
-                    } else {
-                        u = vx;
-                        v = vy;
-                    }
-                    uv.array[k * 2] = u;
-                    uv.array[k * 2 + 1] = v;
-                }
+        // 4. 水面プレート (level 1..3: 9px / 12px / 15px, matIdx = 4)
+        if (level > 0) {
+            const waterY = (level === 1 ? 9 : (level === 2 ? 12 : 15)) / 16;
+            const waterPlane = new THREE.PlaneGeometry(12 / 16, 12 / 16);
+            waterPlane.rotateX(-Math.PI / 2);
+            waterPlane.translate(0.5, waterY, 0.5);
+            const wUv = waterPlane.attributes.uv;
+            for (let i = 0; i < wUv.count; i++) {
+                wUv.setXY(i, (2 / 16) + wUv.getX(i) * (12 / 16), (2 / 16) + wUv.getY(i) * (12 / 16));
             }
-            uv.needsUpdate = true;
-            parts.push(b);
-        };
-
-        // 1. 最下段ベース (12x4x12)
-        addAnvilBox(2, 0, 2, 14, 4, 14, 0);
-        // 2. 下段ステップ (8x1x10)
-        addAnvilBox(4, 4, 3, 12, 5, 13, 0);
-        // 3. くびれ胴体 (4x5x8)
-        addAnvilBox(6, 5, 4, 10, 10, 12, 0);
-        // 4. 上部天板 (10x6x16・上面のみ損傷テクスチャ)
-        addAnvilBox(3, 10, 0, 13, 16, 16, 2);
+            wUv.needsUpdate = true;
+            waterPlane.clearGroups();
+            waterPlane.addGroup(0, waterPlane.index.count, 4);
+            parts.push(waterPlane);
+        }
 
         const merged = mergeGeometriesPreservingGroups(parts);
         for (let i = 0; i < parts.length; i++) parts[i].dispose();
@@ -2244,10 +2196,15 @@ export function buildChestPartGeometries(chestType = 0) {
 export function registerGeometryBuilder(type, builderFn) {
     if (type && typeof builderFn === "function") {
         GEOMETRY_BUILDERS[type] = builderFn;
-        // 既存キャッシュに同名ビルダーの古い形状があればクリア
+        // 既存キャッシュに同名ビルダーの古い形状があれば dispose してからクリア
         const prefix = `${type}_`;
         for (const key in cachedBlockGeometries) {
-            if (key.startsWith(prefix)) delete cachedBlockGeometries[key];
+            if (key.startsWith(prefix)) {
+                if (cachedBlockGeometries[key] && typeof cachedBlockGeometries[key].dispose === "function") {
+                    cachedBlockGeometries[key].dispose();
+                }
+                delete cachedBlockGeometries[key];
+            }
         }
     }
 }
@@ -2282,6 +2239,16 @@ export function getBlockGeometry(type, config, meta = 0) {
 }
 
 export function clearBlockGeometryCache() {
-    for (const key in cachedBlockGeometries) delete cachedBlockGeometries[key];
-    for (const key in cachedCustomGeometries) delete cachedCustomGeometries[key];
+    for (const key in cachedBlockGeometries) {
+        if (cachedBlockGeometries[key] && typeof cachedBlockGeometries[key].dispose === "function") {
+            cachedBlockGeometries[key].dispose();
+        }
+        delete cachedBlockGeometries[key];
+    }
+    for (const key in cachedCustomGeometries) {
+        if (cachedCustomGeometries[key] && typeof cachedCustomGeometries[key].dispose === "function") {
+            cachedCustomGeometries[key].dispose();
+        }
+        delete cachedCustomGeometries[key];
+    }
 }

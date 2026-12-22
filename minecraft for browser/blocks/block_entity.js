@@ -2,6 +2,7 @@
 import { getBlockStateProp, getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
 import { encodeWorldBlockKey as encodeBlockKey } from '../world/tick_scheduler.js';
 import { cloneEnchantments, hasEnchantments } from '../world/enchantment_engine.js';
+import { extractItemMeta } from './definitions/shared.js';
 
 /* ======================================================
    【BlockEntity (旧 TileEntity) 管理エンジン】(blocks/block_entity.js)
@@ -32,30 +33,6 @@ export function getBlockEntityType(typeId) {
 
 function structuredCloneSafe(obj) {
     return obj ? JSON.parse(JSON.stringify(obj)) : {};
-}
-
-function extractItemMeta(raw) {
-    if (!raw || typeof raw !== "object") return null;
-    const meta = {};
-    let hasAny = false;
-    if (Number.isInteger(raw.durability) && raw.durability >= 0) {
-        meta.durability = raw.durability;
-        hasAny = true;
-    }
-    const ench = cloneEnchantments(raw.enchantments);
-    if (ench) {
-        meta.enchantments = ench;
-        hasAny = true;
-    }
-    if (typeof raw.customName === "string" && raw.customName.length > 0) {
-        meta.customName = raw.customName;
-        hasAny = true;
-    }
-    if (Number.isInteger(raw.repairCost) && raw.repairCost > 0) {
-        meta.repairCost = raw.repairCost;
-        hasAny = true;
-    }
-    return hasAny ? meta : null;
 }
 
 function applyItemMeta(target, durability = null, enchantments = null, itemMeta = null) {
@@ -686,6 +663,40 @@ registerBlockEntityType("minecraft:daylight_detector", {
     }
 });
 
+// Java Edition 1.10 準拠: レコード別コンパレーター出力強度 (1..12)
+const MUSIC_DISC_SIGNAL_MAP = Object.freeze({
+    RECORD_13: 1,
+    RECORD_CAT: 2,
+    RECORD_BLOCKS: 3,
+    RECORD_CHIRP: 4,
+    RECORD_FAR: 5,
+    RECORD_MALL: 6,
+    RECORD_MELLOHI: 7,
+    RECORD_STAL: 8,
+    RECORD_STRAD: 9,
+    RECORD_WARD: 10,
+    RECORD_11: 11,
+    RECORD_WAIT: 12
+});
+
+registerBlockEntityType("minecraft:jukebox", {
+    createData: () => ({
+        recordKey: null
+    }),
+    serialize: (data) => ({
+        recordKey: (data && typeof data.recordKey === "string" && data.recordKey) ? data.recordKey : null
+    }),
+    deserialize: (saved) => ({
+        recordKey: (saved && typeof saved.recordKey === "string" && saved.recordKey) ? saved.recordKey : null
+    }),
+    onRemoved: (be, ctx) => {
+        const recKey = be.data && be.data.recordKey;
+        if (recKey && typeof ctx.dropSlotItem === "function") {
+            ctx.dropSlotItem(recKey, be.x, be.y, be.z, 1);
+        }
+    }
+});
+
 export function createBlockEntityManager(deps) {
     const {
         isChunkLoaded,
@@ -968,79 +979,28 @@ export function createBlockEntityManager(deps) {
         return -1;
     }
 
-    /**
-     * 指定座標のコンテナからアイテムを最大 maxCount 個取り出す（ホッパー吸い出し用）
-     * @returns {{ key: string, count: number, durability?: number, enchantments?: Object, customName?: string, repairCost?: number } | null}
-     */
-    function extractItem(wx, wy, wz, maxCount = 1, fromSide = "down") {
+    const FURNACE_EXTRACT_DOWN = Object.freeze(["output", "fuel"]);
+    const FURNACE_EXTRACT_SIDE = Object.freeze(["output"]);
+
+    function extractItemInternal(wx, wy, wz, maxCount, fromSide, canAcceptFn) {
+        const limit = maxCount | 0;
+        if (limit <= 0) return null;
         const be = get(wx, wy, wz);
         if (!be || !be.data) return null;
+        const hasFilter = (typeof canAcceptFn === "function");
 
         if (be.type === "minecraft:furnace") {
             const d = be.data;
-            let slotName = null;
-            if (fromSide === "down") {
-                if (d.output && d.output.count > 0) slotName = "output";
-                else if (d.fuel && d.fuel.key === "BUCKET" && d.fuel.count > 0) slotName = "fuel";
-            } else {
-                if (d.output && d.output.count > 0) slotName = "output";
-            }
-            if (!slotName) return null;
-            const src = d[slotName];
-            const take = Math.min(maxCount | 0, src.count);
-            const out = applyItemMeta({ key: src.key, count: take }, src.durability ?? null, src.enchantments ?? null, src);
-            src.count -= take;
-            if (src.count <= 0) d[slotName] = null;
-            markTouched(be);
-            if (typeof onInventoryChanged === "function") onInventoryChanged(be.x, be.y, be.z);
-            return out;
-        }
-
-        if (Array.isArray(be.data.slots)) {
-            const targets = [be];
-            if (be.type === "minecraft:chest") {
-                const partner = getLargeChestPartner(be);
-                if (partner && Array.isArray(partner.data.slots)) targets.push(partner);
-            }
-            for (let t = 0; t < targets.length; t++) {
-                const target = targets[t];
-                const slots = target.data.slots;
-                for (let i = 0; i < slots.length; i++) {
-                    const src = slots[i];
-                    if (!src || !src.key || src.count <= 0) continue;
-                    const take = Math.min(maxCount | 0, src.count);
-                    const out = applyItemMeta({ key: src.key, count: take }, src.durability ?? null, src.enchantments ?? null, src);
-                    src.count -= take;
-                    if (src.count <= 0) slots[i] = null;
-                    markTouched(target);
-                    if (typeof onInventoryChanged === "function") {
-                        for (let n = 0; n < targets.length; n++) {
-                            onInventoryChanged(targets[n].x, targets[n].y, targets[n].z);
-                        }
-                    }
-                    return out;
-                }
-            }
-        }
-        return null;
-    }
-
-    function extractMatchingItem(wx, wy, wz, canAcceptFn, fromSide = "down") {
-        const be = get(wx, wy, wz);
-        if (!be || !be.data) return null;
-
-        if (be.type === "minecraft:furnace") {
-            const d = be.data;
-            const cands = (fromSide === "down") ? ["output", "fuel"] : ["output"];
+            const cands = (fromSide === "down") ? FURNACE_EXTRACT_DOWN : FURNACE_EXTRACT_SIDE;
             for (let c = 0; c < cands.length; c++) {
                 const slotName = cands[c];
                 const src = d[slotName];
                 if (!src || !src.key || src.count <= 0) continue;
                 if (slotName === "fuel" && src.key !== "BUCKET") continue;
-                const srcMeta = extractItemMeta(src);
-                if (typeof canAcceptFn === "function" && !canAcceptFn(src.key, src.durability ?? null, src.enchantments ?? null, srcMeta)) continue;
-                const out = applyItemMeta({ key: src.key, count: 1 }, src.durability ?? null, src.enchantments ?? null, src);
-                src.count -= 1;
+                if (hasFilter && !canAcceptFn(src.key, src.durability ?? null, src.enchantments ?? null, extractItemMeta(src))) continue;
+                const take = Math.min(limit, src.count);
+                const out = applyItemMeta({ key: src.key, count: take }, src.durability ?? null, src.enchantments ?? null, src);
+                src.count -= take;
                 if (src.count <= 0) d[slotName] = null;
                 markTouched(be);
                 if (typeof onInventoryChanged === "function") onInventoryChanged(be.x, be.y, be.z);
@@ -1061,10 +1021,10 @@ export function createBlockEntityManager(deps) {
                 for (let i = 0; i < slots.length; i++) {
                     const src = slots[i];
                     if (!src || !src.key || src.count <= 0) continue;
-                    const srcMeta = extractItemMeta(src);
-                    if (typeof canAcceptFn === "function" && !canAcceptFn(src.key, src.durability ?? null, src.enchantments ?? null, srcMeta)) continue;
-                    const out = applyItemMeta({ key: src.key, count: 1 }, src.durability ?? null, src.enchantments ?? null, src);
-                    src.count -= 1;
+                    if (hasFilter && !canAcceptFn(src.key, src.durability ?? null, src.enchantments ?? null, extractItemMeta(src))) continue;
+                    const take = Math.min(limit, src.count);
+                    const out = applyItemMeta({ key: src.key, count: take }, src.durability ?? null, src.enchantments ?? null, src);
+                    src.count -= take;
                     if (src.count <= 0) slots[i] = null;
                     markTouched(target);
                     if (typeof onInventoryChanged === "function") {
@@ -1077,6 +1037,18 @@ export function createBlockEntityManager(deps) {
             }
         }
         return null;
+    }
+
+    /**
+     * 指定座標のコンテナからアイテムを最大 maxCount 個取り出す（ホッパー吸い出し用）
+     * @returns {{ key: string, count: number, durability?: number, enchantments?: Object, customName?: string, repairCost?: number } | null}
+     */
+    function extractItem(wx, wy, wz, maxCount = 1, fromSide = "down") {
+        return extractItemInternal(wx, wy, wz, maxCount, fromSide, null);
+    }
+
+    function extractMatchingItem(wx, wy, wz, canAcceptFn, fromSide = "down") {
+        return extractItemInternal(wx, wy, wz, 1, fromSide, canAcceptFn);
     }
 
     /**
@@ -1121,6 +1093,11 @@ export function createBlockEntityManager(deps) {
             if (d.fuel && d.fuel.count > 0) { nonEmpty++; fillSum += Math.min(1.0, d.fuel.count / getMaxStack(d.fuel.key)); }
             if (d.output && d.output.count > 0) { nonEmpty++; fillSum += Math.min(1.0, d.output.count / getMaxStack(d.output.key)); }
             return nonEmpty === 0 ? 0 : (Math.floor((fillSum / 3) * 14) + 1);
+        }
+
+        if (be.type === "minecraft:jukebox") {
+            const recKey = be.data && be.data.recordKey;
+            return (recKey && MUSIC_DISC_SIGNAL_MAP[recKey]) ? MUSIC_DISC_SIGNAL_MAP[recKey] : 0;
         }
 
         return -1;

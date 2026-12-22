@@ -225,19 +225,22 @@ export function createRecipeEngine(deps) {
         return true;
     }
 
+    const _shapelessUsed = new Uint8Array(9);
+
     function matchesShapeless(recipe, nonEmptyKeys) {
-        if (recipe.ingredients.length !== nonEmptyKeys.length) return false;
-        const used = new Uint8Array(nonEmptyKeys.length);
+        const len = nonEmptyKeys.length;
+        if (recipe.ingredients.length !== len || len > _shapelessUsed.length) return false;
+        _shapelessUsed.fill(0, 0, len);
 
         const dfs = (ingIdx) => {
             if (ingIdx >= recipe.ingredients.length) return true;
             const choices = recipe.ingredients[ingIdx];
-            for (let i = 0; i < nonEmptyKeys.length; i++) {
-                if (used[i]) continue;
+            for (let i = 0; i < len; i++) {
+                if (_shapelessUsed[i]) continue;
                 if (choices.includes(nonEmptyKeys[i])) {
-                    used[i] = 1;
+                    _shapelessUsed[i] = 1;
                     if (dfs(ingIdx + 1)) return true;
-                    used[i] = 0;
+                    _shapelessUsed[i] = 0;
                 }
             }
             return false;
@@ -840,7 +843,14 @@ export function createRecipeEngine(deps) {
                 pattern: ["I", "S", "P"],
                 key: { I: "IRON_INGOT", S: "STICK", P: ["PLANKS_OAK", "PLANKS_BIRCH", "PLANKS_SPRUCE"] },
                 result: { key: "TRIPWIRE_HOOK", count: 2 }
-            }
+            },
+            ...(!recipeIds.has("cauldron") ? [{
+                id: "builtin_cauldron",
+                type: "crafting_shaped",
+                pattern: ["I I", "I I", "III"],
+                key: { I: "IRON_INGOT" },
+                result: { key: "CAULDRON", count: 1 }
+            }] : [])
         ];
         for (let i = 0; i < extraBlockRecipes.length; i++) {
             if (registerRecipe(extraBlockRecipes[i])) added++;

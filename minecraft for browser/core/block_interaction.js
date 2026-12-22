@@ -137,6 +137,40 @@ export function createBlockInteraction(deps) {
         }
     }
 
+    function replaceSelectedHeldItem(newKey, count = 1, dropX = null, dropY = null, dropZ = null) {
+        const PlayerData = getPlayerData();
+        if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL || !newKey || count <= 0) return;
+        const newId = keyToId(newKey);
+        if (newId <= 0) return;
+
+        const invUI = getInventoryUI();
+        const slotIdx = getSelectedHotbarIndex();
+        const slot = PlayerData.getSlot(slotIdx);
+        if (slot && slot.count === 1 && count === 1) {
+            PlayerData.setSlot(slotIdx, newKey, 1);
+            invUI.syncFromPlayerData();
+            return;
+        }
+        invUI.consumeSelectedSlot(1);
+        if (!invUI.addPickedBlock(newId, count)) {
+            if (dropX !== null && dropY !== null && dropZ !== null) {
+                getItemEntityManager().spawnBlockDrop(newId, dropX, dropY, dropZ, count);
+            } else {
+                camera.getWorldDirection(_camDir);
+                getItemEntityManager().spawnPlayerThrow(
+                    newId,
+                    camera.position.x,
+                    camera.position.y,
+                    camera.position.z,
+                    _camDir.x,
+                    _camDir.y,
+                    _camDir.z,
+                    count
+                );
+            }
+        }
+    }
+
     function finalizeBlockEditAndNotify(bx, by, bz, oldRaw, newRaw, cancelSelfTick = true) {
         const tickSched = getTickScheduler();
         const redstone = getRedstoneEngine();
@@ -821,7 +855,8 @@ export function createBlockInteraction(deps) {
         getFirstPersonHand().triggerSwing();
         if (getPlayerData().data.gameMode === GAME_MODES.SURVIVAL) {
             if (res.toolWear > 0) applySelectedToolWear(res.toolWear, heldCfg.name);
-            if (res.consumeItem) getInventoryUI().consumeSelectedSlot(1);
+            if (res.replaceItemKey) replaceSelectedHeldItem(res.replaceItemKey, 1);
+            else if (res.consumeItem) getInventoryUI().consumeSelectedSlot(1);
         }
         return true;
     }
@@ -859,11 +894,13 @@ export function createBlockInteraction(deps) {
     }
 
     /**
-     * 空バケツでの水源・溶岩源汲み取り
-     */
-    function tryUseEmptyBucket() {
+      * 空バケツでの水源・溶岩源汲み取り、およびガラス瓶での水汲み（Java Edition 1.10 準拠）
+      */
+    function tryCollectFluidWithHeldItem() {
         const heldCfg = blockConfigFastArray[getActiveBlockType()];
-        if (!heldCfg || heldCfg.isBucket !== true || heldCfg.bucketFluid !== null) return false;
+        const isEmptyBucket = !!(heldCfg && heldCfg.isBucket === true && heldCfg.bucketFluid === null);
+        const isGlassBottle = !!(heldCfg && heldCfg.isGlassBottle === true);
+        if (!isEmptyBucket && !isGlassBottle) return false;
 
         const PlayerData = getPlayerData();
         const invUI = getInventoryUI();
@@ -893,7 +930,18 @@ export function createBlockInteraction(deps) {
             if (raw <= 0) continue;
             const bid = getRawBlockId(raw);
 
-            if (bid === blockTypes.WATER || bid === blockTypes.LAVA) {
+            if (isGlassBottle && bid === blockTypes.WATER) {
+                if (keyToId("WATER_BOTTLE") <= 0) return false;
+                const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                if (se) {
+                    se.play("item.bucket.fill", { x: bx + 0.5, y: by + 0.5, z: bz + 0.5, pitch: 1.25 });
+                }
+                replaceSelectedHeldItem("WATER_BOTTLE", 1);
+                getFirstPersonHand().triggerSwing();
+                return true;
+            }
+
+            if (isEmptyBucket && (bid === blockTypes.WATER || bid === blockTypes.LAVA)) {
                 const meta = getRawLocalState(raw);
                 if ((meta & 15) !== 0) continue;
 
@@ -909,19 +957,7 @@ export function createBlockInteraction(deps) {
                     });
                 }
 
-                if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-                    const slotIdx = getSelectedHotbarIndex();
-                    const slot = PlayerData.getSlot(slotIdx);
-                    if (slot && slot.count === 1) {
-                        PlayerData.setSlot(slotIdx, filledKey, 1);
-                        invUI.syncFromPlayerData();
-                    } else {
-                        invUI.consumeSelectedSlot(1);
-                        if (!invUI.addPickedBlock(filledId, 1)) {
-                            getItemEntityManager().spawnPlayerThrow(filledId, ox, oy, oz, dx, dy, dz, 1);
-                        }
-                    }
-                }
+                replaceSelectedHeldItem(filledKey, 1);
                 getFirstPersonHand().triggerSwing();
                 return true;
             }
@@ -1029,8 +1065,14 @@ export function createBlockInteraction(deps) {
                 stopPlaceInteractions();
                 return;
             }
-            if (heldCfgForPlace && heldCfgForPlace.isBucket === true && heldCfgForPlace.bucketFluid === null) {
-                if (tryUseEmptyBucket()) {
+            if (
+                heldCfgForPlace &&
+                (
+                    (heldCfgForPlace.isBucket === true && heldCfgForPlace.bucketFluid === null) ||
+                    heldCfgForPlace.isGlassBottle === true
+                )
+            ) {
+                if (tryCollectFluidWithHeldItem()) {
                     stopPlaceInteractions();
                     return;
                 }
@@ -1226,6 +1268,15 @@ export function createBlockInteraction(deps) {
                     if (PlayerData.data.gameMode !== GAME_MODES.SURVIVAL || !itemBlockId) return;
                     if (!invUI.addPickedBlock(itemBlockId, count)) {
                         getItemEntityManager().spawnBlockDrop(itemBlockId, hit.x, hit.y, hit.z, count);
+                    }
+                },
+                replaceHeldItem: (newKey, count = 1) => {
+                    replaceSelectedHeldItem(newKey, count, hit.x, hit.y, hit.z);
+                },
+                playSound: (eventId, opts = null) => {
+                    const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                    if (se && eventId) {
+                        se.play(eventId, { x: hit.x + 0.5, y: hit.y + 0.5, z: hit.z + 0.5, ...opts });
                     }
                 },
                 getBlock: _getBlockIdForPlacement,
@@ -1466,11 +1517,10 @@ export function createBlockInteraction(deps) {
                             1.0
                         );
                     }
+                    const seVap = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                    if (seVap) seVap.play("block.lava.extinguish", { x: fx + 0.5, y: fy + 0.5, z: fz + 0.5 });
                     hand.triggerSwing();
-                    if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-                        PlayerData.setSlot(getSelectedHotbarIndex(), "BUCKET", 1);
-                        invUI.syncFromPlayerData();
-                    }
+                    replaceSelectedHeldItem("BUCKET", 1, fx, fy, fz);
                     stopPlaceInteractions();
                     return;
                 }
@@ -1503,10 +1553,7 @@ export function createBlockInteraction(deps) {
                             });
                         }
                         hand.triggerSwing();
-                        if (PlayerData.data.gameMode === GAME_MODES.SURVIVAL) {
-                            PlayerData.setSlot(getSelectedHotbarIndex(), "BUCKET", 1);
-                            invUI.syncFromPlayerData();
-                        }
+                        replaceSelectedHeldItem("BUCKET", 1, fx, fy, fz);
                     }
                 }
             }

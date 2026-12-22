@@ -372,21 +372,33 @@ export function createPlayerSurvivalSystem(deps) {
             }
         }
 
-        d.foodLevel = Math.min(20, (d.foodLevel | 0) + nutrition);
-        d.foodSaturationLevel = Math.min(d.foodLevel, d.foodSaturationLevel + satAdd);
-        const seBurp = typeof getSoundEngine === "function" ? getSoundEngine() : null;
-        if (seBurp) seBurp.play("entity.player.burp");
-        d.foodSaturationLevel = Math.min(d.foodLevel, d.foodSaturationLevel + satAdd);
+        if (nutrition > 0 || satAdd > 0) {
+            d.foodLevel = Math.min(20, (d.foodLevel | 0) + nutrition);
+            d.foodSaturationLevel = Math.min(d.foodLevel, d.foodSaturationLevel + satAdd);
+        }
 
-        if (cfg.isGoldenApple === true) {
-            // Java Edition 準拠: 金のリンゴ完食で再生 II (5秒 = 100 ticks、25 ticksごとに HP+1)
-            d.regenEffectTicks = Math.max(d.regenEffectTicks, 100);
-            addChatMessage("golden_apple を食べた（再生 II: 5秒）", "#ffd84d");
-        } else if (cfg.hungerEffectChance && Math.random() < cfg.hungerEffectChance) {
-            d.hungerEffectTicks = Math.max(d.hungerEffectTicks, 600);
-            addChatMessage(`${cfg.name} を食べてお腹を壊した... (30秒)`, "#a3d955");
+        if (cfg.isDrink === true) {
+            if (cfg.isMilkBucket === true) {
+                d.hungerEffectTicks = 0;
+                d.regenEffectTicks = 0;
+                addChatMessage("milk_bucket を飲んだ（ステータス効果を解除）", "#88ddff");
+            } else {
+                addChatMessage(`${cfg.name} を飲んだ`, "#88ddff");
+            }
         } else {
-            addChatMessage(`${cfg.name} を食べた (満腹度: ${d.foodLevel}/20)`, "#88ff88");
+            const seBurp = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+            if (seBurp) seBurp.play("entity.player.burp");
+
+            if (cfg.isGoldenApple === true) {
+                // Java Edition 準拠: 金のリンゴ完食で再生 II (5秒 = 100 ticks、25 ticksごとに HP+1)
+                d.regenEffectTicks = Math.max(d.regenEffectTicks, 100);
+                addChatMessage("golden_apple を食べた（再生 II: 5秒）", "#ffd84d");
+            } else if (cfg.hungerEffectChance && Math.random() < cfg.hungerEffectChance) {
+                d.hungerEffectTicks = Math.max(d.hungerEffectTicks, 600);
+                addChatMessage(`${cfg.name} を食べてお腹を壊した... (30秒)`, "#a3d955");
+            } else {
+                addChatMessage(`${cfg.name} を食べた (満腹度: ${d.foodLevel}/20)`, "#88ff88");
+            }
         }
         const cUI = getContainerUI();
         if (cUI) cUI.updateSurvivalHUD(pd.data, getIsEyeInWater());
@@ -416,18 +428,20 @@ export function createPlayerSurvivalSystem(deps) {
         if (eatState.particleTimer <= 0) {
             eatState.particleTimer = 0.22;
             const seEat = typeof getSoundEngine === "function" ? getSoundEngine() : null;
-            if (seEat) seEat.play("entity.generic.eat");
-            camera.getWorldDirection(_camDir);
-            spawnEffectParticle(
-                "smoke",
-                camera.position.x + _camDir.x * 0.55 + (Math.random() - 0.5) * 0.14,
-                camera.position.y - 0.22 + _camDir.y * 0.45,
-                camera.position.z + _camDir.z * 0.55 + (Math.random() - 0.5) * 0.14,
-                (Math.random() - 0.5) * 0.04,
-                0.03,
-                (Math.random() - 0.5) * 0.04,
-                0.5
-            );
+            if (seEat) seEat.play(cfg.isDrink === true ? "entity.generic.drink" : "entity.generic.eat");
+            if (cfg.isDrink !== true) {
+                camera.getWorldDirection(_camDir);
+                spawnEffectParticle(
+                    "smoke",
+                    camera.position.x + _camDir.x * 0.55 + (Math.random() - 0.5) * 0.14,
+                    camera.position.y - 0.22 + _camDir.y * 0.45,
+                    camera.position.z + _camDir.z * 0.55 + (Math.random() - 0.5) * 0.14,
+                    (Math.random() - 0.5) * 0.04,
+                    0.03,
+                    (Math.random() - 0.5) * 0.04,
+                    0.5
+                );
+            }
         }
 
         if (eatState.elapsed >= eatState.duration) {

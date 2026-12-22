@@ -3,11 +3,19 @@ import {
     getBlockStateProp,
     setBlockStateProp,
     getRawBlockId,
-    getRawLocalState
+    getRawLocalState,
+    packRawBlock
 } from '../../blockstate.js';
 import { getCustomCollision, getFenceCollisionBoxes, getPaneCollisionBoxes } from '../collision.js';
-import { BLOCK_TYPES, defineBlocks, getBlockConfiguration, registerPlacementRule } from '../registry.js';
-import { FACING_4, DIR4_DX, DIR4_DZ, getHorizontalFacingIdx, isUpperHalfClick } from './shared.js';
+import { BLOCK_TYPES, defineBlocks, getBlockConfiguration, idToKey, keyToId, registerPlacementRule } from '../registry.js';
+import {
+    COLOR_SPECS_16,
+    FACING_4,
+    DIR4_DX,
+    DIR4_DZ,
+    getHorizontalFacingIdx,
+    isUpperHalfClick
+} from './shared.js';
 import { clearConnectedNetherPortal, activateOrClearEndPortal } from '../../world/portal_system.js';
 
 const cube = (name, texture, extra = null) => ({
@@ -264,32 +272,15 @@ defineBlocks({
     }
 });
 
-// 16色羊毛＆カーペット一括量産
-const WOOL_SPECS = [
-    ["WHITE_WOOL", "white_wool", "wool_colored_white.png"],
-    ["ORANGE_WOOL", "orange_wool", "wool_colored_orange.png"],
-    ["MAGENTA_WOOL", "magenta_wool", "wool_colored_magenta.png"],
-    ["LIGHT_BLUE_WOOL", "light_blue_wool", "wool_colored_light_blue.png"],
-    ["YELLOW_WOOL", "yellow_wool", "wool_colored_yellow.png"],
-    ["LIME_WOOL", "lime_wool", "wool_colored_lime.png"],
-    ["PINK_WOOL", "pink_wool", "wool_colored_pink.png"],
-    ["GRAY_WOOL", "gray_wool", "wool_colored_gray.png"],
-    ["LIGHT_GRAY_WOOL", "light_gray_wool", "wool_colored_silver.png"],
-    ["CYAN_WOOL", "cyan_wool", "wool_colored_cyan.png"],
-    ["PURPLE_WOOL", "purple_wool", "wool_colored_purple.png"],
-    ["BLUE_WOOL", "blue_wool", "wool_colored_blue.png"],
-    ["BROWN_WOOL", "brown_wool", "wool_colored_brown.png"],
-    ["GREEN_WOOL", "green_wool", "wool_colored_green.png"],
-    ["RED_WOOL", "red_wool", "wool_colored_red.png"],
-    ["BLACK_WOOL", "black_wool", "wool_colored_black.png"]
-];
-
+// 16色羊毛＆カーペット一括量産（shared.js の COLOR_SPECS_16 へ統一）
 const WOOL_AND_CARPET_DEFS = {};
-for (let i = 0; i < WOOL_SPECS.length; i++) {
-    const [key, name, texFile] = WOOL_SPECS[i];
-    const texPath = `textures/blocks/${texFile}`;
-    WOOL_AND_CARPET_DEFS[key] = cube(name, texPath, { hardness: 0.8 });
-    WOOL_AND_CARPET_DEFS[`${key}_CARPET`] = carpetBlock(`${name}_carpet`, texPath);
+for (let i = 0; i < COLOR_SPECS_16.length; i++) {
+    const [, keyPrefix, namePrefix, texColor] = COLOR_SPECS_16[i];
+    const woolKey = `${keyPrefix}_WOOL`;
+    const woolName = `${namePrefix}_wool`;
+    const texPath = `textures/blocks/wool_colored_${texColor}.png`;
+    WOOL_AND_CARPET_DEFS[woolKey] = cube(woolName, texPath, { hardness: 0.8 });
+    WOOL_AND_CARPET_DEFS[`${woolKey}_CARPET`] = carpetBlock(`${woolName}_carpet`, texPath);
 }
 defineBlocks(WOOL_AND_CARPET_DEFS);
 
@@ -484,6 +475,10 @@ defineBlocks({
     JUKEBOX: {
         name: "jukebox",
         creativeTab: "functional",
+        blockEntityType: "minecraft:jukebox",
+        properties: { has_record: false },
+        defaultState: { has_record: false },
+        previewState: { has_record: false },
         hardness: 2.0,
         harvestTool: "axe",
         requiresTool: false,
@@ -494,7 +489,29 @@ defineBlocks({
             bottom: "textures/blocks/jukebox_side.png",
             side: "textures/blocks/jukebox_side.png"
         },
-        fallbackTexture: "textures/blocks/planks_oak.png"
+        fallbackTexture: "textures/blocks/planks_oak.png",
+        onInteract: ({ blockId, state, activeBlockType, blockEntity, consumeHeldItem, giveItem, playSound }) => {
+            if (!blockEntity || !blockEntity.data) return "consumed";
+            const curKey = blockEntity.data.recordKey;
+            if (curKey) {
+                const recId = keyToId(curKey);
+                if (recId > 0 && typeof giveItem === "function") {
+                    giveItem(recId, 1);
+                }
+                blockEntity.data.recordKey = null;
+                return setBlockStateProp(blockId, state, "has_record", false);
+            }
+            const heldCfg = getBlockConfiguration(activeBlockType);
+            if (!heldCfg || heldCfg.isMusicDisc !== true || !heldCfg.recordSoundEvent) {
+                return null;
+            }
+            const discKey = idToKey(activeBlockType);
+            if (!discKey) return null;
+            blockEntity.data.recordKey = discKey;
+            if (typeof consumeHeldItem === "function") consumeHeldItem(1);
+            if (typeof playSound === "function") playSound(heldCfg.recordSoundEvent);
+            return setBlockStateProp(blockId, state, "has_record", true);
+        }
     },
     ENCHANTING_TABLE: {
         name: "enchanting_table",
@@ -678,6 +695,76 @@ defineBlocks({
                 giveItem(BLOCK_TYPES[curEntry.key], 1);
             }
             return setBlockStateProp(blockId, state, "content", "empty");
+        }
+    },
+    CAULDRON: {
+        name: "cauldron",
+        creativeTab: "functional",
+        hardness: 2.0,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        itemIcon: "textures/items/cauldron.png",
+        properties: {
+            level: { min: 0, max: 3, default: 0 }
+        },
+        defaultState: { level: 0 },
+        previewState: { level: 0 },
+        shapeMode: "raw",
+        transformMask: 0,
+        geometryType: "cauldron",
+        selectionPreset: "cauldron",
+        collision: true,
+        customCollision: () => getCustomCollision("cauldron"),
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        biomeTint: "water",
+        biomeTintFaces: ["south"],
+        textures: {
+            top: "textures/blocks/cauldron_top.png",
+            bottom: "textures/blocks/cauldron_bottom.png",
+            side: "textures/blocks/cauldron_side.png",
+            south: "textures/blocks/water_still_grey.png",
+            north: "textures/blocks/cauldron_inner.png"
+        },
+        fallbackTexture: "textures/blocks/iron_block.png",
+        onInteract: ({ blockId, state, activeBlockType, replaceHeldItem, playSound }) => {
+            const level = getBlockStateProp(blockId, state, "level") | 0;
+            if (BLOCK_TYPES.WATER_BUCKET && activeBlockType === BLOCK_TYPES.WATER_BUCKET) {
+                if (level >= 3) return "consumed";
+                if (typeof replaceHeldItem === "function") replaceHeldItem("BUCKET", 1);
+                if (typeof playSound === "function") playSound("item.bucket.empty");
+                return setBlockStateProp(blockId, state, "level", 3);
+            }
+            if (BLOCK_TYPES.BUCKET && activeBlockType === BLOCK_TYPES.BUCKET) {
+                if (level < 3) return null;
+                if (typeof replaceHeldItem === "function") replaceHeldItem("WATER_BUCKET", 1);
+                if (typeof playSound === "function") playSound("item.bucket.fill");
+                return setBlockStateProp(blockId, state, "level", 0);
+            }
+            if (BLOCK_TYPES.GLASS_BOTTLE && activeBlockType === BLOCK_TYPES.GLASS_BOTTLE) {
+                if (level <= 0) return null;
+                if (typeof replaceHeldItem === "function") replaceHeldItem("WATER_BOTTLE", 1);
+                if (typeof playSound === "function") playSound("item.bucket.fill", { pitch: 1.25 });
+                return setBlockStateProp(blockId, state, "level", level - 1);
+            }
+            if (BLOCK_TYPES.WATER_BOTTLE && activeBlockType === BLOCK_TYPES.WATER_BOTTLE) {
+                if (level >= 3) return "consumed";
+                if (typeof replaceHeldItem === "function") replaceHeldItem("GLASS_BOTTLE", 1);
+                if (typeof playSound === "function") playSound("item.bucket.empty", { pitch: 1.25 });
+                return setBlockStateProp(blockId, state, "level", level + 1);
+            }
+            return null;
+        },
+        onRandomTick: ({ x, y, z, blockId, state, setWorldBlock, nextRng, isRainingAt }) => {
+            const level = getBlockStateProp(blockId, state, "level") | 0;
+            if (level >= 3 || (nextRng() & 3) !== 0) return;
+            if (typeof isRainingAt === "function" && isRainingAt(x, y + 1, z)) {
+                const nextRaw = packRawBlock(blockId, setBlockStateProp(blockId, state, "level", level + 1));
+                setWorldBlock(x, y, z, nextRaw, { persist: false });
+            }
         }
     }
 });
@@ -1008,25 +1095,6 @@ defineBlocks({
 // ======================================================
 // テラコッタ（無染色＋16色）・16色色付きガラス・16色色付き板ガラス一括量産
 // ======================================================
-const COLOR_BLOCK_SPECS = [
-    ["WHITE", "white", "white"],
-    ["ORANGE", "orange", "orange"],
-    ["MAGENTA", "magenta", "magenta"],
-    ["LIGHT_BLUE", "light_blue", "light_blue"],
-    ["YELLOW", "yellow", "yellow"],
-    ["LIME", "lime", "lime"],
-    ["PINK", "pink", "pink"],
-    ["GRAY", "gray", "gray"],
-    ["LIGHT_GRAY", "light_gray", "silver"],
-    ["CYAN", "cyan", "cyan"],
-    ["PURPLE", "purple", "purple"],
-    ["BLUE", "blue", "blue"],
-    ["BROWN", "brown", "brown"],
-    ["GREEN", "green", "green"],
-    ["RED", "red", "red"],
-    ["BLACK", "black", "black"]
-];
-
 const COLORED_BUILDING_DEFS = {
     TERRACOTTA: cube("terracotta", "textures/blocks/hardened_clay.png", {
         hardness: 1.25,
@@ -1037,8 +1105,8 @@ const COLORED_BUILDING_DEFS = {
     })
 };
 
-for (let i = 0; i < COLOR_BLOCK_SPECS.length; i++) {
-    const [keyPrefix, namePrefix, texColor] = COLOR_BLOCK_SPECS[i];
+for (let i = 0; i < COLOR_SPECS_16.length; i++) {
+    const [, keyPrefix, namePrefix, texColor] = COLOR_SPECS_16[i];
     const woolFallback = `textures/blocks/wool_colored_${texColor}.png`;
     const glassTex = `textures/blocks/glass_${texColor}.png`;
     const glassPaneTopTex = `textures/blocks/glass_pane_top_${texColor}.png`;

@@ -275,12 +275,11 @@ export function createChunkMesher(deps) {
     const _smoothS = new Uint8Array(4);
     const _smoothB = new Uint8Array(4);
 
-    // 半透明マテリアルの深度書き込み方針を一本化（水=false / 氷・色付きガラス等=true）
-    function syncTranslucentDepthWrite(mat, isWaterBucket) {
+    // 半透明マテリアルの深度書き込み方針を一本化（水面で氷の水中側面や奥の壁を正しくクリップ）
+    function syncTranslucentDepthWrite(mat) {
         if (!mat || !mat.transparent) return;
-        const wantDepthWrite = !isWaterBucket;
-        if (mat.depthWrite !== wantDepthWrite) {
-            mat.depthWrite = wantDepthWrite;
+        if (!mat.depthWrite) {
+            mat.depthWrite = true;
             mat.needsUpdate = true;
         }
     }
@@ -656,7 +655,8 @@ export function createChunkMesher(deps) {
                     if (style) {
                         const batch = getOrAcquireBatch(style.isWaterBatch ? _waterBatchMap : _opaqueBatchMap, style.mat);
                         const faceIdx = isTop ? 2 : 3;
-                        ensureBatchCapacity(batch, 4, 12);
+                        const doubleSided = isTop;
+                        ensureBatchCapacity(batch, 4, doubleSided ? 12 : 6);
                         emitLiquidQuadCore(
                             batch, faceIdx, style.yOff, biomeIdx, key & 0xFF,
                             baseX + x, yWorldBase, baseZ + z, w, h,
@@ -665,7 +665,7 @@ export function createChunkMesher(deps) {
                             LIGHT_LEVEL_FACTORS,
                             biomeTintTable ? biomeTintTable.waterVerts : null,
                             biomeTintTable ? biomeTintTable.waterPalette : null,
-                            true
+                            doubleSided
                         );
                     }
 
@@ -712,10 +712,14 @@ export function createChunkMesher(deps) {
         let vOffset = 0;
         let iOffset = 0;
 
+        const sortWaterFlowFirst = (renderOrder === 10);
         for (let pass = 0; pass < 2; pass++) {
-            const wantCutout = (pass === 1);
+            const wantSecond = (pass === 1);
             for (const [originMat, batch] of batchMap.entries()) {
-                if ((originMat.alphaTest > 0) !== wantCutout) continue;
+                const isSecond = sortWaterFlowFirst
+                    ? !(originMat.userData && /flow/i.test(originMat.userData.texPath || ""))
+                    : (originMat.alphaTest > 0);
+                if (isSecond !== wantSecond) continue;
                 const vc = batch.vCount;
                 const ic = batch.iCount;
                 if (vc === 0 || ic === 0) continue;
@@ -737,7 +741,7 @@ export function createChunkMesher(deps) {
                 }
 
                 if (renderOrder === 10 || renderOrder === 11) {
-                    syncTranslucentDepthWrite(originMat, renderOrder === 10);
+                    syncTranslucentDepthWrite(originMat);
                 }
                 const matIndex = materials.length;
                 materials.push(originMat);
@@ -1863,7 +1867,8 @@ export function createChunkMesher(deps) {
 
         const emitLiquidQuadSync = (batchMap, targetMat, faceIdx, hVal, biomeIdx, light, x0, y0, z0, h1 = hVal, h2 = hVal, h3 = hVal, flowX = 0, flowZ = 0) => {
             const batch = getOrAcquireBatch(batchMap, targetMat);
-            ensureBatchCapacity(batch, 4, 12);
+            const doubleSided = (faceIdx === 2);
+            ensureBatchCapacity(batch, 4, doubleSided ? 12 : 6);
             emitLiquidQuadCore(
                 batch, faceIdx, hVal, biomeIdx, light,
                 x0, y0, z0, 1, 1, h1, h2, h3,
@@ -1871,7 +1876,7 @@ export function createChunkMesher(deps) {
                 LIGHT_LEVEL_FACTORS,
                 biomeTintTable ? biomeTintTable.waterVerts : null,
                 biomeTintTable ? biomeTintTable.waterPalette : null,
-                true
+                doubleSided
             );
         };
 
@@ -2368,7 +2373,7 @@ export function createChunkMesher(deps) {
                 if (bucketOverride >= 0) {
                     matIsTranslucentList[id] = bucketOverride;
                     if (bucketOverride === 1 || bucketOverride === 2) {
-                        syncTranslucentDepthWrite(mat, bucketOverride === 2);
+                        syncTranslucentDepthWrite(mat);
                     }
                 }
                 return id;
@@ -2386,7 +2391,7 @@ export function createChunkMesher(deps) {
             }
             const bucket = bucketOverride >= 0 ? bucketOverride : (mat.transparent === true ? 1 : 0);
             if (bucket === 1 || bucket === 2) {
-                syncTranslucentDepthWrite(mat, bucket === 2);
+                syncTranslucentDepthWrite(mat);
             }
 
             const atlasBind = (bucket === 0) ? getRuntimeAtlasBinding(mat) : null;

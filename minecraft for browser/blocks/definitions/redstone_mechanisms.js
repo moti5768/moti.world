@@ -22,9 +22,10 @@ import {
     FACING_4,
     getHorizontalFacingIdx,
     openBlockContainer,
-    syncRedstoneOpenable
+    syncRedstoneOpenable,
+    extractItemMeta
 } from './shared.js';
-import { cloneEnchantments } from '../../world/enchantment_engine.js';
+import { encodeWorldBlockKey } from '../../world/tick_scheduler.js';
 
 // ======================================================
 // フェンスゲート・鉄ドア/トラップドア
@@ -452,7 +453,7 @@ export function clearPoweredNormalRails() {
 }
 
 function railPosKey(x, y, z) {
-    return `${x | 0},${y | 0},${z | 0}`;
+    return encodeWorldBlockKey(x | 0, y | 0, z | 0);
 }
 
 function applyRailAscendingSlope(x, y, z, shape, getBlockIdFn, getRawFn) {
@@ -868,30 +869,6 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
         if (se) se.play(eventId, { x: wx + 0.5, y: wy + 0.5, z: wz + 0.5 });
     };
 
-    function buildItemMeta(item) {
-        if (!item || typeof item !== "object") return null;
-        const meta = {};
-        let hasAny = false;
-        if (Number.isInteger(item.durability) && item.durability >= 0) {
-            meta.durability = item.durability;
-            hasAny = true;
-        }
-        const ench = cloneEnchantments(item.enchantments);
-        if (ench) {
-            meta.enchantments = ench;
-            hasAny = true;
-        }
-        if (typeof item.customName === "string" && item.customName.length > 0) {
-            meta.customName = item.customName;
-            hasAny = true;
-        }
-        if (Number.isInteger(item.repairCost) && item.repairCost > 0) {
-            meta.repairCost = item.repairCost;
-            hasAny = true;
-        }
-        return hasAny ? meta : null;
-    }
-
     function ejectItemFromMachine(wx, wy, wz, dx, dy, dz, blockId, speed = 0.22, itemMeta = null) {
         const ox = wx + 0.5 + dx * 0.7;
         const oy = wy + (dy < 0 ? 0.2 : 0.45) + dy * 0.7;
@@ -974,7 +951,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
 
         // 1. ドロッパー: 正面にコンテナまたはコンテナ付きトロッコがあれば 1 個転送（満杯時はドロップせず中止）
         if (!isDispenser) {
-            const itemMeta = buildItemMeta(item);
+            const itemMeta = extractItemMeta(item);
             let moved = blockEntityManager.insertItem(tx, ty, tz, item.key, 1, item.durability ?? null, oppSide, item.enchantments ?? null, null, itemMeta);
             if (moved < 0) {
                 const cart = minecartManager.findContainerCartInBox(tx, ty, tz, tx + 1, ty + 1, tz + 1);
@@ -1064,6 +1041,12 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
                 replaceOneWith("LAVA_BUCKET");
                 return;
             }
+        }
+
+        if (item.key === "GLASS_BOTTLE" && targetId === BLOCK_TYPES.WATER && keyToId("WATER_BOTTLE") > 0) {
+            playMachineSfx("item.bucket.fill", tx, ty, tz);
+            replaceOneWith("WATER_BOTTLE");
+            return;
         }
 
         if (cfg && cfg.isFlintAndSteel === true) {
@@ -1247,7 +1230,7 @@ export function registerDispenserRedstoneRoles(redstoneEngine, deps) {
         }
 
         if (bid > 0) {
-            ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.34, buildItemMeta(item));
+            ejectItemFromMachine(wx, wy, wz, dx, dy, dz, bid, 0.34, extractItemMeta(item));
             playMachineSfx("block.dispenser.dispense", wx, wy, wz);
             consumeOne();
         }

@@ -99,14 +99,18 @@ export function createFarRegionBatcher(deps) {
 
         if (totalVerts === 0 || totalIndices === 0) return null;
 
-        // 不透明 (alphaTest <= 0) を先、カットアウト (alphaTest > 0) を後に並べて GPU Early-Z を最大化
+        // 不透明→カットアウト順（水バケットは flow側面→still水面 順）に並べて描画崩れを防止
+        const sortWaterFlowFirst = (renderOrder === 10);
         const orderedMatIds = [];
         for (let pass = 0; pass < 2; pass++) {
-            const wantCutout = (pass === 1);
+            const wantSecond = (pass === 1);
             for (const matId of _matCountsTmp.keys()) {
                 const mat = getWorkerMaterialById(matId);
                 if (!mat) continue;
-                if ((mat.alphaTest > 0) === wantCutout) {
+                const isSecond = sortWaterFlowFirst
+                    ? !(mat.userData && /flow/i.test(mat.userData.texPath || ""))
+                    : (mat.alphaTest > 0);
+                if (isSecond === wantSecond) {
                     orderedMatIds.push(matId);
                 }
             }

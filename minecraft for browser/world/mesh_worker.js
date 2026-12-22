@@ -501,13 +501,16 @@ function buildChunkInWorker(msg) {
         let vOffset = 0;
         let iOffset = 0;
 
+        const sortWaterFlowFirst = (wantBucket === 2);
         for (let pass = 0; pass < 2; pass++) {
             for (let i = 0; i < _usedMatIds.length; i++) {
                 const mid = _usedMatIds[i];
                 const bucket = matIsTranslucent ? matIsTranslucent[mid] : 0;
                 if (bucket !== wantBucket) continue;
-                const isCut = (matIsCutout && matIsCutout[mid] !== 0) ? 1 : 0;
-                if (isCut !== pass) continue;
+                const passKey = sortWaterFlowFirst
+                    ? ((matFlowMatId && matFlowMatId[mid] > 0) ? 1 : 0)
+                    : ((matIsCutout && matIsCutout[mid] !== 0) ? 1 : 0);
+                if (passKey !== pass) continue;
                 const b = _matBatches[mid];
                 if (!b || b.vCount === 0 || b.iCount === 0) continue;
 
@@ -1431,7 +1434,8 @@ function buildChunkInWorker(msg) {
             if (hasAnyLiquid && rawToSnowLayers && rawToCrossMat) {
                 const emitLiquidQuad = (faceIdx, matId, hVal, biomeIdx, light, x0, y0, z0, w, h, h1 = hVal, h2 = hVal, h3 = hVal, flowX = 0, flowZ = 0) => {
                     const batch = getOrAcquireMatBatch(matId);
-                    ensureBatchCap(batch, 4, 12);
+                    const doubleSided = (faceIdx === 2);
+                    ensureBatchCap(batch, 4, doubleSided ? 12 : 6);
                     const bm = matBiomeMode[matId];
                     const verts = (bm === 3) ? waterVerts : ((bm === 2) ? foliageVerts : grassVerts);
                     const palette = (bm === 3) ? waterPalette : ((bm === 2) ? foliagePalette : grassPalette);
@@ -1439,7 +1443,7 @@ function buildChunkInWorker(msg) {
                         batch, faceIdx, hVal, biomeIdx, light,
                         x0, y0, z0, w, h, h1, h2, h3,
                         flowX, flowZ, x0 - baseX, z0 - baseZ,
-                        lightLevelFactors, verts, palette, true
+                        lightLevelFactors, verts, palette, doubleSided
                     );
                 };
 

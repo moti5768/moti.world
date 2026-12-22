@@ -104,7 +104,7 @@ export function createBlockMesh(rawBlockType, pos, metadata = 0) {
 
     let boxes = null;
     if (typeof config.customCollision === "function") {
-        boxes = config.customCollision();
+        boxes = config.customCollision(finalMetadata);
     } else if (config.collision) {
         boxes = getCollisionBoxes(config.geometryType || "cube", finalMetadata);
     }

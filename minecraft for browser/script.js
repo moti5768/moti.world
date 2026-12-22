@@ -686,8 +686,10 @@ export const ChunkSaveManager = {
         // 16x16 列の最上段高度と陸地高度を 1 回だけ事前算出（池生成後の再同期にも共用）
         const topYArr = this._decoTopY;
         const landYArr = this._decoLandY;
+        let maxTopY = seaLevel;
         const scanColumnHeights = () => {
             let foundAnyLand = false;
+            maxTopY = seaLevel;
             for (let lz = 0; lz < 16; lz++) {
                 const zOff = lz << 8;
                 const rowOff = lz << 4;
@@ -725,6 +727,7 @@ export const ChunkSaveManager = {
                     }
                     topYArr[rowOff | lx] = topY;
                     landYArr[rowOff | lx] = landY;
+                    if (topY > maxTopY) maxTopY = topY;
                 }
             }
             return foundAnyLand;
@@ -745,7 +748,9 @@ export const ChunkSaveManager = {
                     centerData[idx] = packed;
                     if (packed !== 0) {
                         const cIdx = (lzLocal << 4) | lxLocal;
-                        if ((wy + 1) > topYArr[cIdx]) topYArr[cIdx] = wy + 1;
+                        const nextTop = wy + 1;
+                        if (nextTop > topYArr[cIdx]) topYArr[cIdx] = nextTop;
+                        if (nextTop > maxTopY) maxTopY = nextTop;
                     }
                 }
                 return;
@@ -911,16 +916,12 @@ export const ChunkSaveManager = {
                 }
             };
 
-            let maxDungeonY = seaLevel;
-            for (let i = 0; i < 256; i++) {
-                if (topYArr[i] > maxDungeonY) maxDungeonY = topYArr[i];
-            }
-
+            const maxDungeonY = maxTopY - 4;
             for (let d = 0; d < 8; d++) {
                 const lx = geoRng.nextInt(16);
                 const ly = geoRng.nextInt(256);
                 const lz = geoRng.nextInt(16);
-                if (ly <= 6 || ly >= maxDungeonY - 4) continue;
+                if (ly <= 6 || ly >= maxDungeonY) continue;
                 Features.JAVA_DUNGEON(
                     baseX + lx, ly, baseZ + lz,
                     setBlockStructure, geoRng, getBlockWorld, isOpaqueForLake, dungeonCallbacks
@@ -1187,10 +1188,7 @@ export const ChunkSaveManager = {
         // 10. 湧き水・溶岩の滝パス（Java Edition BiomeDecorator / WorldGenLiquids: 水50回・溶岩20回）
         if (WATER || LAVA) {
             const springRng = createJavaChunkRandom((currentSeed ^ 0x59A176) >>> 0, cx, cz);
-            let maxSpringY = seaLevel;
-            for (let i = 0; i < 256; i++) {
-                if (topYArr[i] > maxSpringY) maxSpringY = topYArr[i];
-            }
+            const maxSpringY = maxTopY;
 
             if (WATER) {
                 for (let i = 0; i < 50; i++) {
@@ -1260,10 +1258,13 @@ export const ChunkSaveManager = {
         if (!biomeColors || !biomeColors.ids) return;
         const bIds = biomeColors.ids;
 
-        // 温暖バイオーム単一チャンクは O(1) で即スキップ
+        // Y=192 以下で積雪・凍結し得る基礎気温の理論上限（Ocean/River=0.5 等の不要走査を確実に除外）
+        const maxSnowBaseTemp = 0.167 + (193 - 64) * (0.05 / 30.0);
+
+        // 積雪・凍結の可能性ゼロの単一バイオームチャンクは O(1) で即スキップ
         if (biomeColors.isUniform) {
             const uCfg = BIOME_CONFIG[bIds[0]];
-            if (!uCfg || uCfg.hasPrecipitation === false || (uCfg.temperature ?? 0.8) > 0.55) {
+            if (!uCfg || uCfg.hasPrecipitation === false || (uCfg.temperature ?? 0.8) > maxSnowBaseTemp) {
                 return;
             }
         }
@@ -1285,7 +1286,7 @@ export const ChunkSaveManager = {
             for (let lx = 0; lx < 16; lx++) {
                 const bCfg = BIOME_CONFIG[bIds[rowOff | lx]];
                 if (!bCfg || bCfg.hasPrecipitation === false) continue;
-                if ((bCfg.temperature ?? 0.8) > 0.55) continue;
+                if ((bCfg.temperature ?? 0.8) > maxSnowBaseTemp) continue;
 
                 const wx = baseX + lx;
                 const colBase = (lz << 8) | (lx << 12);
@@ -1793,18 +1794,39 @@ const _screenOverlayEl = document.getElementById("screenOverlayHtml");
 let _lastOvCamX = NaN, _lastOvCamY = NaN, _lastOvCamZ = NaN;
 let _lastOvPlX = NaN, _lastOvPlY = NaN, _lastOvPlZ = NaN;
 let _lastOvHeadY = NaN, _lastOvMode = -1, _lastOvEditSig = -1;
+let _lastWaterFlowSide = -1;
+let _lastLavaFlowSide = -1;
+
+// カメラが水中・溶岩中に入った時だけ共有 flow マテリアルを DoubleSide 化（水外の青い箱防止と滝の裏面表示を両立）
+function syncFluidFlowSide(camFluidId) {
+    const inWater = (camFluidId === BLOCK_TYPES.WATER) ? 1 : 0;
+    if (inWater !== _lastWaterFlowSide && BLOCK_TYPES.WATER) {
+        const wMats = getBlockMaterialsFast(BLOCK_TYPES.WATER, 0);
+        const wFlow = Array.isArray(wMats) ? wMats[0] : null;
+        const wStill = Array.isArray(wMats) ? (wMats[2] || null) : null;
+        if (wFlow && wFlow !== wStill) {
+            wFlow.side = inWater ? THREE.DoubleSide : THREE.FrontSide;
+            // 水面(上面)はジオメトリ側で両面出力しているため、水中 DoubleSide 時の二重ブレンドを LessDepth で防止
+            wFlow.depthFunc = inWater ? THREE.LessDepth : THREE.LessEqualDepth;
+        }
+        _lastWaterFlowSide = inWater;
+    }
+
+    const inLava = (camFluidId === BLOCK_TYPES.LAVA) ? 1 : 0;
+    if (inLava !== _lastLavaFlowSide && BLOCK_TYPES.LAVA) {
+        const lMats = getBlockMaterialsFast(BLOCK_TYPES.LAVA, 0);
+        const lFlow = Array.isArray(lMats) ? lMats[0] : null;
+        const lStill = Array.isArray(lMats) ? (lMats[2] || null) : null;
+        if (lFlow && lFlow !== lStill) {
+            lFlow.side = inLava ? THREE.DoubleSide : THREE.FrontSide;
+        }
+        _lastLavaFlowSide = inLava;
+    }
+}
 
 function updateScreenOverlay() {
     const el = _screenOverlayEl; // キャッシュを使用
     const curMode = PlayerData.data.gameMode;
-    if (curMode === GAME_MODES.SPECTATOR) {
-        _lastOvMode = curMode;
-        if (el && el.style.display !== "none") {
-            el.style.display = "none";
-        }
-        return;
-    }
-
     const camX = camera.position.x;
     const camY = camera.position.y;
     const camZ = camera.position.z;
@@ -1832,6 +1854,14 @@ function updateScreenOverlay() {
     _lastOvHeadY = headY;
 
     const camFluidId = PhysicsEngine.getFluidIdAtPoint(camX, camY, camZ);
+    syncFluidFlowSide(camFluidId);
+
+    if (curMode === GAME_MODES.SPECTATOR) {
+        if (el && el.style.display !== "none") {
+            el.style.display = "none";
+        }
+        return;
+    }
     let voxelID = camFluidId;
     if (voxelID === BLOCK_TYPES.SKY) {
         _sharedHeadPos.set(plX, headY, plZ);
@@ -5367,7 +5397,13 @@ const RedstoneEngine = createRedstoneEngine({
     getContainerAnalogSignal: (wx, wy, wz) => {
         const sig = BlockEntityManager.getAnalogSignal(wx, wy, wz);
         if (sig >= 0) return sig;
-        if (BLOCK_TYPES.DETECTOR_RAIL && _getWorldBlockIdLoaded(wx, wy, wz) === BLOCK_TYPES.DETECTOR_RAIL) {
+        const raw = _getWorldRawLoaded(wx, wy, wz);
+        if (raw <= 0) return -1;
+        const bid = getRawBlockId(raw);
+        if (BLOCK_TYPES.CAULDRON && bid === BLOCK_TYPES.CAULDRON) {
+            return getBlockStateProp(bid, getRawLocalState(raw), "level") | 0;
+        }
+        if (BLOCK_TYPES.DETECTOR_RAIL && bid === BLOCK_TYPES.DETECTOR_RAIL) {
             return MinecartManager.getContainerComparatorSignalInBox(wx + 0.1, wy, wz + 0.1, wx + 0.9, wy + 0.8, wz + 0.9);
         }
         return -1;
@@ -5785,18 +5821,17 @@ function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP 
             }
         }
     }
-    if (_isOpaqueBlock[getRawBlockId(oldRaw)] !== _isOpaqueBlock[getRawBlockId(packed)]) {
+    if (_isOpaqueBlock[oldBlockId] !== _isOpaqueBlock[newBlockId]) {
         markChunkSectionVisDirty(key, wy >> 4);
     }
     // ブロック種自体が変わった時のみ BlockEntity を破棄（書き換え後に中身を安全にドロップ）
-    if (getRawBlockId(oldRaw) !== getRawBlockId(packed)) {
+    if (oldBlockId !== newBlockId) {
         BlockEntityManager.remove(wx, wy, wz);
     }
     bumpChunkEditVersion(key);
     let shouldPersist = forcePersist;
     if (!shouldPersist && !ChunkSaveManager.playerModifiedKeys.has(key)) {
-        const oldId = getRawBlockId(oldRaw);
-        if (_isLeavesBlock[oldId] === 1 && getRawBlockId(packed) === BLOCK_TYPES.SKY) {
+        if (_isLeavesBlock[oldBlockId] === 1 && newBlockId === BLOCK_TYPES.SKY) {
             if (
                 ChunkSaveManager.playerModifiedKeys.has(encodeChunkKey(cx + 1, cz)) ||
                 ChunkSaveManager.playerModifiedKeys.has(encodeChunkKey(cx - 1, cz)) ||
@@ -5829,7 +5864,7 @@ function setBlockFromWorldTick(wx, wy, wz, newRaw, forcePersist = false, emitPP 
     if (emitPP) {
         notifyNeighborsPP(wx, wy, wz, oldRaw, packed);
     }
-    if (getRawBlockId(oldRaw) !== getRawBlockId(packed)) {
+    if (oldBlockId !== newBlockId) {
         checkFallingBlocksNear(wx, wy, wz);
     }
     return true;
@@ -6314,20 +6349,42 @@ function runPhysicsStep() {
         let touchedLava = false;
         let touchedFire = false;
         let touchedCactus = false;
+        let cauldronLevel = 0;
+        let cauldronX = 0, cauldronY = 0, cauldronZ = 0, cauldronMeta = 0;
 
         for (let y = iy0; y <= iy1; y++) {
             for (let x = ix0; x <= ix1; x++) {
                 for (let z = iz0; z <= iz1; z++) {
-                    const bid = _getWorldBlockIdLoaded(x, y, z);
+                    const raw = _getWorldRawLoaded(x, y, z);
+                    if (raw <= 0) continue;
+                    const bid = getRawBlockId(raw);
                     if (bid === BLOCK_TYPES.WATER) touchedWater = true;
                     else if (bid === BLOCK_TYPES.LAVA) touchedLava = true;
                     else if (BLOCK_TYPES.FIRE && bid === BLOCK_TYPES.FIRE) touchedFire = true;
                     else if (BLOCK_TYPES.CACTUS && bid === BLOCK_TYPES.CACTUS) touchedCactus = true;
+                    else if (
+                        cauldronLevel === 0 &&
+                        BLOCK_TYPES.CAULDRON &&
+                        bid === BLOCK_TYPES.CAULDRON &&
+                        PlayerData.data.fireTicks > 0
+                    ) {
+                        const cMeta = getRawLocalState(raw);
+                        const cLvl = getBlockStateProp(bid, cMeta, "level") | 0;
+                        if (
+                            cLvl > 0 &&
+                            aabb.max.x > x + 2 / 16 && aabb.min.x < x + 14 / 16 &&
+                            aabb.max.z > z + 2 / 16 && aabb.min.z < z + 14 / 16 &&
+                            aabb.min.y < y + (6 + 3 * cLvl) / 16
+                        ) {
+                            cauldronLevel = cLvl;
+                            cauldronX = x; cauldronY = y; cauldronZ = z; cauldronMeta = cMeta;
+                        }
+                    }
                 }
             }
         }
 
-        // 1. 水または雨に触れたら即消火（Java Edition Entity#isInWaterOrRain 準拠）
+        // 1. 水・雨・水入り大釜に触れたら即消火（Java Edition Entity#isInWaterOrRain / BlockCauldron 準拠）
         if (touchedWater || wasUnderwater) {
             PlayerData.data.fireTicks = 0;
         } else if (PlayerData.data.fireTicks > 0 && WeatherSystem.isRaining()) {
@@ -6337,6 +6394,21 @@ function runPhysicsStep() {
             const headBlockY = Math.floor(player.position.y + getCurrentPlayerHeight());
             if (WeatherSystem.isRainingAt(rx, footY, rz) || WeatherSystem.isRainingAt(rx, headBlockY, rz)) {
                 PlayerData.data.fireTicks = 0;
+            }
+        } else if (cauldronLevel > 0 && !touchedLava && !touchedFire && PlayerData.data.fireTicks > 0) {
+            PlayerData.data.fireTicks = 0;
+            const cId = BLOCK_TYPES.CAULDRON;
+            const nextMeta = setBlockStateProp(cId, cauldronMeta, "level", cauldronLevel - 1);
+            setWorldBlock(cauldronX, cauldronY, cauldronZ, packRawBlock(cId, nextMeta));
+            SoundEngine.play("block.lava.extinguish", { x: cauldronX + 0.5, y: cauldronY + 0.5, z: cauldronZ + 0.5 });
+            for (let p = 0; p < 6; p++) {
+                spawnEffectParticle(
+                    "smoke",
+                    cauldronX + 0.2 + Math.random() * 0.6,
+                    cauldronY + (6 + 3 * cauldronLevel) / 16 + Math.random() * 0.15,
+                    cauldronZ + 0.2 + Math.random() * 0.6,
+                    0, 0.04, 0, 0.9
+                );
             }
         }
 
@@ -6362,6 +6434,23 @@ function runPhysicsStep() {
         // 5. サボテン接触ダメージ (1 dmg / 10 ticks)
         if (touchedCactus) {
             applyEnvDamage(1, "サボテンに刺さった");
+        }
+
+        // 5.5. マグマブロック踏みつけダメージ (Java Edition 1.10 準拠: スニーク・飛行時は回避、1 dmg / 10 ticks)
+        if (
+            BLOCK_TYPES.MAGMA &&
+            player.onGround &&
+            !flightMode &&
+            !sneakActive
+        ) {
+            const standId = _getWorldBlockIdLoaded(
+                Math.floor(player.position.x),
+                Math.floor(player.position.y - 0.2),
+                Math.floor(player.position.z)
+            );
+            if (standId === BLOCK_TYPES.MAGMA) {
+                applyEnvDamage(1, "床は溶岩だった", false, false, "fire");
+            }
         }
 
         // 6. 窒息ダメージ (Java Edition Entity#isInWall 準拠: 目線周囲が固体フルブロックに埋没)
@@ -7475,6 +7564,9 @@ function clearRuntimeDimensionChunksAndEntities() {
     FishingManager.clear();
     _lastOvMode = -1;
     _lastOvEditSig = -1;
+    _lastWaterFlowSide = -1;
+    _lastLavaFlowSide = -1;
+    syncFluidFlowSide(BLOCK_TYPES.SKY);
     lastChunk.x = null;
     lastChunk.z = null;
 }

@@ -500,7 +500,11 @@ export function getOrCreateSharedBlockMaterial(texPath, config, props, override 
             : (config.lightLevel > 0 ? 1 : 0));
     const keyPath = (texPath && texPath !== "none") ? texPath : "__none__";
 
-    const biomeTintType = (override && override.biomeTint !== undefined) ? override.biomeTint : (config.biomeTint || null);
+    let biomeTintType = (override && override.biomeTint !== undefined) ? override.biomeTint : (config.biomeTint || null);
+    const biomeTintFaces = (override && override.biomeTintFaces !== undefined) ? override.biomeTintFaces : (config.biomeTintFaces || null);
+    if (biomeTintType && Array.isArray(biomeTintFaces) && faceName && !biomeTintFaces.includes(faceName)) {
+        biomeTintType = null;
+    }
     const sideOverlayPath = (override && override.sideOverlay !== undefined) ? override.sideOverlay : (config.sideOverlay || null);
 
     let biomeTintMode = 0;

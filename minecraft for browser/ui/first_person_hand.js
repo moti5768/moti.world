@@ -22,6 +22,7 @@ const DEG2RAD = Math.PI / 180.0;
 
 const DEFAULT_GRASS_HEX = 0x91BD59;
 const DEFAULT_FOLIAGE_HEX = 0x77AB2F;
+const DEFAULT_WATER_HEX = 0x3F76E4;
 
 /**
  * 3Dブロックジオメトリを複製し、面法線ベースの方向シェーディング係数と color / aBiomeColor 属性を付与
@@ -387,17 +388,19 @@ export function createFirstPersonHand(deps) {
     }
 
     function resolve2DTintHex(cfg, maskedMeta, isGrayscale) {
+        const allowTint = !cfg.itemIcon || (typeof cfg.itemIcon === "object" && cfg.itemIcon.tint === true);
+        if (!allowTint) return 0xffffff;
+
         const variant = cfg._compiledVariants ? cfg._compiledVariants[maskedMeta] : null;
         const explicitColor = (variant && variant.defaultColor !== undefined)
             ? variant.defaultColor
             : (cfg.defaultColor ?? 0xffffff);
 
         if (explicitColor !== 0xffffff) {
-            if (!cfg.itemIcon || (typeof cfg.itemIcon === "object" && cfg.itemIcon.tint === true)) {
-                return explicitColor;
-            }
+            return explicitColor;
         }
-        if (cfg.biomeTint && isGrayscale) {
+        if (cfg.biomeTint && !Array.isArray(cfg.biomeTintFaces) && isGrayscale) {
+            if (cfg.biomeTint === "water") return DEFAULT_WATER_HEX;
             return (cfg.biomeTint === "foliage") ? DEFAULT_FOLIAGE_HEX : DEFAULT_GRASS_HEX;
         }
         return 0xffffff;

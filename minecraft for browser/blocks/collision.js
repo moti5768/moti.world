@@ -41,7 +41,15 @@ const CUSTOM_COLLISION_CACHE = {
     // Java Edition 1.10 BlockAnvil 準拠 (Z軸長: X=2..14, Y=0..16, Z=0..16 / 向き回転は getTransformMeta が自動適用)
     anvil: Object.freeze([createBox(2 / 16, 0, 0, 14 / 16, 1, 1)]),
     // Java Edition DaylightDetectorBlock 準拠: 高さ 6/16 (0.375)
-    daylight_detector: Object.freeze([createBox(0, 0, 0, 1, 6 / 16, 1)])
+    daylight_detector: Object.freeze([createBox(0, 0, 0, 1, 6 / 16, 1)]),
+    // Java Edition 1.10 BlockCauldron 準拠: 内底(y=0..4/16) + 外周4壁(厚み2/16)のバスタブ形状
+    cauldron: Object.freeze([
+        createBox(0, 0, 0, 1, 4 / 16, 1),
+        createBox(0, 0, 0, 1, 1, 2 / 16),
+        createBox(0, 0, 14 / 16, 1, 1, 1),
+        createBox(0, 0, 2 / 16, 2 / 16, 1, 14 / 16),
+        createBox(14 / 16, 0, 2 / 16, 1, 1, 14 / 16)
+    ])
 };
 
 // Java Edition CactusBlock.OUTLINE_SHAPE: Block.box(1, 0, 1, 15, 16, 15)
@@ -401,7 +409,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "tripwire") return TRIPWIRE_SELECTION_BOXES[(meta >> 1) & 1];
     if (preset === "nether_portal") return NETHER_PORTAL_SELECTION_BOXES[meta & 1];
     if (preset === "end_portal") return END_PORTAL_SELECTION_BOXES;
-    if (preset === "soul_sand") return DEFAULT_BOX_ARRAY;
+    if (preset === "soul_sand" || preset === "cauldron") return DEFAULT_BOX_ARRAY;
     if (preset === "crop") return CROP_SELECTION_BOXES[meta & 7];
     if (preset === "snow_layer") return SNOW_LAYER_SELECTION_BOXES[meta & 7];
     if (preset === "cactus") return CACTUS_SELECTION_BOXES;

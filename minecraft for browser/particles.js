@@ -265,15 +265,18 @@ function resolveBlockParticleVisual(blockType, worldX, worldY, worldZ, explicitM
     } else if (cfg && cfg.defaultColor !== undefined && cfg.defaultColor !== 0xffffff) {
         tintHex = cfg.defaultColor;
     } else {
-        const matBiomeTint = primaryMat?.userData?.biomeTint || primaryMat?.userData?.tintType || null;
-        const cfgBiomeTint = cfg?.biomeTint
-            || (cfg?.geometryType === "leaves" ? "foliage" : null)
-            || (id === BLOCK_TYPES.TALLGRASS ? "grass" : null);
-        const biomeTint = matBiomeTint || cfgBiomeTint;
+        const shaderBiomeMode = primaryMat?.userData?.shaderUniforms?.biomeTintMode;
+        if (shaderBiomeMode === undefined || shaderBiomeMode === 1) {
+            const matBiomeTint = primaryMat?.userData?.biomeTint || primaryMat?.userData?.tintType || null;
+            const cfgBiomeTint = (Array.isArray(cfg?.biomeTintFaces) ? null : cfg?.biomeTint)
+                || (cfg?.geometryType === "leaves" ? "foliage" : null)
+                || (id === BLOCK_TYPES.TALLGRASS ? "grass" : null);
+            const biomeTint = matBiomeTint || cfgBiomeTint;
 
-        if (biomeTint && (matBiomeTint || cfg?.biomeTint || cfg?.geometryType === "leaves" || isTextureGrayscale(texture))) {
-            const resolvedTint = (biomeTint === "water") ? "water" : ((biomeTint === "foliage") ? "foliage" : "grass");
-            tintHex = getBiomeTintColorAt(worldX, worldZ, resolvedTint);
+            if (biomeTint && (matBiomeTint || cfgBiomeTint || cfg?.geometryType === "leaves" || isTextureGrayscale(texture))) {
+                const resolvedTint = (biomeTint === "water") ? "water" : ((biomeTint === "foliage") ? "foliage" : "grass");
+                tintHex = getBiomeTintColorAt(worldX, worldZ, resolvedTint);
+            }
         }
     }
 

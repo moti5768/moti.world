@@ -50,6 +50,8 @@ const _movingBlocks = new Map();
 const _pendingBlockEvents = [];
 const _pendingEventKeys = new Set();
 const _pendingContractKeys = new Set();
+const _deferredEventsBuf = [];
+const _dueMovingKeysBuf = [];
 let _pistonAnimatorCallback = null;
 
 export function registerPistonAnimator(fn) {
@@ -707,10 +709,12 @@ export const PistonEngine = {
         finishMovingBlock(pistonCoordKey(x, y, z), true);
     },
 
-    // O(1) カーソル走査による FIFO BlockEvent 処理（配列先頭 shift の O(n) コストを排除）
+    // O(1) カーソル走査による FIFO BlockEvent 処理（配列先頭 shift の O(n) コストと一時配列GCを排除）
     runBlockEvents() {
+        if (_pendingBlockEvents.length === 0) return;
         const getRaw = _deps.getRaw;
-        const deferred = [];
+        const deferred = _deferredEventsBuf;
+        deferred.length = 0;
         let readIdx = 0;
         let guard = 0;
 
@@ -744,12 +748,14 @@ export const PistonEngine = {
             _pendingEventKeys.add(evKey);
             _pendingBlockEvents.push(deferred[i], deferred[i + 1], deferred[i + 2], deferred[i + 3], deferred[i + 4], evKey);
         }
+        deferred.length = 0;
     },
 
     tickMovingBlocks(currentTick) {
         if (_movingBlocks.size === 0) return;
         const getRaw = _deps.getRaw;
-        const dueKeys = [];
+        const dueKeys = _dueMovingKeysBuf;
+        dueKeys.length = 0;
         for (const mb of _movingBlocks.values()) {
             if (mb.finished) continue;
             if ((getRaw && getRaw(mb.x, mb.y, mb.z) < 0) || !isPistonAreaReady(mb.x, mb.z)) continue;
@@ -767,6 +773,7 @@ export const PistonEngine = {
         for (let i = 0; i < dueKeys.length; i++) {
             finishMovingBlock(dueKeys[i], false);
         }
+        dueKeys.length = 0;
     },
 
     exportState(currentTick = 0) {

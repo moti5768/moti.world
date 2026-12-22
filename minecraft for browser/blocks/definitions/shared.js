@@ -7,8 +7,29 @@ import {
     packRawBlock
 } from '../../blockstate.js';
 import { BLOCK_TYPES, getBlockConfiguration } from '../registry.js';
+import { cloneEnchantments } from '../../world/enchantment_engine.js';
 
 export const WORLD_HEIGHT = 256;
+
+// 16色共通テーブル: [dyeColor, KEY_PREFIX, name_prefix, block_tex_color, dye_item_file]
+export const COLOR_SPECS_16 = Object.freeze([
+    Object.freeze([0, "WHITE", "white", "white", "dye_powder_white_new.png"]),
+    Object.freeze([1, "ORANGE", "orange", "orange", "dye_powder_orange.png"]),
+    Object.freeze([2, "MAGENTA", "magenta", "magenta", "dye_powder_magenta.png"]),
+    Object.freeze([3, "LIGHT_BLUE", "light_blue", "light_blue", "dye_powder_light_blue.png"]),
+    Object.freeze([4, "YELLOW", "yellow", "yellow", "dye_powder_yellow.png"]),
+    Object.freeze([5, "LIME", "lime", "lime", "dye_powder_lime.png"]),
+    Object.freeze([6, "PINK", "pink", "pink", "dye_powder_pink.png"]),
+    Object.freeze([7, "GRAY", "gray", "gray", "dye_powder_gray.png"]),
+    Object.freeze([8, "LIGHT_GRAY", "light_gray", "silver", "dye_powder_silver.png"]),
+    Object.freeze([9, "CYAN", "cyan", "cyan", "dye_powder_cyan.png"]),
+    Object.freeze([10, "PURPLE", "purple", "purple", "dye_powder_purple.png"]),
+    Object.freeze([11, "BLUE", "blue", "blue", "dye_powder_blue_new.png"]),
+    Object.freeze([12, "BROWN", "brown", "brown", "dye_powder_brown_new.png"]),
+    Object.freeze([13, "GREEN", "green", "green", "dye_powder_green.png"]),
+    Object.freeze([14, "RED", "red", "red", "dye_powder_red.png"]),
+    Object.freeze([15, "BLACK", "black", "black", "dye_powder_black_new.png"])
+]);
 
 // 水平4方向テーブル（north, east, south, west 順）
 export const FACING_4 = Object.freeze(['north', 'east', 'south', 'west']);
@@ -189,4 +210,31 @@ export function tryGrowVerticalPlant(x, y, z, blockId, state, getBlockId, setBlo
     } else {
         setBlock(x, y, z, packRawBlock(blockId, setBlockStateProp(blockId, state, "age", age + 1)));
     }
+}
+
+/**
+ * アイテムスロットオブジェクトから耐久値・エンチャント・金床カスタム名・修繕コストを安全に抽出する共通ヘルパー
+ */
+export function extractItemMeta(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const meta = {};
+    let hasAny = false;
+    if (Number.isInteger(raw.durability) && raw.durability >= 0) {
+        meta.durability = raw.durability;
+        hasAny = true;
+    }
+    const ench = cloneEnchantments(raw.enchantments);
+    if (ench) {
+        meta.enchantments = ench;
+        hasAny = true;
+    }
+    if (typeof raw.customName === "string" && raw.customName.length > 0) {
+        meta.customName = raw.customName;
+        hasAny = true;
+    }
+    if (Number.isInteger(raw.repairCost) && raw.repairCost > 0) {
+        meta.repairCost = raw.repairCost;
+        hasAny = true;
+    }
+    return hasAny ? meta : null;
 }
