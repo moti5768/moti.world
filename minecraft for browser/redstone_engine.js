@@ -985,9 +985,25 @@ export function createRedstoneEngine(deps) {
                 }
             };
 
-            if (role === "repeater" || role === "comparator") {
-                const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
-                evalDirectionalOutput(REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot]);
+            if (role === "repeater") {
+                // 遅延クリックのみ(cId === pId)は出力先(距離2)へ通知せず、設置/破壊/ON-OFF変化時のみ出力先周囲へ通知
+                if (cId !== pId) {
+                    const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                    evalDirectionalOutput(REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot]);
+                }
+                return;
+            }
+
+            if (role === "comparator") {
+                // モード切替のみ(compare⇔subtract)は出力先(距離2)へ通知せず、出力変化・設置/破壊時のみ出力先周囲へ通知
+                const modeOnly = (cId === pId) && (
+                    getBlockStateProp(cId, getRawLocalState(curRaw), "mode") !==
+                    getBlockStateProp(pId, getRawLocalState(oldRaw), "mode")
+                );
+                if (!modeOnly) {
+                    const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                    evalDirectionalOutput(REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot]);
+                }
                 return;
             }
 
@@ -1261,10 +1277,12 @@ export function createRedstoneEngine(deps) {
             if (getBlockStateProp(id, meta, "lit")) {
                 if (hasSignal) {
                     setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "lit", false)));
-                    resolveFromOrigin(x, y, z, raw);
-                    if (isTorchToggledTooFrequently(x, y, z, currentTick, true)) {
-                        if (typeof onTorchBurnout === "function") onTorchBurnout(x, y, z);
+                    // 先に切替履歴を加算・焼き切れ確定させてから周囲へ伝播（単体160gt自己復帰予約は行わない）
+                    const burnedOut = isTorchToggledTooFrequently(x, y, z, currentTick, true);
+                    if (burnedOut && typeof onTorchBurnout === "function") {
+                        onTorchBurnout(x, y, z);
                     }
+                    resolveFromOrigin(x, y, z, raw);
                 }
             } else if (!hasSignal && !isTorchToggledTooFrequently(x, y, z, currentTick, false)) {
                 setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "lit", true)));

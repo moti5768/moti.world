@@ -118,6 +118,7 @@ function finishMovingBlockBatch(blocks, skipNotify = false) {
     if (skipNotify || finalized.length === 0) return;
 
     const notifyBlock = _deps.notifyBlock;
+    const engine = _deps.getEngine ? _deps.getEngine() : null;
     for (let i = 0; i < finalized.length; i++) {
         const mb = finalized[i];
         const movedId = getRawBlockId(mb.movedRaw);
@@ -125,7 +126,6 @@ function finishMovingBlockBatch(blocks, skipNotify = false) {
         // Java Edition 1.11+ BlockObserver#onBlockAdded 準拠:
         // 周囲通知より先に onBlockAdded を実行し、powered=true のまま到着したオブザーバーの誤出力を防ぐ
         if (!mb.isSourcePiston && BLOCK_TYPES.OBSERVER && movedId === BLOCK_TYPES.OBSERVER) {
-            const engine = _deps.getEngine ? _deps.getEngine() : null;
             if (engine && typeof engine.scheduleObserverPulse === "function") {
                 engine.scheduleObserverPulse(mb.x, mb.y, mb.z);
             }
@@ -139,9 +139,14 @@ function finishMovingBlockBatch(blocks, skipNotify = false) {
         if (typeof notifyBlock === "function") {
             notifyBlock(mb.x, mb.y, mb.z, mb.oldRaw, mb.movedRaw);
         }
-        // 3. TileEntityPiston#update() 末尾の notifyBlockOfStateChange(pos) 相当（周囲更新後の再確認）
+        // 3. TileEntityPiston#update() 末尾の notifyBlockOfStateChange(pos) 相当（到着ブロック自身の再評価）
         if (isPiston) {
             checkPistonIfExtend(mb.x, mb.y, mb.z);
+        } else if (engine && typeof engine.evaluateDevice === "function") {
+            const movedCfg = getBlockConfiguration(movedId);
+            if (movedCfg && movedCfg.redstoneDevice) {
+                engine.evaluateDevice(mb.x, mb.y, mb.z);
+            }
         }
     }
 }

@@ -447,9 +447,11 @@ function canNeighborRailConnectFrom(rx, ry, rz, fromDirBit, getRawFn) {
 }
 
 const _poweredNormalRails = new Set();
+const _knownNormalRails = new Set();
 
 export function clearPoweredNormalRails() {
     _poweredNormalRails.clear();
+    _knownNormalRails.clear();
 }
 
 function railPosKey(x, y, z) {
@@ -647,17 +649,17 @@ defineBlocks({
         previewState: { shape: 'north_south' },
         stateVariants: NORMAL_RAIL_VARIANTS,
         onDestroy: ({ x, y, z }) => {
-            _poweredNormalRails.delete(railPosKey(x, y, z));
+            const pKey = railPosKey(x, y, z);
+            _poweredNormalRails.delete(pKey);
+            _knownNormalRails.delete(pKey);
         },
         onRedstoneUpdate: ({ x, y, z, id, meta, power, getRaw, setBlock, setWorldBlock }) => {
             const pKey = railPosKey(x, y, z);
             const isPowered = power > 0;
-            const wasPowered = _poweredNormalRails.has(pKey);
-            if (isPowered) _poweredNormalRails.add(pKey);
-            else _poweredNormalRails.delete(pKey);
+            const curShape = getBlockStateProp(id, meta, "shape") || "north_south";
 
-            // Java Edition 1.10 BlockRail#updateState 準拠: 動力変化がない通常隣接更新では既存レールを曲げない
-            if (isPowered === wasPowered) return;
+            const wasKnown = _knownNormalRails.has(pKey);
+            let wasPowered = _poweredNormalRails.has(pKey);
 
             // T字路（隣接レールがちょうど3本）のときのみ通電状態に応じて分岐切替
             let adjRails = 0;
@@ -665,9 +667,23 @@ defineBlocks({
                 const d = RAIL_DIR_INFO[i];
                 if (findRailInCol(x + d.dx, y, z + d.dz, getRaw)) adjRails++;
             }
-            if (adjRails !== 3) return;
 
-            const curShape = getBlockStateProp(id, meta, "shape") || "north_south";
+            if (!wasKnown && adjRails === 3) {
+                // セーブ＆リロード直後の初回更新時は、現在の曲がり形状から前回通電状態を復元して切り替え漏れを防止
+                const shapeOn = computeJavaRailPlaceShape(x, y, z, true, curShape, true, null, getRaw);
+                const shapeOff = computeJavaRailPlaceShape(x, y, z, true, curShape, false, null, getRaw);
+                if (shapeOn !== shapeOff && curShape === shapeOn) {
+                    wasPowered = true;
+                }
+            }
+
+            _knownNormalRails.add(pKey);
+            if (isPowered) _poweredNormalRails.add(pKey);
+            else _poweredNormalRails.delete(pKey);
+
+            // Java Edition 1.10 BlockRail#updateState 準拠: 動力変化がない通常隣接更新では既存レールを曲げない
+            if (isPowered === wasPowered || adjRails !== 3) return;
+
             const nextShape = computeJavaRailPlaceShape(x, y, z, true, curShape, isPowered, null, getRaw);
             if (nextShape !== curShape) {
                 const writeBlock = setWorldBlock || setBlock;
@@ -740,9 +756,10 @@ function syncPoweredRailChain(originX, originY, originZ, targetId, engine, setBl
     const { dxA, dzA, dxB, dzB, axis } = getRailStepDirs(originShape);
     const originNode = { x: originX, y: originY, z: originZ, meta: originMeta, shape: originShape };
 
+    const MAX_RAIL_CHAIN_SIDE = 128;
     const sideB = [];
     let cur = originNode;
-    for (let step = 0; step < 16; step++) {
+    for (let step = 0; step < MAX_RAIL_CHAIN_SIDE; step++) {
         const next = getNextRailForSignal(cur.x, cur.y, cur.z, cur.shape, dxB, dzB, targetId, axis, getRaw);
         if (!next) break;
         sideB.push(next);
@@ -754,7 +771,7 @@ function syncPoweredRailChain(originX, originY, originZ, targetId, engine, setBl
     chain.push(originNode);
 
     cur = originNode;
-    for (let step = 0; step < 16; step++) {
+    for (let step = 0; step < MAX_RAIL_CHAIN_SIDE; step++) {
         const next = getNextRailForSignal(cur.x, cur.y, cur.z, cur.shape, dxA, dzA, targetId, axis, getRaw);
         if (!next) break;
         chain.push(next);
