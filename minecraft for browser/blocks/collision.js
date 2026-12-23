@@ -347,6 +347,48 @@ const END_PORTAL_SELECTION_BOXES = Object.freeze([
     createBox(0, 0, 0, 1, 12 / 16, 1)
 ]);
 
+// レッドストーンダスト 8bit 接続マスク (bit0:W, bit1:E, bit2:S, bit3:N, bit4..7:壁登りW/E/S/N) 別の選択・レイキャスト枠
+const WIRE_SELECTION_BOXES_BY_MASK = Object.freeze(
+    Array.from({ length: 256 }, (_, mask) => {
+        const w = mask & 1;
+        const e = (mask >> 1) & 1;
+        const s = (mask >> 2) & 1;
+        const n = (mask >> 3) & 1;
+        const upW = (mask >> 4) & 1;
+        const upE = (mask >> 5) & 1;
+        const upS = (mask >> 6) & 1;
+        const upN = (mask >> 7) & 1;
+
+        const hasEW = (e || w);
+        const hasNS = (n || s);
+        const boxes = [];
+
+        if (!hasEW && !hasNS) {
+            boxes.push(createBox(3 / 16, 0, 3 / 16, 13 / 16, 1 / 16, 13 / 16));
+        } else if (hasEW && !hasNS) {
+            boxes.push(createBox(0, 0, 3 / 16, 1, 1 / 16, 13 / 16));
+        } else if (!hasEW && hasNS) {
+            boxes.push(createBox(3 / 16, 0, 0, 13 / 16, 1 / 16, 1));
+        } else {
+            boxes.push(createBox(
+                w ? 0 : (3 / 16), 0, n ? 0 : (3 / 16),
+                e ? 1 : (13 / 16), 1 / 16, s ? 1 : (13 / 16)
+            ));
+        }
+
+        if (upW) boxes.push(createBox(0, 1 / 16, 3 / 16, 1 / 16, 1, 13 / 16));
+        if (upE) boxes.push(createBox(15 / 16, 1 / 16, 3 / 16, 1, 1, 13 / 16));
+        if (upN) boxes.push(createBox(3 / 16, 1 / 16, 0, 13 / 16, 1, 1 / 16));
+        if (upS) boxes.push(createBox(3 / 16, 1 / 16, 15 / 16, 13 / 16, 1, 1));
+
+        return Object.freeze(boxes);
+    })
+);
+
+export function getWireSelectionBoxesReadOnly(wireMask = 0) {
+    return WIRE_SELECTION_BOXES_BY_MASK[wireMask & 255];
+}
+
 export function getCollisionBoxesReadOnly(type, meta = 0) {
     if (type === "slab") {
         // type=['bottom','top','double'] は 0/1/2、旧式 half は 0/4(反転は呼び出し側が適用)

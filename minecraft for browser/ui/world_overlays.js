@@ -1,7 +1,7 @@
 "use strict";
 import * as THREE from '../build/three.module.js';
 import { formatBlockStateString, getTransformMeta } from '../blockstate.js';
-import { getSelectionBoxesReadOnly, applyRotationToCollisionBox } from '../blocks.js';
+import { getSelectionBoxesReadOnly, getWireSelectionBoxesReadOnly, applyRotationToCollisionBox } from '../blocks.js';
 
 /* ======================================================
    【ワールド 3D オーバーレイ表示管理】(ui/world_overlays.js)
@@ -19,7 +19,8 @@ export function createWorldOverlays(deps) {
         blockTypes,
         blockConfigFastArray,
         getBlockName,
-        getTargetBlockByDDA
+        getTargetBlockByDDA,
+        getWireConnectionMask = null
     } = deps;
 
     // --------------------------------------------------
@@ -137,6 +138,7 @@ export function createWorldOverlays(deps) {
     let _lastSelY = 0x7FFFFFFF;
     let _lastSelZ = 0x7FFFFFFF;
     let _lastSelRawVoxel = -1;
+    let _lastSelWireMask = -1;
     let _lastInfoX = 0x7FFFFFFF;
     let _lastInfoY = 0x7FFFFFFF;
     let _lastInfoZ = 0x7FFFFFFF;
@@ -151,6 +153,7 @@ export function createWorldOverlays(deps) {
         }
         selectionGroup.visible = false;
         _lastSelRawVoxel = -1;
+        _lastSelWireMask = -1;
     }
 
     function setSelectionLineAt(index, worldX, worldY, worldZ, box3) {
@@ -176,17 +179,22 @@ export function createWorldOverlays(deps) {
         }
 
         const { x, y, z, rawVoxel, blockId, metadata } = hit;
+        const isWire = !!(blockTypes.REDSTONE_WIRE && blockId === blockTypes.REDSTONE_WIRE && typeof getWireConnectionMask === "function");
+        const wireMask = isWire ? getWireConnectionMask(x, y, z) : -1;
         if (
             !forceRebuild &&
             selectionGroup.visible &&
             x === _lastSelX && y === _lastSelY && z === _lastSelZ &&
-            rawVoxel === _lastSelRawVoxel
+            rawVoxel === _lastSelRawVoxel &&
+            wireMask === _lastSelWireMask
         ) {
             return;
         }
 
         const tMeta = getTransformMeta(blockId, metadata);
-        const baseBoxes = getSelectionBoxesReadOnly(blockId, metadata);
+        const baseBoxes = isWire
+            ? getWireSelectionBoxesReadOnly(wireMask)
+            : getSelectionBoxesReadOnly(blockId, metadata);
         const boxCount = baseBoxes.length;
 
         for (let i = 0; i < boxCount; i++) {
@@ -206,6 +214,7 @@ export function createWorldOverlays(deps) {
         _lastSelY = y;
         _lastSelZ = z;
         _lastSelRawVoxel = rawVoxel;
+        _lastSelWireMask = wireMask;
     }
 
     function updateBlockInfo(hit) {

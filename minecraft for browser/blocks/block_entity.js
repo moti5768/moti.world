@@ -1,7 +1,8 @@
 "use strict";
-import { getBlockStateProp, getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
+import { getBlockStateProp, hasBlockStateProp, getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
 import { encodeWorldBlockKey as encodeBlockKey } from '../world/tick_scheduler.js';
 import { cloneEnchantments, hasEnchantments } from '../world/enchantment_engine.js';
+import { getBlockConfiguration } from './registry.js';
 import { extractItemMeta } from './definitions/shared.js';
 
 /* ======================================================
@@ -228,7 +229,7 @@ registerBlockEntityType("minecraft:hopper", {
         const aboveY = be.y + 1;
         if (aboveY < 256) {
             const aboveBE = ctx.getEntity(be.x, aboveY, be.z);
-            if (aboveBE && (aboveBE.type === "minecraft:furnace" || Array.isArray(aboveBE.data?.slots))) {
+            if (aboveBE && !ctx.isContainerBlocked(aboveBE) && (aboveBE.type === "minecraft:furnace" || Array.isArray(aboveBE.data?.slots))) {
                 const extracted = ctx.extractMatchingItem(
                     be.x, aboveY, be.z,
                     (candKey, candDur, candEnch, candMeta) => ctx.canAcceptInSlots(slots, candKey, candDur, candEnch, candMeta),
@@ -405,7 +406,7 @@ registerBlockEntityType("minecraft:furnace", {
         const isLit = d.burnTime > 0;
         if (wasLit !== isLit) {
             ctx.markTouched(be);
-            ctx.setBlockProp(be.x, be.y, be.z, "lit", isLit);
+            ctx.setBlockProp(be.x, be.y, be.z, "lit", isLit, true);
         }
         if (invChanged) {
             ctx.markTouched(be);
@@ -702,6 +703,7 @@ export function createBlockEntityManager(deps) {
         isChunkLoaded,
         getWorldRawLoaded,
         setBlockFromWorldTick,
+        setWorldBlock = null,
         setBlockStateProp,
         bookshelfBlockId = 0,
         recipeEngine = null,
@@ -763,14 +765,18 @@ export function createBlockEntityManager(deps) {
 
     const tickCtx = {
         getRaw: getWorldRawLoaded,
-        setBlockProp: (wx, wy, wz, propName, value) => {
+        setBlockProp: (wx, wy, wz, propName, value, notifyNeighbors = false) => {
             const raw = getWorldRawLoaded(wx, wy, wz);
             if (raw <= 0) return false;
             const id = getRawBlockId(raw);
             const meta = getRawLocalState(raw);
             const nextMeta = setBlockStateProp(id, meta, propName, value);
             if (nextMeta === meta) return false;
-            return setBlockFromWorldTick(wx, wy, wz, packRawBlock(id, nextMeta), true);
+            const nextRaw = packRawBlock(id, nextMeta);
+            if (notifyNeighbors && typeof setWorldBlock === "function") {
+                return setWorldBlock(wx, wy, wz, nextRaw, { persist: true });
+            }
+            return setBlockFromWorldTick(wx, wy, wz, nextRaw, true);
         },
         matchSmelting: (inputKey) => {
             if (recipeEngine && typeof recipeEngine.matchSmelting === "function") {
@@ -812,6 +818,7 @@ export function createBlockEntityManager(deps) {
         getEntity: (wx, wy, wz) => get(wx, wy, wz),
         markTouched: (be) => markTouched(be),
         getTickId: () => _managerTickId,
+        isContainerBlocked: (be) => isChestBlocked(be),
         insertItem: (wx, wy, wz, key, count, durability, fromSide, enchantments = null, sourceHopper = null, itemMeta = null) =>
             insertItem(wx, wy, wz, key, count, durability, fromSide, enchantments, sourceHopper, itemMeta),
         extractMatchingItem: (wx, wy, wz, canAcceptFn, fromSide) => extractMatchingItem(wx, wy, wz, canAcceptFn, fromSide),
@@ -840,6 +847,29 @@ export function createBlockEntityManager(deps) {
         const partner = get(px, be.y, pz);
         if (!partner || partner.type !== "minecraft:chest") return null;
         return partner;
+    }
+
+    function isOpaqueCubeAt(wx, wy, wz) {
+        if (wy < 0 || wy >= 256) return false;
+        const raw = getWorldRawLoaded(wx, wy, wz);
+        if (raw <= 0) return false;
+        const id = getRawBlockId(raw);
+        const cfg = getBlockConfiguration(id);
+        if (!cfg) return false;
+        if (cfg.isOpaqueCube === true) return true;
+        return !!(
+            cfg.isSlab === true &&
+            hasBlockStateProp(id, "type") &&
+            getBlockStateProp(id, getRawLocalState(raw), "type") === "double"
+        );
+    }
+
+    function isChestBlocked(be) {
+        if (!be || be.type !== "minecraft:chest") return false;
+        if (isOpaqueCubeAt(be.x, be.y + 1, be.z)) return true;
+        const partner = getLargeChestPartner(be);
+        if (partner && isOpaqueCubeAt(partner.x, partner.y + 1, partner.z)) return true;
+        return false;
     }
 
     function canAcceptInSlots(slots, key, durability = null, enchantments = null, itemMeta = null) {
@@ -934,6 +964,7 @@ export function createBlockEntityManager(deps) {
         }
 
         if (Array.isArray(be.data.slots)) {
+            if (be.type === "minecraft:chest" && isChestBlocked(be)) return -1;
             let wasEmptyHopper = false;
             if (be.type === "minecraft:hopper") {
                 wasEmptyHopper = true;
@@ -1010,6 +1041,7 @@ export function createBlockEntityManager(deps) {
         }
 
         if (Array.isArray(be.data.slots)) {
+            if (be.type === "minecraft:chest" && isChestBlocked(be)) return null;
             const targets = [be];
             if (be.type === "minecraft:chest") {
                 const partner = getLargeChestPartner(be);
@@ -1060,6 +1092,7 @@ export function createBlockEntityManager(deps) {
         if (!be || !be.data) return -1;
 
         if (Array.isArray(be.data.slots)) {
+            if (be.type === "minecraft:chest" && isChestBlocked(be)) return 0;
             const slotLists = [be.data.slots];
             if (be.type === "minecraft:chest") {
                 const partner = getLargeChestPartner(be);

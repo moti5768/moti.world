@@ -8,6 +8,7 @@ import {
 import {
     getCollisionBoxesReadOnly,
     getSelectionBoxesReadOnly,
+    getWireSelectionBoxesReadOnly,
     applyRotationToCollisionBox
 } from '../blocks.js';
 
@@ -89,6 +90,7 @@ export function createPhysicsEngine(deps) {
         getDimension = () => "overworld",
         getJumpRequest,
         setJumpRequest,
+        getWireConnectionMask = null,
         collectExtraCollisionBoxes = null,
         checkExtraAABBCollision = null
     } = deps;
@@ -1271,7 +1273,9 @@ export function createPhysicsEngine(deps) {
     // 3. 統一ゼロGC ボクセルレイキャスト (3D DDA ＋ Slab法)
     // ======================================================
     function rayIntersectVoxelBoxes(ox, oy, oz, dx, dy, dz, bx, by, bz, blockId, metadata, maxDistance, stepNx, stepNy, stepNz, outResult) {
-        const boxes = getSelectionBoxesReadOnly(blockId, metadata);
+        const boxes = (blockId === BLOCK_TYPES.REDSTONE_WIRE && typeof getWireConnectionMask === "function")
+            ? getWireSelectionBoxesReadOnly(getWireConnectionMask(bx, by, bz))
+            : getSelectionBoxesReadOnly(blockId, metadata);
         const len = boxes.length;
         const tMeta = getTransformMeta(blockId, metadata);
 

@@ -646,6 +646,16 @@ export function createBlockInteraction(deps) {
             miningState.swingTimer = 0;
             miningState.particleTimer = 0;
             getLootTableEngine().prefetchBlockLoot(hit.blockId);
+            if (typeof cfg.onAttack === "function") {
+                cfg.onAttack({
+                    x: hit.x,
+                    y: hit.y,
+                    z: hit.z,
+                    blockId: hit.blockId,
+                    state: hit.metadata,
+                    getRaw: _getRawForPlacement
+                });
+            }
         }
 
         const hardness = (typeof cfg.hardness === "number") ? cfg.hardness : 1.0;

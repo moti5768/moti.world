@@ -18,9 +18,14 @@ export const PISTON_FACINGS = ['north', 'east', 'south', 'west', 'up', 'down'];
 export const PISTON_DX = [0, 1, 0, -1, 0, 0];
 export const PISTON_DY = [0, 0, 0, 0, 1, -1];
 export const PISTON_DZ = [-1, 0, 1, 0, 0, 0];
+// Java Edition EnumFacing.values() 順: DOWN, UP, NORTH, SOUTH, WEST, EAST
+const BRANCH_DX = [0, 0, 0, 0, -1, 1];
+const BRANCH_DY = [-1, 1, 0, 0, 0, 0];
+const BRANCH_DZ = [0, 0, -1, 1, 0, 0];
 
 const MAX_PUSH_BLOCKS = 12;
 const PISTON_MOVE_TICKS = 2;
+const MAX_BLOCK_EVENTS_PER_TICK = 65536;
 const SILENT_WRITE = Object.freeze({ notifyNC: false, notifyPP: false, notifyRedstone: false, notifyFluid: false });
 const ACTION_EXTEND = 0;
 const ACTION_CONTRACT = 1;
@@ -35,6 +40,7 @@ let _deps = {
     isHandlingScheduledTicks: null,
     canActivateChunk: null,
     onBreakBlock: null,
+    onMoveEntities: null,
     idToKey: null,
     keyToId: null
 };
@@ -285,12 +291,14 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
         }
 
         // 後ろのブロックから順に登録
+        let addedCount = 0;
         for (let i = backChain.length - 1; i >= 0; i--) {
             const item = backChain[i];
             if (toMoveSet.has(item.key)) continue;
             if (toMove.length >= MAX_PUSH_BLOCKS) return false;
             toMoveSet.add(item.key);
             toMove.push(item);
+            addedCount++;
         }
 
         // 2. 進行方向へ押し出されるブロック列を収集（空きスペースまたは破壊対象に当たるまで）
@@ -304,7 +312,24 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
             const fKey = pistonCoordKey(fx, fy, fz);
             if (fKey === pistonKey) return false;
             if (isOwnHead(fKey)) return true;
-            if (toMoveSet.has(fKey)) return true;
+            if (toMoveSet.has(fKey)) {
+                let hitIdx = -1;
+                for (let i = 0; i < toMove.length; i++) {
+                    if (toMove[i].key === fKey) {
+                        hitIdx = i;
+                        break;
+                    }
+                }
+                if (hitIdx >= 0 && hitIdx < toMove.length - addedCount) {
+                    reorderListAtCollision(addedCount, hitIdx);
+                    for (let l = 0; l <= hitIdx + addedCount && l < toMove.length; l++) {
+                        if (isStickyBlockId(toMove[l].id)) {
+                            if (!addBranchingBlocks(toMove[l])) return false;
+                        }
+                    }
+                }
+                return true;
+            }
             if (isCoordInTransit(fx, fy, fz)) return false;
 
             const fRaw = getRaw(fx, fy, fz);
@@ -324,14 +349,40 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
 
             toMoveSet.add(fKey);
             toMove.push({ x: fx, y: fy, z: fz, raw: fRaw, id: fId, key: fKey });
+            addedCount++;
         }
+    }
+
+    // Java Edition 1.10.2 PistonStructureHelper#reorderListAtCollision 準拠:
+    // 今回追加した手前側の列(offsets個)を衝突先(index)の直前へ移し、逆順適用時に必ず奥側から確定させる
+    function reorderListAtCollision(offsets, index) {
+        if (offsets <= 0 || index < 0) return;
+        const split = toMove.length - offsets;
+        if (index >= split) return;
+        const head = toMove.slice(0, index);
+        const tail = toMove.slice(split);
+        const mid = toMove.slice(index, split);
+        toMove.length = 0;
+        for (let i = 0; i < head.length; i++) toMove.push(head[i]);
+        for (let i = 0; i < tail.length; i++) toMove.push(tail[i]);
+        for (let i = 0; i < mid.length; i++) toMove.push(mid[i]);
     }
 
     function addBranchingBlocks(node) {
         for (let d = 0; d < 6; d++) {
-            const nx = node.x + PISTON_DX[d];
-            const ny = node.y + PISTON_DY[d];
-            const nz = node.z + PISTON_DZ[d];
+            const bdx = BRANCH_DX[d];
+            const bdy = BRANCH_DY[d];
+            const bdz = BRANCH_DZ[d];
+            if (
+                (pushDx !== 0 && bdx !== 0) ||
+                (pushDy !== 0 && bdy !== 0) ||
+                (pushDz !== 0 && bdz !== 0)
+            ) {
+                continue;
+            }
+            const nx = node.x + bdx;
+            const ny = node.y + bdy;
+            const nz = node.z + bdz;
             if (ny < 0 || ny >= WORLD_HEIGHT) continue;
 
             const nKey = pistonCoordKey(nx, ny, nz);
@@ -723,7 +774,7 @@ export const PistonEngine = {
         let readIdx = 0;
         let guard = 0;
 
-        while (readIdx + 5 < _pendingBlockEvents.length && guard < 512) {
+        while (readIdx + 5 < _pendingBlockEvents.length && guard < MAX_BLOCK_EVENTS_PER_TICK) {
             const x = _pendingBlockEvents[readIdx];
             const y = _pendingBlockEvents[readIdx + 1];
             const z = _pendingBlockEvents[readIdx + 2];
@@ -759,6 +810,7 @@ export const PistonEngine = {
     tickMovingBlocks(currentTick) {
         if (_movingBlocks.size === 0) return;
         const getRaw = _deps.getRaw;
+        const onMoveEntities = _deps.onMoveEntities;
         const dueKeys = _dueMovingKeysBuf;
         dueKeys.length = 0;
         for (const mb of _movingBlocks.values()) {
@@ -771,6 +823,11 @@ export const PistonEngine = {
                 dueKeys.push(mb.key);
             } else {
                 mb.progress = Math.min(1.0, mb.progress + 0.5);
+                // Java Edition 1.10.2 TileEntityPiston#update 準拠:
+                // Phase 5 まで生き残った移動中ブロックのみエンティティを押し出す（0-tick 即確定ブロックは押さない）
+                if (!mb.isSourcePiston && typeof onMoveEntities === "function") {
+                    onMoveEntities(mb);
+                }
             }
         }
         // Java Edition 1.10 TileEntityPiston#update 準拠:
@@ -1127,26 +1184,15 @@ export function createPistonEntityPusher(deps) {
         }
     }
 
-    return function pushEntitiesFromPistonAction(action) {
-        if (!action) return;
-        const isExtend = (action.type === "extend");
-        const mdx = isExtend ? action.dx : -action.dx;
-        const mdy = isExtend ? action.dy : -action.dy;
-        const mdz = isExtend ? action.dz : -action.dz;
-        if (mdx === 0 && mdy === 0 && mdz === 0) return;
+    return function pushEntitiesForMovingBlock(mb) {
+        if (!mb || mb.isSourcePiston) return;
+        const dx = mb.dx | 0;
+        const dy = mb.dy | 0;
+        const dz = mb.dz | 0;
+        if (dx === 0 && dy === 0 && dz === 0) return;
 
-        if (Array.isArray(action.movedBlocks)) {
-            for (let i = 0; i < action.movedBlocks.length; i++) {
-                const b = action.movedBlocks[i];
-                if (!b) continue;
-                const bId = getRawBlockId(b.raw);
-                const isSlime = !!(blockConfigFastArray[bId] && blockConfigFastArray[bId].isSlimeBlock === true);
-                pushEntitiesOutOfPistonCell(b.toX, b.toY, b.toZ, mdx, mdy, mdz, isSlime);
-            }
-        }
-
-        if (isExtend) {
-            pushEntitiesOutOfPistonCell(action.x + action.dx, action.y + action.dy, action.z + action.dz, mdx, mdy, mdz);
-        }
+        const bId = getRawBlockId(mb.movedRaw);
+        const isSlime = !mb.isHead && !!(blockConfigFastArray[bId] && blockConfigFastArray[bId].isSlimeBlock === true);
+        pushEntitiesOutOfPistonCell(mb.x, mb.y, mb.z, dx, dy, dz, isSlime);
     };
 }

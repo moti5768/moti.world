@@ -35,13 +35,14 @@ export function createTickScheduler(deps) {
         return !!isChunkKeyLoaded(encodeChunkKey(cx, cz));
     }
 
-    const MAX_TICKS_PER_STEP = 1024;
+    const MAX_TICKS_PER_STEP = 65536;  // Java Edition 1.10.2 WorldServer#tickUpdates 準拠
     const buckets = new Map();         // Map<targetTick, Array<Task>>
     const activeByCoord = new Map();   // Map<coordKey, Array<Task>>（高速キャンセル＆重複抑制用）
     const deferredByChunk = new Map(); // Map<chunkKey, Array<SerializedTask>>（未ロードチャンクの保留Tick）
     const handlers = new Map();        // Map<type, Function(task, currentTick)>
     const taskPool = [];
     let pendingCount = 0;
+    let nextDeferSeq = 0;
 
     function allocTask(x, y, z, targetTick, type, priority, payload, coordKey) {
         if (taskPool.length > 0) {
@@ -76,7 +77,7 @@ export function createTickScheduler(deps) {
                 return;
             }
         }
-        list.push({ x, y, z, delay: delay > 1 ? (delay | 0) : 1, type, priority: priority | 0, payload: payload | 0 });
+        list.push({ x, y, z, delay: delay > 1 ? (delay | 0) : 1, type, priority: priority | 0, payload: payload | 0, seq: nextDeferSeq++ });
     }
 
     function enqueueActiveTask(x, y, z, targetTick, type, priority, payload) {
@@ -207,9 +208,18 @@ export function createTickScheduler(deps) {
                     });
                 }
             }
-            for (const list of deferredByChunk.values()) {
-                for (let i = 0; i < list.length; i++) {
-                    const d = list[i];
+            if (deferredByChunk.size > 0) {
+                const deferredAll = [];
+                for (const list of deferredByChunk.values()) {
+                    for (let i = 0; i < list.length; i++) {
+                        deferredAll.push(list[i]);
+                    }
+                }
+                if (deferredAll.length > 1) {
+                    deferredAll.sort((a, b) => a.seq - b.seq);
+                }
+                for (let i = 0; i < deferredAll.length; i++) {
+                    const d = deferredAll[i];
                     out.push({
                         x: d.x,
                         y: d.y,
@@ -301,23 +311,26 @@ export function createTickScheduler(deps) {
                     }
 
                     if (toRelease.length > 0) {
-                        const releasedLists = [];
+                        const releasedItems = [];
                         for (let i = 0; i < toRelease.length; i++) {
                             const k = toRelease[i];
                             const list = deferredByChunk.get(k);
                             deferredByChunk.delete(k);
-                            if (list) releasedLists.push(list);
-                        }
-                        for (let r = 0; r < releasedLists.length; r++) {
-                            const list = releasedLists[r];
-                            for (let i = 0; i < list.length; i++) {
-                                const item = list[i];
-                                if (item.y < 0 || item.y >= chunkHeight) continue;
-                                if (scheduler.hasScheduled(item.x, item.y, item.z, item.type)) continue;
-                                // delay=1 は今この currentTick で即実行し、PistonEngine の残Tickと 0gt 同期させる
-                                const delay = item.delay > 1 ? (item.delay | 0) : 1;
-                                enqueueActiveTask(item.x, item.y, item.z, currentTick + delay - 1, item.type, item.priority, item.payload);
+                            if (!list) continue;
+                            for (let j = 0; j < list.length; j++) {
+                                releasedItems.push(list[j]);
                             }
+                        }
+                        if (releasedItems.length > 1) {
+                            releasedItems.sort((a, b) => a.seq - b.seq);
+                        }
+                        for (let i = 0; i < releasedItems.length; i++) {
+                            const item = releasedItems[i];
+                            if (item.y < 0 || item.y >= chunkHeight) continue;
+                            if (scheduler.hasScheduled(item.x, item.y, item.z, item.type)) continue;
+                            // delay=1 は今この currentTick で即実行し、PistonEngine の残Tickと 0gt 同期させる
+                            const delay = item.delay > 1 ? (item.delay | 0) : 1;
+                            enqueueActiveTask(item.x, item.y, item.z, currentTick + delay - 1, item.type, item.priority, item.payload);
                         }
                     }
                 }
@@ -383,6 +396,7 @@ export function createTickScheduler(deps) {
             activeByCoord.clear();
             deferredByChunk.clear();
             pendingCount = 0;
+            nextDeferSeq = 0;
         }
     };
 

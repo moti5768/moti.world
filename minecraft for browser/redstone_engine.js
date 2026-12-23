@@ -822,12 +822,12 @@ export function createRedstoneEngine(deps) {
                 return;
             }
             if (role === "comparator") {
-                // モード切替のみ(compare⇔subtract)は本体周囲6マスのみ、出力変化・設置/破壊時は出力先周囲6マスへも通知
+                // モード切替のみ(compare⇔subtract)で出力変化なしは本体周囲6マスのみ、出力変化・設置/破壊時は出力先周囲6マスへも通知
                 const modeOnly = (cId === pId) && (
                     getBlockStateProp(cId, getRawLocalState(curRaw), "mode") !==
                     getBlockStateProp(pId, getRawLocalState(oldRaw), "mode")
                 );
-                if (!modeOnly) {
+                if (!modeOnly || comparatorModeOutputChanged) {
                     const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
                     addTorchesAround(bx + REPEATER_OUT_DX[rot], by, bz + REPEATER_OUT_DZ[rot], false);
                 }
@@ -870,7 +870,9 @@ export function createRedstoneEngine(deps) {
                 pushDevice(x, y, z);
                 return;
             }
-            if (role !== "piston") return;
+            // Java Edition 1.10.2 準拠: パワード/アクティベーターレールもピストンと同じ NC 波動順で即時評価し、
+            // 直接ピストンとレール経由 BUD ピストンの 0-tick BlockEvent 登録順を一致させる
+            if (role !== "piston" && role !== "powered_rail" && role !== "activator_rail") return;
             const k = encodeBlockKey(x, y, z);
             if (visitedSet.has(k)) return;
             visitedSet.add(k);
@@ -995,12 +997,12 @@ export function createRedstoneEngine(deps) {
             }
 
             if (role === "comparator") {
-                // モード切替のみ(compare⇔subtract)は出力先(距離2)へ通知せず、出力変化・設置/破壊時のみ出力先周囲へ通知
+                // モード切替のみ(compare⇔subtract)で出力変化なしは出力先(距離2)へ通知せず、出力変化・設置/破壊時のみ出力先周囲へ通知
                 const modeOnly = (cId === pId) && (
                     getBlockStateProp(cId, getRawLocalState(curRaw), "mode") !==
                     getBlockStateProp(pId, getRawLocalState(oldRaw), "mode")
                 );
-                if (!modeOnly) {
+                if (!modeOnly || comparatorModeOutputChanged) {
                     const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
                     evalDirectionalOutput(REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot]);
                 }
@@ -1071,7 +1073,42 @@ export function createRedstoneEngine(deps) {
             return idx;
         };
 
-        const originCurRaw = getRaw(originX, originY, originZ);
+        let originCurRaw = getRaw(originX, originY, originZ);
+        let comparatorModeOutputChanged = false;
+        // Java Edition 1.10.2 BlockRedstoneComparator#onBlockActivated 準拠:
+        // compare⇔subtract のモード切替時は 2gt 待機せず即座に出力強度・powered を再計算して反映する
+        if (prevRaw > 0 && originCurRaw > 0) {
+            const oId = getRawBlockId(originCurRaw);
+            const pId = getRawBlockId(prevRaw);
+            if (oId === pId && blockConfigFastArray[oId]?.redstoneRole === "comparator") {
+                const oMeta = getRawLocalState(originCurRaw);
+                const pMeta = getRawLocalState(prevRaw);
+                if (getBlockStateProp(oId, oMeta, "mode") !== getBlockStateProp(pId, pMeta, "mode")) {
+                    const rot = getBlockStateRawProp(oId, oMeta, "facing");
+                    const be = typeof ensureBlockEntity === "function"
+                        ? ensureBlockEntity(originX, originY, originZ, "minecraft:comparator")
+                        : (typeof getBlockEntity === "function" ? getBlockEntity(originX, originY, originZ) : null);
+                    const oldOut = (be && be.data)
+                        ? (be.data.outputSignal | 0)
+                        : getComparatorOutputAt(originX, originY, originZ);
+                    const newOut = calculateComparatorOutput(
+                        originX, originY, originZ, rot,
+                        getBlockStateProp(oId, oMeta, "mode") === "subtract"
+                    );
+                    if (be && be.data) be.data.outputSignal = newOut;
+                    const curPowered = !!getBlockStateProp(oId, oMeta, "powered");
+                    const nextPowered = newOut > 0;
+                    if (curPowered !== nextPowered) {
+                        const nextRaw = packRawBlock(oId, setBlockStateProp(oId, oMeta, "powered", nextPowered));
+                        setBlockFromWorldTick(originX, originY, originZ, nextRaw);
+                        originCurRaw = nextRaw;
+                    }
+                    if (oldOut !== newOut || curPowered !== nextPowered) {
+                        comparatorModeOutputChanged = true;
+                    }
+                }
+            }
+        }
         addTorchesForOrigin(originX, originY, originZ, originCurRaw, prevRaw);
 
         for (let i = 0; i < MANHATTAN_DIST3.length; i += 3) {
@@ -1229,7 +1266,7 @@ export function createRedstoneEngine(deps) {
             resolveSingleOrigin(originX, originY, originZ, prevRaw);
             let qHead = 0;
             let guard = 0;
-            while (qHead + 3 < _pendingResolveOrigins.length && guard < 256) {
+            while (qHead + 3 < _pendingResolveOrigins.length && guard < 1024) {
                 resolveSingleOrigin(
                     _pendingResolveOrigins[qHead],
                     _pendingResolveOrigins[qHead + 1],

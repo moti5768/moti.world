@@ -1541,6 +1541,7 @@ const PhysicsEngine = createPhysicsEngine({
     getDimension: () => currentDimension,
     getJumpRequest: () => jumpRequest,
     setJumpRequest: (v) => { jumpRequest = v; },
+    getWireConnectionMask: (x, y, z) => RedstoneEngine.getWireConnectionMask(x, y, z),
     collectExtraCollisionBoxes: (sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, outBuf, startCount, maxCount) =>
         MinecartManager.collectCollisionBoxes(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, outBuf, startCount, maxCount),
     checkExtraAABBCollision: (aabb) => MinecartManager.intersectsAABB(aabb)
@@ -3666,11 +3667,29 @@ const _ncUpdateCtx = {
     scheduleTick: null
 };
 
+// ブロック変化により接続形(none/side/up)が変わり得る周囲ワイヤーの相対座標（真下1 + 水平4 + 段差上下8 = 13点）
+const _WIRE_SHAPE_AFFECTED_DX = [0, -1, 1, 0, 0, -1, 1, 0, 0, -1, 1, 0, 0];
+const _WIRE_SHAPE_AFFECTED_DY = [-1, 0, 0, 0, 0, -1, -1, -1, -1, 1, 1, 1, 1];
+const _WIRE_SHAPE_AFFECTED_DZ = [0, 0, 0, -1, 1, 0, 0, -1, 1, 0, 0, -1, 1];
+
+let _wireMaskOvX = 0;
+let _wireMaskOvY = -1;
+let _wireMaskOvZ = 0;
+let _wireMaskOvRaw = 0;
+
+function _getRawForWireMaskDiff(qx, qy, qz) {
+    if (qx === _wireMaskOvX && qy === _wireMaskOvY && qz === _wireMaskOvZ) {
+        return _wireMaskOvRaw;
+    }
+    const r = _getWorldRawStable(qx, qy, qz);
+    return r < 0 ? 0 : r;
+}
+
 /**
  * PP アップデート（Post-Placement / BlockState 変化通知）
  * (fx, fy, fz) の BlockState が oldRaw -> newRaw へ変わったことを周囲6隣接へ通知する（オブザーバー等用）
  */
-function notifyNeighborsPP(fx, fy, fz, oldRaw, newRaw) {
+function notifyNeighborsPP(fx, fy, fz, oldRaw, newRaw, checkAdjacentWireShapes = true) {
     if (oldRaw === newRaw || _blockUpdateDepth >= MAX_BLOCK_UPDATE_DEPTH) return;
     _blockUpdateDepth++;
     try {
@@ -3709,6 +3728,49 @@ function notifyNeighborsPP(fx, fy, fz, oldRaw, newRaw) {
                 TickScheduler.schedule(nx, ny, nz, delay, type, priority, payload);
             };
             nCfg.onShapeUpdate(_ppUpdateCtx);
+        }
+
+        // 無通電ワイヤーの接続形(水平/段差上り/下り)変化を検出し、監視中のオブザーバーへ PP 更新を届ける
+        const wireId = BLOCK_TYPES.REDSTONE_WIRE;
+        if (checkAdjacentWireShapes && wireId) {
+            const oldMasked = (oldRaw === B36_PP_MARKER) ? 0 : (oldRaw & 0xFFFF);
+            const newMasked = (newRaw === B36_PP_MARKER) ? 0 : (newRaw & 0xFFFF);
+            if (oldMasked !== newMasked) {
+                const oldId = getRawBlockId(oldMasked);
+                const newId = getRawBlockId(newMasked);
+                // ワイヤー自身の電力値のみの変化では周辺ワイヤーの接続形は変わらないためスキップ
+                if (!(oldId === wireId && newId === wireId)) {
+                    for (let i = 0; i < 13; i++) {
+                        const wx = fx + _WIRE_SHAPE_AFFECTED_DX[i];
+                        const wy = fy + _WIRE_SHAPE_AFFECTED_DY[i];
+                        const wz = fz + _WIRE_SHAPE_AFFECTED_DZ[i];
+                        if (wy < 0 || wy >= CHUNK_HEIGHT || PistonEngine.isCoordInTransit(wx, wy, wz)) continue;
+
+                        const wRaw = _getWorldRawLoaded(wx, wy, wz);
+                        if (wRaw <= 0 || getRawBlockId(wRaw) !== wireId) continue;
+
+                        _wireMaskOvX = fx;
+                        _wireMaskOvY = fy;
+                        _wireMaskOvZ = fz;
+                        _wireMaskOvRaw = oldMasked;
+                        const oldMask = RedstoneEngine.getWireConnectionMask(wx, wy, wz, _getRawForWireMaskDiff);
+
+                        _wireMaskOvRaw = newMasked;
+                        const newMask = RedstoneEngine.getWireConnectionMask(wx, wy, wz, _getRawForWireMaskDiff);
+                        _wireMaskOvY = -1;
+
+                        if (oldMask !== newMask) {
+                            requestBlockSectionUpdate(wx, wy, wz);
+                            notifyNeighborsPP(
+                                wx, wy, wz,
+                                wRaw | (oldMask << 16),
+                                wRaw | (newMask << 16),
+                                false
+                            );
+                        }
+                    }
+                }
+            }
         }
     } finally {
         _blockUpdateDepth--;
@@ -4532,7 +4594,8 @@ const WorldOverlays = createWorldOverlays({
     blockTypes: BLOCK_TYPES,
     blockConfigFastArray: _blockConfigFastArray,
     getBlockName: (id) => BLOCK_NAMES[id] || "Unknown",
-    getTargetBlockByDDA
+    getTargetBlockByDDA,
+    getWireConnectionMask: (x, y, z) => RedstoneEngine.getWireConnectionMask(x, y, z)
 });
 
 // BlockInteraction 初期化時の巻き上げ参照を維持するため関数宣言のまま委譲
@@ -4628,6 +4691,7 @@ const DebugHud = createDebugHud({
     },
     getWorldTickCount: () => worldTickCount,
     getTargetHit: () => WorldOverlays.getTargetHit(),
+    getWireConnectionMask: (x, y, z) => RedstoneEngine.getWireConnectionMask(x, y, z),
     getRenderer: () => renderer
 });
 const initDebugGlInfo = DebugHud.initGlInfo;
@@ -5190,6 +5254,7 @@ const BlockEntityManager = createBlockEntityManager({
     isChunkLoaded: (cx, cz) => loadedChunks.has(encodeChunkKey(cx, cz)),
     getWorldRawLoaded: _getWorldRawLoaded,
     setBlockFromWorldTick,
+    setWorldBlock,
     setBlockStateProp,
     bookshelfBlockId: BLOCK_TYPES.BOOKSHELF || 0,
     recipeEngine: RecipeEngine,
@@ -5277,7 +5342,7 @@ const PistonAnimator = createPistonAnimator({
     blockTypes: BLOCK_TYPES
 });
 
-const pushEntitiesFromPistonAction = createPistonEntityPusher({
+const pushEntitiesForMovingBlock = createPistonEntityPusher({
     blockConfigFastArray: _blockConfigFastArray,
     getWorldBlockIdLoaded: _getWorldBlockIdLoaded,
     getPlayer: () => player,
@@ -5291,7 +5356,6 @@ const pushEntitiesFromPistonAction = createPistonEntityPusher({
 
 registerPistonAnimator((action) => {
     PistonAnimator.onPistonAction(action);
-    pushEntitiesFromPistonAction(action);
     if (action) {
         SoundEngine.play(
             action.type === "extend" ? "block.piston.extend" : "block.piston.contract",
@@ -5403,6 +5467,13 @@ const RedstoneEngine = createRedstoneEngine({
         if (BLOCK_TYPES.CAULDRON && bid === BLOCK_TYPES.CAULDRON) {
             return getBlockStateProp(bid, getRawLocalState(raw), "level") | 0;
         }
+        if (BLOCK_TYPES.END_PORTAL_FRAME && bid === BLOCK_TYPES.END_PORTAL_FRAME) {
+            const meta = getRawLocalState(raw);
+            if (hasBlockStateProp(bid, "eye")) {
+                return getBlockStateProp(bid, meta, "eye") ? 15 : 0;
+            }
+            return 0;
+        }
         if (BLOCK_TYPES.DETECTOR_RAIL && bid === BLOCK_TYPES.DETECTOR_RAIL) {
             return MinecartManager.getContainerComparatorSignalInBox(wx + 0.1, wy, wz + 0.1, wx + 0.9, wy + 0.8, wz + 0.9);
         }
@@ -5432,6 +5503,7 @@ PistonEngine.init({
     getCurrentTick: () => worldTickCount,
     isHandlingScheduledTicks: () => isHandlingScheduledTicks,
     canActivateChunk: canActivateChunkForSim,
+    onMoveEntities: pushEntitiesForMovingBlock,
     idToKey,
     keyToId,
     onBreakBlock: (wx, wy, wz, raw) => {
@@ -6636,22 +6708,16 @@ function triggerEntityStepAt(x, y, z) {
 }
 
 /**
- * プレイヤー＋全モブの足元と重なるブロックの onEntityStep フックを実行（感圧板・ボタン等）
- * ※自然生成チャンクには感圧板・ボタンが存在しないため、未編集チャンクは O(1) で即スキップ
+ * プレイヤー＋全モブの足元と重なるブロックの onEntityStep フックを実行（感圧板・トリップワイヤー・木のボタン等）
  */
 function processEntityBlockSteps() {
-    const modKeys = ChunkSaveManager.playerModifiedKeys;
-    if (modKeys.size === 0) return;
-
     if (player) {
         const aabb = getPlayerAABB(player.position);
         const ix0 = Math.floor(aabb.min.x) | 0, ix1 = Math.floor(aabb.max.x) | 0;
         const iy0 = Math.floor(aabb.min.y) | 0, iy1 = Math.floor(aabb.max.y) | 0;
         const iz0 = Math.floor(aabb.min.z) | 0, iz1 = Math.floor(aabb.max.z) | 0;
         for (let x = ix0; x <= ix1; x++) {
-            const cx = x >> 4;
             for (let z = iz0; z <= iz1; z++) {
-                if (!modKeys.has(encodeChunkKey(cx, z >> 4))) continue;
                 for (let y = iy0; y <= iy1; y++) {
                     triggerEntityStepAt(x, y, z);
                 }
@@ -6663,7 +6729,6 @@ function processEntityBlockSteps() {
     for (let i = 0; i < ents.length; i++) {
         const e = ents[i];
         const ex = Math.floor(e.x), ez = Math.floor(e.z);
-        if (!modKeys.has(encodeChunkKey(ex >> 4, ez >> 4))) continue;
         const ey0 = Math.floor(e.y);
         const ey1 = Math.floor(e.y + Math.max(0.1, (e.def?.height || 1.0) - 0.05));
         for (let ey = ey0; ey <= ey1; ey++) {
@@ -6674,17 +6739,13 @@ function processEntityBlockSteps() {
     const droppedItems = ItemEntityManager.items;
     for (let i = 0; i < droppedItems.length; i++) {
         const it = droppedItems[i];
-        const ix = Math.floor(it.x), iz = Math.floor(it.z);
-        if (!modKeys.has(encodeChunkKey(ix >> 4, iz >> 4))) continue;
-        triggerEntityStepAt(ix, Math.floor(it.y), iz);
+        triggerEntityStepAt(Math.floor(it.x), Math.floor(it.y), Math.floor(it.z));
     }
 
     const arrows = EntityManager.projectiles;
     for (let i = 0; i < arrows.length; i++) {
         const pr = arrows[i];
-        const ax = Math.floor(pr.x), az = Math.floor(pr.z);
-        if (!modKeys.has(encodeChunkKey(ax >> 4, az >> 4))) continue;
-        const ay = Math.floor(pr.y);
+        const ax = Math.floor(pr.x), ay = Math.floor(pr.y), az = Math.floor(pr.z);
         triggerArrowButtonAt(ax, ay, az);
         triggerEntityStepAt(ax, ay, az);
         triggerEntityStepAt(ax, ay + 1, az);
@@ -6693,9 +6754,7 @@ function processEntityBlockSteps() {
     const carts = MinecartManager.carts;
     for (let i = 0; i < carts.length; i++) {
         const c = carts[i];
-        const cx = Math.floor(c.x), cz = Math.floor(c.z);
-        if (!modKeys.has(encodeChunkKey(cx >> 4, cz >> 4))) continue;
-        triggerEntityStepAt(cx, Math.floor(c.y), cz);
+        triggerEntityStepAt(Math.floor(c.x), Math.floor(c.y), Math.floor(c.z));
     }
 }
 

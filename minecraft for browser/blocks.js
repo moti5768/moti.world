@@ -10,6 +10,7 @@ import {
 } from './blockstate.js';
 import {
     createBox, registerCollisionPreset, registerSelectionPreset,
+    getWireSelectionBoxesReadOnly,
     getCollisionBoxesReadOnly, getCollisionBoxes,
     applyRotationToCollisionBox, getCustomGeometryMatrix,
     getLogRotationMatrixReadOnly, getLogRotationMatrix,
@@ -51,6 +52,7 @@ export {
     getTransformMeta, getBlockLightEmissionForState, getCompiledStateVariant,
     getRawBlockId, getRawLocalState, packRawBlock, getBlockStateCount, getGlobalStatePaletteStats,
     createBox, registerCollisionPreset, registerSelectionPreset,
+    getWireSelectionBoxesReadOnly,
     getCollisionBoxesReadOnly, getCollisionBoxes,
     applyRotationToCollisionBox, getCustomGeometryMatrix,
     getLogRotationMatrixReadOnly, getLogRotationMatrix,

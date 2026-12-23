@@ -331,7 +331,7 @@ defineBlocks({
         redstoneDevice: true,
         redstoneConductive: true,
         redstoneConnectsWire: false,
-        pistonPushReaction: "normal",
+        pistonPushReaction: "block",
         properties: {
             note: { min: 0, max: 24, default: 0 },
             powered: false
@@ -348,6 +348,10 @@ defineBlocks({
             if (engine && typeof engine.evaluateDevice === "function") {
                 engine.evaluateDevice(x, y, z);
             }
+        },
+        onAttack: ({ x, y, z, blockId, state, getRaw }) => {
+            const note = getBlockStateProp(blockId, state, "note") | 0;
+            playNoteBlockSoundAt(x, y, z, note, getRaw);
         },
         onInteract: ({ x, y, z, blockId, state, getRaw }) => {
             const nextNote = ((getBlockStateProp(blockId, state, "note") | 0) + 1) % 25;

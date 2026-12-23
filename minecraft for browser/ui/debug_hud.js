@@ -73,6 +73,7 @@ export function createDebugHud(deps) {
         getEntityStats,
         getWorldTickCount,
         getTargetHit,
+        getWireConnectionMask = null,
         getRenderer
     } = deps;
 
@@ -251,20 +252,39 @@ export function createDebugHud(deps) {
         if (targetHit) {
             rightLines.push("");
             rightLines.push(escapeDebugHtml(`minecraft:${targetHit.regName}`));
+            const propEntries = [];
             const rawState = targetHit.stateStr || "";
             if (rawState.startsWith("[") && rawState.endsWith("]")) {
                 const pairs = rawState.slice(1, -1).split(",");
                 for (let i = 0; i < pairs.length; i++) {
                     const eqIdx = pairs[i].indexOf("=");
                     if (eqIdx <= 0) continue;
-                    const k = pairs[i].slice(0, eqIdx).trim();
-                    const v = pairs[i].slice(eqIdx + 1).trim();
-                    let valHtml;
-                    if (v === "true") valHtml = '<span style="color:#55ff55;">true</span>';
-                    else if (v === "false") valHtml = '<span style="color:#ff5555;">false</span>';
-                    else valHtml = escapeDebugHtml(v);
-                    rightLines.push(`${escapeDebugHtml(k)}: ${valHtml}`);
+                    propEntries.push([pairs[i].slice(0, eqIdx).trim(), pairs[i].slice(eqIdx + 1).trim()]);
                 }
+            }
+            // Java Edition 1.10.2 BlockRedstoneWire#getActualState 準拠:
+            // 保存値は power のみとし、F3 表示時に east/north/south/west (none/side/up) を動的補完する
+            if (targetHit.regName === "redstone_wire" && typeof getWireConnectionMask === "function") {
+                const mask = getWireConnectionMask(targetHit.x, targetHit.y, targetHit.z);
+                const dirFromMask = (bit) => {
+                    if ((mask & (1 << (bit + 4))) !== 0) return "up";
+                    if ((mask & (1 << bit)) !== 0) return "side";
+                    return "none";
+                };
+                propEntries.push(["east", dirFromMask(1)]);
+                propEntries.push(["north", dirFromMask(3)]);
+                propEntries.push(["south", dirFromMask(2)]);
+                propEntries.push(["west", dirFromMask(0)]);
+                propEntries.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+            }
+            for (let i = 0; i < propEntries.length; i++) {
+                const k = propEntries[i][0];
+                const v = propEntries[i][1];
+                let valHtml;
+                if (v === "true") valHtml = '<span style="color:#55ff55;">true</span>';
+                else if (v === "false") valHtml = '<span style="color:#ff5555;">false</span>';
+                else valHtml = escapeDebugHtml(v);
+                rightLines.push(`${escapeDebugHtml(k)}: ${valHtml}`);
             }
         }
 

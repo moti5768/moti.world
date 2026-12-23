@@ -175,14 +175,29 @@ export function doorBlock(name, fallbackTexture, { hardness = 3.0, canHandOpen =
 
         onInteract: canHandOpen
             ? ({ x, y, z, blockId, state, getRaw, setBlock }) => {
+                const isLower = getBlockStateProp(blockId, state, "half") === "lower";
+                const lowerY = isLower ? y : (y - 1);
+                const upperY = lowerY + 1;
                 const nextOpen = !getBlockStateProp(blockId, state, "open");
-                const otherY = (getBlockStateProp(blockId, state, "half") === "lower") ? (y + 1) : (y - 1);
-                const otherRaw = getRaw(x, otherY, z);
-                if (otherRaw > 0 && getRawBlockId(otherRaw) === blockId) {
-                    const nextOther = setBlockStateProp(blockId, getRawLocalState(otherRaw), "open", nextOpen);
-                    setBlock(x, otherY, z, packRawBlock(blockId, nextOther), { notifyNC: false, notifyRedstone: false });
+                const flag10Opts = { notifyNC: false, notifyPP: true, notifyRedstone: false, notifyFluid: false };
+
+                // Java Edition 1.10.2 BlockDoor#onBlockActivated (フラグ10) 準拠:
+                // 上下とも NC 更新は飛ばさず、PP 更新(オブザーバー検知)と下半分での単一開閉音のみ発火させる
+                if (lowerY >= 0 && lowerY < WORLD_HEIGHT) {
+                    const lowerRaw = getRaw(x, lowerY, z);
+                    if (lowerRaw > 0 && getRawBlockId(lowerRaw) === blockId) {
+                        const nextLower = setBlockStateProp(blockId, getRawLocalState(lowerRaw), "open", nextOpen);
+                        setBlock(x, lowerY, z, packRawBlock(blockId, nextLower), flag10Opts);
+                    }
                 }
-                return setBlockStateProp(blockId, state, "open", nextOpen);
+                if (upperY >= 0 && upperY < WORLD_HEIGHT) {
+                    const upperRaw = getRaw(x, upperY, z);
+                    if (upperRaw > 0 && getRawBlockId(upperRaw) === blockId) {
+                        const nextUpper = setBlockStateProp(blockId, getRawLocalState(upperRaw), "open", nextOpen);
+                        setBlock(x, upperY, z, packRawBlock(blockId, nextUpper), flag10Opts);
+                    }
+                }
+                return "consumed";
             }
             : null,
 
