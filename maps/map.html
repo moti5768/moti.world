@@ -60,11 +60,11 @@
         <div>🕒 最終更新 <time id="lastAge">---</time></div>
       </div>
       <div class="row medium address-row bold">
-        <span style="color: blue;">
+        <span class="addr-current">
           現在地住所:
           <span id="currentAddress">---</span>
         </span>
-        <span style="color: red;">
+        <span class="addr-dest">
           目的地住所:
           <span id="destAddress">---</span>
         </span>
@@ -86,12 +86,11 @@
       </div>
 
       <div class="controls">
-        <button id="stopBtn" class="danger" onclick="btn_toggle()">観測停止</button>
-        <button id="restartBtn" class="btn-pointer-none" onclick="btn_toggle()">再開</button>
+        <button id="stopBtn" class="danger">観測停止</button>
+        <button id="restartBtn" class="btn-pointer-none">再開</button>
         <button id="centerToggle" class="secondary">自動追尾: ON</button>
         <button id="exportJsonBtn" class="warning">JSON保存</button>
-        <button style="background-color: green;"
-          onclick="if (confirm('再読み込みすると一部のデータ（ナビ中の情報など）が失われます。\nよろしいですか？')) { window.location.reload(); }">
+        <button id="reloadBtn" class="success">
           ページ<br>再読み込み
         </button>
         <button id="clearBtn" class="secondary">ログ<br>経路クリア</button>
