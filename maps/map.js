@@ -30,6 +30,9 @@ const centerToggle = document.getElementById('centerToggle');
 const stopBtn = document.getElementById('stopBtn');
 const restartBtn = document.getElementById('restartBtn');
 const reloadBtn = document.getElementById('reloadBtn');
+const searchForm = document.getElementById('searchForm');
+const searchInput = document.getElementById('searchInput');
+const searchResults = document.getElementById('searchResults');
 
 const elLat = document.getElementById('lat');
 const elLng = document.getElementById('lng');
@@ -65,9 +68,10 @@ log.classList.add('collapsed');
 logtoggle();
 
 // ===== マップ・トラッキング初期化 =====
-let map, marker, watchId = null, pathSegments = [], polylines = [], logData = [];
+let map, marker, accuracyCircle = null, watchId = null, pathSegments = [], polylines = [], logData = [];
 let lastFetchTime = 0, lastPosTime = 0, follow = true, lastOrientation = null;
 const LS_KEYS = { PATH: 'hp_map_path_v3', LOG: 'hp_map_log_v3' }; // 旧localStorageからの移行用
+const PREF_KEYS = { DARK: 'hp_map_pref_dark', BASE: 'hp_map_pref_base' };
 const IDB_CONFIG = {
     DB_NAME: 'MapRouteTrackerDB',
     DB_VERSION: 1,
@@ -132,46 +136,58 @@ async function initMap() {
         attribution: 'Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community'
     });
 
-    // 初期表示は標準OSM
-    osmLayer.addTo(map);
+    const baseLayers = { "標準": osmLayer, "地形": terrainLayer, "衛星": satelliteLayer };
+    let currentBase = "標準";
+    let darkMode = false;
+    try {
+        const savedBase = localStorage.getItem(PREF_KEYS.BASE);
+        if (savedBase && baseLayers[savedBase]) currentBase = savedBase;
+        darkMode = localStorage.getItem(PREF_KEYS.DARK) === '1';
+    } catch { }
+
+    // 保存されたベースレイヤーを初期表示
+    baseLayers[currentBase].addTo(map);
 
     // レイヤー切替コントロール追加（右上）
-    L.control.layers(
-        { "標準": osmLayer, "地形": terrainLayer, "衛星": satelliteLayer },
-        null,
-        { position: 'topright' }
-    ).addTo(map);
+    L.control.layers(baseLayers, null, { position: 'topright' }).addTo(map);
 
-    // ===== ダークモード制御（APIキー不要・タイル層のみフィルタ適用） =====
+    // ===== コントロール =====
+    L.control.zoom({ position: 'topleft' }).addTo(map);
+    L.control.attribution({ position: 'bottomleft' }).addTo(map);
+
+    // ===== ダークモード制御（設定の自動保存＆復元対応） =====
     const darkModeToggle = document.getElementById("darkModeToggle");
     const mapContainerEl = document.getElementById("map");
-    let darkMode = false;
-    let currentBase = "標準"; // 現在のベースレイヤー名
 
     function applyMapTheme() {
         mapContainerEl.classList.toggle("dark-tiles-standard", darkMode && currentBase === "標準");
         mapContainerEl.classList.toggle("dark-tiles-dim", darkMode && currentBase !== "標準");
     }
 
-    // ベースレイヤー変更時は必ず適用
+    function applyDarkModeUI() {
+        document.body.classList.toggle("dark-mode", darkMode);
+        if (darkModeToggle) {
+            darkModeToggle.textContent = darkMode ? "☀ ライト" : "🌙 ダーク";
+        }
+        applyMapTheme();
+    }
+
+    // 初期テーマを適用
+    applyDarkModeUI();
+
+    // ベースレイヤー変更時は適用＋保存
     map.on("baselayerchange", (e) => {
         currentBase = e.name;
         applyMapTheme();
+        try { localStorage.setItem(PREF_KEYS.BASE, currentBase); } catch { }
     });
 
     // ダークモードトグル
     darkModeToggle?.addEventListener("click", () => {
         darkMode = !darkMode;
-        document.body.classList.toggle("dark-mode", darkMode);
-        document.querySelector('.leaflet-control-zoom')?.classList.toggle("dark-mode", darkMode);
-        document.querySelector('.leaflet-control-layers-toggle')?.classList.toggle("dark-mode", darkMode);
-        darkModeToggle.textContent = darkMode ? "ライトモード" : "ダークモード";
-        applyMapTheme();
+        applyDarkModeUI();
+        try { localStorage.setItem(PREF_KEYS.DARK, darkMode ? '1' : '0'); } catch { }
     });
-
-    // ===== コントロール =====
-    L.control.zoom({ position: 'topleft' }).addTo(map);
-    L.control.attribution({ position: 'bottomleft' }).addTo(map);
 
     // ===== ドラッグ・ズーム開始時にユーザー操作フラグを立てる =====
     map.on('dragstart zoomstart', () => {
@@ -466,12 +482,66 @@ function safeSaveLocal() {
     }, SAVE_DEBOUNCE_MS);
 }
 
-// バックグラウンド移行・ページ離脱時に即時保存（モバイルSafari対応）
+// ===== 画面スリープ防止（Wake Lock API） =====
+const wakeLockBtn = document.getElementById('wakeLockBtn');
+let wakeLockSentinel = null;
+let wakeLockDesired = false;
+
+function updateWakeLockBtn() {
+    if (!wakeLockBtn) return;
+    if (!('wakeLock' in navigator)) {
+        wakeLockBtn.textContent = '🔆 点灯:非対応';
+        wakeLockBtn.classList.add('btn-pointer-none');
+        return;
+    }
+    wakeLockBtn.textContent = wakeLockDesired ? '🔆 点灯:ON' : '🔆 点灯:OFF';
+    wakeLockBtn.classList.toggle('is-active', wakeLockDesired);
+}
+
+async function requestWakeLock() {
+    if (!('wakeLock' in navigator) || document.hidden) return;
+    try {
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel.addEventListener('release', () => {
+            wakeLockSentinel = null;
+            if (!wakeLockDesired) updateWakeLockBtn();
+        });
+    } catch (err) {
+        console.warn('Wake Lock取得失敗:', err);
+        wakeLockDesired = false;
+        updateWakeLockBtn();
+    }
+}
+
+async function releaseWakeLock() {
+    if (wakeLockSentinel) {
+        try { await wakeLockSentinel.release(); } catch { }
+        wakeLockSentinel = null;
+    }
+}
+
+wakeLockBtn?.addEventListener('click', async () => {
+    wakeLockDesired = !wakeLockDesired;
+    updateWakeLockBtn();
+    if (wakeLockDesired) {
+        await requestWakeLock();
+    } else {
+        await releaseWakeLock();
+    }
+});
+updateWakeLockBtn();
+
+// バックグラウンド移行・ページ離脱時に即時保存／復帰時にWake Lock自動再取得
 document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
         if (saveTimer || hasPendingSave) flushSaveNow();
-    } else if (!log.classList.contains('collapsed') && logRenderDirty) {
-        renderLogList();
+    } else {
+        if (!log.classList.contains('collapsed') && logRenderDirty) {
+            renderLogList();
+        }
+        if (wakeLockDesired && !wakeLockSentinel) {
+            requestWakeLock();
+        }
     }
 });
 
@@ -607,8 +677,37 @@ function setNavModeState(nextNavMode) {
     }
 }
 
-// ===== マーカー更新（進行方向矢印＆パルス＋バックグラウンド省電力版）=====
-function updateMarker(lat, lng, heading, accColor, speed, animate = true) {
+function updateAccuracyCircle(lat, lng, accuracy, color) {
+    if (!map || lat == null || lng == null || !Number.isFinite(accuracy) || accuracy <= 0) {
+        if (accuracyCircle && map) {
+            map.removeLayer(accuracyCircle);
+            accuracyCircle = null;
+        }
+        return;
+    }
+    const radius = Math.min(Math.max(accuracy, 2), 500);
+    if (!accuracyCircle) {
+        accuracyCircle = L.circle([lat, lng], {
+            radius,
+            color,
+            weight: 1,
+            opacity: 0.45,
+            fillColor: color,
+            fillOpacity: 0.12,
+            interactive: false
+        }).addTo(map);
+    } else {
+        accuracyCircle.setLatLng([lat, lng]);
+        accuracyCircle.setRadius(radius);
+        if (accuracyCircle._lastColor !== color) {
+            accuracyCircle.setStyle({ color, fillColor: color });
+        }
+    }
+    accuracyCircle._lastColor = color;
+}
+
+// ===== マーカー更新（進行方向矢印＆パルス＋精度円＋バックグラウンド省電力版）=====
+function updateMarker(lat, lng, heading, accColor, speed, animate = true, accuracy = null) {
     if (lat == null || lng == null) {
         if (marker) {
             if (marker._animId) {
@@ -618,7 +717,12 @@ function updateMarker(lat, lng, heading, accColor, speed, animate = true) {
             map.removeLayer(marker);
             marker = null;
         }
+        updateAccuracyCircle(null, null, 0, accColor);
         return;
+    }
+
+    if (Number.isFinite(accuracy) && accuracy > 0) {
+        updateAccuracyCircle(lat, lng, accuracy, accColor);
     }
 
     const speedKmh = (Number.isFinite(speed) ? speed : 0) * 3.6;
@@ -1416,8 +1520,8 @@ async function handlePosition(pos) {
     elHeading.textContent = directionName(heading);
     elAcc.style.color = accColor;
 
-    // マーカー更新（初回・移動確定・色変更時）
-    updateMarker(displayPos[0], displayPos[1], heading, accColor, currentSpeed, !isWarp);
+    // マーカー・精度円更新（初回・移動確定・色変更時）
+    updateMarker(displayPos[0], displayPos[1], heading, accColor, currentSpeed, !isWarp, acc);
 
     // 自動追尾（タブ非表示中は描画移動をスキップして省電力）
     if (movedConfirmed && follow && map && !userInteracting && !document.hidden) {
@@ -1791,7 +1895,7 @@ function startTracking() {
 setInterval(() => {
     if (document.hidden) return;
     if (lastPosTime) {
-        const deltaSec = Math.floor((now() - lastPosTime) / 1000);
+        const deltaSec = Math.max(0, Math.floor((now() - lastPosTime) / 1000));
         const h = Math.floor(deltaSec / 3600), m = Math.floor((deltaSec % 3600) / 60), s = deltaSec % 60;
         let text = '';
         if (h > 0) text += `${h}時間`;
@@ -2123,6 +2227,8 @@ async function cancelNavigation() {
             }
         });
 
+        clearSearchMarker();
+
         // --- 状態リセット ---
         setNavModeState(false);
         navActive = false;
@@ -2159,11 +2265,21 @@ async function cancelNavigation() {
 
 // ===== 操作ボタン =====
 stopBtn.addEventListener('click', () => {
+    if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+    }
     if (watchId) {
         navigator.geolocation.clearWatch(watchId);
         watchId = null;
-        smoothBuffer = [];
     }
+    smoothBuffer = [];
+    speedWindow = [];
+    smoothedSpeedMs = null;
+    currentSpeed = 0;
+    isMoving = false;
+    pendingMovePoint = null;
+    elSpeed.textContent = '0.0 km/h';
     btn_toggle();
 });
 
@@ -2578,6 +2694,205 @@ async function updateCenterLocation() {
         currentCenterController = null;
     }
 }
+
+// ===== 目的地検索（Nominatim Search API・キャッシュ＆ワンタップナビ対応） =====
+const SEARCH_CACHE = new Map();
+let searchController = null;
+let searchMarker = null;
+
+function clearSearchMarker() {
+    if (searchMarker && map) {
+        try { map.removeLayer(searchMarker); } catch { }
+    }
+    searchMarker = null;
+}
+
+function hideSearchResults() {
+    if (!searchResults) return;
+    searchResults.hidden = true;
+    searchResults.replaceChildren();
+}
+
+function showSearchStatus(message) {
+    if (!searchResults) return;
+    const div = document.createElement('div');
+    div.className = 'search-status';
+    div.textContent = message;
+    searchResults.replaceChildren(div);
+    searchResults.hidden = false;
+}
+
+function focusSearchPlace(lat, lng, title) {
+    if (!map) return;
+    clearSearchMarker();
+    setFollowState(false);
+    programMoving = true;
+    map.flyTo([lat, lng], 16, { animate: true, duration: 1.0 });
+    map.once('moveend', () => { programMoving = false; });
+
+    const size = 18;
+    searchMarker = L.marker([lat, lng], {
+        icon: L.divIcon({
+            className: 'custom-marker search-marker',
+            html: `<div style="width:${size}px;height:${size}px;background:#f57c00;border:2px solid #fff;border-radius:50%;box-shadow:0 2px 6px rgba(0,0,0,0.4);"></div>`,
+            iconSize: [size, size],
+            iconAnchor: [size / 2, size / 2]
+        })
+    }).addTo(map);
+    searchMarker.on('click', (e) => showMarkerLabelLeaflet(e, title));
+}
+
+async function startNavToSearchPlace(lat, lng, displayName) {
+    hideSearchResults();
+    clearSearchMarker();
+    if (!marker) {
+        alert("現在地を取得中です。位置が確定してからもう一度お試しください。");
+        return;
+    }
+    const start = marker.getLatLng();
+    const dest = L.latLng(lat, lng);
+    currentDestination = dest;
+    userSelectedRoute = false;
+    resetEtaState();
+    await generateNavigationRoute(start, dest, animatedPolylines);
+    if (displayName && elDestAddr) {
+        elDestAddr.textContent = displayName;
+    }
+}
+
+function renderSearchCandidates(items) {
+    if (!searchResults) return;
+    if (!items.length) {
+        showSearchStatus('該当する場所が見つかりませんでした');
+        return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const item of items) {
+        const lat = parseFloat(item.lat);
+        const lng = parseFloat(item.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+        const name = item.name || item.display_name?.split(',')[0] || '名称なし';
+        const fullAddr = item.display_name || '';
+
+        const row = document.createElement('div');
+        row.className = 'search-item';
+
+        const info = document.createElement('div');
+        info.className = 'search-item-info';
+
+        const nameEl = document.createElement('div');
+        nameEl.className = 'search-item-name';
+        nameEl.textContent = name;
+
+        const subEl = document.createElement('div');
+        subEl.className = 'search-item-sub';
+        subEl.textContent = fullAddr;
+
+        info.append(nameEl, subEl);
+        info.addEventListener('click', () => {
+            focusSearchPlace(lat, lng, name);
+            hideSearchResults();
+        });
+
+        const navBtn = document.createElement('button');
+        navBtn.type = 'button';
+        navBtn.className = 'search-item-nav';
+        navBtn.textContent = 'ナビ';
+        navBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            startNavToSearchPlace(lat, lng, name);
+        });
+
+        row.append(info, navBtn);
+        fragment.appendChild(row);
+    }
+
+    searchResults.replaceChildren(fragment);
+    searchResults.hidden = false;
+}
+
+async function searchPlaces(query) {
+    const trimmed = query.trim();
+    if (!trimmed) {
+        hideSearchResults();
+        return;
+    }
+
+    if (SEARCH_CACHE.has(trimmed)) {
+        renderSearchCandidates(SEARCH_CACHE.get(trimmed));
+        return;
+    }
+
+    if (!navigator.onLine) {
+        showSearchStatus('オフラインのため検索できません');
+        return;
+    }
+
+    showSearchStatus('検索中...');
+
+    // Nominatim レート制限遵守（直前のリクエストから1.5秒空ける）
+    const elapsed = Date.now() - lastFetchTime;
+    if (elapsed < 1500) {
+        await new Promise(r => setTimeout(r, 1500 - elapsed));
+    }
+
+    searchController?.abort();
+    searchController = new AbortController();
+    lastFetchTime = Date.now();
+
+    try {
+        // 現在表示中のエリア周辺を優先しつつ日本国内を検索
+        let viewboxParam = '';
+        if (map) {
+            const b = map.getBounds();
+            viewboxParam = `&viewbox=${b.getWest().toFixed(4)},${b.getNorth().toFixed(4)},${b.getEast().toFixed(4)},${b.getSouth().toFixed(4)}`;
+        }
+        const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(trimmed)}&format=json&addressdetails=1&limit=5&accept-language=ja&countrycodes=jp${viewboxParam}`;
+        const res = await fetch(url, { signal: searchController.signal });
+
+        if (res.status === 429 || res.status === 403) {
+            showSearchStatus('検索APIが制限中です。数秒後に再試行してください');
+            return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const data = await res.json();
+        const items = Array.isArray(data) ? data : [];
+        SEARCH_CACHE.set(trimmed, items);
+        if (SEARCH_CACHE.size > 50) {
+            SEARCH_CACHE.delete(SEARCH_CACHE.keys().next().value);
+        }
+        renderSearchCandidates(items);
+    } catch (err) {
+        if (err.name !== 'AbortError') {
+            console.warn('場所検索エラー:', err);
+            showSearchStatus('検索に失敗しました');
+        }
+    } finally {
+        searchController = null;
+    }
+}
+
+searchForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    searchPlaces(searchInput?.value || '');
+});
+
+searchInput?.addEventListener('input', () => {
+    if (!searchInput.value.trim()) {
+        hideSearchResults();
+        clearSearchMarker();
+    }
+});
+
+// 検索ボックス外をクリックしたら候補リストを閉じる
+document.addEventListener('click', (e) => {
+    if (searchForm && !searchForm.contains(e.target)) {
+        hideSearchResults();
+    }
+});
 
 // ===== DOM camera =====
 const preview = document.getElementById('preview');

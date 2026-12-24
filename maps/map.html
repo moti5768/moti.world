@@ -8,6 +8,12 @@
   <meta name="description" content="リアルタイム位置観測 経路記録ウェブアプリ">
   <meta name="theme-color" content="#1976d2">
 
+  <!-- ===== iOS ホーム画面アプリ（PWA）設定 ===== -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="経路マップ">
+
   <!-- ===== ファビコン（1024x1024 PNG固定） ===== -->
   <link rel="icon" type="image/png" sizes="1024x1024" href="icon/map.png">
   <link rel="apple-touch-icon" sizes="1024x1024" href="icon/map.png">
@@ -46,13 +52,20 @@
 
         <div class="header-actions">
           <button id="togglePreview">📷 カメラ</button>
-          <button id="darkModeToggle" class="secondary">ダークモード</button>
+          <button id="darkModeToggle" class="secondary">🌙 ダーク</button>
+          <button id="wakeLockBtn" class="secondary">🔆 点灯:OFF</button>
         </div>
 
         <div class="nav-actions">
           <button id="navModeBtn" class="secondary">ナビ開始(車のみ)</button>
           <button id="cancelNavBtn" class="secondary">取消</button>
         </div>
+
+        <form id="searchForm" class="search-box" autocomplete="off">
+          <input id="searchInput" type="search" placeholder="地名・駅名・住所を検索..." aria-label="目的地を検索">
+          <button id="searchBtn" type="submit">🔍</button>
+          <div id="searchResults" class="search-results" hidden></div>
+        </form>
       </div>
 
       <div class="info-block">

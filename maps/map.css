@@ -57,8 +57,105 @@
     gap: 8px;
 }
 
-.header button {
+.header-actions button,
+.nav-actions button {
     flex: 1;
+}
+
+/* ===== 目的地検索バー ===== */
+.search-box {
+    position: relative;
+    display: flex;
+    gap: 6px;
+}
+
+#searchInput {
+    flex: 1;
+    min-width: 0;
+    min-height: 38px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-btn);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 13px;
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+#searchInput:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+#searchBtn {
+    flex: 0 0 auto;
+    min-width: 44px;
+    min-height: 38px;
+    padding: 6px 10px;
+}
+
+.search-results {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    right: 0;
+    max-height: 240px;
+    overflow-y: auto;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow-card);
+    z-index: 20;
+}
+
+.search-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    line-height: 1.35;
+}
+
+.search-item:last-child {
+    border-bottom: none;
+}
+
+.search-item-info {
+    flex: 1;
+    min-width: 0;
+    cursor: pointer;
+}
+
+.search-item-name {
+    font-weight: 700;
+    color: var(--text);
+    word-break: break-word;
+}
+
+.search-item-sub {
+    font-size: 11px;
+    color: var(--muted);
+    word-break: break-word;
+    margin-top: 2px;
+}
+
+.search-item-nav {
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 4px 10px;
+    font-size: 12px;
+    background: var(--accent);
+}
+
+.search-status {
+    padding: 10px;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
 }
 
 /* ===== ダークモード（テーマ変数切り替え）===== */
@@ -131,6 +228,10 @@ body.dark-mode #log {
 body.dark-mode .log-entry {
     background: var(--surface);
     color: var(--text);
+}
+
+.dark-mode .leaflet-control-zoom {
+    background: #232c36;
 }
 
 .dark-mode .leaflet-control-zoom a {
