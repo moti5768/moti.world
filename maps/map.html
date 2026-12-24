@@ -44,6 +44,13 @@
       <div id="centerLocation" class="center-location">
         位置取得中...
       </div>
+      <div id="navBanner" class="nav-banner" hidden>
+        <div id="navBannerIcon" class="nav-banner-icon">⬆️</div>
+        <div class="nav-banner-body">
+          <div id="navBannerDist" class="nav-banner-dist">---</div>
+          <div id="navBannerText" class="nav-banner-text">案内待機中...</div>
+        </div>
+      </div>
     </div>
     <div class="panel">
 
@@ -58,11 +65,12 @@
 
         <div class="nav-actions">
           <button id="navModeBtn" class="secondary">ナビ開始(車のみ)</button>
+          <button id="voiceNavBtn" class="secondary">🔇 音声:OFF</button>
           <button id="cancelNavBtn" class="secondary">取消</button>
         </div>
 
         <form id="searchForm" class="search-box" autocomplete="off">
-          <input id="searchInput" type="search" placeholder="地名・駅名・住所を検索..." aria-label="目的地を検索">
+          <input id="searchInput" type="search" placeholder="地名・駅・住所・緯度経度を検索..." aria-label="目的地を検索">
           <button id="searchBtn" type="submit">🔍</button>
           <div id="searchResults" class="search-results" hidden></div>
         </form>
@@ -103,11 +111,14 @@
         <button id="restartBtn" class="btn-pointer-none">再開</button>
         <button id="centerToggle" class="secondary">自動追尾: ON</button>
         <button id="exportJsonBtn" class="warning">JSON保存</button>
+        <button id="exportGpxBtn" class="warning">GPX保存</button>
+        <button id="importJsonBtn" class="secondary">JSON読込</button>
         <button id="reloadBtn" class="success">
           ページ<br>再読み込み
         </button>
         <button id="clearBtn" class="secondary">ログ<br>経路クリア</button>
       </div>
+      <input id="importJsonInput" type="file" accept=".json,application/json" hidden>
 
       <div class="stats-summary medium">
         <div>総距離: <data id="totalDist">0.0 m</data></div>
