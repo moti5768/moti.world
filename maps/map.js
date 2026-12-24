@@ -21,6 +21,8 @@ const elCurrentAddr = document.getElementById("currentAddress");
 const elDestAddr = document.getElementById("destAddress");
 const elTotalDist = document.getElementById("totalDist");
 const elAvgSpeed = document.getElementById("avgSpeed");
+const elMaxSpeed = document.getElementById("maxSpeed");
+const elMovingTime = document.getElementById("movingTime");
 const elCenterLocation = document.getElementById("centerLocation");
 const lastAge = document.getElementById('lastAge');
 
@@ -50,9 +52,9 @@ logToggleBtn.addEventListener('click', () => {
 });
 function logtoggle() {
     const collapsed = log.classList.contains('collapsed');
-    logContainer.style.minHeight = collapsed ? '40px' : '20vh';
-    logContainer.style.height = collapsed ? '40px' : '';
-    logToggleBtn.textContent = collapsed ? '▲' : '▼';
+    logContainer.classList.toggle('collapsed', collapsed);
+    logToggleBtn.classList.toggle('is-collapsed', collapsed);
+    logToggleBtn.textContent = '▼';
     if (!collapsed) {
         if (logRenderDirty) renderLogList();
         requestAnimationFrame(() => panel.scrollTo({ top: panel.scrollHeight, behavior: 'smooth' }));
@@ -70,7 +72,7 @@ const IDB_CONFIG = {
     DB_NAME: 'MapRouteTrackerDB',
     DB_VERSION: 1,
     STORE_NAME: 'appState',
-    KEYS: { PATH: 'pathSegments', LOG: 'logData' }
+    KEYS: { PATH: 'pathSegments', LOG: 'logData', STATS: 'tripStats' }
 };
 
 // ===== マップ初期化 =====
@@ -183,8 +185,7 @@ async function initMap() {
     // ===== ドラッグ・ズーム終了時にユーザー操作ならOFF =====
     map.on('dragend zoomend', () => {
         if (userInteracting) {
-            follow = false;
-            centerToggle.textContent = '自動追尾: OFF';
+            setFollowState(false);
             userInteracting = false;
         }
     });
@@ -312,35 +313,43 @@ function calcTotalDistance() {
     // 5. 保存しておいた合計値を返す（超高速）
     return cachedTotalDist;
 }
-function calcAvgSpeed() {
-    const len = logData.length;
-    if (len < 2) return 0;
-    const firstTime = logData[0]?.time;
-    const lastTime = logData[len - 1]?.time;
-    const t1 = firstTime ? new Date(firstTime).getTime() : now();
-    const t2 = lastTime ? new Date(lastTime).getTime() : now();
-    const dt = Math.abs(t2 - t1) / 1000;
-    if (dt <= 0) return 0;
-    return (calcTotalDistance() / dt) * 3.6;
+let movingTimeMs = 0;  // 実際に移動していた累積時間[ms]
+let maxSpeedKmh = 0;   // 信頼できる測位での最高速度[km/h]
+
+function formatDurationMs(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0) return `${h}時間${m.toString().padStart(2, '0')}分`;
+    return `${m}分${s.toString().padStart(2, '0')}秒`;
 }
+
+function calcAvgSpeed() {
+    const dist = calcTotalDistance();
+    if (dist <= 0) return 0;
+    // 移動時間ベースで算出（信号待ち・放置時間による極端な低下を防止）
+    if (movingTimeMs >= 1000) {
+        return (dist / (movingTimeMs / 1000)) * 3.6;
+    }
+    return 0;
+}
+
 function updateStatsUI() {
     const dist = calcTotalDistance(); // メートル
     const avg = calcAvgSpeed();
     let distText;
     if (dist < 1000) {
-        // 1km未満 → m（小数1桁）
         distText = dist.toFixed(1) + ' m';
-    }
-    else if (dist < 10000) {
-        // 1〜10 km → 小数2桁
+    } else if (dist < 10000) {
         distText = (dist / 1000).toFixed(2) + ' km';
-    }
-    else {
-        // 10km以上 → 小数1桁
+    } else {
         distText = (dist / 1000).toFixed(1) + ' km';
     }
     elTotalDist.textContent = distText;
-    elAvgSpeed.textContent = avg.toFixed(2) + ' km/h';
+    elAvgSpeed.textContent = avg.toFixed(1) + ' km/h';
+    if (elMaxSpeed) elMaxSpeed.textContent = maxSpeedKmh.toFixed(1) + ' km/h';
+    if (elMovingTime) elMovingTime.textContent = formatDurationMs(movingTimeMs);
 }
 
 // ===== IndexedDB ストレージ管理 =====
@@ -379,13 +388,14 @@ function openStorageDB() {
     return dbPromise;
 }
 
-async function saveStateToIndexedDB(paths, logs) {
+async function saveStateToIndexedDB(paths, logs, stats = null) {
     const db = await openStorageDB();
     return new Promise((resolve, reject) => {
         const tx = db.transaction(IDB_CONFIG.STORE_NAME, 'readwrite');
         const store = tx.objectStore(IDB_CONFIG.STORE_NAME);
         store.put(paths, IDB_CONFIG.KEYS.PATH);
         store.put(logs, IDB_CONFIG.KEYS.LOG);
+        if (stats) store.put(stats, IDB_CONFIG.KEYS.STATS);
         tx.oncomplete = () => resolve();
         tx.onerror = (e) => reject(e.target.error || new Error('IndexedDB保存失敗'));
         tx.onabort = (e) => reject(e.target.error || new Error('IndexedDB保存中断'));
@@ -399,11 +409,14 @@ async function loadStateFromIndexedDB() {
         const store = tx.objectStore(IDB_CONFIG.STORE_NAME);
         const pathReq = store.get(IDB_CONFIG.KEYS.PATH);
         const logReq = store.get(IDB_CONFIG.KEYS.LOG);
+        const statsReq = store.get(IDB_CONFIG.KEYS.STATS);
         let paths = null;
         let logs = null;
+        let stats = null;
         pathReq.onsuccess = () => { paths = pathReq.result; };
         logReq.onsuccess = () => { logs = logReq.result; };
-        tx.oncomplete = () => resolve({ paths, logs });
+        statsReq.onsuccess = () => { stats = statsReq.result; };
+        tx.oncomplete = () => resolve({ paths, logs, stats });
         tx.onerror = (e) => reject(e.target.error || new Error('IndexedDB読込失敗'));
     });
 }
@@ -434,7 +447,7 @@ async function flushSaveNow() {
     isSaving = true;
     hasPendingSave = false;
     try {
-        await saveStateToIndexedDB(pathSegments, logData);
+        await saveStateToIndexedDB(pathSegments, logData, { movingTimeMs, maxSpeedKmh });
     } catch (e) {
         console.warn("IndexedDB 保存失敗", e);
     } finally {
@@ -479,6 +492,10 @@ async function restoreLocal() {
             const state = await loadStateFromIndexedDB();
             if (Array.isArray(state.paths)) loadedPaths = state.paths;
             if (Array.isArray(state.logs)) loadedLogs = state.logs;
+            if (state.stats) {
+                if (Number.isFinite(state.stats.movingTimeMs)) movingTimeMs = state.stats.movingTimeMs;
+                if (Number.isFinite(state.stats.maxSpeedKmh)) maxSpeedKmh = state.stats.maxSpeedKmh;
+            }
         } catch (e) {
             console.warn("IndexedDB読込エラー", e);
         }
@@ -571,7 +588,26 @@ function redrawPolylines() {
     }
 }
 
-// ===== マーカー更新（途中中断の滑らか追従＋バックグラウンド省電力版）=====
+// ===== UI状態同期ヘルパー =====
+function setFollowState(nextFollow) {
+    follow = Boolean(nextFollow);
+    if (centerToggle) {
+        centerToggle.textContent = `自動追尾: ${follow ? 'ON' : 'OFF'}`;
+        centerToggle.classList.toggle('is-active', follow);
+    }
+}
+
+function setNavModeState(nextNavMode) {
+    navMode = Boolean(nextNavMode);
+    if (navModeBtn) {
+        navModeBtn.textContent = navMode
+            ? "地図クリックで目的地を選択中…"
+            : "ナビ開始(車のみ)";
+        navModeBtn.classList.toggle('nav-waiting', navMode);
+    }
+}
+
+// ===== マーカー更新（進行方向矢印＆パルス＋バックグラウンド省電力版）=====
 function updateMarker(lat, lng, heading, accColor, speed, animate = true) {
     if (lat == null || lng == null) {
         if (marker) {
@@ -586,22 +622,21 @@ function updateMarker(lat, lng, heading, accColor, speed, animate = true) {
     }
 
     const speedKmh = (Number.isFinite(speed) ? speed : 0) * 3.6;
-    const size = speedKmh > 200 ? 20 : 16;
+    const size = speedKmh > 200 ? 20 : 18;
     const validHeading = Number.isFinite(heading) ? heading : null;
 
     if (!marker) {
-        const initHeading = validHeading ?? 0;
+        const hasHeading = validHeading !== null;
+        const initHeading = hasHeading ? validHeading : 0;
         const icon = L.divIcon({
-            className: 'custom-marker',
-            html: `<div style="width:${size}px;height:${size}px;background:${accColor};
-                    border:2px solid #fff;border-radius:50%;
-                    transform:rotate(${initHeading}deg)"></div>`,
+            className: 'custom-marker user-marker',
+            html: `<span class="user-pulse"></span><div class="user-dot${hasHeading ? ' has-heading' : ''}" style="background:${accColor};transform:rotate(${initHeading}deg)"></div>`,
             iconSize: [size, size],
             iconAnchor: [size / 2, size / 2]
         });
         marker = L.marker([lat, lng], { icon }).addTo(map);
-        marker._div = marker.getElement()?.querySelector('div') || null;
-        marker._currentHeading = initHeading;
+        marker._div = marker.getElement()?.querySelector('.user-dot') || null;
+        marker._currentHeading = hasHeading ? initHeading : null;
         marker._lastColor = accColor;
         marker._animId = null;
         marker.on("click", e => {
@@ -610,15 +645,18 @@ function updateMarker(lat, lng, heading, accColor, speed, animate = true) {
         return;
     }
 
-    const div = marker._div || (marker._div = marker.getElement()?.querySelector('div') || null);
+    const div = marker._div || (marker._div = marker.getElement()?.querySelector('.user-dot') || null);
     if (div && marker._lastColor !== accColor) {
         div.style.background = accColor;
         marker._lastColor = accColor;
     }
 
-    const fromHead = marker._currentHeading ?? 0;
+    const hasHeading = validHeading !== null || Number.isFinite(marker._currentHeading);
+    if (div) div.classList.toggle('has-heading', hasHeading);
+
+    const fromHead = Number.isFinite(marker._currentHeading) ? marker._currentHeading : (validHeading ?? 0);
     const toHead = validHeading ?? fromHead;
-    const deltaHead = ((toHead - fromHead + 540) % 360) - 180;
+    const deltaHead = hasHeading ? (((toHead - fromHead + 540) % 360) - 180) : 0;
 
     // タブ非表示中またはアニメ無効時は rAF を回さず即時更新（省電力）
     if (document.hidden || !animate) {
@@ -627,8 +665,10 @@ function updateMarker(lat, lng, heading, accColor, speed, animate = true) {
             marker._animId = null;
         }
         marker.setLatLng([lat, lng]);
-        marker._currentHeading = toHead;
-        if (div) div.style.transform = `rotate(${toHead}deg)`;
+        if (hasHeading) {
+            marker._currentHeading = toHead;
+            if (div) div.style.transform = `rotate(${toHead}deg)`;
+        }
         return;
     }
 
@@ -654,16 +694,18 @@ function updateMarker(lat, lng, heading, accColor, speed, animate = true) {
         if (!marker) return;
         const t = Math.min(1, (ts - start) / duration);
         const e = t * (2 - t);
-        const curHead = fromHead + deltaHead * e;
         marker.setLatLng([fromLat + dLat * e, fromLng + dLng * e]);
-        marker._currentHeading = curHead;
-        if (div) div.style.transform = `rotate(${curHead}deg)`;
+        if (hasHeading) {
+            const curHead = fromHead + deltaHead * e;
+            marker._currentHeading = curHead;
+            if (div) div.style.transform = `rotate(${curHead}deg)`;
+        }
 
         if (t < 1) {
             marker._animId = requestAnimationFrame(step);
         } else {
             marker._animId = null;
-            marker._currentHeading = toHead;
+            if (hasHeading) marker._currentHeading = toHead;
         }
     }
 
@@ -969,7 +1011,17 @@ function download(filename, text) {
     }, 100);
 }
 
-document.getElementById('exportJsonBtn').addEventListener('click', () => download('location_log.json', JSON.stringify({ pathSegments, logData, savedAt: new Date().toISOString() }, null, 2)));
+document.getElementById('exportJsonBtn').addEventListener('click', () => download('location_log.json', JSON.stringify({
+    pathSegments,
+    logData,
+    stats: {
+        totalDistanceM: calcTotalDistance(),
+        movingTimeMs,
+        avgSpeedKmh: calcAvgSpeed(),
+        maxSpeedKmh
+    },
+    savedAt: new Date().toISOString()
+}, null, 2)));
 
 // ==========================================================
 // 位置情報関連 変数定義
@@ -977,14 +1029,16 @@ document.getElementById('exportJsonBtn').addEventListener('click', () => downloa
 let lastAddressTime = 0;
 const MIN_ACCURACY = 40;              // 通常時の精度上限[m]
 const MAX_REALISTIC_SPEED = 140;      // 現実的な最大速度[m/s] (約504 km/h)
+const MAX_REALISTIC_ACCEL = 15;       // 現実的な最大加速度[m/s²] (スパイク除去用)
 const WARP_DIST_THRESHOLD = 80;       // ワープ判定距離[m]
 const COMPASS_SPEED_THRESHOLD = 1.4;  // コンパス優先とGPS方位優先の切替速度[m/s] (約5 km/h)
 const STATIC_SPEED_THRESHOLD = 0.5;   // 静止判定速度[m/s]
+const ZERO_CLAMP_SPEED = 0.35;        // 0 km/h へ丸める極低速閾値[m/s] (約1.3 km/h)
 const MOVE_CONFIRM_SPEED = 0.8;       // ハードウェア速度での移動開始認定[m/s] (約2.9 km/h)
-const SMOOTHING_COUNT = 3;            // 平滑化点数
+const SMOOTHING_COUNT = 3;            // 座標平滑化点数
 
 let firstPositionReceived = false;    // 初回フラグ
-let smoothBuffer = [];                // 平滑化バッファ [{ lat, lng, acc }]
+let smoothBuffer = [];                // 座標平滑化バッファ [{ lat, lng, acc }]
 let retryAccuracyThreshold = MIN_ACCURACY;
 let lastGoodUpdate = null;
 let lastGoodUpdateTime = 0;
@@ -994,6 +1048,79 @@ let lastAcc; // 最後の精度値
 let isMoving = false;
 let pendingMovePoint = null;
 let lastConfirmedMoveTime = 0;
+
+// 高精度速度推定（スライディングウィンドウ＋EMA平滑化）
+let speedWindow = [];                 // [{ lat, lng, time, acc }]
+let smoothedSpeedMs = null;
+
+function pushSpeedWindow(lat, lng, time, acc) {
+    speedWindow.push({ lat, lng, time, acc });
+    // 直近6秒間（最大10点）のみ保持
+    while (speedWindow.length > 10 || (speedWindow.length > 2 && time - speedWindow[0].time > 6000)) {
+        speedWindow.shift();
+    }
+}
+
+// 1.5〜5.0秒前の点との正確な時間差から速度と進行方位を算出
+function calcWindowVelocity(lat, lng, time, acc) {
+    if (speedWindow.length < 2) return { speed: 0, heading: null, valid: false };
+
+    let ref = null;
+    for (let i = speedWindow.length - 2; i >= 0; i--) {
+        const dtMs = time - speedWindow[i].time;
+        if (dtMs >= 1500 && dtMs <= 5500) {
+            ref = speedWindow[i];
+            break;
+        }
+    }
+    if (!ref) {
+        const oldest = speedWindow[0];
+        const dtMs = time - oldest.time;
+        if (dtMs >= 800 && dtMs <= 6000) ref = oldest;
+    }
+    if (!ref) return { speed: 0, heading: null, valid: false };
+
+    const dt = (time - ref.time) / 1000;
+    const dist = haversine([ref.lat, ref.lng], [lat, lng]);
+    // 2点合計の測位誤差を下回る微小移動は静止ノイズとして 0 に丸める
+    const noiseFloor = Math.max(2.5, (ref.acc + acc) * 0.35);
+    if (dist <= noiseFloor) return { speed: 0, heading: null, valid: true };
+
+    const rawSpeed = dist / dt;
+    if (rawSpeed > MAX_REALISTIC_SPEED) return { speed: 0, heading: null, valid: false };
+
+    const dLat = lat - ref.lat;
+    const dLng = (lng - ref.lng) * Math.cos(lat * TO_RAD);
+    const heading = (Math.atan2(dLng, dLat) * 180 / Math.PI + 360) % 360;
+    return { speed: rawSpeed, heading, valid: true };
+}
+
+function filterSpeedMs(rawSpeed, dtSec, isHardware, acc) {
+    if (!Number.isFinite(rawSpeed) || rawSpeed < 0) return smoothedSpeedMs ?? 0;
+
+    // 極低速は即座に 0 m/s へ（停止時のレスポンス向上）
+    if (rawSpeed < ZERO_CLAMP_SPEED) {
+        smoothedSpeedMs = 0;
+        return 0;
+    }
+
+    // 現実外のスパイク除去
+    let candidate = Math.min(rawSpeed, MAX_REALISTIC_SPEED);
+    if (smoothedSpeedMs !== null && dtSec > 0) {
+        const accel = Math.abs(candidate - smoothedSpeedMs) / Math.max(dtSec, 0.5);
+        if (accel > MAX_REALISTIC_ACCEL && acc > 20) {
+            candidate = smoothedSpeedMs;
+        }
+    }
+
+    // 指数移動平均（ドップラー速度は追従性重視、位置差分はノイズ抑制重視）
+    const alpha = isHardware ? 0.5 : 0.35;
+    smoothedSpeedMs = smoothedSpeedMs === null
+        ? candidate
+        : smoothedSpeedMs * (1 - alpha) + candidate * alpha;
+
+    return smoothedSpeedMs;
+}
 
 // ==========================================================
 // 位置更新メイン関数
@@ -1063,34 +1190,21 @@ async function handlePosition(pos) {
                 : acc < 30 ? 'orange'
                     : 'red';
 
+    const dtFromLastSec = lastPosTime > 0 ? Math.max((posTime - lastPosTime) / 1000, 0.1) : 1;
+
     // ==========================================================
-    // 3. 速度・方角の一次取得（ハードウェア速度と計算速度を分離）
+    // 3. 速度・方角の一次取得（ドップラー優先＋スライディングウィンドウ）
     // ==========================================================
     const hasHardwareSpeed = Number.isFinite(c.speed) && c.speed >= 0;
-    let speed = hasHardwareSpeed ? c.speed : null;
+    const rawHwSpeed = hasHardwareSpeed ? c.speed : null;
     let gpsHeading = (Number.isFinite(c.heading) && c.heading >= 0 && c.heading <= 360) ? c.heading : null;
-
-    if (prev && lastPosTime > 0) {
-        const dt = Math.max((posTime - lastPosTime) / 1000, 0.1);
-        const stepDist = haversine(prev, [lat, lng]);
-        if (speed === null && isMoving) {
-            // 移動認定中のみ位置差分から速度を補完
-            speed = stepDist > Math.max(2, acc * 0.5) ? stepDist / dt : 0;
-        }
-        if (gpsHeading === null && isMoving && stepDist > 2) {
-            const dLat = lat - prev[0];
-            const dLng = (lng - prev[1]) * Math.cos(lat * TO_RAD);
-            gpsHeading = (Math.atan2(dLng, dLat) * 180 / Math.PI + 360) % 360;
-        }
-    }
-
-    currentSpeed = Number.isFinite(speed) ? speed : 0;
 
     // ==========================================================
     // 4. 精度重み付け平滑化＋静止ロック（屋内三角ドリフト抑制）
     // ==========================================================
     let movedConfirmed = false;
     let displayPos = prev || [lat, lng];
+    let isWarp = false;
     const rawDistFromPrev = prev ? haversine(prev, [lat, lng]) : Infinity;
 
     if (isFirst || acc <= MIN_ACCURACY || rawDistFromPrev > 5) {
@@ -1099,13 +1213,14 @@ async function handlePosition(pos) {
             : (prev || [lat, lng]);
         const jumpDist = haversine(prevMarkerPos, [lat, lng]);
         const timeSinceLast = lastPosTime > 0 ? (posTime - lastPosTime) / 1000 : 0;
-        const isWarp = jumpDist > WARP_DIST_THRESHOLD;
-        // 更新間隔が15秒以上空いたときのみバッファをリセット（屋内の4〜10秒間隔でも平滑化を維持）
+        isWarp = jumpDist > WARP_DIST_THRESHOLD;
         const wasPaused = timeSinceLast > 15;
 
         if (isWarp || wasPaused) {
             smoothed = [lat, lng];
             smoothBuffer = [{ lat, lng, acc }];
+            speedWindow = [];
+            smoothedSpeedMs = null;
         } else {
             // 精度の逆二乗（1 / acc^2）による重み付け移動平均
             smoothBuffer.push({ lat, lng, acc });
@@ -1126,8 +1241,9 @@ async function handlePosition(pos) {
             if (marker && isMoving) {
                 const prevMarker = [marker.getLatLng().lat, marker.getLatLng().lng];
                 const d = haversine(prevMarker, smoothed);
+                const refSpeed = hasHardwareSpeed ? rawHwSpeed : currentSpeed;
                 const maxStepBase = Math.min(Math.max(5, acc / 2), 50);
-                const maxStepSpeedFactor = Math.min(1 + currentSpeed / 5, 10);
+                const maxStepSpeedFactor = Math.min(1 + refSpeed / 5, 10);
                 const maxStep = Math.min(maxStepBase * maxStepSpeedFactor, 500);
                 if (d > maxStep) {
                     const ratio = maxStep / d;
@@ -1139,26 +1255,29 @@ async function handlePosition(pos) {
             }
         }
 
+        // 平滑化済み座標を速度ウィンドウへ記録
+        pushSpeedWindow(smoothed[0], smoothed[1], posTime, acc);
+
         // ---- 静止ロック＆移動開始判定 ----
         const smoothDist = prev ? haversine(prev, smoothed) : Infinity;
         const moveThreshold = Math.max(2, acc * 0.5);
-        // 静止状態から抜けるための距離（Wi-Fi/屋内の10m前後ブレを吸収）
         const exitRadius = Math.max(8, acc * 1.5);
         let pointsToPush = [];
 
         if (isFirst || !prev) {
             pointsToPush.push(smoothed);
             movedConfirmed = true;
-            isMoving = hasHardwareSpeed && currentSpeed >= MOVE_CONFIRM_SPEED;
+            isMoving = hasHardwareSpeed && rawHwSpeed >= MOVE_CONFIRM_SPEED;
             pendingMovePoint = null;
+            if (isMoving) lastConfirmedMoveTime = posTime;
         } else if (isWarp) {
             pointsToPush.push(smoothed);
             movedConfirmed = true;
-            isMoving = hasHardwareSpeed && currentSpeed >= MOVE_CONFIRM_SPEED;
+            isMoving = hasHardwareSpeed && rawHwSpeed >= MOVE_CONFIRM_SPEED;
             pendingMovePoint = null;
+            if (isMoving) lastConfirmedMoveTime = posTime;
         } else if (isMoving) {
-            // 移動中：閾値以上動けばそのまま記録、低速・微小移動が続けば静止ロックへ復帰
-            const isStillByHardware = hasHardwareSpeed && currentSpeed < STATIC_SPEED_THRESHOLD;
+            const isStillByHardware = hasHardwareSpeed && rawHwSpeed < STATIC_SPEED_THRESHOLD;
             if (!isStillByHardware && smoothDist > moveThreshold) {
                 pointsToPush.push(smoothed);
                 movedConfirmed = true;
@@ -1168,8 +1287,7 @@ async function handlePosition(pos) {
                 pendingMovePoint = null;
             }
         } else {
-            // 静止ロック中：明確な移動のみ通過させる
-            const hardwareMoving = hasHardwareSpeed && currentSpeed >= MOVE_CONFIRM_SPEED && smoothDist > moveThreshold;
+            const hardwareMoving = hasHardwareSpeed && rawHwSpeed >= MOVE_CONFIRM_SPEED && smoothDist > moveThreshold;
             const unmistakableMove = smoothDist > Math.max(25, acc * 3);
 
             if (hardwareMoving || unmistakableMove) {
@@ -1179,7 +1297,6 @@ async function handlePosition(pos) {
                 pointsToPush.push(smoothed);
                 movedConfirmed = true;
             } else if (smoothDist > exitRadius) {
-                // ハードウェア速度がない場合、2点連続で同じ方向へさらに離れたときだけ移動と認定
                 if (pendingMovePoint) {
                     const pendingDist = haversine(prev, pendingMovePoint);
                     const latScale = Math.cos(prev[0] * TO_RAD);
@@ -1192,21 +1309,18 @@ async function handlePosition(pos) {
                     const cosTheta = (mag1 > 0 && mag2 > 0) ? (v1x * v2x + v1y * v2y) / (mag1 * mag2) : 0;
 
                     if (smoothDist >= pendingDist + 2 && cosTheta > 0.3) {
-                        // 本当に歩き出した → 保留していた1点目と今回を繋いで記録
                         isMoving = true;
                         lastConfirmedMoveTime = posTime;
                         pointsToPush.push(pendingMovePoint, smoothed);
                         pendingMovePoint = null;
                         movedConfirmed = true;
                     } else {
-                        // 別方向へ跳ねた（三角・星型ドリフト）→ 確定せず候補を差し替え
                         pendingMovePoint = smoothed;
                     }
                 } else {
                     pendingMovePoint = smoothed;
                 }
             } else {
-                // 静止半径内に戻った → ドリフト確定で候補破棄
                 pendingMovePoint = null;
             }
         }
@@ -1223,29 +1337,63 @@ async function handlePosition(pos) {
             }
             displayPos = pointsToPush[pointsToPush.length - 1];
             redrawPolylines();
-
-            // 移動確定時にハードウェア速度がなければ速度・方位を補完
-            if (!hasHardwareSpeed && prev && lastPosTime > 0 && !isWarp) {
-                const dt = Math.max((posTime - lastPosTime) / 1000, 0.1);
-                speed = smoothDist / dt;
-                currentSpeed = speed;
-                if (gpsHeading === null && smoothDist > 2) {
-                    const dLat = displayPos[0] - prev[0];
-                    const dLng = (displayPos[1] - prev[1]) * Math.cos(displayPos[0] * TO_RAD);
-                    gpsHeading = (Math.atan2(dLng, dLat) * 180 / Math.PI + 360) % 360;
-                }
-            }
         } else if (!isMoving) {
-            // 静止ロック中は偽速度を0に抑え、マーカーも前回確定位置に留める
-            if (!hasHardwareSpeed) {
-                speed = 0;
-                currentSpeed = 0;
-            }
             displayPos = prev || smoothed;
         }
     }
 
+    // ==========================================================
+    // 5. 高精度速度確定・移動時間・最高速度の更新
+    // ==========================================================
+    let finalSpeedMs = 0;
+    if (hasHardwareSpeed) {
+        // 静止ロック中かつ極低速なら 0 固定、それ以外はドップラー速度をEMA平滑化
+        const effectiveRaw = (!isMoving && rawHwSpeed < STATIC_SPEED_THRESHOLD) ? 0 : rawHwSpeed;
+        finalSpeedMs = filterSpeedMs(effectiveRaw, dtFromLastSec, true, acc);
+    } else if (isMoving && !isWarp) {
+        // 端末速度がない場合はスライディングウィンドウ（1.5〜5.5秒差）から高精度算出
+        const winVel = calcWindowVelocity(displayPos[0], displayPos[1], posTime, acc);
+        if (winVel.valid) {
+            finalSpeedMs = filterSpeedMs(winVel.speed, dtFromLastSec, false, acc);
+            if (gpsHeading === null && winVel.heading !== null) {
+                gpsHeading = winVel.heading;
+            }
+        } else {
+            finalSpeedMs = smoothedSpeedMs ?? 0;
+        }
+    } else {
+        smoothedSpeedMs = 0;
+        finalSpeedMs = 0;
+    }
+
+    currentSpeed = finalSpeedMs;
+    const speedKmh = currentSpeed * 3.6;
+
+    // 移動時間の累積（連続した移動区間のみカウントし、放置時間や休憩を自動除外）
+    if (isMoving && !isWarp && lastPosTime > 0) {
+        const dtMs = posTime - lastPosTime;
+        if (dtMs > 0 && dtMs <= 15000) {
+            movingTimeMs += dtMs;
+        }
+    }
+
+    // 最高速度の更新（精度25m以内の信頼できる走行時のみ記録）
+    if (isMoving && !isWarp && acc <= 25 && speedKmh > maxSpeedKmh && speedKmh <= 500) {
+        maxSpeedKmh = speedKmh;
+    }
+
+    // 移動確定時は更新間隔が6秒以上空いていても前回点から進行方位を算出（PC/Wi-Fi測位対策）
+    if (gpsHeading === null && movedConfirmed && !isFirst && !isWarp && prev) {
+        const movedDist = haversine(prev, displayPos);
+        if (movedDist >= 2) {
+            const dLat = displayPos[0] - prev[0];
+            const dLng = (displayPos[1] - prev[1]) * Math.cos(displayPos[0] * TO_RAD);
+            gpsHeading = (Math.atan2(dLng, dLat) * 180 / Math.PI + 360) % 360;
+        }
+    }
+
     // 移動中（約5km/h以上）はGPS方位を優先、低速・静止時はコンパス優先
+    // コンパスも移動履歴もない静止中のPC等では 0° に固定せず null（---表示）のままにする
     let heading = null;
     if (currentSpeed >= COMPASS_SPEED_THRESHOLD && gpsHeading !== null) {
         heading = gpsHeading;
@@ -1255,31 +1403,26 @@ async function handlePosition(pos) {
         heading = gpsHeading;
     } else if (marker && Number.isFinite(marker._currentHeading)) {
         heading = marker._currentHeading;
-    } else {
-        heading = 0;
     }
 
-    const speedKmh = currentSpeed * 3.6;
-
     // ==========================================================
-    // 5. UI・マーカー・自動追尾更新
+    // 6. UI・マーカー・自動追尾更新
     // ==========================================================
     elLat.textContent = toFixedOrDash(lat, 6);
     elLng.textContent = toFixedOrDash(lng, 6);
     elAcc.textContent = `${acc.toFixed(1)} m`;
     elAlt.textContent = alt === null ? '---' : `${alt.toFixed(1)} m`;
-    elSpeed.textContent = speed !== null ? `${speedKmh.toFixed(1)} km/h` : '---';
+    elSpeed.textContent = `${speedKmh.toFixed(1)} km/h`;
     elHeading.textContent = directionName(heading);
     elAcc.style.color = accColor;
 
     // マーカー更新（初回・移動確定・色変更時）
-    const isWarpNow = prev ? haversine(prev, displayPos) > WARP_DIST_THRESHOLD : false;
-    updateMarker(displayPos[0], displayPos[1], heading, accColor, currentSpeed, !isWarpNow);
+    updateMarker(displayPos[0], displayPos[1], heading, accColor, currentSpeed, !isWarp);
 
     // 自動追尾（タブ非表示中は描画移動をスキップして省電力）
     if (movedConfirmed && follow && map && !userInteracting && !document.hidden) {
         programMoving = true;
-        if (isFirst || isWarpNow) {
+        if (isFirst || isWarp) {
             map.setView(displayPos, isFirst ? 17 : map.getZoom(), { animate: false });
             programMoving = false;
         } else {
@@ -1295,7 +1438,7 @@ async function handlePosition(pos) {
     }
 
     // ==========================================================
-    // 6. 住所更新（3秒間隔＆30m以上移動）
+    // 7. 住所更新（3秒間隔＆30m以上移動）
     // ==========================================================
     if (
         nowTime - lastAddressTime > 3000 &&
@@ -1308,19 +1451,19 @@ async function handlePosition(pos) {
     }
 
     // ==========================================================
-    // 7. ログ追加
+    // 8. ログ追加
     // ==========================================================
     addLogEntry({
         time: new Date().toISOString(),
         lat, lng, accuracy: acc, altitude: alt,
-        speedKmh: speed !== null ? speedKmh : null,
-        speedText: speed !== null ? `${speedKmh.toFixed(1)} km/h` : '---',
+        speedKmh,
+        speedText: `${speedKmh.toFixed(1)} km/h`,
         headingText: directionName(heading),
         address: elCurrentAddr.textContent
     });
 
     // ==========================================================
-    // 8. ルート中のリアルタイム ETA更新
+    // 9. ルート中のリアルタイム ETA更新
     // ==========================================================
     if (routingControl && routePath && routePath.length > 0 && currentDestination) {
         currentLatLng = marker ? marker.getLatLng() : L.latLng(displayPos[0], displayPos[1]);
@@ -1328,7 +1471,7 @@ async function handlePosition(pos) {
     }
 
     // ==========================================================
-    // 9. スタート地点マーカーの追従（Routing Machine）
+    // 10. スタート地点マーカーの追従（Routing Machine）
     // ==========================================================
     try {
         const plan = routingControl?.getPlan?.();
@@ -1644,7 +1787,7 @@ function startTracking() {
     );
 }
 
-// ===== 更新時間表示 =====
+// ===== 更新時間表示（10秒無応答時の速度張り付きリセット付き） =====
 setInterval(() => {
     if (document.hidden) return;
     if (lastPosTime) {
@@ -1655,6 +1798,14 @@ setInterval(() => {
         if (m > 0 || h > 0) text += `${m}分`;
         text += `${s}秒前`;
         lastAge.textContent = text;
+
+        // 停止後に位置イベントが止まっても前回速度が張り付かないようにリセット
+        if (deltaSec >= 10 && currentSpeed > 0) {
+            currentSpeed = 0;
+            smoothedSpeedMs = 0;
+            isMoving = false;
+            elSpeed.textContent = '0.0 km/h';
+        }
     }
 }, 1000);
 
@@ -1671,8 +1822,11 @@ function registerOrientationListeners() {
     }, { passive: true });
 
     window.addEventListener('deviceorientation', (e) => {
-        // iOS Safari (webkitCompassHeading) または absolute未対応端末のみ処理
-        if (typeof e.webkitCompassHeading === 'number' || (!hasAbsoluteOrientation && e.absolute && typeof e.alpha === 'number')) {
+        // iOS Safari (webkitCompassHeading) / absolute対応 / PC開発者ツール検証に対応
+        const hasWebkit = typeof e.webkitCompassHeading === 'number' && !Number.isNaN(e.webkitCompassHeading);
+        const hasFallbackAlpha = !hasAbsoluteOrientation && typeof e.alpha === 'number' &&
+            (e.absolute === true || e.alpha !== 0 || e.beta !== 0 || e.gamma !== 0);
+        if (hasWebkit || hasFallbackAlpha) {
             onDeviceOrientation(e);
         }
     }, { passive: true });
@@ -1732,8 +1886,11 @@ function onDeviceOrientation(e) {
     elHeading.textContent = directionName(lastOrientation);
     if (marker) {
         marker._currentHeading = lastOrientation;
-        const div = marker._div || (marker._div = marker.getElement()?.querySelector('div') || null);
-        if (div) div.style.transform = `rotate(${lastOrientation}deg)`;
+        const div = marker._div || (marker._div = marker.getElement()?.querySelector('.user-dot') || null);
+        if (div) {
+            div.classList.add('has-heading');
+            div.style.transform = `rotate(${lastOrientation}deg)`;
+        }
     }
 }
 
@@ -1879,12 +2036,11 @@ window.addEventListener('load', async () => {
     startTracking();
     redrawPolylines();
     updateStatsUI();
+    setFollowState(follow);
+    setNavModeState(false);
     // ナビモード切替
     navModeBtn.addEventListener("click", () => {
-        navMode = !navMode;
-        navModeBtn.textContent = navMode
-            ? "地図クリックで目的地を選択中…"
-            : "ナビ開始(車のみ)";
+        setNavModeState(!navMode);
         if (navMode) {
             resetEtaState();
         }
@@ -1901,8 +2057,7 @@ window.addEventListener('load', async () => {
         resetEtaState();
         const start = marker.getLatLng();
         const dest = currentDestination;
-        navMode = false;
-        navModeBtn.textContent = "ナビ開始(車のみ)";
+        setNavModeState(false);
         await generateNavigationRoute(start, dest, animatedPolylines);
     });
     cancelNavBtn.addEventListener("click", cancelNavigation);
@@ -1969,7 +2124,7 @@ async function cancelNavigation() {
         });
 
         // --- 状態リセット ---
-        navMode = false;
+        setNavModeState(false);
         navActive = false;
         routingInProgress = false;
         rerouting = false;
@@ -1978,7 +2133,6 @@ async function cancelNavigation() {
         routeTotalDistance = 0;
         routeTotalTime = 0;
         routeAvgSpeed = DEFAULT_CAR_SPEED;
-        navModeBtn.textContent = "ナビ開始(車のみ)";
         currentDestination = null;
         userSelectedRoute = false;
         resetEtaState();
@@ -2041,7 +2195,7 @@ document.getElementById('clearBtn').addEventListener('click', async () => {
         });
         polylines = [];
     }
-    // --- データ・キャッシュ初期化 ---
+    // --- データ・キャッシュ・速度状態初期化 ---
     pathSegments = [];
     logData = [];
     pendingLogs.length = 0;
@@ -2049,7 +2203,17 @@ document.getElementById('clearBtn').addEventListener('click', async () => {
     cachedTotalDist = 0;
     lastCalcPathLen = 0;
     lastCalcSegLen = 0;
+    movingTimeMs = 0;
+    maxSpeedKmh = 0;
+    currentSpeed = 0;
+    smoothedSpeedMs = null;
+    speedWindow = [];
+    smoothBuffer = [];
+    isMoving = false;
+    pendingMovePoint = null;
+    lastConfirmedMoveTime = 0;
     log.replaceChildren();
+    elSpeed.textContent = '0.0 km/h';
     // --- IndexedDB 即時クリア ---
     try {
         await clearIndexedDB();
@@ -2066,8 +2230,7 @@ document.getElementById('clearBtn').addEventListener('click', async () => {
 });
 
 centerToggle.addEventListener('click', async () => {
-    follow = !follow;
-    centerToggle.textContent = `自動追尾: ${follow ? 'ON' : 'OFF'}`;
+    setFollowState(!follow);
     if (follow && marker) {
         const pos = marker.getLatLng();
         // プログラム移動中フラグON
@@ -2190,8 +2353,7 @@ async function generateNavigationRoute(start, dest, targetPolylines) {
     // --- UI更新 ---
     elDestAddr.textContent = "住所取得中...";
     elEta.textContent = "経路計算中...";
-    navMode = false;
-    if (navModeBtn) navModeBtn.textContent = "ナビ開始(車のみ)";
+    setNavModeState(false);
 
     // --- 住所取得（非同期） ---
     fetchAddress(dest.lat, dest.lng, { isDest: true }).then(addr => {
@@ -2352,14 +2514,6 @@ async function generateNavigationRoute(start, dest, targetPolylines) {
             const closeBtn = document.createElement("a");
             closeBtn.className = "leaflet-routing-close";
             closeBtn.textContent = "案内パネル表示切替";
-            closeBtn.style.cssText = `
-                position:absolute;bottom:10px;right:10px;
-                padding:5px 8px;background-color:darkgray;
-                font-size:15px;font-weight:500;color:#333;
-                border:1.5px solid gray;border-radius:8px;
-                box-shadow:0 2px 6px rgba(0,0,0,0.2);
-                cursor:pointer;z-index:999;
-            `;
             closeBtn.onclick = () => {
                 const c = routingControl?.getContainer?.();
                 if (c) c.style.display = c.style.display === "none" ? "block" : "none";
