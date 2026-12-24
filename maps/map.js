@@ -287,11 +287,45 @@ function haversine(p1, p2) {
     // asin より精度の安定している atan2 を採用
     return R_EARTH * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
+function normalizeDeg(deg) {
+    return ((deg % 360) + 360) % 360;
+}
+
+function shortestAngleDelta(fromDeg, toDeg) {
+    return ((toDeg - fromDeg + 540) % 360) - 180;
+}
+
+// 0°⇔359°跨ぎ対応の適応型円周平滑化（微小ブレは抑え、大きな回転には素早く追従）
+function smoothAngleDeg(prevDeg, nextDeg, minAlpha = 0.25, maxAlpha = 0.6) {
+    const next = normalizeDeg(nextDeg);
+    if (!Number.isFinite(prevDeg)) return next;
+    const delta = shortestAngleDelta(prevDeg, next);
+    const absDelta = Math.abs(delta);
+    const alpha = absDelta >= 30 ? maxAlpha : (minAlpha + (maxAlpha - minAlpha) * (absDelta / 30));
+    return normalizeDeg(prevDeg + delta * alpha);
+}
+
+function getScreenOrientationAngle() {
+    if (screen.orientation && typeof screen.orientation.angle === 'number') {
+        return screen.orientation.angle;
+    }
+    if (typeof window.orientation === 'number') {
+        return window.orientation;
+    }
+    return 0;
+}
+
 function directionName(deg) {
-    if (deg == null || isNaN(deg) || deg < 0 || deg > 360) return '---';
-    const dirs = ['北', '北東', '東', '南東', '南', '南西', '西', '北西'];
-    const idx = Math.round(deg / 45) & 7;
-    return `${dirs[idx]} (${Math.round(deg)}°)`;
+    if (!Number.isFinite(deg)) return '---';
+    const norm = normalizeDeg(deg);
+    const dirs = [
+        '北', '北北東', '北東', '東北東',
+        '東', '東南東', '南東', '南南東',
+        '南', '南南西', '南西', '西南西',
+        '西', '西北西', '北西', '北北西'
+    ];
+    const idx = Math.round(norm / 22.5) & 15;
+    return `${dirs[idx]} (${Math.round(norm)}°)`;
 }
 let cachedTotalDist = 0;   // 今までの合計距離を保存
 let lastCalcPathLen = 0;   // 前回計算時のセグメント数
@@ -1135,7 +1169,8 @@ const MIN_ACCURACY = 40;              // 通常時の精度上限[m]
 const MAX_REALISTIC_SPEED = 140;      // 現実的な最大速度[m/s] (約504 km/h)
 const MAX_REALISTIC_ACCEL = 15;       // 現実的な最大加速度[m/s²] (スパイク除去用)
 const WARP_DIST_THRESHOLD = 80;       // ワープ判定距離[m]
-const COMPASS_SPEED_THRESHOLD = 1.4;  // コンパス優先とGPS方位優先の切替速度[m/s] (約5 km/h)
+const GPS_HEADING_ON_SPEED = 1.8;     // GPS方位へ切り替える速度[m/s] (約6.5 km/h)
+const GPS_HEADING_OFF_SPEED = 1.0;    // コンパスへ戻す速度[m/s] (約3.6 km/h)
 const STATIC_SPEED_THRESHOLD = 0.5;   // 静止判定速度[m/s]
 const ZERO_CLAMP_SPEED = 0.35;        // 0 km/h へ丸める極低速閾値[m/s] (約1.3 km/h)
 const MOVE_CONFIRM_SPEED = 0.8;       // ハードウェア速度での移動開始認定[m/s] (約2.9 km/h)
@@ -1153,9 +1188,11 @@ let isMoving = false;
 let pendingMovePoint = null;
 let lastConfirmedMoveTime = 0;
 
-// 高精度速度推定（スライディングウィンドウ＋EMA平滑化）
+// 高精度速度・方位推定（スライディングウィンドウ＋円周平滑化＋ヒステリシス）
 let speedWindow = [];                 // [{ lat, lng, time, acc }]
 let smoothedSpeedMs = null;
+let smoothedGpsHeading = null;
+let headingSource = 'compass';        // 'gps' | 'compass'
 
 function pushSpeedWindow(lat, lng, time, acc) {
     speedWindow.push({ lat, lng, time, acc });
@@ -1325,6 +1362,7 @@ async function handlePosition(pos) {
             smoothBuffer = [{ lat, lng, acc }];
             speedWindow = [];
             smoothedSpeedMs = null;
+            smoothedGpsHeading = null;
         } else {
             // 精度の逆二乗（1 / acc^2）による重み付け移動平均
             smoothBuffer.push({ lat, lng, acc });
@@ -1489,22 +1527,35 @@ async function handlePosition(pos) {
     // 移動確定時は更新間隔が6秒以上空いていても前回点から進行方位を算出（PC/Wi-Fi測位対策）
     if (gpsHeading === null && movedConfirmed && !isFirst && !isWarp && prev) {
         const movedDist = haversine(prev, displayPos);
-        if (movedDist >= 2) {
+        if (movedDist >= Math.max(2.5, acc * 0.4)) {
             const dLat = displayPos[0] - prev[0];
             const dLng = (displayPos[1] - prev[1]) * Math.cos(displayPos[0] * TO_RAD);
-            gpsHeading = (Math.atan2(dLng, dLat) * 180 / Math.PI + 360) % 360;
+            gpsHeading = normalizeDeg(Math.atan2(dLng, dLat) * 180 / Math.PI);
         }
     }
 
-    // 移動中（約5km/h以上）はGPS方位を優先、低速・静止時はコンパス優先
+    // GPS方位の円周平滑化（精度が極端に悪い点の急変を抑える）
+    if (gpsHeading !== null && acc <= 50) {
+        const minA = acc <= 15 ? 0.35 : 0.2;
+        const maxA = acc <= 15 ? 0.7 : 0.45;
+        smoothedGpsHeading = smoothAngleDeg(smoothedGpsHeading, gpsHeading, minA, maxA);
+    }
+
+    // ヒステリシス切替（境界速度でのGPS⇔コンパスバタつきを防止）
+    if (currentSpeed >= GPS_HEADING_ON_SPEED && smoothedGpsHeading !== null) {
+        headingSource = 'gps';
+    } else if (currentSpeed <= GPS_HEADING_OFF_SPEED || smoothedGpsHeading === null) {
+        headingSource = 'compass';
+    }
+
     // コンパスも移動履歴もない静止中のPC等では 0° に固定せず null（---表示）のままにする
     let heading = null;
-    if (currentSpeed >= COMPASS_SPEED_THRESHOLD && gpsHeading !== null) {
-        heading = gpsHeading;
+    if (headingSource === 'gps' && smoothedGpsHeading !== null) {
+        heading = smoothedGpsHeading;
     } else if (lastOrientation !== null) {
         heading = lastOrientation;
-    } else if (gpsHeading !== null) {
-        heading = gpsHeading;
+    } else if (smoothedGpsHeading !== null) {
+        heading = smoothedGpsHeading;
     } else if (marker && Number.isFinite(marker._currentHeading)) {
         heading = marker._currentHeading;
     }
@@ -1907,17 +1958,23 @@ setInterval(() => {
         if (deltaSec >= 10 && currentSpeed > 0) {
             currentSpeed = 0;
             smoothedSpeedMs = 0;
+            headingSource = 'compass';
             isMoving = false;
             elSpeed.textContent = '0.0 km/h';
         }
     }
 }, 1000);
 
-// ===== DeviceOrientation（iOS Safari対応＋100ms間引き省電力版） =====
+// ===== DeviceOrientation（iOS精度検証・横持ち補正・円周平滑化・省電力版） =====
 let hasAbsoluteOrientation = false;
 let lastOrientationRender = 0;
+let lastRenderedCompassDeg = null;
+let orientationListenersBound = false;
 
 function registerOrientationListeners() {
+    if (orientationListenersBound) return;
+    orientationListenersBound = true;
+
     window.addEventListener('deviceorientationabsolute', (e) => {
         if (typeof e.alpha === 'number') {
             hasAbsoluteOrientation = true;
@@ -1933,6 +1990,12 @@ function registerOrientationListeners() {
         if (hasWebkit || hasFallbackAlpha) {
             onDeviceOrientation(e);
         }
+    }, { passive: true });
+
+    // 画面の縦横回転時に即座に方位を再描画
+    window.addEventListener('orientationchange', () => {
+        lastOrientationRender = 0;
+        lastRenderedCompassDeg = null;
     }, { passive: true });
 }
 
@@ -1964,28 +2027,39 @@ async function setupDeviceOrientation() {
 function onDeviceOrientation(e) {
     if (!e || document.hidden) return;
 
-    let heading = null;
+    let rawHeading = null;
+    let compassAcc = null;
+    const screenAngle = getScreenOrientationAngle();
+
     if (typeof e.webkitCompassHeading === 'number' && !Number.isNaN(e.webkitCompassHeading)) {
-        heading = e.webkitCompassHeading;
+        if (typeof e.webkitCompassAccuracy === 'number') {
+            // 負値はキャリブレーション未完了のため無視
+            if (e.webkitCompassAccuracy < 0) return;
+            compassAcc = e.webkitCompassAccuracy;
+        }
+        rawHeading = normalizeDeg(e.webkitCompassHeading + screenAngle);
     } else if (typeof e.alpha === 'number') {
-        heading = (360 - e.alpha) % 360;
+        rawHeading = normalizeDeg(360 - e.alpha + screenAngle);
     }
-    if (heading === null) return;
+    if (rawHeading === null) return;
 
-    const prevOrientation = lastOrientation;
-    lastOrientation = (heading + 360) % 360;
+    // 磁気干渉が強いとき（誤差45°超）は平滑化を強めて暴れを抑える
+    const lowConfidence = compassAcc !== null && compassAcc > 45;
+    const minAlpha = lowConfidence ? 0.12 : 0.25;
+    const maxAlpha = lowConfidence ? 0.3 : 0.6;
+    lastOrientation = smoothAngleDeg(lastOrientation, rawHeading, minAlpha, maxAlpha);
 
-    // 移動中（5km/h以上）はGPS方位を優先するためコンパスによるDOM上書きを抑止
-    if (currentSpeed >= COMPASS_SPEED_THRESHOLD) return;
+    // GPS方位優先モード（走行中）はコンパスによるDOM上書きを抑止
+    if (headingSource === 'gps') return;
 
-    // 省電力スロットリング（100ms間隔 かつ 2°以上の変化時のみDOM更新）
+    // 省電力スロットリング（80ms間隔 かつ 前回描画から1.5°以上の変化時のみDOM更新）
     const nowTs = performance.now();
-    if (nowTs - lastOrientationRender < 100) return;
-    if (prevOrientation !== null) {
-        const diff = Math.abs(((lastOrientation - prevOrientation + 540) % 360) - 180);
-        if (diff < 2) return;
+    if (nowTs - lastOrientationRender < 80) return;
+    if (lastRenderedCompassDeg !== null && Math.abs(shortestAngleDelta(lastRenderedCompassDeg, lastOrientation)) < 1.5) {
+        return;
     }
     lastOrientationRender = nowTs;
+    lastRenderedCompassDeg = lastOrientation;
 
     elHeading.textContent = directionName(lastOrientation);
     if (marker) {
@@ -2276,6 +2350,8 @@ stopBtn.addEventListener('click', () => {
     smoothBuffer = [];
     speedWindow = [];
     smoothedSpeedMs = null;
+    smoothedGpsHeading = null;
+    headingSource = 'compass';
     currentSpeed = 0;
     isMoving = false;
     pendingMovePoint = null;
@@ -2323,6 +2399,8 @@ document.getElementById('clearBtn').addEventListener('click', async () => {
     maxSpeedKmh = 0;
     currentSpeed = 0;
     smoothedSpeedMs = null;
+    smoothedGpsHeading = null;
+    headingSource = 'compass';
     speedWindow = [];
     smoothBuffer = [];
     isMoving = false;
