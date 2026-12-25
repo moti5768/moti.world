@@ -9,6 +9,7 @@
   <meta name="theme-color" content="#1976d2">
 
   <!-- ===== iOS ホーム画面アプリ（PWA）設定 ===== -->
+  <link rel="manifest" href="manifest.json">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -51,6 +52,42 @@
           <div id="navBannerText" class="nav-banner-text">案内待機中...</div>
         </div>
       </div>
+      <div id="pinCard" class="pin-card" hidden>
+        <div class="pin-card-head">
+          <div class="pin-card-title-wrap">
+            <span id="pinCardTitle" class="pin-card-title">指定した場所</span>
+            <span id="pinCardDist" class="pin-card-dist" hidden></span>
+          </div>
+          <button id="pinCloseBtn" type="button" class="pin-close-btn" aria-label="閉じる">✕</button>
+        </div>
+        <div id="pinCardAddr" class="pin-card-addr">住所取得中...</div>
+        <div class="pin-card-actions">
+          <button id="pinNavBtn" type="button">ナビ開始</button>
+          <button id="pinExternalBtn" type="button" class="secondary">外部マップ</button>
+          <button id="pinCopyBtn" type="button" class="secondary">座標コピー</button>
+        </div>
+      </div>
+      <div id="mapFabGroup" class="map-fab-group" aria-label="地図クイック操作">
+        <button id="fabFollowBtn" type="button" class="map-fab is-active" title="現在地へ移動・自動追尾切替"
+          aria-label="現在地へ移動・自動追尾切替" aria-pressed="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 3L3 10.5l7.2 2.3L12.5 20 21 3z" />
+          </svg>
+        </button>
+        <button id="fabCompassBtn" type="button" class="map-fab" title="方位コンパス" aria-label="方位コンパス">
+          <svg id="fabCompassNeedle" class="compass-needle" viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="12,3 15.5,12 12,10.5 8.5,12" fill="#e53935" />
+            <polygon points="12,21 15.5,12 12,13.5 8.5,12" fill="currentColor" opacity="0.45" />
+          </svg>
+        </button>
+        <button id="fabExpandBtn" type="button" class="map-fab" title="地図の全画面切替" aria-label="地図の全画面切替"
+          aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"
+              fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
     </div>
     <div class="panel">
 
@@ -63,9 +100,23 @@
           <button id="wakeLockBtn" class="secondary">🔆 点灯:OFF</button>
         </div>
 
+        <div class="nav-mode-group" role="group" aria-label="移動手段">
+          <button type="button" class="mode-btn is-selected" data-mode="car">🚗 車</button>
+          <button type="button" class="mode-btn" data-mode="bike">🚲 自転車</button>
+          <button type="button" class="mode-btn" data-mode="foot">🚶 徒歩</button>
+        </div>
+
         <div class="nav-actions">
-          <button id="navModeBtn" class="secondary">ナビ開始(車のみ)</button>
+          <button id="navModeBtn" class="secondary">ナビ開始(車)</button>
           <button id="voiceNavBtn" class="secondary">🔇 音声:OFF</button>
+          <button id="externalMapBtn" class="secondary map-handoff-btn">
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="2" y="2" width="20" height="20" rx="5" fill="none" stroke="currentColor" stroke-width="2" />
+              <path d="M9 17v-5a2 2 0 0 1 2-2h5m0 0-2.5-2.5M16 10l-2.5 2.5" fill="none" stroke="currentColor"
+                stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>外部マップ</span>
+          </button>
           <button id="cancelNavBtn" class="secondary">取消</button>
         </div>
 

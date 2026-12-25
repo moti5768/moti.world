@@ -52,13 +52,51 @@
     gap: 8px;
 }
 
+.nav-mode-group {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    padding: 3px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-btn);
+}
+
+.nav-mode-group .mode-btn {
+    min-height: 32px;
+    padding: 5px 6px;
+    font-size: 12px;
+    background: transparent;
+    color: var(--muted);
+    box-shadow: none;
+}
+
+.nav-mode-group .mode-btn.is-selected {
+    background: var(--accent);
+    color: #fff;
+    box-shadow: var(--shadow-light);
+}
+
 .nav-actions {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
 }
 
-.header-actions button,
-.nav-actions button {
+.map-handoff-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+}
+
+.map-handoff-btn .btn-icon {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 auto;
+}
+
+.header-actions button {
     flex: 1;
 }
 
@@ -326,6 +364,9 @@ body {
     transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.3s ease;
     background: #f6f8fa;
     position: relative;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
 }
 
 #map.test {
@@ -1056,7 +1097,7 @@ video#preview {
     position: absolute;
     top: 54px;
     left: 56px;
-    right: 12px;
+    right: 60px;
     max-width: 360px;
     z-index: 1000;
     display: flex;
@@ -1107,4 +1148,223 @@ video#preview {
     line-height: 1.35;
     color: #e2e8f0;
     word-break: break-word;
+}
+
+/* ===== 長押し・検索ピン用 アクションカード ===== */
+.pin-card {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    max-width: 360px;
+    margin: 0 auto;
+    z-index: 1001;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
+    animation: pinCardIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pin-card[hidden] {
+    display: none;
+}
+
+.pin-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.pin-card-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+}
+
+.pin-card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+    word-break: break-word;
+}
+
+.pin-card-dist {
+    flex: 0 0 auto;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+}
+
+.pin-close-btn {
+    flex: 0 0 auto;
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 50%;
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1;
+}
+
+.pin-card-addr {
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--muted);
+    word-break: break-word;
+    user-select: text;
+    -webkit-user-select: text;
+}
+
+.pin-card-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.pin-card-actions button {
+    min-height: 34px;
+    padding: 6px 8px;
+    font-size: 12px;
+}
+
+@keyframes pinCardIn {
+    from {
+        opacity: 0;
+        transform: translateY(10px);
+    }
+
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+/* ===== 地図上フローティング操作ボタン（純正マップ風） ===== */
+.map-fab-group {
+    position: absolute;
+    top: 64px;
+    right: 10px;
+    z-index: 990;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.map-fab {
+    position: relative;
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    padding: 0;
+    border-radius: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.92);
+    color: var(--text);
+    border: 1px solid var(--border);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.16);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+
+body.dark-mode .map-fab {
+    background: rgba(35, 44, 54, 0.9);
+    color: var(--text);
+    border-color: var(--border);
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
+}
+
+.map-fab svg {
+    width: 20px;
+    height: 20px;
+    pointer-events: none;
+}
+
+/* 現在地ボタン：OFFは枠線矢印、ONはアクセント塗りつぶし */
+#fabFollowBtn svg path {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linejoin: round;
+}
+
+#fabFollowBtn.is-active {
+    background: var(--accent);
+    color: #ffffff;
+    border-color: transparent;
+}
+
+#fabFollowBtn.is-active svg path {
+    fill: currentColor;
+    stroke: currentColor;
+}
+
+/* 全画面ボタンON時 */
+#fabExpandBtn.is-active {
+    background: var(--accent);
+    color: #ffffff;
+    border-color: transparent;
+}
+
+/* ライブコンパス針 */
+.compass-needle {
+    transition: transform 0.15s linear;
+    will-change: transform;
+}
+
+/* iOSコンパス未許可時の通知ドット */
+#fabCompassBtn.needs-perm::after {
+    content: "";
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--warning);
+    border: 1.5px solid var(--card);
+}
+
+/* 全画面マップモード（PC・スマホ縦・横すべて共通で上書き） */
+#app.map-expanded {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+    gap: 0;
+}
+
+#app.map-expanded .panel {
+    display: none;
+}
+
+/* カメラ起動中の縮小ミニマップではオーバーレイUIを隠して見やすく保つ */
+#map.test .nav-banner,
+#map.test .pin-card,
+#map.test .map-fab-group {
+    display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .pin-card {
+        animation: none;
+    }
+
+    .compass-needle {
+        transition: none;
+    }
 }

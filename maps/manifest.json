@@ -1,0 +1,20 @@
+{
+    "name": "位置観測 経路記録マップ",
+    "short_name": "経路マップ",
+    "description": "リアルタイム位置観測・経路記録・ナビゲーションウェブアプリ",
+    "start_url": "./map.html",
+    "scope": "./",
+    "display": "standalone",
+    "orientation": "any",
+    "background_color": "#0f1419",
+    "theme_color": "#1976d2",
+    "lang": "ja",
+    "icons": [
+        {
+            "src": "icon/map.png",
+            "sizes": "1024x1024",
+            "type": "image/png",
+            "purpose": "any"
+        }
+    ]
+}

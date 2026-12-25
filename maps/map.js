@@ -18,11 +18,27 @@ let currentCenterController = null; // 中断用
 const panel = document.querySelector('.panel');
 const navModeBtn = document.getElementById("navModeBtn");
 const voiceNavBtn = document.getElementById("voiceNavBtn");
+const externalMapBtn = document.getElementById("externalMapBtn");
 const cancelNavBtn = document.getElementById("cancelNavBtn");
+const travelModeBtns = document.querySelectorAll('.nav-mode-group .mode-btn');
 const elNavBanner = document.getElementById("navBanner");
 const elNavBannerIcon = document.getElementById("navBannerIcon");
 const elNavBannerDist = document.getElementById("navBannerDist");
 const elNavBannerText = document.getElementById("navBannerText");
+const elPinCard = document.getElementById("pinCard");
+const elPinCardTitle = document.getElementById("pinCardTitle");
+const elPinCardDist = document.getElementById("pinCardDist");
+const elPinCardAddr = document.getElementById("pinCardAddr");
+const pinNavBtn = document.getElementById("pinNavBtn");
+const pinExternalBtn = document.getElementById("pinExternalBtn");
+const pinCopyBtn = document.getElementById("pinCopyBtn");
+const pinCloseBtn = document.getElementById("pinCloseBtn");
+const appEl = document.getElementById("app");
+const mapFabGroup = document.getElementById("mapFabGroup");
+const fabFollowBtn = document.getElementById("fabFollowBtn");
+const fabCompassBtn = document.getElementById("fabCompassBtn");
+const fabCompassNeedle = document.getElementById("fabCompassNeedle");
+const fabExpandBtn = document.getElementById("fabExpandBtn");
 const elEta = document.getElementById("eta");
 const elCurrentAddr = document.getElementById("currentAddress");
 const elDestAddr = document.getElementById("destAddress");
@@ -78,7 +94,57 @@ logtoggle();
 let map, marker, accuracyCircle = null, watchId = null, pathSegments = [], polylines = [], logData = [];
 let lastFetchTime = 0, lastPosTime = 0, follow = true, lastOrientation = null;
 const LS_KEYS = { PATH: 'hp_map_path_v3', LOG: 'hp_map_log_v3' }; // 旧localStorageからの移行用
-const PREF_KEYS = { DARK: 'hp_map_pref_dark', BASE: 'hp_map_pref_base', VOICE: 'hp_map_pref_voice' };
+const PREF_KEYS = { DARK: 'hp_map_pref_dark', BASE: 'hp_map_pref_base', VOICE: 'hp_map_pref_voice', MODE: 'hp_map_pref_mode' };
+
+// ===== 移動手段プロファイル（車・自転車・徒歩：APIキー不要） =====
+const TRAVEL_MODES = {
+    car: {
+        label: '車',
+        serviceUrl: 'https://routing.openstreetmap.de/routed-car/route/v1',
+        profile: 'driving',
+        defaultSpeed: 8.33,     // 約30 km/h
+        minExpectedSpeed: 3.0,
+        maxExpectedSpeed: 35.0,
+        voiceFarM: 300,
+        voiceNearM: 80,
+        appleDirFlg: 'd',
+        googleTravelMode: 'driving'
+    },
+    bike: {
+        label: '自転車',
+        serviceUrl: 'https://routing.openstreetmap.de/routed-bike/route/v1',
+        profile: 'bike',
+        defaultSpeed: 4.17,     // 約15 km/h
+        minExpectedSpeed: 1.5,
+        maxExpectedSpeed: 12.0,
+        voiceFarM: 150,
+        voiceNearM: 50,
+        appleDirFlg: 'c',
+        googleTravelMode: 'bicycling'
+    },
+    foot: {
+        label: '徒歩',
+        serviceUrl: 'https://routing.openstreetmap.de/routed-foot/route/v1',
+        profile: 'foot',
+        defaultSpeed: 1.33,     // 約4.8 km/h
+        minExpectedSpeed: 0.7,
+        maxExpectedSpeed: 3.5,
+        voiceFarM: 80,
+        voiceNearM: 25,
+        appleDirFlg: 'w',
+        googleTravelMode: 'walking'
+    }
+};
+
+let currentTravelMode = 'car';
+try {
+    const savedMode = localStorage.getItem(PREF_KEYS.MODE);
+    if (savedMode && TRAVEL_MODES[savedMode]) currentTravelMode = savedMode;
+} catch { }
+
+function getCurrentTravelModeConfig() {
+    return TRAVEL_MODES[currentTravelMode] || TRAVEL_MODES.car;
+}
 const IDB_CONFIG = {
     DB_NAME: 'MapRouteTrackerDB',
     DB_VERSION: 1,
@@ -706,14 +772,35 @@ function setFollowState(nextFollow) {
         centerToggle.textContent = `自動追尾: ${follow ? 'ON' : 'OFF'}`;
         centerToggle.classList.toggle('is-active', follow);
     }
+    if (fabFollowBtn) {
+        fabFollowBtn.classList.toggle('is-active', follow);
+        fabFollowBtn.setAttribute('aria-pressed', follow ? 'true' : 'false');
+    }
+}
+
+function updateFabCompass(deg) {
+    if (!fabCompassNeedle) return;
+    if (Number.isFinite(deg)) {
+        const norm = normalizeDeg(deg);
+        fabCompassNeedle.style.transform = `rotate(${norm.toFixed(1)}deg)`;
+        if (fabCompassBtn) {
+            fabCompassBtn.title = `方位: ${directionName(norm)}`;
+        }
+    } else {
+        fabCompassNeedle.style.transform = 'rotate(0deg)';
+        if (fabCompassBtn) {
+            fabCompassBtn.title = '方位コンパス（未取得）';
+        }
+    }
 }
 
 function setNavModeState(nextNavMode) {
     navMode = Boolean(nextNavMode);
     if (navModeBtn) {
+        const modeLabel = getCurrentTravelModeConfig().label;
         navModeBtn.textContent = navMode
             ? "地図クリックで目的地を選択中…"
-            : "ナビ開始(車のみ)";
+            : `ナビ開始(${modeLabel})`;
         navModeBtn.classList.toggle('nav-waiting', navMode);
     }
 }
@@ -945,16 +1032,29 @@ async function fetchAddress(lat, lng, options = {}) {
     // 2. オフラインチェック
     if (!navigator.onLine) return isDest ? 'オフライン' : (lastAddressPoint?.address || 'オフライン');
 
-    // 3. 取得間隔制御（1.5秒間隔を死守。目的地取得時は残り時間だけ待機）
+    // 3. 二重リクエスト防止（目的地・ピン取得時は進行中の現在地取得が終わるまで最大2.25秒待機）
+    if (currentAddressController) {
+        if (!isDest) {
+            return lastAddressPoint?.address || elCurrentAddr.textContent || 'リクエスト処理中';
+        }
+        let waitCount = 0;
+        while (currentAddressController && waitCount < 15) {
+            await new Promise(r => setTimeout(r, 150));
+            waitCount++;
+        }
+        if (currentAddressController) {
+            return 'リクエスト処理中';
+        }
+    }
+
+    // 4. 取得間隔制御（1.5秒間隔を死守。目的地・ピン取得時は残り時間だけ待機）
     const elapsed = Date.now() - lastFetchTime;
     if (elapsed < 1500) {
         if (!isDest) return lastAddressPoint?.address || elCurrentAddr.textContent || '取得間隔制御中';
         await new Promise(r => setTimeout(r, 1500 - elapsed));
-    }
-
-    // 4. 二重リクエスト防止
-    if (currentAddressController) {
-        return isDest ? 'リクエスト処理中' : (lastAddressPoint?.address || elCurrentAddr.textContent || 'リクエスト処理中');
+        if (currentAddressController) {
+            return 'リクエスト処理中';
+        }
     }
 
     lastFetchTime = Date.now();
@@ -1783,6 +1883,7 @@ async function handlePosition(pos) {
     elAlt.textContent = alt === null ? '---' : `${alt.toFixed(1)} m`;
     elSpeed.textContent = `${speedKmh.toFixed(1)} km/h`;
     elHeading.textContent = directionName(heading);
+    updateFabCompass(heading);
     elAcc.style.color = accColor;
 
     // マーカー・精度円更新（初回・移動確定・色変更時）
@@ -1980,14 +2081,16 @@ function updateTurnBannerAndVoice(segIndex, t, remainDist) {
         if (elNavBannerText) elNavBannerText.textContent = nextStep.text;
     }
 
-    // 音声案内（300m手前・80m手前の2段階で重複発話を防止）
+    // 音声案内（移動手段に応じた2段階距離で重複発話を防止）
     if (voiceNavEnabled && nextStep.type !== 'Head' && nextStep.type !== 'StartAt') {
-        if (distToTurn <= 80 && nextStep.spokenStage < 2) {
+        const modeCfg = getCurrentTravelModeConfig();
+        if (distToTurn <= modeCfg.voiceNearM && nextStep.spokenStage < 2) {
             nextStep.spokenStage = 2;
             speakNavText(`まもなく、${nextStep.text}`);
-        } else if (distToTurn <= 300 && distToTurn > 110 && nextStep.spokenStage < 1) {
+        } else if (distToTurn <= modeCfg.voiceFarM && distToTurn > modeCfg.voiceNearM + 20 && nextStep.spokenStage < 1) {
             nextStep.spokenStage = 1;
-            const rounded = Math.max(100, Math.round(distToTurn / 50) * 50);
+            const stepUnit = modeCfg.voiceFarM >= 150 ? 50 : 10;
+            const rounded = Math.max(stepUnit, Math.round(distToTurn / stepUnit) * stepUnit);
             speakNavText(`およそ${rounded}メートル先、${nextStep.text}`);
         }
     }
@@ -2055,12 +2158,13 @@ function buildRouteMeta(route) {
         currentDestination = L.latLng(endPt[0], endPt[1]);
     }
 
+    const modeCfg = getCurrentTravelModeConfig();
     const polyTotalDist = routeRemainDist[0] || 0;
     routeTotalDistance = route?.summary?.totalDistance || polyTotalDist;
-    routeTotalTime = route?.summary?.totalTime || (polyTotalDist / DEFAULT_CAR_SPEED);
+    routeTotalTime = route?.summary?.totalTime || (polyTotalDist / modeCfg.defaultSpeed);
     routeAvgSpeed = (routeTotalDistance > 0 && routeTotalTime > 0)
-        ? Math.max(3, Math.min(routeTotalDistance / routeTotalTime, 35))
-        : DEFAULT_CAR_SPEED;
+        ? Math.max(modeCfg.minExpectedSpeed, Math.min(routeTotalDistance / routeTotalTime, modeCfg.maxExpectedSpeed))
+        : modeCfg.defaultSpeed;
 
     // OSRMの各案内区間（高速・一般道など）の所要時間を線分単位へ按分
     let filledFromInstructions = false;
@@ -2204,8 +2308,9 @@ function updateEtaSmart(lat, lng, speed, fromGps = true) {
         speedBuffer.push(speed);
         if (speedBuffer.length > SPEED_BUFFER_SIZE) speedBuffer.shift();
 
+        const modeCfg = getCurrentTravelModeConfig();
         const segExpectedSpeed = (segLen > 1 && segTime > 0.2)
-            ? Math.max(3, Math.min(segLen / segTime, 35))
+            ? Math.max(modeCfg.minExpectedSpeed, Math.min(segLen / segTime, modeCfg.maxExpectedSpeed))
             : routeAvgSpeed;
         const instantPace = Math.max(0.65, Math.min(segExpectedSpeed / speed, 1.85));
         paceFactor = paceFactor * 0.88 + instantPace * 0.12;
@@ -2473,8 +2578,38 @@ function registerOrientationListeners() {
     }, { passive: true });
 }
 
+let compassPermissionPending = false;
+
+async function requestCompassPermission() {
+    if (typeof DeviceOrientationEvent === 'undefined' || typeof DeviceOrientationEvent.requestPermission !== 'function') {
+        registerOrientationListeners();
+        compassPermissionPending = false;
+        fabCompassBtn?.classList.remove('needs-perm');
+        return true;
+    }
+    try {
+        const perm = await DeviceOrientationEvent.requestPermission();
+        if (perm === 'granted') {
+            registerOrientationListeners();
+            compassPermissionPending = false;
+            fabCompassBtn?.classList.remove('needs-perm');
+            document.getElementById('compassPermBtn')?.remove();
+            return true;
+        }
+        alert('コンパスの利用が拒否されました');
+        return false;
+    } catch (err) {
+        console.warn('コンパス許可エラー:', err);
+        return false;
+    }
+}
+
 async function setupDeviceOrientation() {
     if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+        compassPermissionPending = true;
+        fabCompassBtn?.classList.add('needs-perm');
+        if (fabCompassBtn) fabCompassBtn.title = 'タップしてコンパスを許可';
+
         if (document.getElementById('compassPermBtn')) return;
         const btn = document.createElement('button');
         btn.id = 'compassPermBtn';
@@ -2491,19 +2626,7 @@ async function setupDeviceOrientation() {
             panel.prepend(btn);
         }
 
-        btn.addEventListener('click', async () => {
-            try {
-                const perm = await DeviceOrientationEvent.requestPermission();
-                if (perm === 'granted') {
-                    registerOrientationListeners();
-                    btn.remove();
-                } else {
-                    alert('コンパスの利用が拒否されました');
-                }
-            } catch (err) {
-                console.warn('コンパス許可エラー:', err);
-            }
-        });
+        btn.addEventListener('click', () => requestCompassPermission());
     } else if (window.DeviceOrientationEvent) {
         registerOrientationListeners();
     }
@@ -2547,6 +2670,7 @@ function onDeviceOrientation(e) {
     lastRenderedCompassDeg = lastOrientation;
 
     elHeading.textContent = directionName(lastOrientation);
+    updateFabCompass(lastOrientation);
     if (marker) {
         marker._currentHeading = lastOrientation;
         const div = marker._div || (marker._div = marker.getElement()?.querySelector('.user-dot') || null);
@@ -2777,6 +2901,43 @@ window.addEventListener('load', async () => {
     updateStatsUI();
     setFollowState(follow);
     setNavModeState(false);
+
+    // 移動手段切替（車・自転車・徒歩）
+    const applyTravelModeUI = () => {
+        travelModeBtns.forEach(btn => {
+            btn.classList.toggle('is-selected', btn.dataset.mode === currentTravelMode);
+        });
+        setNavModeState(navMode);
+    };
+    applyTravelModeUI();
+
+    travelModeBtns.forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const nextMode = btn.dataset.mode;
+            if (!nextMode || !TRAVEL_MODES[nextMode] || nextMode === currentTravelMode) return;
+            currentTravelMode = nextMode;
+            try { localStorage.setItem(PREF_KEYS.MODE, currentTravelMode); } catch { }
+            applyTravelModeUI();
+
+            // ナビ中に移動手段を切り替えた場合は即座に再ルート検索
+            if (navActive && marker && currentDestination && !routingInProgress) {
+                resetEtaState();
+                await generateNavigationRoute(marker.getLatLng(), currentDestination, animatedPolylines);
+            }
+        });
+    });
+
+    // 外部マップ連携ボタン
+    externalMapBtn?.addEventListener('click', () => {
+        const targetDest = currentDestination || (searchMarker ? searchMarker.getLatLng() : null);
+        openExternalMap(targetDest);
+    });
+
+    // 長押し（iPhoneタッチ）／右クリック（PC）でのドロップピン機能を有効化
+    setupLongPressPin();
+    // 地図上の純正風フローティングボタンを有効化
+    setupMapFloatingControls();
+
     // ナビモード切替
     navModeBtn.addEventListener("click", () => {
         setNavModeState(!navMode);
@@ -2786,11 +2947,13 @@ window.addEventListener('load', async () => {
     });
     // ===== マップクリックで目的地選択（代替ルート対応＆翻訳安定版） =====
     map.on("click", async e => {
+        if (Date.now() - lastLongPressAt < 450) return;
         if (!navMode) return;
         if (!marker) {
             alert("現在地を取得中です。位置が確定したらもう一度クリックしてください。");
             return;
         }
+        clearSearchMarker();
         currentDestination = e.latlng;
         currentDestinationName = '';
         userSelectedRoute = false;
@@ -2994,14 +3157,15 @@ document.getElementById('clearBtn').addEventListener('click', async () => {
     console.log("経路・ログをすべてクリアしました");
 });
 
-centerToggle.addEventListener('click', async () => {
-    setFollowState(!follow);
+async function toggleFollowAndRecenter(forceEnable = false) {
+    const nextFollow = forceEnable ? true : !follow;
+    setFollowState(nextFollow);
     if (follow && marker) {
         const pos = marker.getLatLng();
         // プログラム移動中フラグON
         programMoving = true;
         // 現在地にアニメーションで移動＆ズーム
-        map.flyTo(pos, 17, { animate: true, duration: 1.2 });
+        map.flyTo(pos, 17, { animate: true, duration: 1.0 });
         // flyToアニメーション終了後にフラグを解除
         map.once('moveend', () => {
             programMoving = false;
@@ -3017,7 +3181,59 @@ centerToggle.addEventListener('click', async () => {
         map.boxZoom.enable();
         map.keyboard.enable();
     }
+}
+
+centerToggle.addEventListener('click', () => {
+    toggleFollowAndRecenter(false);
 });
+
+let isMapExpanded = false;
+
+function setMapExpandedState(nextExpanded) {
+    isMapExpanded = Boolean(nextExpanded);
+    appEl?.classList.toggle('map-expanded', isMapExpanded);
+    if (fabExpandBtn) {
+        fabExpandBtn.classList.toggle('is-active', isMapExpanded);
+        fabExpandBtn.setAttribute('aria-pressed', isMapExpanded ? 'true' : 'false');
+        fabExpandBtn.title = isMapExpanded ? 'パネルを表示' : '地図を全画面表示';
+    }
+    if (map) {
+        requestAnimationFrame(() => map.invalidateSize());
+        setTimeout(() => map.invalidateSize(), 120);
+    }
+}
+
+function setupMapFloatingControls() {
+    if (mapFabGroup && window.L?.DomEvent) {
+        L.DomEvent.disableClickPropagation(mapFabGroup);
+        L.DomEvent.disableScrollPropagation(mapFabGroup);
+    }
+
+    // 現在地・追尾ボタン（OFF時はONにして現在地へ移動、ON時はOFFへ切替）
+    fabFollowBtn?.addEventListener('click', () => {
+        if (!marker) {
+            alert('現在地を取得中です。');
+            return;
+        }
+        toggleFollowAndRecenter(false);
+    });
+
+    // コンパスボタン（iOS未許可時は許可を要求、許可済み時は現在地へ北基準ズーム17で復帰）
+    fabCompassBtn?.addEventListener('click', async () => {
+        if (compassPermissionPending) {
+            await requestCompassPermission();
+            return;
+        }
+        if (marker) {
+            await toggleFollowAndRecenter(true);
+        }
+    });
+
+    // 全画面マップ切替ボタン
+    fabExpandBtn?.addEventListener('click', () => {
+        setMapExpandedState(!isMapExpanded);
+    });
+}
 
 function btn_toggle() {
     if (stopBtn.classList.contains('btn-pointer-none')) {
@@ -3153,6 +3369,9 @@ async function generateNavigationRoute(start, dest, targetPolylines, destLabel =
         if (routingInProgress) {
             routingInProgress = false;
             rerouting = false;
+            navActive = false;
+            routeInstructions = [];
+            hideNavBanner();
             elEta.textContent = "経路取得タイムアウト";
         }
     }, 20000);
@@ -3174,8 +3393,13 @@ async function generateNavigationRoute(start, dest, targetPolylines, destLabel =
             );
         };
 
+        const modeCfg = getCurrentTravelModeConfig();
         routingControl = L.Routing.control({
             waypoints: [start, dest],
+            router: L.Routing.osrmv1({
+                serviceUrl: modeCfg.serviceUrl,
+                profile: modeCfg.profile
+            }),
             routeWhileDragging: false,
             addWaypoints: false,
             draggableWaypoints: false,
@@ -3220,6 +3444,8 @@ async function generateNavigationRoute(start, dest, targetPolylines, destLabel =
                 const routes = e.routes;
                 if (!routes || routes.length === 0) {
                     navActive = false;
+                    routeInstructions = [];
+                    hideNavBanner();
                     elEta.textContent = "経路が見つかりません";
                     return;
                 }
@@ -3263,6 +3489,8 @@ async function generateNavigationRoute(start, dest, targetPolylines, destLabel =
                 routingInProgress = false;
                 rerouting = false;
                 navActive = false;
+                routeInstructions = [];
+                hideNavBanner();
                 elEta.textContent = "経路取得失敗";
             })
             .addTo(map);
@@ -3288,6 +3516,8 @@ async function generateNavigationRoute(start, dest, targetPolylines, destLabel =
         routingInProgress = false;
         rerouting = false;
         navActive = false;
+        routeInstructions = [];
+        hideNavBanner();
         elEta.textContent = "経路初期化エラー";
         console.error("ナビ初期化エラー:", err);
     }
@@ -3339,16 +3569,244 @@ async function updateCenterLocation() {
     }
 }
 
-// ===== 目的地検索（国土地理院API × Nominatim ハイブリッド・距離順・座標入力対応） =====
+// ===== 目的地検索＆ドロップピン（国土地理院API × Nominatim ハイブリッド・長押し対応） =====
 const SEARCH_CACHE = new Map();
 let searchController = null;
 let searchMarker = null;
+let droppedPinState = null;       // { lat, lng, title, address }
+let pinAddrRequestId = 0;
+let pinCopyResetTimer = null;
+let lastLongPressAt = 0;
+
+function openExternalMap(targetDest = null) {
+    const modeCfg = getCurrentTravelModeConfig();
+    const isAppleDevice = /iPhone|iPad|iPod|Macintosh/i.test(navigator.userAgent || '');
+    let url = '';
+
+    if (targetDest && Number.isFinite(targetDest.lat) && Number.isFinite(targetDest.lng)) {
+        const lat = targetDest.lat.toFixed(6);
+        const lng = targetDest.lng.toFixed(6);
+        url = isAppleDevice
+            ? `https://maps.apple.com/?daddr=${lat},${lng}&dirflg=${modeCfg.appleDirFlg}`
+            : `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=${modeCfg.googleTravelMode}`;
+    } else {
+        const pt = marker ? marker.getLatLng() : (map ? map.getCenter() : null);
+        if (pt) {
+            const lat = pt.lat.toFixed(6);
+            const lng = pt.lng.toFixed(6);
+            url = isAppleDevice
+                ? `https://maps.apple.com/?ll=${lat},${lng}&q=${encodeURIComponent('現在地')}`
+                : `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
+        }
+    }
+    if (!url) return;
+    const win = window.open(url, '_blank', 'noopener');
+    if (!win) window.location.href = url;
+}
+
+function hidePinCard() {
+    pinAddrRequestId++;
+    droppedPinState = null;
+    if (elPinCard) elPinCard.hidden = true;
+    if (pinCopyResetTimer) {
+        clearTimeout(pinCopyResetTimer);
+        pinCopyResetTimer = null;
+    }
+    if (pinCopyBtn) pinCopyBtn.textContent = '座標コピー';
+}
 
 function clearSearchMarker() {
     if (searchMarker && map) {
         try { map.removeLayer(searchMarker); } catch { }
     }
     searchMarker = null;
+    hidePinCard();
+}
+
+async function copyTextToClipboard(text) {
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch { }
+    }
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+    } catch {
+        return false;
+    }
+}
+
+function showDroppedPin(lat, lng, options = {}) {
+    if (!map || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    const {
+        title = '指定した場所',
+        address = '',
+        fly = false
+    } = options;
+
+    clearSearchMarker();
+    hideSearchResults();
+
+    if (fly) {
+        setFollowState(false);
+        programMoving = true;
+        map.flyTo([lat, lng], Math.max(map.getZoom(), 16), { animate: true, duration: 1.0 });
+        map.once('moveend', () => { programMoving = false; });
+    }
+
+    const size = 20;
+    searchMarker = L.marker([lat, lng], {
+        icon: L.divIcon({
+            className: 'custom-marker search-marker',
+            html: `<div style="width:${size}px;height:${size}px;background:#f57c00;border:2px solid #fff;border-radius:50%;box-shadow:0 2px 8px rgba(0,0,0,0.45);"></div>`,
+            iconSize: [size, size],
+            iconAnchor: [size / 2, size / 2]
+        })
+    }).addTo(map);
+    searchMarker.on('click', (e) => showMarkerLabelLeaflet(e, title));
+
+    const coordText = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    droppedPinState = { lat, lng, title, address: address || '' };
+
+    if (elPinCard) {
+        if (elPinCardTitle) elPinCardTitle.textContent = title;
+        if (elPinCardDist) {
+            const ref = marker ? [marker.getLatLng().lat, marker.getLatLng().lng] : null;
+            const distBadge = ref ? formatSearchDistance(haversine(ref, [lat, lng])) : '';
+            elPinCardDist.textContent = distBadge ? `直線 ${distBadge}` : '';
+            elPinCardDist.hidden = !distBadge;
+        }
+        if (elPinCardAddr) {
+            elPinCardAddr.textContent = address || `住所取得中... (${coordText})`;
+        }
+        elPinCard.hidden = false;
+    }
+
+    // 住所が未指定のときだけ逆ジオコーディングを実行（連続長押し時の競合もIDでガード）
+    if (!address) {
+        const reqId = ++pinAddrRequestId;
+        fetchAddress(lat, lng, { isDest: true }).then(resolved => {
+            if (reqId !== pinAddrRequestId || !droppedPinState) return;
+            const valid = resolved && !/取得失敗|エラー|制限中|処理中|中止|オフライン/.test(resolved);
+            if (valid) {
+                droppedPinState.address = resolved;
+                if (elPinCardAddr) elPinCardAddr.textContent = resolved;
+            } else if (elPinCardAddr) {
+                elPinCardAddr.textContent = `${resolved || '住所情報なし'} (${coordText})`;
+            }
+        });
+    }
+}
+
+function setupLongPressPin() {
+    if (!map) return;
+
+    // カード上のタップ・スクロールが地図へ貫通するのを防ぐ
+    if (elPinCard && window.L?.DomEvent) {
+        L.DomEvent.disableClickPropagation(elPinCard);
+        L.DomEvent.disableScrollPropagation(elPinCard);
+    }
+
+    pinCloseBtn?.addEventListener('click', () => clearSearchMarker());
+
+    pinNavBtn?.addEventListener('click', async () => {
+        if (!droppedPinState) return;
+        const { lat, lng, title, address } = droppedPinState;
+        const isGeneric = title === '指定した場所' || title.startsWith('指定座標');
+        const label = isGeneric
+            ? (address || '')
+            : (address && address !== title ? `${title}（${address}）` : title);
+        await startNavToSearchPlace(lat, lng, label);
+    });
+
+    pinExternalBtn?.addEventListener('click', () => {
+        if (!droppedPinState) return;
+        openExternalMap(L.latLng(droppedPinState.lat, droppedPinState.lng));
+    });
+
+    pinCopyBtn?.addEventListener('click', async () => {
+        if (!droppedPinState) return;
+        const coordStr = `${droppedPinState.lat.toFixed(6)}, ${droppedPinState.lng.toFixed(6)}`;
+        const ok = await copyTextToClipboard(coordStr);
+        if (pinCopyBtn) {
+            pinCopyBtn.textContent = ok ? '✓ コピー済' : 'コピー失敗';
+            clearTimeout(pinCopyResetTimer);
+            pinCopyResetTimer = setTimeout(() => {
+                pinCopyResetTimer = null;
+                if (pinCopyBtn) pinCopyBtn.textContent = '座標コピー';
+            }, 1500);
+        }
+    });
+
+    // PC右クリック・Android長押し対応
+    map.on('contextmenu', (e) => {
+        if (mediaStream) return;
+        if (navMode) setNavModeState(false);
+        lastLongPressAt = Date.now();
+        showDroppedPin(e.latlng.lat, e.latlng.lng, { title: '指定した場所' });
+    });
+
+    // iOS Safari / ホーム画面アプリ向け 550ms 長押し検出
+    const mapContainer = map.getContainer();
+    let longPressTimer = null;
+    let startX = 0;
+    let startY = 0;
+
+    const cancelLongPress = () => {
+        if (longPressTimer) {
+            clearTimeout(longPressTimer);
+            longPressTimer = null;
+        }
+    };
+
+    mapContainer.addEventListener('touchstart', (e) => {
+        cancelLongPress();
+        if (mediaStream || e.touches.length !== 1) return;
+        const targetEl = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+        if (targetEl?.closest?.('.leaflet-control, .leaflet-routing-container, .leaflet-routing-close, #pinCard, .map-fab-group')) {
+            return;
+        }
+        const touch = e.touches[0];
+        startX = touch.clientX;
+        startY = touch.clientY;
+
+        longPressTimer = setTimeout(() => {
+            longPressTimer = null;
+            const rect = mapContainer.getBoundingClientRect();
+            const pt = L.point(startX - rect.left, startY - rect.top);
+            const latlng = map.containerPointToLatLng(pt);
+            if (!latlng) return;
+            if (navMode) setNavModeState(false);
+            lastLongPressAt = Date.now();
+            navigator.vibrate?.(15);
+            showDroppedPin(latlng.lat, latlng.lng, { title: '指定した場所' });
+        }, 550);
+    }, { passive: true });
+
+    mapContainer.addEventListener('touchmove', (e) => {
+        if (!longPressTimer) return;
+        if (e.touches.length !== 1) {
+            cancelLongPress();
+            return;
+        }
+        const touch = e.touches[0];
+        if (Math.hypot(touch.clientX - startX, touch.clientY - startY) > 10) {
+            cancelLongPress();
+        }
+    }, { passive: true });
+
+    mapContainer.addEventListener('touchend', cancelLongPress, { passive: true });
+    mapContainer.addEventListener('touchcancel', cancelLongPress, { passive: true });
 }
 
 function hideSearchResults() {
@@ -3553,24 +4011,12 @@ function mergeAndRankSearchResults(rawList, query, refPoint) {
     return merged.slice(0, 8);
 }
 
-function focusSearchPlace(lat, lng, title) {
-    if (!map) return;
-    clearSearchMarker();
-    setFollowState(false);
-    programMoving = true;
-    map.flyTo([lat, lng], 16, { animate: true, duration: 1.0 });
-    map.once('moveend', () => { programMoving = false; });
-
-    const size = 18;
-    searchMarker = L.marker([lat, lng], {
-        icon: L.divIcon({
-            className: 'custom-marker search-marker',
-            html: `<div style="width:${size}px;height:${size}px;background:#f57c00;border:2px solid #fff;border-radius:50%;box-shadow:0 2px 6px rgba(0,0,0,0.4);"></div>`,
-            iconSize: [size, size],
-            iconAnchor: [size / 2, size / 2]
-        })
-    }).addTo(map);
-    searchMarker.on('click', (e) => showMarkerLabelLeaflet(e, title));
+function focusSearchPlace(lat, lng, title, address = '') {
+    showDroppedPin(lat, lng, {
+        title: title || '指定した場所',
+        address: address || '',
+        fly: true
+    });
 }
 
 async function startNavToSearchPlace(lat, lng, displayName) {
@@ -3632,7 +4078,8 @@ function renderSearchCandidates(items) {
 
         info.append(head, subEl);
         info.addEventListener('click', () => {
-            focusSearchPlace(item.lat, item.lng, name);
+            const addr = item.source === 'direct' ? '' : (item.address || '');
+            focusSearchPlace(item.lat, item.lng, name, addr);
             hideSearchResults();
         });
 
@@ -3950,3 +4397,12 @@ togglePreviewBtn.addEventListener('click', async () => {
 photoBtn.addEventListener('click', capturePhoto);
 videoBtn.addEventListener('click', toggleRecording);
 document.getElementById('videoreturn').addEventListener('click', stopCamera);
+
+// ===== PWA Service Worker 登録（HTTPS / localhost 環境のみ） =====
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js', { scope: './' })
+            .then(reg => console.log('✅ Service Worker登録完了:', reg.scope))
+            .catch(err => console.warn('Service Worker登録スキップ:', err));
+    });
+}
