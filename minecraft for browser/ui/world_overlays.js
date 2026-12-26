@@ -109,30 +109,256 @@ export function createWorldOverlays(deps) {
     })();
 
     // --------------------------------------------------
-    // 2. ブロック選択黒枠（共有 EdgesGeometry ＋ ゼロ GC プール）
+    // 2. ブロック選択黒枠（VoxelShape 準拠・継ぎ目ゼロ外周輪郭線キャッシュ）
     // --------------------------------------------------
-    const selectionGroup = new THREE.Group();
-    selectionGroup.visible = false;
-    scene.add(selectionGroup);
-
     const selectionLineMaterial = new THREE.LineBasicMaterial({
         color: 0x000000,
         linewidth: 1,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -1
+        depthTest: true,
+        depthWrite: false
     });
-    const selectionUnitEdges = (() => {
-        const unitBox = new THREE.BoxGeometry(1, 1, 1);
-        const edges = new THREE.EdgesGeometry(unitBox);
-        unitBox.dispose();
-        return edges;
-    })();
 
-    const selectionLinePool = [];
-    const _rotatedBox = new THREE.Box3();
-    const _selBoxSize = new THREE.Vector3();
-    const _selBoxCenter = new THREE.Vector3();
+    const _emptyOutlineGeom = new THREE.BufferGeometry();
+    const selectionOutlineLine = new THREE.LineSegments(_emptyOutlineGeom, selectionLineMaterial);
+    selectionOutlineLine.frustumCulled = false;
+    selectionOutlineLine.visible = false;
+    scene.add(selectionOutlineLine);
+
+    const outlineGeomCache = new Map();
+    const MAX_OUTLINE_CACHE = 1024;
+    const COORD_EPS = 1e-4;
+    const OUTLINE_EPS = 0.0015;
+
+    function dedupeSortedCoords(raw) {
+        if (raw.length === 0) return [];
+        raw.sort((a, b) => a - b);
+        const out = [raw[0]];
+        for (let i = 1; i < raw.length; i++) {
+            if (raw[i] - out[out.length - 1] > COORD_EPS) {
+                out.push(raw[i]);
+            }
+        }
+        return out;
+    }
+
+    function pushBoxWireframeFallback(verts, minX, minY, minZ, maxX, maxY, maxZ) {
+        const x0 = minX - OUTLINE_EPS, x1 = maxX + OUTLINE_EPS;
+        const y0 = minY - OUTLINE_EPS, y1 = maxY + OUTLINE_EPS;
+        const z0 = minZ - OUTLINE_EPS, z1 = maxZ + OUTLINE_EPS;
+        verts.push(
+            x0, y0, z0, x1, y0, z0, x0, y1, z0, x1, y1, z0,
+            x0, y0, z1, x1, y0, z1, x0, y1, z1, x1, y1, z1,
+            x0, y0, z0, x0, y1, z0, x1, y0, z0, x1, y1, z0,
+            x0, y0, z1, x0, y1, z1, x1, y0, z1, x1, y1, z1,
+            x0, y0, z0, x0, y0, z1, x1, y0, z0, x1, y0, z1,
+            x0, y1, z0, x0, y1, z1, x1, y1, z0, x1, y1, z1
+        );
+    }
+
+    /**
+     * 複数 Box3 の和集合から同一平面上の継ぎ目を完全除去し、外周輪郭線のみの BufferGeometry を生成する
+     */
+    function buildSeamlessOutlineGeometry(boxes) {
+        const verts = [];
+        const solidBoxes = [];
+        const rawX = [];
+        const rawY = [];
+        const rawZ = [];
+
+        for (let i = 0; i < boxes.length; i++) {
+            const b = boxes[i];
+            if (!b) continue;
+            const dx = b.max.x - b.min.x;
+            const dy = b.max.y - b.min.y;
+            const dz = b.max.z - b.min.z;
+            if (dx <= COORD_EPS || dy <= COORD_EPS || dz <= COORD_EPS) {
+                pushBoxWireframeFallback(verts, b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z);
+                continue;
+            }
+            solidBoxes.push(b);
+            rawX.push(b.min.x, b.max.x);
+            rawY.push(b.min.y, b.max.y);
+            rawZ.push(b.min.z, b.max.z);
+        }
+
+        if (solidBoxes.length > 0) {
+            const xs = dedupeSortedCoords(rawX);
+            const ys = dedupeSortedCoords(rawY);
+            const zs = dedupeSortedCoords(rawZ);
+            const nx = xs.length - 1;
+            const ny = ys.length - 1;
+            const nz = zs.length - 1;
+
+            if (nx > 0 && ny > 0 && nz > 0) {
+                const solid = new Uint8Array(nx * ny * nz);
+                for (let ix = 0; ix < nx; ix++) {
+                    const cx = (xs[ix] + xs[ix + 1]) * 0.5;
+                    for (let iy = 0; iy < ny; iy++) {
+                        const cy = (ys[iy] + ys[iy + 1]) * 0.5;
+                        for (let iz = 0; iz < nz; iz++) {
+                            const cz = (zs[iz] + zs[iz + 1]) * 0.5;
+                            for (let b = 0; b < solidBoxes.length; b++) {
+                                const box = solidBoxes[b];
+                                if (
+                                    cx >= box.min.x - COORD_EPS && cx <= box.max.x + COORD_EPS &&
+                                    cy >= box.min.y - COORD_EPS && cy <= box.max.y + COORD_EPS &&
+                                    cz >= box.min.z - COORD_EPS && cz <= box.max.z + COORD_EPS
+                                ) {
+                                    solid[(ix * ny + iy) * nz + iz] = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const isSolid = (ix, iy, iz) => {
+                    if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) return 0;
+                    return solid[(ix * ny + iy) * nz + iz];
+                };
+
+                // 4隣接セルの占有状態から外周辺（凸角・凹角・対角接触）を判定し、共有平面の継ぎ目を除外
+                const isOutlineEdge = (c00, c10, c01, c11) => {
+                    const cnt = c00 + c10 + c01 + c11;
+                    return cnt === 1 || cnt === 3 || (cnt === 2 && ((c00 === 1 && c11 === 1) || (c10 === 1 && c01 === 1)));
+                };
+
+                // 1. X軸平行エッジ
+                for (let iy = 0; iy <= ny; iy++) {
+                    for (let iz = 0; iz <= nz; iz++) {
+                        let runStart = -1;
+                        let runDy = 0, runDz = 0;
+                        for (let ix = 0; ix <= nx; ix++) {
+                            let active = false;
+                            let dy = 0, dz = 0;
+                            if (ix < nx) {
+                                const c00 = isSolid(ix, iy - 1, iz - 1);
+                                const c10 = isSolid(ix, iy, iz - 1);
+                                const c01 = isSolid(ix, iy - 1, iz);
+                                const c11 = isSolid(ix, iy, iz);
+                                if (isOutlineEdge(c00, c10, c01, c11)) {
+                                    active = true;
+                                    dy = Math.sign((c00 + c01) - (c10 + c11));
+                                    dz = Math.sign((c00 + c10) - (c01 + c11));
+                                }
+                            }
+                            if (active && runStart >= 0 && dy === runDy && dz === runDz) continue;
+                            if (runStart >= 0) {
+                                const py = ys[iy] + runDy * OUTLINE_EPS;
+                                const pz = zs[iz] + runDz * OUTLINE_EPS;
+                                verts.push(xs[runStart], py, pz, xs[ix], py, pz);
+                                runStart = -1;
+                            }
+                            if (active) {
+                                runStart = ix;
+                                runDy = dy;
+                                runDz = dz;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Y軸平行エッジ
+                for (let ix = 0; ix <= nx; ix++) {
+                    for (let iz = 0; iz <= nz; iz++) {
+                        let runStart = -1;
+                        let runDx = 0, runDz = 0;
+                        for (let iy = 0; iy <= ny; iy++) {
+                            let active = false;
+                            let dx = 0, dz = 0;
+                            if (iy < ny) {
+                                const c00 = isSolid(ix - 1, iy, iz - 1);
+                                const c10 = isSolid(ix, iy, iz - 1);
+                                const c01 = isSolid(ix - 1, iy, iz);
+                                const c11 = isSolid(ix, iy, iz);
+                                if (isOutlineEdge(c00, c10, c01, c11)) {
+                                    active = true;
+                                    dx = Math.sign((c00 + c01) - (c10 + c11));
+                                    dz = Math.sign((c00 + c10) - (c01 + c11));
+                                }
+                            }
+                            if (active && runStart >= 0 && dx === runDx && dz === runDz) continue;
+                            if (runStart >= 0) {
+                                const px = xs[ix] + runDx * OUTLINE_EPS;
+                                const pz = zs[iz] + runDz * OUTLINE_EPS;
+                                verts.push(px, ys[runStart], pz, px, ys[iy], pz);
+                                runStart = -1;
+                            }
+                            if (active) {
+                                runStart = iy;
+                                runDx = dx;
+                                runDz = dz;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Z軸平行エッジ
+                for (let ix = 0; ix <= nx; ix++) {
+                    for (let iy = 0; iy <= ny; iy++) {
+                        let runStart = -1;
+                        let runDx = 0, runDy = 0;
+                        for (let iz = 0; iz <= nz; iz++) {
+                            let active = false;
+                            let dx = 0, dy = 0;
+                            if (iz < nz) {
+                                const c00 = isSolid(ix - 1, iy - 1, iz);
+                                const c10 = isSolid(ix, iy - 1, iz);
+                                const c01 = isSolid(ix - 1, iy, iz);
+                                const c11 = isSolid(ix, iy, iz);
+                                if (isOutlineEdge(c00, c10, c01, c11)) {
+                                    active = true;
+                                    dx = Math.sign((c00 + c01) - (c10 + c11));
+                                    dy = Math.sign((c00 + c10) - (c01 + c11));
+                                }
+                            }
+                            if (active && runStart >= 0 && dx === runDx && dy === runDy) continue;
+                            if (runStart >= 0) {
+                                const px = xs[ix] + runDx * OUTLINE_EPS;
+                                const py = ys[iy] + runDy * OUTLINE_EPS;
+                                verts.push(px, py, zs[runStart], px, py, zs[iz]);
+                                runStart = -1;
+                            }
+                            if (active) {
+                                runStart = iz;
+                                runDx = dx;
+                                runDy = dy;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+        return geom;
+    }
+
+    function getOrBuildOutlineGeometry(cacheKey, baseBoxes, tMeta) {
+        let geom = outlineGeomCache.get(cacheKey);
+        if (geom) return geom;
+
+        if (outlineGeomCache.size >= MAX_OUTLINE_CACHE) {
+            for (const oldGeom of outlineGeomCache.values()) {
+                oldGeom.dispose();
+            }
+            outlineGeomCache.clear();
+        }
+
+        let boxes = baseBoxes;
+        if (tMeta !== 0) {
+            boxes = new Array(baseBoxes.length);
+            for (let i = 0; i < baseBoxes.length; i++) {
+                const rotBox = new THREE.Box3();
+                applyRotationToCollisionBox(baseBoxes[i], tMeta, rotBox);
+                boxes[i] = rotBox;
+            }
+        }
+        geom = buildSeamlessOutlineGeometry(boxes);
+        outlineGeomCache.set(cacheKey, geom);
+        return geom;
+    }
 
     let _lastSelX = 0x7FFFFFFF;
     let _lastSelY = 0x7FFFFFFF;
@@ -147,29 +373,10 @@ export function createWorldOverlays(deps) {
     let currentTargetHit = null;
 
     function clearSelection() {
-        if (!selectionGroup.visible) return;
-        for (let i = 0; i < selectionLinePool.length; i++) {
-            selectionLinePool[i].visible = false;
-        }
-        selectionGroup.visible = false;
+        if (!selectionOutlineLine.visible) return;
+        selectionOutlineLine.visible = false;
         _lastSelRawVoxel = -1;
         _lastSelWireMask = -1;
-    }
-
-    function setSelectionLineAt(index, worldX, worldY, worldZ, box3) {
-        box3.getSize(_selBoxSize);
-        box3.getCenter(_selBoxCenter);
-
-        let line = selectionLinePool[index];
-        if (!line) {
-            line = new THREE.LineSegments(selectionUnitEdges, selectionLineMaterial);
-            line.frustumCulled = false;
-            selectionLinePool.push(line);
-            selectionGroup.add(line);
-        }
-        line.scale.set(_selBoxSize.x + 0.002, _selBoxSize.y + 0.002, _selBoxSize.z + 0.002);
-        line.position.set(worldX + _selBoxCenter.x, worldY + _selBoxCenter.y, worldZ + _selBoxCenter.z);
-        line.visible = true;
     }
 
     function updateBlockSelection(hit, forceRebuild = false) {
@@ -180,10 +387,10 @@ export function createWorldOverlays(deps) {
 
         const { x, y, z, rawVoxel, blockId, metadata } = hit;
         const isWire = !!(blockTypes.REDSTONE_WIRE && blockId === blockTypes.REDSTONE_WIRE && typeof getWireConnectionMask === "function");
-        const wireMask = isWire ? getWireConnectionMask(x, y, z) : -1;
+        const wireMask = isWire ? (getWireConnectionMask(x, y, z) & 255) : -1;
         if (
             !forceRebuild &&
-            selectionGroup.visible &&
+            selectionOutlineLine.visible &&
             x === _lastSelX && y === _lastSelY && z === _lastSelZ &&
             rawVoxel === _lastSelRawVoxel &&
             wireMask === _lastSelWireMask
@@ -195,21 +402,19 @@ export function createWorldOverlays(deps) {
         const baseBoxes = isWire
             ? getWireSelectionBoxesReadOnly(wireMask)
             : getSelectionBoxesReadOnly(blockId, metadata);
-        const boxCount = baseBoxes.length;
-
-        for (let i = 0; i < boxCount; i++) {
-            if (tMeta === 0) {
-                _rotatedBox.copy(baseBoxes[i]);
-            } else {
-                applyRotationToCollisionBox(baseBoxes[i], tMeta, _rotatedBox);
-            }
-            setSelectionLineAt(i, x, y, z, _rotatedBox);
-        }
-        for (let i = boxCount; i < selectionLinePool.length; i++) {
-            selectionLinePool[i].visible = false;
+        if (!baseBoxes || baseBoxes.length === 0) {
+            clearSelection();
+            return;
         }
 
-        selectionGroup.visible = true;
+        const cacheKey = isWire ? `wire:${wireMask}` : `blk:${blockId}:${metadata}`;
+        const geom = getOrBuildOutlineGeometry(cacheKey, baseBoxes, tMeta);
+        if (selectionOutlineLine.geometry !== geom) {
+            selectionOutlineLine.geometry = geom;
+        }
+        selectionOutlineLine.position.set(x, y, z);
+        selectionOutlineLine.visible = true;
+
         _lastSelX = x;
         _lastSelY = y;
         _lastSelZ = z;

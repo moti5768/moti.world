@@ -556,10 +556,33 @@ export function createBlockInteraction(deps) {
             if (wearCost > 0) applySelectedToolWear(wearCost, heldCfg.name);
         }
 
+        const usedShears = !!(heldCfg && heldCfg.isShears === true);
+        let breakOldRaw = voxel;
+        let breakMeta = voxelMeta;
+        if (cfg && typeof cfg.onBeforeBreak === "function") {
+            const preState = cfg.onBeforeBreak({
+                x: bx,
+                y: by,
+                z: bz,
+                blockId: voxelIdOnly,
+                state: voxelMeta,
+                isSurvival,
+                withShears: usedShears,
+                getRaw: _getRawForPlacement
+            });
+            if (typeof preState === "number" && preState >= 0 && preState !== voxelMeta) {
+                const preRaw = packRawBlock(voxelIdOnly, preState);
+                ChunkSaveManager.setBlock(cx, cz, lx, by, lz, preRaw);
+                notifyNeighborsPP(bx, by, bz, voxel, preRaw);
+                breakOldRaw = preRaw;
+                breakMeta = preState;
+            }
+        }
+
         lightDirtySet.clear();
         ChunkSaveManager.setBlock(cx, cz, lx, by, lz, blockTypes.SKY);
         getBlockEntityManager().remove(bx, by, bz);
-        updateLightAtBlockChange(bx, by, bz, voxel, blockTypes.SKY, lightDirtySet);
+        updateLightAtBlockChange(bx, by, bz, breakOldRaw, blockTypes.SKY, lightDirtySet);
 
         if (cfg && typeof cfg.onDestroy === "function") {
             const tickSched = getTickScheduler();
@@ -569,9 +592,9 @@ export function createBlockInteraction(deps) {
                 y: by,
                 z: bz,
                 blockId: voxelIdOnly,
-                state: voxelMeta,
+                state: breakMeta,
                 isSurvival,
-                withShears: !!(heldCfg && heldCfg.isShears === true),
+                withShears: usedShears,
                 getRaw: _getRawForPlacement,
                 setBlock: setWorldBlock,
                 scheduleTick: (wx, wy, wz, delay, type = "redstone_device", priority = 0, payload = 0) =>
@@ -587,7 +610,7 @@ export function createBlockInteraction(deps) {
         const candidateHash = getVoxelHash(bx, by, bz);
         if (lastPlacedKey === candidateHash) lastPlacedKey = null;
 
-        finalizeBlockEditAndNotify(bx, by, bz, voxel, blockTypes.SKY);
+        finalizeBlockEditAndNotify(bx, by, bz, breakOldRaw, blockTypes.SKY);
         return true;
     }
 

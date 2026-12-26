@@ -95,11 +95,13 @@ export function createRedstoneEngine(deps) {
         getCurrentTick = () => 0,
         onTorchBurnout = null,
         isEntityOnBlock = () => false,
+        countEntitiesOnBlock = null,
         isArrowPressingButton = () => false,
         onIgniteTnt = null,
         getBlockEntity = null,
         ensureBlockEntity = null,
         getContainerAnalogSignal = null,
+        getTrappedChestPower = null,
         computeDaylightPower = null,
         getSoundEngine = null
     } = deps;
@@ -354,8 +356,17 @@ export function createRedstoneEngine(deps) {
         }
 
         if (role === "pressure_plate") {
-            if (!getBlockStateProp(id, meta, "powered")) return 0;
-            return targetIsConductor ? ((tx === sx && ty === sy - 1 && tz === sz) ? 15 : 0) : 15;
+            const sig = cfg.plateMaxWeight > 0
+                ? (getBlockStateProp(id, meta, "power") | 0)
+                : (getBlockStateProp(id, meta, "powered") ? 15 : 0);
+            if (sig <= 0) return 0;
+            return targetIsConductor ? ((tx === sx && ty === sy - 1 && tz === sz) ? sig : 0) : sig;
+        }
+
+        if (role === "trapped_chest") {
+            const sig = typeof getTrappedChestPower === "function" ? (getTrappedChestPower(sx, sy, sz) | 0) : 0;
+            if (sig <= 0) return 0;
+            return targetIsConductor ? ((tx === sx && ty === sy - 1 && tz === sz) ? sig : 0) : sig;
         }
 
         if (role === "tripwire_hook") {
@@ -749,332 +760,379 @@ export function createRedstoneEngine(deps) {
         }
     }
 
-    function resolveSingleOrigin(originX, originY, originZ, prevRaw = 0) {
-        _wireVisited.clear();
-        _deviceVisited.clear();
-        let wireCount = 0;
-        let devCount = 0;
+    // resolveSingleOrigin は _isResolving によりネストしないため、状態変数とヘルパーを1回だけ生成してゼロGC化
+    let _wireCount = 0;
+    let _devCount = 0;
+    let _comparatorModeOutputChanged = false;
+    let _hasRisingWires = false;
+    let _risingWiresDone = false;
+    let _maxRisingP = 0;
+    let _minRisingP = 16;
+    const _originRoleInfo = { cId: 0, pId: 0, activeId: 0, activeMeta: 0, role: null };
 
-        const pushDevice = (x, y, z) => {
-            if (devCount >= 512) return;
-            const k = encodeBlockKey(x, y, z);
-            if (_deviceVisited.has(k)) return;
-            _deviceVisited.add(k);
-            _deviceCoordsX[devCount] = x;
-            _deviceCoordsY[devCount] = y;
-            _deviceCoordsZ[devCount] = z;
-            devCount++;
-        };
+    function resolveOriginRoleInfo(curRaw, oldRaw) {
+        const cId = getRawBlockId(curRaw);
+        const cCfg = blockConfigFastArray[cId];
+        const cRole = (cCfg && cCfg.redstoneRole) ? cCfg.redstoneRole : null;
 
-        const addDevice = (x, y, z) => {
-            if (y < 0 || y >= chunkHeight || devCount >= 512) return;
-            const raw = getRaw(x, y, z);
-            const id = getRawBlockId(raw);
-            const cfg = blockConfigFastArray[id];
-            if (!cfg || !cfg.redstoneDevice) return;
-            const role = cfg.redstoneRole;
-            // Java Edition 1.10.2 準拠: ピストン・ドロッパー・ディスペンサー・トーチは距離3一括収集から除外し、
-            // 実際のブロック更新(NC)到達範囲のみで評価する（焼き切れトーチの誤復帰・BUD破壊を防止）
-            if (role === "piston" || role === "dropper" || role === "dispenser" || role === "torch") return;
+        const pId = oldRaw > 0 ? getRawBlockId(oldRaw) : 0;
+        const pCfg = pId > 0 ? blockConfigFastArray[pId] : null;
+        const pRole = (pCfg && pCfg.redstoneRole) ? pCfg.redstoneRole : null;
+
+        const usePrev = (cId === BLOCK_TYPES.SKY && pRole !== null);
+        const activeRaw = usePrev ? oldRaw : curRaw;
+        _originRoleInfo.cId = cId;
+        _originRoleInfo.pId = pId;
+        _originRoleInfo.activeId = getRawBlockId(activeRaw);
+        _originRoleInfo.activeMeta = getRawLocalState(activeRaw);
+        _originRoleInfo.role = usePrev ? pRole : cRole;
+        return _originRoleInfo;
+    }
+
+    function isComparatorModeOnlyChange(cId, curRaw, pId, oldRaw) {
+        return (cId === pId) && (
+            getBlockStateProp(cId, getRawLocalState(curRaw), "mode") !==
+            getBlockStateProp(pId, getRawLocalState(oldRaw), "mode")
+        );
+    }
+
+    function pushDevice(x, y, z) {
+        if (_devCount >= 512) return;
+        const k = encodeBlockKey(x, y, z);
+        if (_deviceVisited.has(k)) return;
+        _deviceVisited.add(k);
+        _deviceCoordsX[_devCount] = x;
+        _deviceCoordsY[_devCount] = y;
+        _deviceCoordsZ[_devCount] = z;
+        _devCount++;
+    }
+
+    function addDevice(x, y, z) {
+        if (y < 0 || y >= chunkHeight || _devCount >= 512) return;
+        const raw = getRaw(x, y, z);
+        const id = getRawBlockId(raw);
+        const cfg = blockConfigFastArray[id];
+        if (!cfg || !cfg.redstoneDevice) return;
+        const role = cfg.redstoneRole;
+        // Java Edition 1.10.2 準拠: ピストン・ドロッパー・ディスペンサー・トーチ・パワード/アクティベーターレールは
+        // 距離3一括収集から除外し、実際のブロック更新(NC)到達範囲のみで評価する
+        if (
+            role === "piston" ||
+            role === "dropper" ||
+            role === "dispenser" ||
+            role === "torch" ||
+            role === "powered_rail" ||
+            role === "activator_rail"
+        ) return;
+        pushDevice(x, y, z);
+    }
+
+    function addTorchAt(x, y, z) {
+        if (y < 0 || y >= chunkHeight || _devCount >= 512) return;
+        const cfg = blockConfigFastArray[getRawBlockId(getRaw(x, y, z))];
+        if (!cfg || cfg.redstoneRole !== "torch") return;
+        pushDevice(x, y, z);
+    }
+
+    function addTorchesAround(cx, cy, cz, includeCenter = false) {
+        if (includeCenter) addTorchAt(cx, cy, cz);
+        for (let i = 0; i < 6; i++) {
+            addTorchAt(cx + DIR6_DX[i], cy + DIR6_DY[i], cz + DIR6_DZ[i]);
+        }
+    }
+
+    // Java Edition 1.10.2 の各ブロック別 notifyNeighborsOfStateChange 到達範囲をトーチへ厳密適用
+    function addTorchesForOrigin(bx, by, bz, curRaw, oldRaw) {
+        addTorchesAround(bx, by, bz, true);
+
+        const info = resolveOriginRoleInfo(curRaw, oldRaw);
+        const { cId, pId, activeId, activeMeta, role } = info;
+
+        if (role === "torch" || role === "wire") {
+            for (let i = 0; i < 6; i++) {
+                addTorchesAround(bx + FACING6_DX[i], by + FACING6_DY[i], bz + FACING6_DZ[i], false);
+            }
+            return;
+        }
+        if (role === "repeater") {
+            // 遅延クリックのみ(cId === pId)は本体周囲6マスのみ、設置/破壊/ON-OFF変化時は出力先周囲6マスへも通知
+            if (cId !== pId) {
+                const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                addTorchesAround(bx + REPEATER_OUT_DX[rot], by, bz + REPEATER_OUT_DZ[rot], false);
+            }
+            return;
+        }
+        if (role === "comparator") {
+            // モード切替のみ(compare⇔subtract)で出力変化なしは本体周囲6マスのみ、出力変化・設置/破壊時は出力先周囲6マスへも通知
+            if (!isComparatorModeOnlyChange(cId, curRaw, pId, oldRaw) || _comparatorModeOutputChanged) {
+                const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                addTorchesAround(bx + REPEATER_OUT_DX[rot], by, bz + REPEATER_OUT_DZ[rot], false);
+            }
+            return;
+        }
+        if (role === "observer") {
+            const v = DIRECTION_VECTORS[getBlockStateProp(activeId, activeMeta, "facing")];
+            if (v) addTorchesAround(bx - v.dx, by - v.dy, bz - v.dz, false);
+            return;
+        }
+        if (role === "lever" || role === "button") {
+            const mount = Math.min(getBlockStateRawProp(activeId, activeMeta, "mount"), 5);
+            addTorchesAround(bx + MOUNT_SUPPORT_DX[mount], by + MOUNT_SUPPORT_DY[mount], bz + MOUNT_SUPPORT_DZ[mount], false);
+            return;
+        }
+        if (role === "pressure_plate" || role === "detector_rail" || role === "trapped_chest") {
+            addTorchesAround(bx, by - 1, bz, false);
+            return;
+        }
+        if (role === "powered_rail" || role === "activator_rail") {
+            addTorchesAround(bx, by - 1, bz, false);
+            const shape = getBlockStateProp(activeId, activeMeta, "shape");
+            if (typeof shape === "string" && shape.startsWith("ascending_")) {
+                addTorchesAround(bx, by + 1, bz, false);
+            }
+            return;
+        }
+        if (role === "tripwire_hook") {
+            const fIdx = getBlockStateRawProp(activeId, activeMeta, "facing") & 3;
+            addTorchesAround(bx + HOOK_BACK_DX[fIdx], by, bz + HOOK_BACK_DZ[fIdx], false);
+        }
+    }
+
+    function isRisingWireAt(wx, wy, wz) {
+        const wIdx = _wireVisited.get(encodeBlockKey(wx, wy, wz));
+        return wIdx !== undefined && _wireNewPower[wIdx] > _wireOldPower[wIdx];
+    }
+
+    function evalPistonAt(x, y, z, visitedSet = _pistonWaveVisited) {
+        if (y < 0 || y >= chunkHeight) return;
+        const cfg = blockConfigFastArray[getRawBlockId(getRaw(x, y, z))];
+        if (!cfg || !cfg.redstoneDevice) return;
+        const role = cfg.redstoneRole;
+        if (role === "dropper" || role === "dispenser") {
             pushDevice(x, y, z);
-        };
+            return;
+        }
+        // Java Edition 1.10.2 準拠: パワード/アクティベーターレールもピストンと同じ NC 波動順で即時評価し、
+        // 直接ピストンとレール経由 BUD ピストンの 0-tick BlockEvent 登録順を一致させる
+        if (role !== "piston" && role !== "powered_rail" && role !== "activator_rail") return;
+        const k = encodeBlockKey(x, y, z);
+        if (visitedSet.has(k)) return;
+        visitedSet.add(k);
+        evaluateDevice(x, y, z);
+    }
 
-        const addTorchAt = (x, y, z) => {
-            if (y < 0 || y >= chunkHeight || devCount >= 512) return;
-            const cfg = blockConfigFastArray[getRawBlockId(getRaw(x, y, z))];
-            if (!cfg || cfg.redstoneRole !== "torch") return;
-            pushDevice(x, y, z);
-        };
+    function evalPistonsAround(cx, cy, cz, includeCenter = true, visitedSet = _pistonWaveVisited, allowRisingTrigger = false) {
+        if (includeCenter) {
+            if (allowRisingTrigger && isRisingWireAt(cx, cy, cz)) runRisingWiresPhase();
+            else evalPistonAt(cx, cy, cz, visitedSet);
+        }
+        for (let i = 0; i < 6; i++) {
+            const nx = cx + DIR6_DX[i];
+            const ny = cy + DIR6_DY[i];
+            const nz = cz + DIR6_DZ[i];
+            if (allowRisingTrigger && isRisingWireAt(nx, ny, nz)) {
+                runRisingWiresPhase();
+            } else {
+                evalPistonAt(nx, ny, nz, visitedSet);
+            }
+        }
+    }
 
-        const addTorchesAround = (cx, cy, cz, includeCenter = false) => {
-            if (includeCenter) addTorchAt(cx, cy, cz);
-            for (let i = 0; i < 6; i++) {
-                addTorchAt(cx + DIR6_DX[i], cy + DIR6_DY[i], cz + DIR6_DZ[i]);
+    // Java Edition BlockRedstoneTorch#onBlockAdded / breakBlock 準拠:
+    // 1. D-U-N-S-W-E 各隣接点の周囲6マス (W-E-D-U-N-S) -> 2. トーチ自身の直接周囲6マス (W-E-D-U-N-S)
+    // 途中で上昇ワイヤーに当たった瞬間にワイヤー更新を再帰実行する
+    function evalTorchPistons(bx, by, bz, allowRisingTrigger = false) {
+        for (let i = 0; i < 6; i++) {
+            const ax = bx + FACING6_DX[i];
+            const ay = by + FACING6_DY[i];
+            const az = bz + FACING6_DZ[i];
+            if (allowRisingTrigger && isRisingWireAt(ax, ay, az)) {
+                runRisingWiresPhase();
             }
-        };
-
-        // Java Edition 1.10.2 の各ブロック別 notifyNeighborsOfStateChange 到達範囲をトーチへ厳密適用
-        const addTorchesForOrigin = (bx, by, bz, curRaw, oldRaw) => {
-            addTorchesAround(bx, by, bz, true);
-
-            const cId = getRawBlockId(curRaw);
-            const cRole = blockConfigFastArray[cId]?.redstoneRole || null;
-            const pId = oldRaw > 0 ? getRawBlockId(oldRaw) : 0;
-            const pRole = pId > 0 ? (blockConfigFastArray[pId]?.redstoneRole || null) : null;
-
-            const activeRaw = (cId === BLOCK_TYPES.SKY && pRole) ? oldRaw : curRaw;
-            const activeId = getRawBlockId(activeRaw);
-            const activeMeta = getRawLocalState(activeRaw);
-            const role = (cId === BLOCK_TYPES.SKY && pRole) ? pRole : cRole;
-
-            if (role === "torch" || role === "wire") {
-                for (let i = 0; i < 6; i++) {
-                    addTorchesAround(bx + FACING6_DX[i], by + FACING6_DY[i], bz + FACING6_DZ[i], false);
-                }
-                return;
-            }
-            if (role === "repeater") {
-                // 遅延クリックのみ(cId === pId)は本体周囲6マスのみ、設置/破壊/ON-OFF変化時は出力先周囲6マスへも通知
-                if (cId !== pId) {
-                    const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
-                    addTorchesAround(bx + REPEATER_OUT_DX[rot], by, bz + REPEATER_OUT_DZ[rot], false);
-                }
-                return;
-            }
-            if (role === "comparator") {
-                // モード切替のみ(compare⇔subtract)で出力変化なしは本体周囲6マスのみ、出力変化・設置/破壊時は出力先周囲6マスへも通知
-                const modeOnly = (cId === pId) && (
-                    getBlockStateProp(cId, getRawLocalState(curRaw), "mode") !==
-                    getBlockStateProp(pId, getRawLocalState(oldRaw), "mode")
-                );
-                if (!modeOnly || comparatorModeOutputChanged) {
-                    const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
-                    addTorchesAround(bx + REPEATER_OUT_DX[rot], by, bz + REPEATER_OUT_DZ[rot], false);
-                }
-                return;
-            }
-            if (role === "observer") {
-                const v = DIRECTION_VECTORS[getBlockStateProp(activeId, activeMeta, "facing")];
-                if (v) addTorchesAround(bx - v.dx, by - v.dy, bz - v.dz, false);
-                return;
-            }
-            if (role === "lever" || role === "button") {
-                const mount = Math.min(getBlockStateRawProp(activeId, activeMeta, "mount"), 5);
-                addTorchesAround(bx + MOUNT_SUPPORT_DX[mount], by + MOUNT_SUPPORT_DY[mount], bz + MOUNT_SUPPORT_DZ[mount], false);
-                return;
-            }
-            if (role === "pressure_plate" || role === "detector_rail") {
-                addTorchesAround(bx, by - 1, bz, false);
-                return;
-            }
-            if (role === "powered_rail" || role === "activator_rail") {
-                addTorchesAround(bx, by - 1, bz, false);
-                const shape = getBlockStateProp(activeId, activeMeta, "shape");
-                if (typeof shape === "string" && shape.startsWith("ascending_")) {
-                    addTorchesAround(bx, by + 1, bz, false);
-                }
-                return;
-            }
-            if (role === "tripwire_hook") {
-                const fIdx = getBlockStateRawProp(activeId, activeMeta, "facing") & 3;
-                addTorchesAround(bx + HOOK_BACK_DX[fIdx], by, bz + HOOK_BACK_DZ[fIdx], false);
-            }
-        };
-
-        const evalPistonAt = (x, y, z, visitedSet = _pistonWaveVisited) => {
-            if (y < 0 || y >= chunkHeight) return;
-            const cfg = blockConfigFastArray[getRawBlockId(getRaw(x, y, z))];
-            if (!cfg || !cfg.redstoneDevice) return;
-            const role = cfg.redstoneRole;
-            if (role === "dropper" || role === "dispenser") {
-                pushDevice(x, y, z);
-                return;
-            }
-            // Java Edition 1.10.2 準拠: パワード/アクティベーターレールもピストンと同じ NC 波動順で即時評価し、
-            // 直接ピストンとレール経由 BUD ピストンの 0-tick BlockEvent 登録順を一致させる
-            if (role !== "piston" && role !== "powered_rail" && role !== "activator_rail") return;
-            const k = encodeBlockKey(x, y, z);
-            if (visitedSet.has(k)) return;
-            visitedSet.add(k);
-            evaluateDevice(x, y, z);
-        };
-
-        const evalPistonsAround = (cx, cy, cz, includeCenter = true, visitedSet = _pistonWaveVisited, triggerRisingWires = null) => {
-            if (includeCenter) {
-                if (triggerRisingWires && isRisingWireAt(cx, cy, cz)) triggerRisingWires();
-                else evalPistonAt(cx, cy, cz, visitedSet);
-            }
-            for (let i = 0; i < 6; i++) {
-                const nx = cx + DIR6_DX[i];
-                const ny = cy + DIR6_DY[i];
-                const nz = cz + DIR6_DZ[i];
-                if (triggerRisingWires && isRisingWireAt(nx, ny, nz)) {
-                    triggerRisingWires();
-                } else {
-                    evalPistonAt(nx, ny, nz, visitedSet);
-                }
-            }
-        };
-
-        // Java Edition BlockRedstoneTorch#onBlockAdded / breakBlock 準拠:
-        // 1. D-U-N-S-W-E 各隣接点の周囲6マス (W-E-D-U-N-S) -> 2. トーチ自身の直接周囲6マス (W-E-D-U-N-S)
-        // 途中で上昇ワイヤーに当たった瞬間にワイヤー更新を再帰実行する
-        const evalTorchPistons = (bx, by, bz, triggerRisingWires = null) => {
-            for (let i = 0; i < 6; i++) {
-                const ax = bx + FACING6_DX[i];
-                const ay = by + FACING6_DY[i];
-                const az = bz + FACING6_DZ[i];
-                if (triggerRisingWires && isRisingWireAt(ax, ay, az)) {
-                    triggerRisingWires();
-                }
-                for (let j = 0; j < 6; j++) {
-                    const nx = ax + DIR6_DX[j];
-                    const ny = ay + DIR6_DY[j];
-                    const nz = az + DIR6_DZ[j];
-                    if (triggerRisingWires && isRisingWireAt(nx, ny, nz)) {
-                        triggerRisingWires();
-                    } else {
-                        evalPistonAt(nx, ny, nz);
-                    }
-                }
-            }
-            for (let i = 0; i < 6; i++) {
-                const nx = bx + DIR6_DX[i];
-                const ny = by + DIR6_DY[i];
-                const nz = bz + DIR6_DZ[i];
-                if (triggerRisingWires && isRisingWireAt(nx, ny, nz)) {
-                    triggerRisingWires();
+            for (let j = 0; j < 6; j++) {
+                const nx = ax + DIR6_DX[j];
+                const ny = ay + DIR6_DY[j];
+                const nz = az + DIR6_DZ[j];
+                if (allowRisingTrigger && isRisingWireAt(nx, ny, nz)) {
+                    runRisingWiresPhase();
                 } else {
                     evalPistonAt(nx, ny, nz);
                 }
             }
-        };
-
-        // Java Edition BlockRedstoneWire 距離2更新 (直接周囲6マス -> 各隣接点の周囲6マス)
-        const evalWirePistonsDist2 = (wx, wy, wz, visitedSet = _pistonWaveVisited) => {
-            for (let i = 0; i < 6; i++) {
-                evalPistonsAround(wx + FACING6_DX[i], wy + FACING6_DY[i], wz + FACING6_DZ[i], false, visitedSet);
+        }
+        for (let i = 0; i < 6; i++) {
+            const nx = bx + DIR6_DX[i];
+            const ny = by + DIR6_DY[i];
+            const nz = bz + DIR6_DZ[i];
+            if (allowRisingTrigger && isRisingWireAt(nx, ny, nz)) {
+                runRisingWiresPhase();
+            } else {
+                evalPistonAt(nx, ny, nz);
             }
-        };
+        }
+    }
 
-        const isRisingWireAt = (wx, wy, wz) => {
-            const wIdx = _wireVisited.get(encodeBlockKey(wx, wy, wz));
-            return wIdx !== undefined && _wireNewPower[wIdx] > _wireOldPower[wIdx];
-        };
+    // Java Edition BlockRedstoneWire 距離2更新 (直接周囲6マス -> 各隣接点の周囲6マス)
+    function evalWirePistonsDist2(wx, wy, wz, visitedSet = _pistonWaveVisited) {
+        for (let i = 0; i < 6; i++) {
+            evalPistonsAround(wx + FACING6_DX[i], wy + FACING6_DY[i], wz + FACING6_DZ[i], false, visitedSet, false);
+        }
+    }
 
-        // Java Edition 1.10 の各ブロック別 NC 更新順序を完全再現
-        const evalPistonsForOrigin = (bx, by, bz, curRaw, oldRaw, triggerRisingWires = null) => {
-            const cId = getRawBlockId(curRaw);
-            const cCfg = blockConfigFastArray[cId];
-            const cRole = cCfg ? cCfg.redstoneRole : null;
-
-            const pId = oldRaw > 0 ? getRawBlockId(oldRaw) : 0;
-            const pCfg = pId > 0 ? blockConfigFastArray[pId] : null;
-            const pRole = pCfg ? pCfg.redstoneRole : null;
-
-            // 破壊時 (curRaw === SKY) は Java 1.10 の breakBlock が markAndNotifyBlock より先に走る
-            const activeRaw = (cId === BLOCK_TYPES.SKY && pRole) ? oldRaw : curRaw;
-            const activeId = getRawBlockId(activeRaw);
-            const activeMeta = getRawLocalState(activeRaw);
-            const role = (cId === BLOCK_TYPES.SKY && pRole) ? pRole : cRole;
-
-            if (role === "torch") {
-                evalTorchPistons(bx, by, bz, triggerRisingWires);
-                return;
+    function evalDirectionalOutput(bx, by, bz, cId, odx, ody, odz, allowRisingTrigger) {
+        // 出力先自身 -> 出力先の周囲5マス(自身を除く W-E-D-U-N-S) の順で通知し、上昇ワイヤーに当たったら即再帰
+        const ox = bx + odx, oy = by + ody, oz = bz + odz;
+        if (allowRisingTrigger && isRisingWireAt(ox, oy, oz)) {
+            runRisingWiresPhase();
+        } else {
+            evalPistonAt(ox, oy, oz);
+        }
+        for (let i = 0; i < 6; i++) {
+            const nx = ox + DIR6_DX[i];
+            const ny = oy + DIR6_DY[i];
+            const nz = oz + DIR6_DZ[i];
+            if (nx === bx && ny === by && nz === bz) continue;
+            if (allowRisingTrigger && isRisingWireAt(nx, ny, nz)) {
+                runRisingWiresPhase();
+            } else {
+                evalPistonAt(nx, ny, nz);
             }
+        }
+        if (cId === BLOCK_TYPES.SKY) {
+            evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, allowRisingTrigger);
+        }
+    }
 
-            const evalDirectionalOutput = (odx, ody, odz) => {
-                // 出力先自身 -> 出力先の周囲5マス(自身を除く W-E-D-U-N-S) の順で通知し、上昇ワイヤーに当たったら即再帰
-                const ox = bx + odx, oy = by + ody, oz = bz + odz;
-                if (triggerRisingWires && isRisingWireAt(ox, oy, oz)) {
-                    triggerRisingWires();
-                } else {
-                    evalPistonAt(ox, oy, oz);
+    // Java Edition 1.10 の各ブロック別 NC 更新順序を完全再現
+    function evalPistonsForOrigin(bx, by, bz, curRaw, oldRaw, allowRisingTrigger = false) {
+        // 破壊時 (curRaw === SKY) は Java 1.10 の breakBlock が markAndNotifyBlock より先に走る
+        const info = resolveOriginRoleInfo(curRaw, oldRaw);
+        const { cId, pId, activeId, activeMeta, role } = info;
+
+        if (role === "torch") {
+            evalTorchPistons(bx, by, bz, allowRisingTrigger);
+            return;
+        }
+        if (role === "repeater") {
+            // 遅延クリックのみ(cId === pId)は出力先(距離2)へ通知せず、設置/破壊/ON-OFF変化時のみ出力先周囲へ通知
+            if (cId !== pId) {
+                const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                evalDirectionalOutput(bx, by, bz, cId, REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot], allowRisingTrigger);
+            }
+            return;
+        }
+        if (role === "comparator") {
+            // モード切替のみ(compare⇔subtract)で出力変化なしは出力先(距離2)へ通知せず、出力変化・設置/破壊時のみ出力先周囲へ通知
+            if (!isComparatorModeOnlyChange(cId, curRaw, pId, oldRaw) || _comparatorModeOutputChanged) {
+                const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
+                evalDirectionalOutput(bx, by, bz, cId, REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot], allowRisingTrigger);
+            }
+            return;
+        }
+        if (role === "observer") {
+            const v = DIRECTION_VECTORS[getBlockStateProp(activeId, activeMeta, "facing")];
+            if (v) evalDirectionalOutput(bx, by, bz, cId, -v.dx, -v.dy, -v.dz, allowRisingTrigger);
+            return;
+        }
+        if (role === "wire") {
+            evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, false);
+            evalWirePistonsDist2(bx, by, bz);
+            return;
+        }
+        if (role === "lever" || role === "button") {
+            evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, allowRisingTrigger);
+            const mount = Math.min(getBlockStateRawProp(activeId, activeMeta, "mount"), 5);
+            evalPistonsAround(bx + MOUNT_SUPPORT_DX[mount], by + MOUNT_SUPPORT_DY[mount], bz + MOUNT_SUPPORT_DZ[mount], false, _pistonWaveVisited, allowRisingTrigger);
+            return;
+        }
+        if (role === "pressure_plate" || role === "detector_rail" || role === "trapped_chest") {
+            evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, allowRisingTrigger);
+            evalPistonsAround(bx, by - 1, bz, false, _pistonWaveVisited, allowRisingTrigger);
+            return;
+        }
+        if (role === "powered_rail" || role === "activator_rail") {
+            evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, allowRisingTrigger);
+            evalPistonsAround(bx, by - 1, bz, false, _pistonWaveVisited, allowRisingTrigger);
+            const shape = getBlockStateProp(activeId, activeMeta, "shape");
+            if (typeof shape === "string" && shape.startsWith("ascending_")) {
+                evalPistonsAround(bx, by + 1, bz, false, _pistonWaveVisited, allowRisingTrigger);
+            }
+            return;
+        }
+        if (role === "tripwire_hook") {
+            evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, allowRisingTrigger);
+            const fIdx = getBlockStateRawProp(activeId, activeMeta, "facing") & 3;
+            evalPistonsAround(bx + HOOK_BACK_DX[fIdx], by, bz + HOOK_BACK_DZ[fIdx], false, _pistonWaveVisited, allowRisingTrigger);
+            return;
+        }
+
+        // 通常ブロック・レッドストーンブロック・ピストン等: 直接周囲6マス (W-E-D-U-N-S) のみ
+        evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, allowRisingTrigger);
+    }
+
+    function addWire(x, y, z) {
+        if (y < 0 || y >= chunkHeight || _wireCount >= MAX_WIRE_NODES) return -1;
+        const raw = getRaw(x, y, z);
+        if (getRawBlockId(raw) !== BLOCK_TYPES.REDSTONE_WIRE) return -1;
+        const k = encodeBlockKey(x, y, z);
+        const existing = _wireVisited.get(k);
+        if (existing !== undefined) return existing;
+
+        const idx = _wireCount++;
+        _wireVisited.set(k, idx);
+        _wireX[idx] = x;
+        _wireY[idx] = y;
+        _wireZ[idx] = z;
+        _wireOldPower[idx] = getRawLocalState(raw) & 0xF;
+        _wireNewPower[idx] = 0;
+        return idx;
+    }
+
+    function relaxWireNode(nx, ny, nz, nextP, qTail) {
+        const nIdx = _wireVisited.get(encodeBlockKey(nx, ny, nz));
+        if (nIdx !== undefined && nextP > _wireNewPower[nIdx]) {
+            _wireNewPower[nIdx] = nextP;
+            if (qTail < _bfsQueue.length) _bfsQueue[qTail++] = nIdx;
+        }
+        return qTail;
+    }
+
+    function runRisingWiresPhase() {
+        if (!_hasRisingWires || _risingWiresDone) return;
+        _risingWiresDone = true;
+        for (let p = _maxRisingP; p >= _minRisingP; p--) {
+            let anyAtLevel = false;
+            for (let idx = 0; idx < _wireCount; idx++) {
+                if (_wireNewPower[idx] === p && _wireNewPower[idx] > _wireOldPower[idx]) {
+                    setBlockFromWorldTick(_wireX[idx], _wireY[idx], _wireZ[idx], packRawBlock(BLOCK_TYPES.REDSTONE_WIRE, p & 0xF));
+                    anyAtLevel = true;
                 }
-                for (let i = 0; i < 6; i++) {
-                    const nx = ox + DIR6_DX[i];
-                    const ny = oy + DIR6_DY[i];
-                    const nz = oz + DIR6_DZ[i];
-                    if (nx === bx && ny === by && nz === bz) continue;
-                    if (triggerRisingWires && isRisingWireAt(nx, ny, nz)) {
-                        triggerRisingWires();
-                    } else {
-                        evalPistonAt(nx, ny, nz);
-                    }
+            }
+            if (!anyAtLevel) continue;
+
+            _risingWaveVisited.clear();
+            // 同電力レベルの直接隣接(距離1: 横・上ピストン)を先に評価してから、距離2(ブロック越し・QC)を評価
+            for (let idx = 0; idx < _wireCount; idx++) {
+                if (_wireNewPower[idx] === p && _wireNewPower[idx] > _wireOldPower[idx]) {
+                    evalPistonsAround(_wireX[idx], _wireY[idx], _wireZ[idx], false, _risingWaveVisited, false);
                 }
-                if (cId === BLOCK_TYPES.SKY) {
-                    evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
+            }
+            for (let idx = 0; idx < _wireCount; idx++) {
+                if (_wireNewPower[idx] === p && _wireNewPower[idx] > _wireOldPower[idx]) {
+                    evalWirePistonsDist2(_wireX[idx], _wireY[idx], _wireZ[idx], _risingWaveVisited);
                 }
-            };
-
-            if (role === "repeater") {
-                // 遅延クリックのみ(cId === pId)は出力先(距離2)へ通知せず、設置/破壊/ON-OFF変化時のみ出力先周囲へ通知
-                if (cId !== pId) {
-                    const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
-                    evalDirectionalOutput(REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot]);
-                }
-                return;
             }
+        }
+    }
 
-            if (role === "comparator") {
-                // モード切替のみ(compare⇔subtract)で出力変化なしは出力先(距離2)へ通知せず、出力変化・設置/破壊時のみ出力先周囲へ通知
-                const modeOnly = (cId === pId) && (
-                    getBlockStateProp(cId, getRawLocalState(curRaw), "mode") !==
-                    getBlockStateProp(pId, getRawLocalState(oldRaw), "mode")
-                );
-                if (!modeOnly || comparatorModeOutputChanged) {
-                    const rot = getBlockStateRawProp(activeId, activeMeta, "facing");
-                    evalDirectionalOutput(REPEATER_OUT_DX[rot], 0, REPEATER_OUT_DZ[rot]);
-                }
-                return;
-            }
-
-            if (role === "observer") {
-                const v = DIRECTION_VECTORS[getBlockStateProp(activeId, activeMeta, "facing")];
-                if (v) evalDirectionalOutput(-v.dx, -v.dy, -v.dz);
-                return;
-            }
-
-            if (role === "wire") {
-                evalPistonsAround(bx, by, bz, false);
-                evalWirePistonsDist2(bx, by, bz);
-                return;
-            }
-
-            if (role === "lever" || role === "button") {
-                evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
-                const mount = Math.min(getBlockStateRawProp(activeId, activeMeta, "mount"), 5);
-                evalPistonsAround(bx + MOUNT_SUPPORT_DX[mount], by + MOUNT_SUPPORT_DY[mount], bz + MOUNT_SUPPORT_DZ[mount], false, _pistonWaveVisited, triggerRisingWires);
-                return;
-            }
-
-            if (role === "pressure_plate" || role === "detector_rail") {
-                evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
-                evalPistonsAround(bx, by - 1, bz, false, _pistonWaveVisited, triggerRisingWires);
-                return;
-            }
-
-            if (role === "powered_rail" || role === "activator_rail") {
-                evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
-                evalPistonsAround(bx, by - 1, bz, false, _pistonWaveVisited, triggerRisingWires);
-                const shape = getBlockStateProp(activeId, activeMeta, "shape");
-                if (typeof shape === "string" && shape.startsWith("ascending_")) {
-                    evalPistonsAround(bx, by + 1, bz, false, _pistonWaveVisited, triggerRisingWires);
-                }
-                return;
-            }
-
-            if (role === "tripwire_hook") {
-                evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
-                const fIdx = getBlockStateRawProp(activeId, activeMeta, "facing") & 3;
-                evalPistonsAround(bx + HOOK_BACK_DX[fIdx], by, bz + HOOK_BACK_DZ[fIdx], false, _pistonWaveVisited, triggerRisingWires);
-                return;
-            }
-
-            // 通常ブロック・レッドストーンブロック・ピストン等: 直接周囲6マス (W-E-D-U-N-S) のみ
-            evalPistonsAround(bx, by, bz, false, _pistonWaveVisited, triggerRisingWires);
-        };
-
-        const addWire = (x, y, z) => {
-            if (y < 0 || y >= chunkHeight || wireCount >= MAX_WIRE_NODES) return -1;
-            const raw = getRaw(x, y, z);
-            if (getRawBlockId(raw) !== BLOCK_TYPES.REDSTONE_WIRE) return -1;
-            const k = encodeBlockKey(x, y, z);
-            const existing = _wireVisited.get(k);
-            if (existing !== undefined) return existing;
-
-            const idx = wireCount++;
-            _wireVisited.set(k, idx);
-            _wireX[idx] = x;
-            _wireY[idx] = y;
-            _wireZ[idx] = z;
-            _wireOldPower[idx] = getRawLocalState(raw) & 0xF;
-            _wireNewPower[idx] = 0;
-            return idx;
-        };
+    function resolveSingleOrigin(originX, originY, originZ, prevRaw = 0) {
+        _wireVisited.clear();
+        _deviceVisited.clear();
+        _wireCount = 0;
+        _devCount = 0;
+        _comparatorModeOutputChanged = false;
 
         let originCurRaw = getRaw(originX, originY, originZ);
-        let comparatorModeOutputChanged = false;
         // Java Edition 1.10.2 BlockRedstoneComparator#onBlockActivated 準拠:
         // compare⇔subtract のモード切替時は 2gt 待機せず即座に出力強度・powered を再計算して反映する
         if (prevRaw > 0 && originCurRaw > 0) {
@@ -1104,7 +1162,7 @@ export function createRedstoneEngine(deps) {
                         originCurRaw = nextRaw;
                     }
                     if (oldOut !== newOut || curPowered !== nextPowered) {
-                        comparatorModeOutputChanged = true;
+                        _comparatorModeOutputChanged = true;
                     }
                 }
             }
@@ -1119,7 +1177,7 @@ export function createRedstoneEngine(deps) {
             addDevice(x, y, z);
         }
 
-        for (let idx = 0; idx < wireCount; idx++) {
+        for (let idx = 0; idx < _wireCount; idx++) {
             const wx = _wireX[idx], wy = _wireY[idx], wz = _wireZ[idx];
             const aboveConductive = isRedstoneConductor(wx, wy + 1, wz);
             for (let d = 0; d < 4; d++) {
@@ -1132,7 +1190,7 @@ export function createRedstoneEngine(deps) {
         }
 
         let qHead = 0, qTail = 0;
-        for (let idx = 0; idx < wireCount; idx++) {
+        for (let idx = 0; idx < _wireCount; idx++) {
             const extP = getExternalWireInputPower(_wireX[idx], _wireY[idx], _wireZ[idx]);
             if (extP > 0) {
                 _wireNewPower[idx] = extP;
@@ -1150,20 +1208,12 @@ export function createRedstoneEngine(deps) {
             const aboveConductive = isRedstoneConductor(wx, wy + 1, wz);
             const belowConductive = isRedstoneConductor(wx, wy - 1, wz);
 
-            const relax = (nx, ny, nz) => {
-                const nIdx = _wireVisited.get(encodeBlockKey(nx, ny, nz));
-                if (nIdx !== undefined && nextP > _wireNewPower[nIdx]) {
-                    _wireNewPower[nIdx] = nextP;
-                    if (qTail < _bfsQueue.length) _bfsQueue[qTail++] = nIdx;
-                }
-            };
-
             for (let d = 0; d < 4; d++) {
                 const nx = wx + RS_HORIZ_DX[d];
                 const nz = wz + RS_HORIZ_DZ[d];
-                relax(nx, wy, nz);
-                if (!aboveConductive) relax(nx, wy + 1, nz);
-                if (belowConductive && !isRedstoneConductor(nx, wy, nz)) relax(nx, wy - 1, nz);
+                qTail = relaxWireNode(nx, wy, nz, nextP, qTail);
+                if (!aboveConductive) qTail = relaxWireNode(nx, wy + 1, nz, nextP, qTail);
+                if (belowConductive && !isRedstoneConductor(nx, wy, nz)) qTail = relaxWireNode(nx, wy - 1, nz, nextP, qTail);
             }
         }
 
@@ -1172,7 +1222,7 @@ export function createRedstoneEngine(deps) {
         let maxRisingP = 0;
         let minRisingP = 16;
 
-        for (let idx = 0; idx < wireCount; idx++) {
+        for (let idx = 0; idx < _wireCount; idx++) {
             const newP = _wireNewPower[idx];
             const oldP = _wireOldPower[idx];
             const wx = _wireX[idx], wy = _wireY[idx], wz = _wireZ[idx];
@@ -1199,47 +1249,21 @@ export function createRedstoneEngine(deps) {
         }
 
         const curRaw = getRaw(originX, originY, originZ);
-        const hasRising = (maxRisingP >= minRisingP);
-        let risingWiresDone = false;
-
-        const runRisingWiresPhase = () => {
-            if (!hasRising || risingWiresDone) return;
-            risingWiresDone = true;
-            for (let p = maxRisingP; p >= minRisingP; p--) {
-                let anyAtLevel = false;
-                for (let idx = 0; idx < wireCount; idx++) {
-                    if (_wireNewPower[idx] === p && _wireNewPower[idx] > _wireOldPower[idx]) {
-                        setBlockFromWorldTick(_wireX[idx], _wireY[idx], _wireZ[idx], packRawBlock(BLOCK_TYPES.REDSTONE_WIRE, p & 0xF));
-                        anyAtLevel = true;
-                    }
-                }
-                if (!anyAtLevel) continue;
-
-                _risingWaveVisited.clear();
-                // 同電力レベルの直接隣接(距離1: 横・上ピストン)を先に評価してから、距離2(ブロック越し・QC)を評価
-                for (let idx = 0; idx < wireCount; idx++) {
-                    if (_wireNewPower[idx] === p && _wireNewPower[idx] > _wireOldPower[idx]) {
-                        evalPistonsAround(_wireX[idx], _wireY[idx], _wireZ[idx], false, _risingWaveVisited);
-                    }
-                }
-                for (let idx = 0; idx < wireCount; idx++) {
-                    if (_wireNewPower[idx] === p && _wireNewPower[idx] > _wireOldPower[idx]) {
-                        evalWirePistonsDist2(_wireX[idx], _wireY[idx], _wireZ[idx], _risingWaveVisited);
-                    }
-                }
-            }
-        };
+        _hasRisingWires = (maxRisingP >= minRisingP);
+        _risingWiresDone = false;
+        _maxRisingP = maxRisingP;
+        _minRisingP = minRisingP;
 
         // フェーズ B & C
         _pistonWaveVisited.clear();
-        evalPistonsForOrigin(originX, originY, originZ, curRaw, prevRaw, hasRising ? runRisingWiresPhase : null);
+        evalPistonsForOrigin(originX, originY, originZ, curRaw, prevRaw, _hasRisingWires);
         if (hasFalling) {
-            for (let idx = 0; idx < wireCount; idx++) {
+            for (let idx = 0; idx < _wireCount; idx++) {
                 if (_wireNewPower[idx] < _wireOldPower[idx]) {
-                    evalPistonsAround(_wireX[idx], _wireY[idx], _wireZ[idx], false);
+                    evalPistonsAround(_wireX[idx], _wireY[idx], _wireZ[idx], false, _pistonWaveVisited, false);
                 }
             }
-            for (let idx = 0; idx < wireCount; idx++) {
+            for (let idx = 0; idx < _wireCount; idx++) {
                 if (_wireNewPower[idx] < _wireOldPower[idx]) {
                     evalWirePistonsDist2(_wireX[idx], _wireY[idx], _wireZ[idx]);
                 }
@@ -1248,7 +1272,7 @@ export function createRedstoneEngine(deps) {
         runRisingWiresPhase();
 
         // フェーズ D: 非ピストンデバイスを一括評価
-        for (let i = 0; i < devCount; i++) {
+        for (let i = 0; i < _devCount; i++) {
             evaluateDevice(_deviceCoordsX[i], _deviceCoordsY[i], _deviceCoordsZ[i]);
         }
     }
@@ -1407,6 +1431,32 @@ export function createRedstoneEngine(deps) {
         }
 
         if (role === "pressure_plate") {
+            if (cfg.plateMaxWeight > 0) {
+                const curPower = getBlockStateProp(id, meta, "power") | 0;
+                if (curPower > 0) {
+                    const cnt = typeof countEntitiesOnBlock === "function" ? (countEntitiesOnBlock(x, y, z) | 0) : 0;
+                    const maxW = cfg.plateMaxWeight;
+                    const nextPower = cnt > 0
+                        ? (((Math.min(cnt, maxW) * 15 + maxW - 1) / maxW) | 0)
+                        : 0;
+                    if (nextPower !== curPower) {
+                        setBlockFromWorldTick(x, y, z, packRawBlock(id, setBlockStateProp(id, meta, "power", nextPower)));
+                        if (nextPower === 0) {
+                            const se = typeof getSoundEngine === "function" ? getSoundEngine() : null;
+                            if (se) {
+                                se.play("block.stone_pressureplate.click_off", {
+                                    x: x + 0.5, y: y + 0.5, z: z + 0.5, pitch: 0.75
+                                });
+                            }
+                        }
+                        resolveFromOrigin(x, y, z, raw);
+                    }
+                    if (nextPower > 0) {
+                        tickScheduler.schedule(x, y, z, cfg.plateHoldTicks ?? 10, "redstone_device", 0, 0);
+                    }
+                }
+                return;
+            }
             if (getBlockStateProp(id, meta, "powered")) {
                 if (isEntityOnBlock(x, y, z)) {
                     tickScheduler.schedule(x, y, z, cfg.plateHoldTicks ?? 20, "redstone_device", 0, 0);
@@ -1442,13 +1492,24 @@ export function createRedstoneEngine(deps) {
                 getRaw,
                 setBlock: setBlockFromWorldTick,
                 setWorldBlock: setWorldBlock || setBlockFromWorldTick,
-                scheduleTick: (wx, wy, wz, delay, type = "redstone_device", priority = 0, p = 0) =>
-                    tickScheduler.schedule(wx, wy, wz, delay, type, priority, p),
+                scheduleTick: _scheduleTypedTickAt,
                 isEntityOnBlock,
                 engine: api
             });
             if (changed) resolveFromOrigin(x, y, z, raw);
         }
+    }
+
+    function _scheduleTypedTickAt(wx, wy, wz, delay, type = "redstone_device", priority = 0, p = 0) {
+        tickScheduler.schedule(wx, wy, wz, delay, type, priority, p);
+    }
+
+    function isComparatorBackFacing(raw, dx, dz) {
+        const id = getRawBlockId(raw);
+        const cfg = blockConfigFastArray[id];
+        if (!cfg || cfg.redstoneRole !== "comparator") return false;
+        const rot = getBlockStateRawProp(id, getRawLocalState(raw), "facing");
+        return REPEATER_OUT_DX[rot] === dx && REPEATER_OUT_DZ[rot] === dz;
     }
 
     const api = {
@@ -1465,13 +1526,6 @@ export function createRedstoneEngine(deps) {
         onComparatorSourceChanged(wx, wy, wz) {
             const bx = wx | 0, by = wy | 0, bz = wz | 0;
             if (by < 0 || by >= chunkHeight) return;
-            const isComparatorBackFacing = (raw, dx, dz) => {
-                const id = getRawBlockId(raw);
-                const cfg = blockConfigFastArray[id];
-                if (!cfg || cfg.redstoneRole !== "comparator") return false;
-                const rot = getBlockStateRawProp(id, getRawLocalState(raw), "facing");
-                return REPEATER_OUT_DX[rot] === dx && REPEATER_OUT_DZ[rot] === dz;
-            };
             for (let d = 0; d < 4; d++) {
                 const dx = RS_HORIZ_DX[d];
                 const dz = RS_HORIZ_DZ[d];

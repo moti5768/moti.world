@@ -347,6 +347,12 @@ const END_PORTAL_SELECTION_BOXES = Object.freeze([
     createBox(0, 0, 0, 1, 12 / 16, 1)
 ]);
 
+// Java Edition 1.10.2 BlockBasePressurePlate 準拠選択枠 (0:非押下 1/16, 1:押下 0.5/16)
+const PRESSURE_PLATE_SELECTION_BOXES = Object.freeze([
+    Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 1 / 16, 15 / 16)]),
+    Object.freeze([createBox(1 / 16, 0, 1 / 16, 15 / 16, 0.5 / 16, 15 / 16)])
+]);
+
 // レッドストーンダスト 8bit 接続マスク (bit0:W, bit1:E, bit2:S, bit3:N, bit4..7:壁登りW/E/S/N) 別の選択・レイキャスト枠
 const WIRE_SELECTION_BOXES_BY_MASK = Object.freeze(
     Array.from({ length: 256 }, (_, mask) => {
@@ -363,23 +369,36 @@ const WIRE_SELECTION_BOXES_BY_MASK = Object.freeze(
         const hasNS = (n || s);
         const boxes = [];
 
+        // 床面・壁登り側面は隣接ブロック表面へのめり込み(Zファイティング)を防ぐため 0.004 だけ空気側へ寄せる
+        const PAD = 0.004;
+        const y0 = PAD;
+        const y1 = 1 / 16;
+        const xMin = upW ? PAD : 0;
+        const xMax = upE ? (1 - PAD) : 1;
+        const zMin = upN ? PAD : 0;
+        const zMax = upS ? (1 - PAD) : 1;
+
         if (!hasEW && !hasNS) {
-            boxes.push(createBox(3 / 16, 0, 3 / 16, 13 / 16, 1 / 16, 13 / 16));
+            // Java 1.10 十字ドットテクスチャに一致する十字枠（4隅切り欠き・先端はみ出しなし）
+            boxes.push(createBox(0, y0, 3 / 16, 1, y1, 13 / 16));
+            boxes.push(createBox(3 / 16, y0, 0, 13 / 16, y1, 1));
         } else if (hasEW && !hasNS) {
-            boxes.push(createBox(0, 0, 3 / 16, 1, 1 / 16, 13 / 16));
+            boxes.push(createBox(xMin, y0, 3 / 16, xMax, y1, 13 / 16));
         } else if (!hasEW && hasNS) {
-            boxes.push(createBox(3 / 16, 0, 0, 13 / 16, 1 / 16, 1));
+            boxes.push(createBox(3 / 16, y0, zMin, 13 / 16, y1, zMax));
         } else {
-            boxes.push(createBox(
-                w ? 0 : (3 / 16), 0, n ? 0 : (3 / 16),
-                e ? 1 : (13 / 16), 1 / 16, s ? 1 : (13 / 16)
-            ));
+            // L字・T字・十字を個別アームで構成し、VoxelShape 和集合で継ぎ目ゼロの輪郭線を生成
+            boxes.push(createBox(3 / 16, y0, 3 / 16, 13 / 16, y1, 13 / 16));
+            if (w) boxes.push(createBox(xMin, y0, 3 / 16, 3 / 16, y1, 13 / 16));
+            if (e) boxes.push(createBox(13 / 16, y0, 3 / 16, xMax, y1, 13 / 16));
+            if (n) boxes.push(createBox(3 / 16, y0, zMin, 13 / 16, y1, 3 / 16));
+            if (s) boxes.push(createBox(3 / 16, y0, 13 / 16, 13 / 16, y1, zMax));
         }
 
-        if (upW) boxes.push(createBox(0, 1 / 16, 3 / 16, 1 / 16, 1, 13 / 16));
-        if (upE) boxes.push(createBox(15 / 16, 1 / 16, 3 / 16, 1, 1, 13 / 16));
-        if (upN) boxes.push(createBox(3 / 16, 1 / 16, 0, 13 / 16, 1, 1 / 16));
-        if (upS) boxes.push(createBox(3 / 16, 1 / 16, 15 / 16, 13 / 16, 1, 1));
+        if (upW) boxes.push(createBox(PAD, y1, 3 / 16, 1 / 16, 1, 13 / 16));
+        if (upE) boxes.push(createBox(15 / 16, y1, 3 / 16, 1 - PAD, 1, 13 / 16));
+        if (upN) boxes.push(createBox(3 / 16, y1, PAD, 13 / 16, 1, 1 / 16));
+        if (upS) boxes.push(createBox(3 / 16, y1, 15 / 16, 13 / 16, 1, 1 - PAD));
 
         return Object.freeze(boxes);
     })
@@ -451,6 +470,7 @@ export function getSelectionBoxesForConfig(cfg, meta = 0) {
     if (preset === "tripwire") return TRIPWIRE_SELECTION_BOXES[(meta >> 1) & 1];
     if (preset === "nether_portal") return NETHER_PORTAL_SELECTION_BOXES[meta & 1];
     if (preset === "end_portal") return END_PORTAL_SELECTION_BOXES;
+    if (preset === "pressure_plate") return PRESSURE_PLATE_SELECTION_BOXES[(meta & 15) > 0 ? 1 : 0];
     if (preset === "soul_sand" || preset === "cauldron") return DEFAULT_BOX_ARRAY;
     if (preset === "crop") return CROP_SELECTION_BOXES[meta & 7];
     if (preset === "snow_layer") return SNOW_LAYER_SELECTION_BOXES[meta & 7];

@@ -1387,6 +1387,22 @@ const _CONN_DZ = [-1, 1, 0, 0];
 const _CONN_BITS = [3, 2, 1, 0]; // 北, 南, 東, 西
 
 /**
+ * 16bit raw ブロックが「不透明フルキューブ」または「ダブルスラブ」か O(1) 判定する共通ヘルパー
+ */
+function isOpaqueFullRaw(raw) {
+    if (raw <= 0) return false;
+    const id = getRawBlockId(raw);
+    if (_isOpaqueBlock[id] === 1) return true;
+    const cfg = _blockConfigFastArray[id];
+    return !!(
+        cfg &&
+        cfg.isSlab === true &&
+        hasBlockStateProp(id, "type") &&
+        getBlockStateProp(id, getRawLocalState(raw), "type") === "double"
+    );
+}
+
+/**
  * パネル系・フェンス系ブロックの接続マスクを取得する共通関数（ゼロGC）
  */
 function getConnectionMask(x, y, z, targetGeometryType) {
@@ -1394,22 +1410,13 @@ function getConnectionMask(x, y, z, targetGeometryType) {
 
     for (let i = 0; i < 4; i++) {
         const neighborRaw = getVoxelAtWorld(x + _CONN_DX[i], y, z + _CONN_DZ[i], true);
-        const bit = _CONN_BITS[i];
+        if (neighborRaw <= 0) continue;
         const neighborId = getRawBlockId(neighborRaw);
+        const cfg = _blockConfigFastArray[neighborId];
+        if (!cfg) continue;
 
-        const cfg = getBlockConfiguration(neighborId);
-        if (cfg) {
-            const isTarget = cfg.geometryType === targetGeometryType;
-            const isOpaque = _isOpaqueBlock[neighborId] === 1;
-            const isDoubleSlab = (
-                cfg.isSlab === true &&
-                hasBlockStateProp(neighborId, "type") &&
-                getBlockStateProp(neighborId, getRawLocalState(neighborRaw), "type") === "double"
-            );
-
-            if (isTarget || isOpaque || isDoubleSlab) {
-                mask |= (1 << bit);
-            }
+        if (cfg.geometryType === targetGeometryType || isOpaqueFullRaw(neighborRaw)) {
+            mask |= (1 << _CONN_BITS[i]);
         }
     }
     return mask;
@@ -1542,9 +1549,17 @@ const PhysicsEngine = createPhysicsEngine({
     getJumpRequest: () => jumpRequest,
     setJumpRequest: (v) => { jumpRequest = v; },
     getWireConnectionMask: (x, y, z) => RedstoneEngine.getWireConnectionMask(x, y, z),
-    collectExtraCollisionBoxes: (sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, outBuf, startCount, maxCount) =>
-        MinecartManager.collectCollisionBoxes(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, outBuf, startCount, maxCount),
-    checkExtraAABBCollision: (aabb) => MinecartManager.intersectsAABB(aabb)
+    isCoordMovingBlock: PistonEngine.isCoordMovingBlock,
+    collectExtraCollisionBoxes: (sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, outBuf, startCount, maxCount, ignoreX, ignoreY, ignoreZ) => {
+        const count = MinecartManager.collectCollisionBoxes(
+            sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, outBuf, startCount, maxCount
+        );
+        return PistonEngine.collectMovingCollisionBoxes(
+            sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, outBuf, count, maxCount, ignoreX, ignoreY, ignoreZ
+        );
+    },
+    checkExtraAABBCollision: (aabb) =>
+        MinecartManager.intersectsAABB(aabb) || PistonEngine.intersectsMovingBlockAABB(aabb)
 });
 
 const getCurrentPlayerHeight = PhysicsEngine.getCurrentPlayerHeight;
@@ -3625,6 +3640,27 @@ let _blockUpdateDepth = 0;
 
 const B36_PP_MARKER = 0x10000;
 
+function _scheduleRedstoneTickAt(wx, wy, wz, delay, type = "redstone_device", priority = 0, payload = 0) {
+    TickScheduler.schedule(wx, wy, wz, delay, type, priority, payload);
+}
+
+function _notifyRedstoneAt(wx, wy, wz, prevRaw = 0) {
+    RedstoneEngine.onBlockChanged(wx, wy, wz, prevRaw);
+}
+
+function _ppHasScheduled(type = "redstone_device") {
+    return typeof TickScheduler.hasScheduled === "function"
+        && TickScheduler.hasScheduled(_ppUpdateCtx.x, _ppUpdateCtx.y, _ppUpdateCtx.z, type);
+}
+
+function _ppScheduleTick(delay, type = "redstone_device", priority = 0, payload = 0) {
+    TickScheduler.schedule(_ppUpdateCtx.x, _ppUpdateCtx.y, _ppUpdateCtx.z, delay, type, priority, payload);
+}
+
+function _ncScheduleTick(delay, type = "redstone_device", priority = -1, payload = 0) {
+    TickScheduler.schedule(_ncUpdateCtx.x, _ncUpdateCtx.y, _ncUpdateCtx.z, delay, type, priority, payload);
+}
+
 const _ppUpdateCtx = {
     x: 0,
     y: 0,
@@ -3641,9 +3677,9 @@ const _ppUpdateCtx = {
     newRaw: 0,
     getRaw: _getWorldRawStable,
     getBlockId: _getWorldBlockIdStable,
-    setBlock: null,
-    hasScheduled: null,
-    scheduleTick: null
+    setBlock: setWorldBlock,
+    hasScheduled: _ppHasScheduled,
+    scheduleTick: _ppScheduleTick
 };
 
 const _ncUpdateCtx = {
@@ -3662,9 +3698,9 @@ const _ncUpdateCtx = {
     engine: null,
     getRaw: _getWorldRawLoaded,
     getBlockId: _getWorldBlockIdLoaded,
-    setBlock: null,
-    notifyBlock: null,
-    scheduleTick: null
+    setBlock: setWorldBlock,
+    notifyBlock: notifyWorldBlockChanged,
+    scheduleTick: _ncScheduleTick
 };
 
 // ブロック変化により接続形(none/side/up)が変わり得る周囲ワイヤーの相対座標（真下1 + 水平4 + 段差上下8 = 13点）
@@ -3719,14 +3755,6 @@ function notifyNeighborsPP(fx, fy, fz, oldRaw, newRaw, checkAdjacentWireShapes =
             _ppUpdateCtx.dz = fz - nz;
             _ppUpdateCtx.oldRaw = oldRaw;
             _ppUpdateCtx.newRaw = newRaw;
-            _ppUpdateCtx.setBlock = setWorldBlock;
-            _ppUpdateCtx.hasScheduled = (type = "redstone_device") => {
-                return typeof TickScheduler.hasScheduled === "function"
-                    && TickScheduler.hasScheduled(nx, ny, nz, type);
-            };
-            _ppUpdateCtx.scheduleTick = (delay, type = "redstone_device", priority = 0, payload = 0) => {
-                TickScheduler.schedule(nx, ny, nz, delay, type, priority, payload);
-            };
             nCfg.onShapeUpdate(_ppUpdateCtx);
         }
 
@@ -3811,11 +3839,6 @@ function notifyNeighborsNC(fx, fy, fz) {
             _ncUpdateCtx.dz = fz - nz;
             _ncUpdateCtx.currentTick = worldTickCount;
             _ncUpdateCtx.engine = RedstoneEngine;
-            _ncUpdateCtx.setBlock = setWorldBlock;
-            _ncUpdateCtx.notifyBlock = notifyWorldBlockChanged;
-            _ncUpdateCtx.scheduleTick = (delay, type = "redstone_device", priority = -1, payload = 0) => {
-                TickScheduler.schedule(nx, ny, nz, delay, type, priority, payload);
-            };
             nCfg.onBlockUpdate(_ncUpdateCtx);
         }
     } finally {
@@ -4100,9 +4123,8 @@ function updateNeighborBlockStates(originX, originY, originZ, outLightDirty = _l
                     withShears: false,
                     getRaw: _getRawForPlacement,
                     setBlock: setWorldBlock,
-                    scheduleTick: (tx, ty, tz, delay, type = "redstone_device", priority = 0, payload = 0) =>
-                        TickScheduler.schedule(tx, ty, tz, delay, type, priority, payload),
-                    notifyRedstone: (tx, ty, tz, prevRaw = 0) => RedstoneEngine.onBlockChanged(tx, ty, tz, prevRaw)
+                    scheduleTick: _scheduleRedstoneTickAt,
+                    notifyRedstone: _notifyRedstoneAt
                 });
             }
 
@@ -4730,6 +4752,26 @@ const TickScheduler = createTickScheduler({
     getIsInsideWorldTick: () => isInsideWorldTick
 });
 
+function _scheduleBlockTickAt(wx, wy, wz, delay, type = "block_tick", priority = 0, p = 0) {
+    TickScheduler.schedule(wx, wy, wz, delay, type, priority, p);
+}
+
+const _blockTickCtx = {
+    x: 0,
+    y: 0,
+    z: 0,
+    id: 0,
+    meta: 0,
+    cfg: null,
+    payload: 0,
+    currentTick: 0,
+    getRaw: _getWorldRawStable,
+    setBlock: setBlockFromWorldTick,
+    setWorldBlock,
+    scheduleTick: _scheduleBlockTickAt,
+    engine: null
+};
+
 // 汎用ブロック予約 Tick ハンドラ（葉の距離伝播など非レッドストーン系ブロックの共通実行基盤）
 TickScheduler.registerHandler("block_tick", (task) => {
     const bx = task.x | 0, by = task.y | 0, bz = task.z | 0;
@@ -4739,20 +4781,16 @@ TickScheduler.registerHandler("block_tick", (task) => {
     const id = getRawBlockId(raw);
     const cfg = _blockConfigFastArray[id];
     if (!cfg || typeof cfg.onScheduledTick !== "function") return;
-    cfg.onScheduledTick({
-        x: bx, y: by, z: bz,
-        id,
-        meta: getRawLocalState(raw),
-        cfg,
-        payload: task.payload | 0,
-        currentTick: worldTickCount,
-        getRaw: _getWorldRawStable,
-        setBlock: setBlockFromWorldTick,
-        setWorldBlock,
-        scheduleTick: (wx, wy, wz, delay, type = "block_tick", priority = 0, p = 0) =>
-            TickScheduler.schedule(wx, wy, wz, delay, type, priority, p),
-        engine: RedstoneEngine
-    });
+    _blockTickCtx.x = bx;
+    _blockTickCtx.y = by;
+    _blockTickCtx.z = bz;
+    _blockTickCtx.id = id;
+    _blockTickCtx.meta = getRawLocalState(raw);
+    _blockTickCtx.cfg = cfg;
+    _blockTickCtx.payload = task.payload | 0;
+    _blockTickCtx.currentTick = worldTickCount;
+    _blockTickCtx.engine = RedstoneEngine;
+    cfg.onScheduledTick(_blockTickCtx);
 });
 
 /* ======================================================
@@ -5132,12 +5170,14 @@ const ContainerUI = createContainerUI({
         isContainerOpen = opened;
         if (be && be.type === "minecraft:chest") {
             ChestAnimator.setOpen(be.x, be.y, be.z, opened);
+            setTrappedChestOpenState(be, opened);
             SoundEngine.play(opened ? "block.chest.open" : "block.chest.close", {
                 x: be.x + 0.5, y: be.y + 0.5, z: be.z + 0.5
             });
         }
         if (partnerBE && partnerBE.type === "minecraft:chest") {
             ChestAnimator.setOpen(partnerBE.x, partnerBE.y, partnerBE.z, opened);
+            setTrappedChestOpenState(partnerBE, opened);
         }
         if (opened) {
             releaseAllActiveInputs();
@@ -5274,6 +5314,10 @@ const BlockEntityManager = createBlockEntityManager({
     onRemovedEntity: (be) => {
         if (be && be.type === "minecraft:chest") {
             ChestAnimator.cancelAt(be.x, be.y, be.z);
+            const tKey = encodeWorldBlockKey(be.x | 0, be.y | 0, be.z | 0);
+            if (_openTrappedChestCounts.delete(tKey)) {
+                RedstoneEngine.onBlockChanged(be.x, be.y, be.z);
+            }
         }
         if (
             isContainerOpen &&
@@ -5386,7 +5430,7 @@ const EnchantingBookRenderer = createEnchantingBookRenderer({
 });
 
 function isPlayerSteppingOnBlock(wx, wy, wz) {
-    if (!player) return false;
+    if (!player || PlayerData.data.gameMode === GAME_MODES.SPECTATOR) return false;
     const aabb = getPlayerAABB(player.position);
     return (
         aabb.max.x > wx + 0.125 && aabb.min.x < wx + 0.875 &&
@@ -5395,17 +5439,88 @@ function isPlayerSteppingOnBlock(wx, wy, wz) {
     );
 }
 
+let _plateMobCount = 0;
+function _incPlateMobCount() {
+    _plateMobCount++;
+}
+
+/**
+ * 重量感知板の検出領域内にある全エンティティ数をカウント（Java Edition 1.10.2 準拠・ゼロGC）
+ */
+function countEntitiesOnPlate(wx, wy, wz) {
+    let total = 0;
+    if (isPlayerSteppingOnBlock(wx, wy, wz)) total++;
+
+    const minX = wx + 0.125, minY = wy - 0.02, minZ = wz + 0.125;
+    const maxX = wx + 0.875, maxY = wy + 0.30, maxZ = wz + 0.875;
+
+    _plateMobCount = 0;
+    EntityManager.forEachEntityInBox(minX, minY, minZ, maxX, maxY, maxZ, _incPlateMobCount);
+    total += _plateMobCount;
+
+    const carts = MinecartManager.carts;
+    for (let i = 0; i < carts.length; i++) {
+        const c = carts[i];
+        if (
+            c.x + 0.49 > minX && c.x - 0.49 < maxX &&
+            c.y + 0.7 > minY && c.y < maxY &&
+            c.z + 0.49 > minZ && c.z - 0.49 < maxZ
+        ) {
+            total++;
+        }
+    }
+
+    const boats = BoatManager.boats;
+    for (let i = 0; i < boats.length; i++) {
+        const b = boats[i];
+        if (
+            b.x + 0.6875 > minX && b.x - 0.6875 < maxX &&
+            b.y + 0.5625 > minY && b.y < maxY &&
+            b.z + 0.6875 > minZ && b.z - 0.6875 < maxZ
+        ) {
+            total++;
+        }
+    }
+
+    const items = ItemEntityManager.items;
+    for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it || it.disposed) continue;
+        if (
+            it.x + 0.125 > minX && it.x - 0.125 < maxX &&
+            it.y + 0.25 > minY && it.y < maxY &&
+            it.z + 0.125 > minZ && it.z - 0.125 < maxZ
+        ) {
+            total++;
+        }
+    }
+
+    const projectiles = EntityManager.projectiles;
+    for (let i = 0; i < projectiles.length; i++) {
+        const pr = projectiles[i];
+        if (
+            pr.x + 0.25 > minX && pr.x - 0.25 < maxX &&
+            pr.y + 0.25 > minY && pr.y - 0.25 < maxY &&
+            pr.z + 0.25 > minZ && pr.z - 0.25 < maxZ
+        ) {
+            total++;
+        }
+    }
+
+    return total;
+}
+
 /**
  * 感圧板検出領域に反応対象エンティティが乗っているか判定（Java Edition 準拠）
  * - 石の感圧板: プレイヤー・モブのみ
- * - 木の感圧板: プレイヤー・モブ・ドロップアイテム・矢
+ * - 木・重量感知板・トリップワイヤー: プレイヤー・モブ・トロッコ・ボート・ドロップアイテム・矢
  */
 function isAnyEntityOnBlock(wx, wy, wz) {
     const bid = _getWorldBlockIdLoaded(wx, wy, wz);
     const isTripwire = !!(BLOCK_TYPES.TRIPWIRE && bid === BLOCK_TYPES.TRIPWIRE);
 
     if (isTripwire) {
-        if (player) {
+        if (player && PlayerData.data.gameMode !== GAME_MODES.SPECTATOR) {
             const aabb = getPlayerAABB(player.position);
             if (
                 aabb.max.x > wx && aabb.min.x < wx + 1 &&
@@ -5424,10 +5539,21 @@ function isAnyEntityOnBlock(wx, wy, wz) {
     const maxX = wx + 1.0 - pad, maxY = wy + (isTripwire ? 0.5 : 0.30), maxZ = wz + 1.0 - pad;
     if (EntityManager.isAnyEntityInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
 
-    // Java Edition 準拠: 石の感圧板はプレイヤー・モブのみ（トロッコ・アイテム・矢は木の感圧板・トリップワイヤー対応）
+    // Java Edition 準拠: 石の感圧板はプレイヤー・モブのみ（トロッコ・ボート・アイテム・矢は木・重量感知板・トリップワイヤー対応）
     if (bid === BLOCK_TYPES.STONE_PRESSURE_PLATE) return false;
 
     if (MinecartManager.isAnyMinecartInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
+    const boats = BoatManager.boats;
+    for (let i = 0; i < boats.length; i++) {
+        const b = boats[i];
+        if (
+            b.x + 0.6875 > minX && b.x - 0.6875 < maxX &&
+            b.y + 0.5625 > minY && b.y < maxY &&
+            b.z + 0.6875 > minZ && b.z - 0.6875 < maxZ
+        ) {
+            return true;
+        }
+    }
     if (ItemEntityManager.isAnyItemInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
     if (EntityManager.isAnyProjectileInBox(minX, minY, minZ, maxX, maxY, maxZ)) return true;
     return false;
@@ -5438,6 +5564,32 @@ function isArrowPressingButtonAt(wx, wy, wz) {
         wx - 0.05, wy - 0.05, wz - 0.05,
         wx + 1.05, wy + 1.05, wz + 1.05
     );
+}
+
+const _openTrappedChestCounts = new Map();
+
+function getTrappedChestPower(wx, wy, wz) {
+    if (_openTrappedChestCounts.size === 0) return 0;
+    const cnt = _openTrappedChestCounts.get(encodeWorldBlockKey(wx | 0, wy | 0, wz | 0)) | 0;
+    return cnt > 15 ? 15 : cnt;
+}
+
+function setTrappedChestOpenState(be, opened) {
+    if (!be || !BLOCK_TYPES.TRAPPED_CHEST) return;
+    const x = be.x | 0, y = be.y | 0, z = be.z | 0;
+    const key = encodeWorldBlockKey(x, y, z);
+    const prev = _openTrappedChestCounts.get(key) | 0;
+    const isTrapped = (_getWorldBlockIdLoaded(x, y, z) === BLOCK_TYPES.TRAPPED_CHEST);
+    if (!isTrapped && prev === 0) return;
+
+    const next = opened ? (prev + 1) : Math.max(0, prev - 1);
+    if (next === prev) return;
+    if (next > 0) _openTrappedChestCounts.set(key, next);
+    else _openTrappedChestCounts.delete(key);
+
+    RedstoneEngine.onBlockChanged(x, y, z);
+    notifyNeighborsNC(x, y, z);
+    if (y > 0) notifyNeighborsNC(x, y - 1, z);
 }
 
 const RedstoneEngine = createRedstoneEngine({
@@ -5454,10 +5606,12 @@ const RedstoneEngine = createRedstoneEngine({
     tickScheduler: TickScheduler,
     getCurrentTick: () => worldTickCount,
     isEntityOnBlock: isAnyEntityOnBlock,
+    countEntitiesOnBlock: countEntitiesOnPlate,
     isArrowPressingButton: isArrowPressingButtonAt,
     onIgniteTnt: igniteTntBlock,
     getBlockEntity: (wx, wy, wz) => BlockEntityManager.get(wx, wy, wz),
     ensureBlockEntity: (wx, wy, wz, typeId) => BlockEntityManager.get(wx, wy, wz) || BlockEntityManager.create(wx, wy, wz, typeId),
+    getTrappedChestPower,
     getContainerAnalogSignal: (wx, wy, wz) => {
         const sig = BlockEntityManager.getAnalogSignal(wx, wy, wz);
         if (sig >= 0) return sig;
@@ -6539,16 +6693,7 @@ function runPhysicsStep() {
         wallScan: for (let y = sy0; y <= sy1; y++) {
             for (let x = sx0; x <= sx1; x++) {
                 for (let z = sz0; z <= sz1; z++) {
-                    const raw = _getWorldRawLoaded(x, y, z);
-                    if (raw <= 0) continue;
-                    const bid = getRawBlockId(raw);
-                    if (_isOpaqueBlock[bid] === 1) {
-                        isSuffocating = true;
-                        break wallScan;
-                    }
-                    const bCfg = _blockConfigFastArray[bid];
-                    if (bCfg && bCfg.isSlab === true && hasBlockStateProp(bid, "type") &&
-                        getBlockStateProp(bid, getRawLocalState(raw), "type") === "double") {
+                    if (isOpaqueFullRaw(_getWorldRawStable(x, y, z))) {
                         isSuffocating = true;
                         break wallScan;
                     }
@@ -6652,6 +6797,36 @@ function stepPlayerPortalCheck() {
     }
 }
 
+function _entityStepSetState(nextMeta) {
+    const sx = _entityStepCtx.x;
+    const sy = _entityStepCtx.y;
+    const sz = _entityStepCtx.z;
+    const sid = _entityStepCtx.blockId;
+    const scfg = _entityStepCtx.cfg;
+    const packed = packRawBlock(sid, nextMeta);
+    if (setBlockFromWorldTick(sx, sy, sz, packed, true)) {
+        if (scfg.redstoneRole === "pressure_plate") {
+            if (scfg.plateMaxWeight > 0) {
+                if ((getBlockStateProp(sid, nextMeta, "power") | 0) > 0) {
+                    SoundEngine.play("block.stone_pressureplate.click_on", {
+                        x: sx + 0.5, y: sy + 0.5, z: sz + 0.5, pitch: 0.9
+                    });
+                }
+            } else if (getBlockStateProp(sid, nextMeta, "powered")) {
+                const isWood = String(scfg.name || "").includes("oak");
+                SoundEngine.play(isWood ? "block.wood_pressureplate.click_on" : "block.stone_pressureplate.click_on", {
+                    x: sx + 0.5, y: sy + 0.5, z: sz + 0.5
+                });
+            }
+        }
+        RedstoneEngine.onBlockChanged(sx, sy, sz);
+    }
+}
+
+function _entityStepScheduleTick(delay, type = "redstone_device", priority = 0, payload = 0) {
+    TickScheduler.schedule(_entityStepCtx.x, _entityStepCtx.y, _entityStepCtx.z, delay, type, priority, payload);
+}
+
 const _entityStepCtx = {
     x: 0,
     y: 0,
@@ -6660,11 +6835,12 @@ const _entityStepCtx = {
     state: 0,
     cfg: null,
     getRaw: _getWorldRawLoaded,
-    setBlock: null,
-    setState: null,
-    scheduleTick: null,
-    scheduleAt: null,
-    notifyRedstone: null
+    setBlock: setWorldBlock,
+    setState: _entityStepSetState,
+    scheduleTick: _entityStepScheduleTick,
+    scheduleAt: _scheduleRedstoneTickAt,
+    notifyRedstone: _notifyRedstoneAt,
+    countEntities: countEntitiesOnPlate
 };
 
 function triggerEntityStepAt(x, y, z) {
@@ -6682,28 +6858,6 @@ function triggerEntityStepAt(x, y, z) {
     _entityStepCtx.blockId = id;
     _entityStepCtx.state = getRawLocalState(raw);
     _entityStepCtx.cfg = cfg;
-    _entityStepCtx.setBlock = setWorldBlock;
-    _entityStepCtx.setState = (nextMeta) => {
-        const packed = packRawBlock(id, nextMeta);
-        if (setBlockFromWorldTick(x, y, z, packed, true)) {
-            if (cfg.redstoneRole === "pressure_plate" && getBlockStateProp(id, nextMeta, "powered")) {
-                const isWood = String(cfg.name || "").includes("oak");
-                SoundEngine.play(isWood ? "block.wood_pressureplate.click_on" : "block.stone_pressureplate.click_on", {
-                    x: x + 0.5, y: y + 0.5, z: z + 0.5
-                });
-            }
-            RedstoneEngine.onBlockChanged(x, y, z);
-        }
-    };
-    _entityStepCtx.scheduleTick = (delay, type = "redstone_device", priority = 0, payload = 0) => {
-        TickScheduler.schedule(x, y, z, delay, type, priority, payload);
-    };
-    _entityStepCtx.scheduleAt = (wx, wy, wz, delay, type = "redstone_device", priority = 0, payload = 0) => {
-        TickScheduler.schedule(wx, wy, wz, delay, type, priority, payload);
-    };
-    _entityStepCtx.notifyRedstone = (wx, wy, wz, prevRaw = 0) => {
-        RedstoneEngine.onBlockChanged(wx, wy, wz, prevRaw);
-    };
     cfg.onEntityStep(_entityStepCtx);
 }
 
@@ -6755,6 +6909,19 @@ function processEntityBlockSteps() {
     for (let i = 0; i < carts.length; i++) {
         const c = carts[i];
         triggerEntityStepAt(Math.floor(c.x), Math.floor(c.y), Math.floor(c.z));
+    }
+
+    const boats = BoatManager.boats;
+    for (let i = 0; i < boats.length; i++) {
+        const b = boats[i];
+        const by = Math.floor(b.y);
+        const bx0 = Math.floor(b.x - 0.6875) | 0, bx1 = Math.floor(b.x + 0.6875) | 0;
+        const bz0 = Math.floor(b.z - 0.6875) | 0, bz1 = Math.floor(b.z + 0.6875) | 0;
+        for (let bx = bx0; bx <= bx1; bx++) {
+            for (let bz = bz0; bz <= bz1; bz++) {
+                triggerEntityStepAt(bx, by, bz);
+            }
+        }
     }
 }
 
@@ -6954,17 +7121,7 @@ function runWorldTick(pCx, pCz) {
 }
 
 function isOpaqueBlockAtCameraPos(wx, wy, wz) {
-    const raw = _getWorldRawLoaded(Math.floor(wx), Math.floor(wy), Math.floor(wz));
-    if (raw <= 0) return false;
-    const bid = getRawBlockId(raw);
-    if (_isOpaqueBlock[bid] === 1) return true;
-    const bCfg = _blockConfigFastArray[bid];
-    return !!(
-        bCfg &&
-        bCfg.isSlab === true &&
-        hasBlockStateProp(bid, "type") &&
-        getBlockStateProp(bid, getRawLocalState(raw), "type") === "double"
-    );
+    return isOpaqueFullRaw(_getWorldRawStable(Math.floor(wx), Math.floor(wy), Math.floor(wz)));
 }
 
 function isCameraInsideSolidBlock() {
@@ -7606,6 +7763,7 @@ function clearRuntimeDimensionChunksAndEntities() {
 
     TickScheduler.clear();
     RedstoneEngine.clearAllBurnouts();
+    _openTrappedChestCounts.clear();
     clearPoweredNormalRails();
     FluidEngine.resetActivatedChunks();
     FlameEngine.reset();

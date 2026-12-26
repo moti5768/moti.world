@@ -2,6 +2,7 @@
 import {
     getBlockStateProp,
     setBlockStateProp,
+    hasBlockStateProp,
     getRawBlockId,
     getRawLocalState,
     packRawBlock
@@ -36,6 +37,19 @@ export const FACING_4 = Object.freeze(['north', 'east', 'south', 'west']);
 export const DIR4_DX = Object.freeze([0, 1, 0, -1]);
 export const DIR4_DZ = Object.freeze([-1, 0, 1, 0]);
 
+// チェスト・かまど向き配列 (placementRule="facing_horizontal" のビット順) とラージチェスト左右オフセット
+export const CHEST_FACING_VALUES = Object.freeze(['west', 'south', 'east', 'north']);
+const _CHEST_SIDE_OFFSETS = Object.freeze({
+    west: Object.freeze({ ldx: 0, ldz: -1, rdx: 0, rdz: 1 }),
+    south: Object.freeze({ ldx: -1, ldz: 0, rdx: 1, rdz: 0 }),
+    east: Object.freeze({ ldx: 0, ldz: 1, rdx: 0, rdz: -1 }),
+    north: Object.freeze({ ldx: 1, ldz: 0, rdx: -1, rdz: 0 })
+});
+
+export function getChestSideOffsets(facing) {
+    return _CHEST_SIDE_OFFSETS[facing] || null;
+}
+
 /**
  * 視線ベクトルから水平4方向インデックス (0:north, 1:east, 2:south, 3:west) を算出
  */
@@ -66,6 +80,23 @@ export function isReplaceableBlock(blockId) {
     if (blockId === BLOCK_TYPES.SKY) return true;
     const cfg = getBlockConfiguration(blockId);
     return !!(cfg && (cfg.overwrite === true || cfg.geometryType === "water"));
+}
+
+/**
+ * 指定 16bit raw ブロックが「不透明フルキューブ」または「ダブルスラブ」か判定する共通ヘルパー
+ * （チェスト上面遮蔽・窒息・フェンス接続・カメラ埋没等で共用）
+ */
+export function isOpaqueFullBlockRaw(raw) {
+    if (raw <= 0) return false;
+    const id = getRawBlockId(raw);
+    const cfg = getBlockConfiguration(id);
+    if (!cfg) return false;
+    if (cfg.isOpaqueCube === true) return true;
+    return !!(
+        cfg.isSlab === true &&
+        hasBlockStateProp(id, "type") &&
+        getBlockStateProp(id, getRawLocalState(raw), "type") === "double"
+    );
 }
 
 /**

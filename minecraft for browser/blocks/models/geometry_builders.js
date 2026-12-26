@@ -235,10 +235,100 @@ function addDiodeTorchPin(parts, px, pz, capY, matIdx, halfThick = 0.0625) {
 }
 
 /**
- * 1×h×1 の部分高さボックス（スラブ・雪の層・耕地・エンチャント台）の共通ビルダー
+ * 1×1×1 の基準キューブ（0..1 空間）を生成する共通ヘルパー
+ */
+function createUnitCubeGeometry() {
+    const geom = new THREE.BoxGeometry(1, 1, 1);
+    geom.translate(0.5, 0.5, 0.5);
+    return geom;
+}
+
+/**
+ * 頂点座標と法線からワールド平面基準の UV を一括設定する共通ヘルパー
+ * （createPixelBoxGeometry / fence / fence_gate 共通）
+ */
+function applyWorldPlanarUVs(geom, flipTopV = false) {
+    const pos = geom.getAttribute('position');
+    const norm = geom.getAttribute('normal');
+    const uv = geom.getAttribute('uv');
+    for (let i = 0; i < pos.count; i++) {
+        const nx = Math.abs(norm.getX(i));
+        const ny = Math.abs(norm.getY(i));
+        const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+        if (ny > 0.5) uv.setXY(i, vx, flipTopV ? (1.0 - vz) : vz);
+        else if (nx > 0.5) uv.setXY(i, vz, vy);
+        else uv.setXY(i, vx, vy);
+    }
+    uv.needsUpdate = true;
+}
+
+/**
+ * トーチ・レバー持ち手共通の 2x10x2px 棒ジオメトリ（底面を原点 y=0 に配置）
+ */
+function createStickBoxGeometry() {
+    const geom = new THREE.BoxGeometry(0.125, 0.625, 0.125);
+    const uv = geom.attributes.uv;
+    const norm = geom.attributes.normal;
+    const u0 = 7 / 16, uSpan = 2 / 16;
+    for (let i = 0; i < uv.count; i++) {
+        const ny = norm.getY(i);
+        const su = uv.getX(i), sv = uv.getY(i);
+        if (ny > 0.5) uv.setXY(i, u0 + su * uSpan, (8 / 16) + sv * (2 / 16));
+        else if (ny < -0.5) uv.setXY(i, u0 + su * uSpan, sv * (2 / 16));
+        else uv.setXY(i, u0 + su * uSpan, sv * (10 / 16));
+    }
+    uv.needsUpdate = true;
+    geom.translate(0, 0.3125, 0);
+    return geom;
+}
+
+/**
+ * 通常トーチ・レッドストーントーチ共通の床/壁マウント変換
+ */
+function applyTorchMountTransform(geom, mount) {
+    if (mount === 0) geom.translate(0.5, 0.0, 0.5);
+    else if (mount === 1) { geom.rotateZ(-0.40); geom.translate(0.0625, 0.20, 0.5); }
+    else if (mount === 2) { geom.rotateZ(0.40); geom.translate(0.9375, 0.20, 0.5); }
+    else if (mount === 3) { geom.rotateX(0.40); geom.translate(0.5, 0.20, 0.0625); }
+    else if (mount === 4) { geom.rotateX(-0.40); geom.translate(0.5, 0.20, 0.9375); }
+    return geom;
+}
+
+/**
+ * 表裏両面のクワッド1組を動的バッファ配列へ追加する共通ヘルパー（crop / fire / vine 共通）
+ */
+function pushDoubleSidedQuad(pos, norm, uv, idx, vCount, c0, c1, c2, c3, nx, ny, nz, flipU = false, flipBackU = true) {
+    pos.push(
+        c0[0], c0[1], c0[2],
+        c1[0], c1[1], c1[2],
+        c2[0], c2[1], c2[2],
+        c3[0], c3[1], c3[2]
+    );
+    for (let k = 0; k < 4; k++) norm.push(nx, ny, nz);
+    if (flipU) uv.push(1, 1, 0, 1, 0, 0, 1, 0);
+    else uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+    idx.push(vCount, vCount + 3, vCount + 2, vCount, vCount + 2, vCount + 1);
+
+    const backBase = vCount + 4;
+    pos.push(
+        c1[0], c1[1], c1[2],
+        c0[0], c0[1], c0[2],
+        c3[0], c3[1], c3[2],
+        c2[0], c2[1], c2[2]
+    );
+    for (let k = 0; k < 4; k++) norm.push(-nx, -ny, -nz);
+    const backFlip = flipBackU ? !flipU : flipU;
+    if (backFlip) uv.push(1, 1, 0, 1, 0, 0, 1, 0);
+    else uv.push(0, 1, 1, 1, 1, 0, 0, 0);
+    idx.push(backBase, backBase + 3, backBase + 2, backBase, backBase + 2, backBase + 1);
+    return backBase + 4;
+}
+
+/**
+ * 1×h×1 の部分高さボックス（スラブ・雪の層・耕地・エンチャント台・エンドポータルフレーム土台）の共通ビルダー
  * 6面マテリアルインデックスとブロック高さ準拠の UV を統一算出する
  */
-function createPartialHeightBoxGeometry(height) {
+function createPartialHeightBoxGeometry(height, collapseSidesToZero = false) {
     const geom = new THREE.BoxGeometry(1, height, 1);
     geom.translate(0.5, height * 0.5, 0.5);
     const posAttr = geom.getAttribute('position');
@@ -253,14 +343,15 @@ function createPartialHeightBoxGeometry(height) {
         const ny = normAttr.array[vi + 1];
         const nz = normAttr.array[vi + 2];
 
-        let matIdx = 0;
-        if (nx > 0.5) matIdx = 0;
-        else if (nx < -0.5) matIdx = 1;
-        else if (ny > 0.5) matIdx = 2;
-        else if (ny < -0.5) matIdx = 3;
-        else if (nz > 0.5) matIdx = 4;
-        else if (nz < -0.5) matIdx = 5;
+        let faceDir = 0;
+        if (nx > 0.5) faceDir = 0;
+        else if (nx < -0.5) faceDir = 1;
+        else if (ny > 0.5) faceDir = 2;
+        else if (ny < -0.5) faceDir = 3;
+        else if (nz > 0.5) faceDir = 4;
+        else if (nz < -0.5) faceDir = 5;
 
+        const matIdx = (collapseSidesToZero && faceDir !== 2 && faceDir !== 3) ? 0 : faceDir;
         geom.addGroup(i, 6, matIdx);
 
         for (let f = 0; f < 6; f++) {
@@ -269,7 +360,7 @@ function createPartialHeightBoxGeometry(height) {
             const vy = posAttr.array[idx * 3 + 1];
             const vz = posAttr.array[idx * 3 + 2];
             let u = 0, v = 0;
-            switch (matIdx) {
+            switch (faceDir) {
                 case 0: u = 1.0 - vz; v = vy; break;
                 case 1: u = vz; v = vy; break;
                 case 2: u = vx; v = 1.0 - vz; break;
@@ -297,21 +388,10 @@ function createPixelBoxGeometry(x0, y0, z0, x1, y1, z1, opts = null) {
     const b = new THREE.BoxGeometry((x1 - x0) / 16, (y1 - y0) / 16, (z1 - z0) / 16);
     b.translate((x0 + x1) / 32, (y0 + y1) / 32, (z0 + z1) / 32);
 
-    const pos = b.attributes.position;
     const norm = b.attributes.normal;
-    const uv = b.attributes.uv;
     const idx = b.index;
     const uniformMat = (topMat === sideMat && bottomMat === sideMat);
-
-    for (let i = 0; i < pos.count; i++) {
-        const nx = Math.abs(norm.getX(i));
-        const ny = Math.abs(norm.getY(i));
-        const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
-        if (ny > 0.5) uv.setXY(i, vx, 1.0 - vz);
-        else if (nx > 0.5) uv.setXY(i, vz, vy);
-        else uv.setXY(i, vx, vy);
-    }
-    uv.needsUpdate = true;
+    applyWorldPlanarUVs(b, true);
 
     if (opts && opts.rotX) {
         const py = (opts.pivotY || 0) / 16;
@@ -352,11 +432,7 @@ function rotateGeometryHorizontal(geom, facingOrIdx) {
 
 // 形状ごとのビルダー関数マップ（ストラテジーパターン）
 const GEOMETRY_BUILDERS = {
-    cube: () => {
-        const geom = new THREE.BoxGeometry(1, 1, 1);
-        geom.translate(0.5, 0.5, 0.5);
-        return geom;
-    },
+    cube: createUnitCubeGeometry,
     slab: () => createPartialHeightBoxGeometry(0.5),
     stairs: () => {
         const lower = new THREE.BoxGeometry(1, 0.5, 1);
@@ -450,28 +526,7 @@ const GEOMETRY_BUILDERS = {
         for (let i = 0; i < geometries.length; i++) geometries[i].dispose();
         geom.clearGroups();
         geom.addGroup(0, geom.index.count, 0);
-        const posAttr = geom.getAttribute('position');
-        const normAttr = geom.getAttribute('normal');
-        const uvAttr = geom.getAttribute('uv');
-
-        for (let i = 0; i < posAttr.count; i++) {
-            const nx = Math.abs(normAttr.getX(i));
-            const ny = Math.abs(normAttr.getY(i));
-
-            let u, v;
-            if (ny > 0.5) {
-                u = posAttr.getX(i);
-                v = posAttr.getZ(i);
-            } else if (nx > 0.5) {
-                u = posAttr.getZ(i);
-                v = posAttr.getY(i);
-            } else {
-                u = posAttr.getX(i);
-                v = posAttr.getY(i);
-            }
-            uvAttr.setXY(i, u, v);
-        }
-        uvAttr.needsUpdate = true;
+        applyWorldPlanarUVs(geom, false);
         return splitGroupsByFaceNormal(geom);
     },
     fence_gate: (config, meta = 0) => {
@@ -514,27 +569,7 @@ const GEOMETRY_BUILDERS = {
         const geom = BufferGeometryUtils.mergeBufferGeometries(parts, false);
         for (let i = 0; i < parts.length; i++) parts[i].dispose();
 
-        const posAttr = geom.getAttribute('position');
-        const normAttr = geom.getAttribute('normal');
-        const uvAttr = geom.getAttribute('uv');
-        for (let i = 0; i < posAttr.count; i++) {
-            const nx = Math.abs(normAttr.getX(i));
-            const ny = Math.abs(normAttr.getY(i));
-            let u, v;
-            if (ny > 0.5) {
-                u = posAttr.getX(i);
-                v = posAttr.getZ(i);
-            } else if (nx > 0.5) {
-                u = posAttr.getZ(i);
-                v = posAttr.getY(i);
-            } else {
-                u = posAttr.getX(i);
-                v = posAttr.getY(i);
-            }
-            uvAttr.setXY(i, u, v);
-        }
-        uvAttr.needsUpdate = true;
-
+        applyWorldPlanarUVs(geom, false);
         rotateGeometryHorizontal(geom, facingName);
         geom.clearGroups();
         geom.addGroup(0, geom.index.count, 0);
@@ -689,11 +724,7 @@ const GEOMETRY_BUILDERS = {
     },
     water: (config, meta = 0) => {
         const isFalling = ((meta >> 3) & 1) !== 0;
-        if (isFalling) {
-            const geom = new THREE.BoxGeometry(1, 1, 1);
-            geom.translate(0.5, 0.5, 0.5);
-            return geom;
-        }
+        if (isFalling) return createUnitCubeGeometry();
         const level = meta & 7;
         const height = Math.max(0.12, ((8 - level) / 8) * 0.88);
         const geom = new THREE.BoxGeometry(1, height, 1);
@@ -701,11 +732,7 @@ const GEOMETRY_BUILDERS = {
         adjustSideUVs(geom, height);
         return geom;
     },
-    leaves: () => {
-        const geom = new THREE.BoxGeometry(1, 1, 1);
-        geom.translate(0.5, 0.5, 0.5);
-        return geom;
-    },
+    leaves: createUnitCubeGeometry,
     slime_block: () => {
         // Java Edition models/block/slime_block.json 完全準拠:
         // 先に内側コア [3..13] (UV 3..13)、後に外側シェル [0..16] (UV 0..16) を6面別グループで構築
@@ -812,6 +839,11 @@ const GEOMETRY_BUILDERS = {
         adjustSideUVs(geom, 0.0625);
         return geom;
     },
+    pressure_plate: (config, meta = 0) => {
+        const pressed = (meta & 15) > 0;
+        const geom = createPixelBoxGeometry(1, 0, 1, 15, pressed ? 0.5 : 1, 15, { sideMat: 0 });
+        return splitGroupsByFaceNormal(geom);
+    },
     snow_layer: (config, meta = 0) => createPartialHeightBoxGeometry((((meta & 7) + 1) * 2) / 16),
     farmland: () => createPartialHeightBoxGeometry(15 / 16),
     crop: () => {
@@ -825,30 +857,14 @@ const GEOMETRY_BUILDERS = {
         const norm = [];
         const uv = [];
         const idx = [];
-        let vBase = 0;
-
-        const addDoubleSidedQuad = (c0, c1, c2, c3, n) => {
-            // 表面
-            pos.push(c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2], c3[0], c3[1], c3[2]);
-            for (let k = 0; k < 4; k++) norm.push(n[0], n[1], n[2]);
-            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
-            idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
-            vBase += 4;
-
-            // 裏面
-            pos.push(c1[0], c1[1], c1[2], c0[0], c0[1], c0[2], c3[0], c3[1], c3[2], c2[0], c2[1], c2[2]);
-            for (let k = 0; k < 4; k++) norm.push(-n[0], -n[1], -n[2]);
-            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
-            idx.push(vBase, vBase + 3, vBase + 2, vBase, vBase + 2, vBase + 1);
-            vBase += 4;
-        };
+        let vCount = 0;
 
         // X = 4/16, 12/16 の2枚
-        addDoubleSidedQuad([p1, y1, 0], [p1, y1, 1], [p1, y0, 1], [p1, y0, 0], [1, 0, 0]);
-        addDoubleSidedQuad([p2, y1, 1], [p2, y1, 0], [p2, y0, 0], [p2, y0, 1], [-1, 0, 0]);
+        vCount = pushDoubleSidedQuad(pos, norm, uv, idx, vCount, [p1, y1, 0], [p1, y1, 1], [p1, y0, 1], [p1, y0, 0], 1, 0, 0, false, false);
+        vCount = pushDoubleSidedQuad(pos, norm, uv, idx, vCount, [p2, y1, 1], [p2, y1, 0], [p2, y0, 0], [p2, y0, 1], -1, 0, 0, false, false);
         // Z = 4/16, 12/16 の2枚
-        addDoubleSidedQuad([0, y1, p1], [1, y1, p1], [1, y0, p1], [0, y0, p1], [0, 0, 1]);
-        addDoubleSidedQuad([1, y1, p2], [0, y1, p2], [0, y0, p2], [1, y0, p2], [0, 0, -1]);
+        vCount = pushDoubleSidedQuad(pos, norm, uv, idx, vCount, [0, y1, p1], [1, y1, p1], [1, y0, p1], [0, y0, p1], 0, 0, 1, false, false);
+        vCount = pushDoubleSidedQuad(pos, norm, uv, idx, vCount, [1, y1, p2], [0, y1, p2], [0, y0, p2], [1, y0, p2], 0, 0, -1, false, false);
 
         const geom = new THREE.BufferGeometry();
         geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -945,26 +961,7 @@ const GEOMETRY_BUILDERS = {
     },
     torch: (config, meta = 0) => {
         const mount = Math.min(meta & 7, 4);
-        const geom = new THREE.BoxGeometry(0.125, 0.625, 0.125);
-        const uv = geom.attributes.uv;
-        const norm = geom.attributes.normal;
-        const u0 = 7 / 16, u1 = 9 / 16;
-        for (let i = 0; i < uv.count; i++) {
-            const ny = norm.getY(i);
-            const su = uv.getX(i), sv = uv.getY(i);
-            if (ny > 0.5) uv.setXY(i, u0 + su * (u1 - u0), (8 / 16) + sv * (2 / 16));
-            else if (ny < -0.5) uv.setXY(i, u0 + su * (u1 - u0), sv * (2 / 16));
-            else uv.setXY(i, u0 + su * (u1 - u0), sv * (10 / 16));
-        }
-        uv.needsUpdate = true;
-
-        geom.translate(0, 0.3125, 0);
-        if (mount === 0) geom.translate(0.5, 0.0, 0.5);
-        else if (mount === 1) { geom.rotateZ(-0.40); geom.translate(0.0625, 0.20, 0.5); }
-        else if (mount === 2) { geom.rotateZ(0.40); geom.translate(0.9375, 0.20, 0.5); }
-        else if (mount === 3) { geom.rotateX(0.40); geom.translate(0.5, 0.20, 0.0625); }
-        else if (mount === 4) { geom.rotateX(-0.40); geom.translate(0.5, 0.20, 0.9375); }
-
+        const geom = applyTorchMountTransform(createStickBoxGeometry(), mount);
         geom.clearGroups();
         geom.addGroup(0, geom.index.count, 0);
         return splitGroupsByFaceNormal(geom);
@@ -1012,14 +1009,7 @@ const GEOMETRY_BUILDERS = {
 
         const geom = mergeGeometriesPreservingGroups(parts);
         for (let i = 0; i < parts.length; i++) parts[i].dispose();
-
-        if (mount === 0) geom.translate(0.5, 0.0, 0.5);
-        else if (mount === 1) { geom.rotateZ(-0.40); geom.translate(0.0625, 0.20, 0.5); }
-        else if (mount === 2) { geom.rotateZ(0.40); geom.translate(0.9375, 0.20, 0.5); }
-        else if (mount === 3) { geom.rotateX(0.40); geom.translate(0.5, 0.20, 0.0625); }
-        else if (mount === 4) { geom.rotateX(-0.40); geom.translate(0.5, 0.20, 0.9375); }
-
-        return geom;
+        return applyTorchMountTransform(geom, mount);
     },
     lever: (config, meta = 0) => {
         const mount = Math.min(meta & 7, 5);
@@ -1041,19 +1031,7 @@ const GEOMETRY_BUILDERS = {
         base.clearGroups();
         base.addGroup(0, base.index.count, 0);
 
-        const handle = new THREE.BoxGeometry(0.125, 0.625, 0.125);
-        const uv = handle.attributes.uv;
-        const norm = handle.attributes.normal;
-        const u0 = 7 / 16, u1 = 9 / 16;
-        for (let i = 0; i < uv.count; i++) {
-            const ny = norm.getY(i);
-            const su = uv.getX(i), sv = uv.getY(i);
-            if (ny > 0.5) uv.setXY(i, u0 + su * (u1 - u0), (8 / 16) + sv * (2 / 16));
-            else if (ny < -0.5) uv.setXY(i, u0 + su * (u1 - u0), sv * (2 / 16));
-            else uv.setXY(i, u0 + su * (u1 - u0), sv * (10 / 16));
-        }
-        uv.needsUpdate = true;
-        handle.translate(0, 0.3125, 0);
+        const handle = createStickBoxGeometry();
         handle.rotateX(isOn ? 0.65 : -0.65);
         handle.translate(0, 0.125, 0);
         handle.clearGroups();
@@ -1452,37 +1430,7 @@ const GEOMETRY_BUILDERS = {
         let vCount = 0;
 
         const addQuad = (c0, c1, c2, c3, nx, ny, nz, flipU = false) => {
-            const base = vCount;
-            pos.push(
-                c0[0], c0[1], c0[2],
-                c1[0], c1[1], c1[2],
-                c2[0], c2[1], c2[2],
-                c3[0], c3[1], c3[2]
-            );
-            for (let k = 0; k < 4; k++) norm.push(nx, ny, nz);
-            if (flipU) {
-                uv.push(1, 1, 0, 1, 0, 0, 1, 0);
-            } else {
-                uv.push(0, 1, 1, 1, 1, 0, 0, 0);
-            }
-            idx.push(base, base + 3, base + 2, base, base + 2, base + 1);
-            vCount += 4;
-
-            const backBase = vCount;
-            pos.push(
-                c1[0], c1[1], c1[2],
-                c0[0], c0[1], c0[2],
-                c3[0], c3[1], c3[2],
-                c2[0], c2[1], c2[2]
-            );
-            for (let k = 0; k < 4; k++) norm.push(-nx, -ny, -nz);
-            if (flipU) {
-                uv.push(0, 1, 1, 1, 1, 0, 0, 0);
-            } else {
-                uv.push(1, 1, 0, 1, 0, 0, 1, 0);
-            }
-            idx.push(backBase, backBase + 3, backBase + 2, backBase, backBase + 2, backBase + 1);
-            vCount += 4;
+            vCount = pushDoubleSidedQuad(pos, norm, uv, idx, vCount, c0, c1, c2, c3, nx, ny, nz, flipU, true);
         };
 
         const h = 22.4 / 16; // 1.4 ブロック（本家 template_fire_side / floor 共通高さ）
@@ -1542,29 +1490,7 @@ const GEOMETRY_BUILDERS = {
         let vCount = 0;
 
         const addQuad = (c0, c1, c2, c3, nx, ny, nz) => {
-            const base = vCount;
-            pos.push(
-                c0[0], c0[1], c0[2],
-                c1[0], c1[1], c1[2],
-                c2[0], c2[1], c2[2],
-                c3[0], c3[1], c3[2]
-            );
-            for (let k = 0; k < 4; k++) norm.push(nx, ny, nz);
-            uv.push(0, 1, 1, 1, 1, 0, 0, 0);
-            idx.push(base, base + 3, base + 2, base, base + 2, base + 1);
-            vCount += 4;
-
-            const backBase = vCount;
-            pos.push(
-                c1[0], c1[1], c1[2],
-                c0[0], c0[1], c0[2],
-                c3[0], c3[1], c3[2],
-                c2[0], c2[1], c2[2]
-            );
-            for (let k = 0; k < 4; k++) norm.push(-nx, -ny, -nz);
-            uv.push(1, 1, 0, 1, 0, 0, 1, 0);
-            idx.push(backBase, backBase + 3, backBase + 2, backBase, backBase + 2, backBase + 1);
-            vCount += 4;
+            vCount = pushDoubleSidedQuad(pos, norm, uv, idx, vCount, c0, c1, c2, c3, nx, ny, nz, false, true);
         };
 
         const e = 0.02;
@@ -1593,11 +1519,7 @@ const GEOMETRY_BUILDERS = {
         geom.addGroup(0, idx.length, 0);
         return geom;
     },
-    soul_sand: () => {
-        const geom = new THREE.BoxGeometry(1, 1, 1);
-        geom.translate(0.5, 0.5, 0.5);
-        return geom;
-    },
+    soul_sand: createUnitCubeGeometry,
     enchanting_table: () => createPartialHeightBoxGeometry(12 / 16),
     daylight_detector: () => createPartialHeightBoxGeometry(6 / 16),
     observer: (config, meta = 0) => {
@@ -1634,42 +1556,7 @@ const GEOMETRY_BUILDERS = {
             ? !!getBlockStateProp(config.id, meta, "eye")
             : (((meta >> 2) & 1) !== 0);
 
-        const parts = [];
-        const baseH = 13 / 16;
-        const base = new THREE.BoxGeometry(1, baseH, 1);
-        base.translate(0.5, baseH * 0.5, 0.5);
-
-        const bPos = base.getAttribute('position');
-        const bNorm = base.getAttribute('normal');
-        const bUv = base.getAttribute('uv');
-        const bIdx = base.index;
-        base.clearGroups();
-        for (let i = 0; i < bIdx.count; i += 6) {
-            const vi = bIdx.array[i] * 3;
-            const nx = bNorm.array[vi];
-            const ny = bNorm.array[vi + 1];
-            const nz = bNorm.array[vi + 2];
-            const matIdx = ny > 0.5 ? 2 : (ny < -0.5 ? 3 : 0);
-            base.addGroup(i, 6, matIdx);
-
-            for (let f = 0; f < 6; f++) {
-                const k = bIdx.array[i + f];
-                const vx = bPos.array[k * 3];
-                const vy = bPos.array[k * 3 + 1];
-                const vz = bPos.array[k * 3 + 2];
-                let u = 0, v = 0;
-                if (ny > 0.5) { u = vx; v = 1.0 - vz; }
-                else if (ny < -0.5) { u = vx; v = vz; }
-                else if (nx > 0.5) { u = 1.0 - vz; v = vy; }
-                else if (nx < -0.5) { u = vz; v = vy; }
-                else if (nz > 0.5) { u = vx; v = vy; }
-                else { u = 1.0 - vx; v = vy; }
-                bUv.array[k * 2] = u;
-                bUv.array[k * 2 + 1] = v;
-            }
-        }
-        bUv.needsUpdate = true;
-        parts.push(base);
+        const parts = [createPartialHeightBoxGeometry(13 / 16, true)];
 
         if (hasEye) {
             const eyeBox = new THREE.BoxGeometry(8 / 16, 3 / 16, 8 / 16);

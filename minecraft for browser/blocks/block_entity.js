@@ -1,9 +1,8 @@
 "use strict";
-import { getBlockStateProp, hasBlockStateProp, getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
+import { getBlockStateProp, getRawBlockId, getRawLocalState, packRawBlock } from '../blockstate.js';
 import { encodeWorldBlockKey as encodeBlockKey } from '../world/tick_scheduler.js';
 import { cloneEnchantments, hasEnchantments } from '../world/enchantment_engine.js';
-import { getBlockConfiguration } from './registry.js';
-import { extractItemMeta } from './definitions/shared.js';
+import { WORLD_HEIGHT, extractItemMeta, isOpaqueFullBlockRaw, getChestSideOffsets } from './definitions/shared.js';
 
 /* ======================================================
    【BlockEntity (旧 TileEntity) 管理エンジン】(blocks/block_entity.js)
@@ -825,10 +824,6 @@ export function createBlockEntityManager(deps) {
         canAcceptInSlots: (slots, key, durability, enchantments = null, itemMeta = null) => canAcceptInSlots(slots, key, durability, enchantments, itemMeta)
     };
 
-    const CHEST_FACING_LIST = ['west', 'south', 'east', 'north'];
-    const CHEST_RIGHT_DX = [0, 1, 0, -1];
-    const CHEST_RIGHT_DZ = [1, 0, -1, 0];
-
     function getLargeChestPartner(be) {
         if (!be || be.type !== "minecraft:chest") return null;
         const raw = getWorldRawLoaded(be.x, be.y, be.z);
@@ -837,38 +832,24 @@ export function createBlockEntityManager(deps) {
         const meta = getRawLocalState(raw);
         const type = getBlockStateProp(id, meta, "type");
         if (type !== "left" && type !== "right") return null;
-        const facing = getBlockStateProp(id, meta, "facing");
-        const fIdx = CHEST_FACING_LIST.indexOf(facing);
-        if (fIdx < 0) return null;
-        const rdx = CHEST_RIGHT_DX[fIdx];
-        const rdz = CHEST_RIGHT_DZ[fIdx];
-        const px = (type === "left") ? (be.x + rdx) : (be.x - rdx);
-        const pz = (type === "left") ? (be.z + rdz) : (be.z - rdz);
+        const off = getChestSideOffsets(getBlockStateProp(id, meta, "facing"));
+        if (!off) return null;
+        const px = (type === "left") ? (be.x + off.rdx) : (be.x + off.ldx);
+        const pz = (type === "left") ? (be.z + off.rdz) : (be.z + off.ldz);
         const partner = get(px, be.y, pz);
         if (!partner || partner.type !== "minecraft:chest") return null;
         return partner;
     }
 
-    function isOpaqueCubeAt(wx, wy, wz) {
-        if (wy < 0 || wy >= 256) return false;
-        const raw = getWorldRawLoaded(wx, wy, wz);
-        if (raw <= 0) return false;
-        const id = getRawBlockId(raw);
-        const cfg = getBlockConfiguration(id);
-        if (!cfg) return false;
-        if (cfg.isOpaqueCube === true) return true;
-        return !!(
-            cfg.isSlab === true &&
-            hasBlockStateProp(id, "type") &&
-            getBlockStateProp(id, getRawLocalState(raw), "type") === "double"
-        );
-    }
-
     function isChestBlocked(be) {
         if (!be || be.type !== "minecraft:chest") return false;
-        if (isOpaqueCubeAt(be.x, be.y + 1, be.z)) return true;
+        if (be.y + 1 < WORLD_HEIGHT && isOpaqueFullBlockRaw(getWorldRawLoaded(be.x, be.y + 1, be.z))) {
+            return true;
+        }
         const partner = getLargeChestPartner(be);
-        if (partner && isOpaqueCubeAt(partner.x, partner.y + 1, partner.z)) return true;
+        if (partner && partner.y + 1 < WORLD_HEIGHT && isOpaqueFullBlockRaw(getWorldRawLoaded(partner.x, partner.y + 1, partner.z))) {
+            return true;
+        }
         return false;
     }
 

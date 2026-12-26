@@ -91,6 +91,7 @@ export function createPhysicsEngine(deps) {
         getJumpRequest,
         setJumpRequest,
         getWireConnectionMask = null,
+        isCoordMovingBlock = null,
         collectExtraCollisionBoxes = null,
         checkExtraAABBCollision = null
     } = deps;
@@ -196,6 +197,7 @@ export function createPhysicsEngine(deps) {
             for (let x = ix0; x <= ix1; x = (x + 1) | 0) {
                 for (let z = iz0; z <= iz1; z = (z + 1) | 0) {
                     if (x === ignoreX && y === ignoreY && z === ignoreZ) continue;
+                    if (isCoordMovingBlock && isCoordMovingBlock(x, y, z)) continue;
                     const rawVoxel = getVoxelAtWorld(x, y, z, true) | 0;
                     if (rawVoxel <= 0) continue;
 
@@ -244,7 +246,8 @@ export function createPhysicsEngine(deps) {
         if (typeof collectExtraCollisionBoxes === "function" && count < MAX_COLL_BOXES) {
             count = collectExtraCollisionBoxes(
                 sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
-                _collBoxes, count, MAX_COLL_BOXES
+                _collBoxes, count, MAX_COLL_BOXES,
+                ignoreX, ignoreY, ignoreZ
             );
         }
 
@@ -365,6 +368,7 @@ export function createPhysicsEngine(deps) {
             if (y < 0 || y >= CHUNK_HEIGHT) continue;
             for (let x = ix0; x <= ix1; x = (x + 1) | 0) {
                 for (let z = iz0; z <= iz1; z = (z + 1) | 0) {
+                    if (isCoordMovingBlock && isCoordMovingBlock(x, y, z)) continue;
                     const rawVoxel = getVoxelAtWorld(x, y, z, true) | 0;
                     if (rawVoxel <= 0) continue;
 
@@ -585,6 +589,7 @@ export function createPhysicsEngine(deps) {
         const iy1 = Math.floor(maxY - 1e-4) | 0;
         for (let y = iy0; y <= iy1; y = (y + 1) | 0) {
             if (y < 0 || y >= CHUNK_HEIGHT) continue;
+            if (isCoordMovingBlock && isCoordMovingBlock(bx, y, bz)) continue;
             const rawVoxel = getVoxelAtWorld(bx, y, bz, true) | 0;
             if (rawVoxel <= 0) continue;
             const id = getRawBlockId(rawVoxel);
@@ -1427,7 +1432,7 @@ export function createPhysicsEngine(deps) {
         for (let step = 0; step < maxSteps; step++) {
             if (tCurrent > maxDistance) break;
 
-            if (y >= 0 && y < CHUNK_HEIGHT) {
+            if (y >= 0 && y < CHUNK_HEIGHT && !(isCoordMovingBlock && isCoordMovingBlock(x, y, z))) {
                 const rawVoxel = getVoxelAtWorld(x, y, z, true);
                 const blockId = getRawBlockId(rawVoxel);
 

@@ -226,7 +226,51 @@ function normalToDirIndex(nx, ny, nz) {
  * 複数の { resolvedModel, rotXDeg, rotYDeg } を 1 つの BufferGeometry（(dir, matIdx) 単位グループ）へ統合コンパイルする
  * （Java Edition の variants 単体モデルと multipart 合成モデルの両方を共通処理）
  */
-export function compileJavaModelParts(partSpecs, fallbackTexture = null) {
+/**
+ * cfg.modelTextures（文字列またはオブジェクト）をモデル内 #変数 の上書きマップへ正規化する
+ */
+function normalizeModelTextureOverrides(rawOverrides) {
+    if (!rawOverrides) return null;
+    if (typeof rawOverrides === 'string') {
+        const t = rawOverrides.trim();
+        if (!t) return null;
+        return { all: t, texture: t, top: t, bottom: t, side: t, particle: t };
+    }
+    if (typeof rawOverrides !== 'object') return null;
+
+    const out = {};
+    const keys = Object.keys(rawOverrides);
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = rawOverrides[k];
+        if (typeof v === 'string' && v.trim()) {
+            out[k] = v.trim();
+        }
+    }
+    if (Object.keys(out).length === 0) return null;
+
+    const fallback = out.all || out.texture || out.side || out.top || out.bottom;
+    if (fallback) {
+        if (!out.all) out.all = fallback;
+        if (!out.texture) out.texture = out.side || fallback;
+        if (!out.top) out.top = fallback;
+        if (!out.bottom) out.bottom = out.top;
+        if (!out.side) out.side = out.texture;
+    }
+    return out;
+}
+
+function buildTextureOverrideCacheSig(overrides) {
+    if (!overrides) return '';
+    const keys = Object.keys(overrides).sort();
+    let sig = '|ov:';
+    for (let i = 0; i < keys.length; i++) {
+        sig += `${keys[i]}=${overrides[keys[i]]};`;
+    }
+    return sig;
+}
+
+export function compileJavaModelParts(partSpecs, fallbackTexture = null, textureOverrides = null) {
     const matPathToIdx = new Map();
     const materialTextures = [];
 
@@ -257,7 +301,8 @@ export function compileJavaModelParts(partSpecs, fallbackTexture = null) {
     for (let pIdx = 0; pIdx < partSpecs.length; pIdx++) {
         const part = partSpecs[pIdx];
         if (!part || !part.resolvedModel) continue;
-        const { textures, elements } = part.resolvedModel;
+        const { textures: baseTextures, elements } = part.resolvedModel;
+        const textures = textureOverrides ? { ...baseTextures, ...textureOverrides } : baseTextures;
         const rotXDeg = part.rotXDeg || 0;
         const rotYDeg = part.rotYDeg || 0;
 
@@ -425,8 +470,8 @@ export function compileJavaModelParts(partSpecs, fallbackTexture = null) {
     };
 }
 
-export function compileJavaModelVariant(resolvedModel, rotXDeg = 0, rotYDeg = 0, fallbackTexture = null) {
-    return compileJavaModelParts([{ resolvedModel, rotXDeg, rotYDeg }], fallbackTexture);
+export function compileJavaModelVariant(resolvedModel, rotXDeg = 0, rotYDeg = 0, fallbackTexture = null, textureOverrides = null) {
+    return compileJavaModelParts([{ resolvedModel, rotXDeg, rotYDeg }], fallbackTexture, textureOverrides);
 }
 
 /**
@@ -482,23 +527,24 @@ function matchesMultipartWhen(blockId, meta, whenDef) {
     return true;
 }
 
-async function getOrCompileVariant(modelId, rotX, rotY, assetRoot, fallbackTexture) {
-    const cacheKey = `${assetRoot}|${modelId}|${rotX}|${rotY}`;
+async function getOrCompileVariant(modelId, rotX, rotY, assetRoot, fallbackTexture, textureOverrides = null, texSig = '') {
+    const cacheKey = `${assetRoot}|${modelId}|${rotX}|${rotY}${texSig}`;
     if (_compiledVariantCache.has(cacheKey)) {
         return _compiledVariantCache.get(cacheKey);
     }
     const resolved = await loadResolvedModelJson(modelId, assetRoot);
-    const compiled = compileJavaModelVariant(resolved, rotX, rotY, fallbackTexture);
+    const compiled = compileJavaModelVariant(resolved, rotX, rotY, fallbackTexture, textureOverrides);
     _compiledVariantCache.set(cacheKey, compiled);
     return compiled;
 }
 
-async function getOrCompileMultipart(applySpecs, assetRoot, fallbackTexture) {
+async function getOrCompileMultipart(applySpecs, assetRoot, fallbackTexture, textureOverrides = null, texSig = '') {
     let cacheKey = `${assetRoot}|mp`;
     for (let i = 0; i < applySpecs.length; i++) {
         const s = applySpecs[i];
         cacheKey += `|${s.model}:${s.x || 0}:${s.y || 0}`;
     }
+    cacheKey += texSig;
     if (_compiledVariantCache.has(cacheKey)) {
         return _compiledVariantCache.get(cacheKey);
     }
@@ -513,7 +559,7 @@ async function getOrCompileMultipart(applySpecs, assetRoot, fallbackTexture) {
             rotYDeg: applySpecs[i].y || 0
         };
     }
-    const compiled = compileJavaModelParts(partSpecs, fallbackTexture);
+    const compiled = compileJavaModelParts(partSpecs, fallbackTexture, textureOverrides);
     _compiledVariantCache.set(cacheKey, compiled);
     return compiled;
 }
@@ -524,6 +570,8 @@ export async function applyJavaAssetsToBlockConfig(cfg, assetRoot = DEFAULT_ASSE
     const id = cfg.id & 0xFFF;
     const stateCount = cfg.stateCount || 1;
     const stateMask = cfg.stateMask ?? (stateCount - 1);
+    const textureOverrides = normalizeModelTextureOverrides(cfg.modelTextures);
+    const texSig = buildTextureOverrideCacheSig(textureOverrides);
     const geomsByMeta = new Array(stateCount).fill(null);
     const boxesByMeta = new Array(stateCount).fill(null);
     const texturesByMeta = new Array(stateCount).fill(null);
@@ -547,7 +595,7 @@ export async function applyJavaAssetsToBlockConfig(cfg, assetRoot = DEFAULT_ASSE
                 }
                 if (matchedApplies.length === 0) continue;
                 const metaIdx = m;
-                tasks[m] = getOrCompileMultipart(matchedApplies, assetRoot, cfg.fallbackTexture).then((compiled) => {
+                tasks[m] = getOrCompileMultipart(matchedApplies, assetRoot, cfg.fallbackTexture, textureOverrides, texSig).then((compiled) => {
                     geomsByMeta[metaIdx] = compiled.geometry;
                     boxesByMeta[metaIdx] = compiled.boxes;
                     texturesByMeta[metaIdx] = compiled.materialTextures;
@@ -573,7 +621,9 @@ export async function applyJavaAssetsToBlockConfig(cfg, assetRoot = DEFAULT_ASSE
                     matchedSpec.x || 0,
                     matchedSpec.y || 0,
                     assetRoot,
-                    cfg.fallbackTexture
+                    cfg.fallbackTexture,
+                    textureOverrides,
+                    texSig
                 ).then((compiled) => {
                     geomsByMeta[metaIdx] = compiled.geometry;
                     boxesByMeta[metaIdx] = compiled.boxes;
@@ -588,7 +638,9 @@ export async function applyJavaAssetsToBlockConfig(cfg, assetRoot = DEFAULT_ASSE
             0,
             0,
             assetRoot,
-            cfg.fallbackTexture
+            cfg.fallbackTexture,
+            textureOverrides,
+            texSig
         );
         for (let m = 0; m < stateCount; m++) {
             geomsByMeta[m] = compiled.geometry;

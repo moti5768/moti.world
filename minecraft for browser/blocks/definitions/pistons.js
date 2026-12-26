@@ -2,10 +2,16 @@
 import {
     getBlockStateProp,
     setBlockStateProp,
+    getTransformMeta,
     getRawBlockId,
     getRawLocalState,
     packRawBlock
 } from '../../blockstate.js';
+import {
+    createBox,
+    getCollisionBoxesReadOnly,
+    applyRotationToCollisionBox
+} from '../collision.js';
 import {
     BLOCK_TYPES,
     defineBlocks,
@@ -58,6 +64,11 @@ const _pendingEventKeys = new Set();
 const _pendingContractKeys = new Set();
 const _deferredEventsBuf = [];
 const _dueMovingKeysBuf = [];
+const _resToMoveSet = new Set();
+const _resToDestroySet = new Set();
+const _reorderTmp = [];
+const _applyDestKeySet = new Set();
+const _applyDestroyedKeySet = new Set();
 let _pistonAnimatorCallback = null;
 
 export function registerPistonAnimator(fn) {
@@ -66,6 +77,11 @@ export function registerPistonAnimator(fn) {
 
 function pistonCoordKey(x, y, z) {
     return encodeWorldBlockKey(x | 0, y | 0, z | 0);
+}
+
+// 48bit 座標キー + 5bit (action:2bit, facingIdx:3bit) = 53bit 安全整数キー（文字列割り当てゼロ）
+function encodePistonEventKey(x, y, z, action, facingIdx) {
+    return pistonCoordKey(x, y, z) * 32 + (((action & 3) << 3) | (facingIdx & 7));
 }
 
 function isPistonId(id) {
@@ -80,6 +96,191 @@ function isCoordMovingBlock(wx, wy, wz) {
     if (_movingBlocks.size === 0) return false;
     const mb = _movingBlocks.get(pistonCoordKey(wx, wy, wz));
     return !!(mb && !mb.finished && !mb.isSourcePiston);
+}
+
+const _mbRotBox = createBox(0, 0, 0, 1, 1, 1);
+const _mbBoundsOut = { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 };
+const MB_COLL_EPS = 1e-6;
+
+function isFastFullCubeMoving(cfg) {
+    const gType = cfg.geometryType;
+    return !gType || gType === "cube" || gType === "leaves" || (cfg.isFullCube === true && !cfg.customCollision);
+}
+
+function computeMovingBlockBounds(mb, out) {
+    const id = getRawBlockId(mb.movedRaw);
+    const cfg = getBlockConfiguration(id);
+    if (!cfg || cfg.collision === false) return false;
+
+    const shift = mb.progress - 1.0;
+    const ox = mb.x + mb.dx * shift;
+    const oy = mb.y + mb.dy * shift;
+    const oz = mb.z + mb.dz * shift;
+
+    if (isFastFullCubeMoving(cfg)) {
+        out.minX = ox; out.minY = oy; out.minZ = oz;
+        out.maxX = ox + 1.0; out.maxY = oy + 1.0; out.maxZ = oz + 1.0;
+        return true;
+    }
+
+    const meta = getRawLocalState(mb.movedRaw);
+    const relBoxes = getCollisionBoxesReadOnly(cfg.geometryType, meta);
+    if (!relBoxes || relBoxes.length === 0) return false;
+    const tMeta = getTransformMeta(id, meta);
+
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < relBoxes.length; i++) {
+        let src = relBoxes[i];
+        if (tMeta !== 0) {
+            applyRotationToCollisionBox(src, tMeta, _mbRotBox);
+            src = _mbRotBox;
+        }
+        const bx0 = mb.isHead ? Math.max(0, src.min.x) : src.min.x;
+        const by0 = mb.isHead ? Math.max(0, src.min.y) : src.min.y;
+        const bz0 = mb.isHead ? Math.max(0, src.min.z) : src.min.z;
+        const bx1 = mb.isHead ? Math.min(1, src.max.x) : src.max.x;
+        const by1 = mb.isHead ? Math.min(1, src.max.y) : src.max.y;
+        const bz1 = mb.isHead ? Math.min(1, src.max.z) : src.max.z;
+        if (bx0 < minX) minX = bx0;
+        if (by0 < minY) minY = by0;
+        if (bz0 < minZ) minZ = bz0;
+        if (bx1 > maxX) maxX = bx1;
+        if (by1 > maxY) maxY = by1;
+        if (bz1 > maxZ) maxZ = bz1;
+    }
+    if (minX >= maxX || minY >= maxY || minZ >= maxZ) return false;
+    out.minX = ox + minX; out.minY = oy + minY; out.minZ = oz + minZ;
+    out.maxX = ox + maxX; out.maxY = oy + maxY; out.maxZ = oz + maxZ;
+    return true;
+}
+
+function collectMovingCollisionBoxes(
+    sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
+    outBuf, startCount, maxCount,
+    ignoreX = 0x7FFFFFFF, ignoreY = 0x7FFFFFFF, ignoreZ = 0x7FFFFFFF
+) {
+    if (_movingBlocks.size === 0 || startCount >= maxCount) return startCount;
+    let count = startCount;
+    let ptr = count * 6;
+
+    for (const mb of _movingBlocks.values()) {
+        if (mb.finished || mb.isSourcePiston) continue;
+        if (mb.x === ignoreX && mb.y === ignoreY && mb.z === ignoreZ) continue;
+
+        const id = getRawBlockId(mb.movedRaw);
+        const cfg = getBlockConfiguration(id);
+        if (!cfg || cfg.collision === false) continue;
+
+        const shift = mb.progress - 1.0;
+        const ox = mb.x + mb.dx * shift;
+        const oy = mb.y + mb.dy * shift;
+        const oz = mb.z + mb.dz * shift;
+
+        if (ox + 1.0 <= sMinX || ox >= sMaxX || oy + 1.5 <= sMinY || oy >= sMaxY || oz + 1.0 <= sMinZ || oz >= sMaxZ) {
+            continue;
+        }
+
+        if (isFastFullCubeMoving(cfg)) {
+            if (oy + 1.0 <= sMinY) continue;
+            if (count >= maxCount) return count;
+            outBuf[ptr] = ox;
+            outBuf[ptr + 1] = oy;
+            outBuf[ptr + 2] = oz;
+            outBuf[ptr + 3] = ox + 1.0;
+            outBuf[ptr + 4] = oy + 1.0;
+            outBuf[ptr + 5] = oz + 1.0;
+            ptr += 6;
+            count++;
+            continue;
+        }
+
+        const meta = getRawLocalState(mb.movedRaw);
+        const relBoxes = getCollisionBoxesReadOnly(cfg.geometryType, meta);
+        const tMeta = getTransformMeta(id, meta);
+        for (let i = 0, len = relBoxes.length; i < len; i++) {
+            if (count >= maxCount) return count;
+            let src = relBoxes[i];
+            if (tMeta !== 0) {
+                applyRotationToCollisionBox(src, tMeta, _mbRotBox);
+                src = _mbRotBox;
+            }
+            const bMinX = ox + (mb.isHead ? Math.max(0, src.min.x) : src.min.x);
+            const bMinY = oy + (mb.isHead ? Math.max(0, src.min.y) : src.min.y);
+            const bMinZ = oz + (mb.isHead ? Math.max(0, src.min.z) : src.min.z);
+            const bMaxX = ox + (mb.isHead ? Math.min(1, src.max.x) : src.max.x);
+            const bMaxY = oy + (mb.isHead ? Math.min(1, src.max.y) : src.max.y);
+            const bMaxZ = oz + (mb.isHead ? Math.min(1, src.max.z) : src.max.z);
+            if (bMaxX <= sMinX || bMinX >= sMaxX || bMaxY <= sMinY || bMinY >= sMaxY || bMaxZ <= sMinZ || bMinZ >= sMaxZ) {
+                continue;
+            }
+            outBuf[ptr] = bMinX;
+            outBuf[ptr + 1] = bMinY;
+            outBuf[ptr + 2] = bMinZ;
+            outBuf[ptr + 3] = bMaxX;
+            outBuf[ptr + 4] = bMaxY;
+            outBuf[ptr + 5] = bMaxZ;
+            ptr += 6;
+            count++;
+        }
+    }
+    return count;
+}
+
+function intersectsMovingBlockAABB(aabb) {
+    if (_movingBlocks.size === 0) return false;
+    const aMinX = aabb.min.x, aMinY = aabb.min.y, aMinZ = aabb.min.z;
+    const aMaxX = aabb.max.x, aMaxY = aabb.max.y, aMaxZ = aabb.max.z;
+
+    for (const mb of _movingBlocks.values()) {
+        if (mb.finished || mb.isSourcePiston) continue;
+        const id = getRawBlockId(mb.movedRaw);
+        const cfg = getBlockConfiguration(id);
+        if (!cfg || cfg.collision === false) continue;
+
+        const shift = mb.progress - 1.0;
+        const ox = mb.x + mb.dx * shift;
+        const oy = mb.y + mb.dy * shift;
+        const oz = mb.z + mb.dz * shift;
+
+        if (
+            aMaxX <= ox + MB_COLL_EPS || aMinX >= ox + 1.0 - MB_COLL_EPS ||
+            aMaxY <= oy + MB_COLL_EPS || aMinY >= oy + 1.5 - MB_COLL_EPS ||
+            aMaxZ <= oz + MB_COLL_EPS || aMinZ >= oz + 1.0 - MB_COLL_EPS
+        ) {
+            continue;
+        }
+
+        if (isFastFullCubeMoving(cfg)) {
+            if (aMinY < oy + 1.0 - MB_COLL_EPS) return true;
+            continue;
+        }
+
+        const meta = getRawLocalState(mb.movedRaw);
+        const relBoxes = getCollisionBoxesReadOnly(cfg.geometryType, meta);
+        const tMeta = getTransformMeta(id, meta);
+        for (let i = 0, len = relBoxes.length; i < len; i++) {
+            let src = relBoxes[i];
+            if (tMeta !== 0) {
+                applyRotationToCollisionBox(src, tMeta, _mbRotBox);
+                src = _mbRotBox;
+            }
+            const bMinX = ox + (mb.isHead ? Math.max(0, src.min.x) : src.min.x);
+            const bMinY = oy + (mb.isHead ? Math.max(0, src.min.y) : src.min.y);
+            const bMinZ = oz + (mb.isHead ? Math.max(0, src.min.z) : src.min.z);
+            const bMaxX = ox + (mb.isHead ? Math.min(1, src.max.x) : src.max.x);
+            const bMaxY = oy + (mb.isHead ? Math.min(1, src.max.y) : src.max.y);
+            const bMaxZ = oz + (mb.isHead ? Math.min(1, src.max.z) : src.max.z);
+            if (
+                aMaxX > bMinX + MB_COLL_EPS && aMinX < bMaxX - MB_COLL_EPS &&
+                aMaxY > bMinY + MB_COLL_EPS && aMinY < bMaxY - MB_COLL_EPS &&
+                aMaxZ > bMinZ + MB_COLL_EPS && aMinZ < bMaxZ - MB_COLL_EPS
+            ) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 function makePistonHeadRaw(facingName, isSticky) {
@@ -107,66 +308,49 @@ function registerMovingBlock(x, y, z, movedRaw, oldRaw, dx, dy, dz, extending, i
     });
 }
 
-/**
- * 同時到着・一括吐き出し対象の MovingBlock 群を「全フラグ解除 -> 通知＆ピストン再評価」の2段階で確定
- */
-function finishMovingBlockBatch(blocks, skipNotify = false) {
-    if (!blocks || blocks.length === 0) return;
-
-    const finalized = [];
-    for (let i = 0; i < blocks.length; i++) {
-        const mb = blocks[i];
-        if (!mb || mb.finished) continue;
-        mb.finished = true;
-        _movingBlocks.delete(mb.key);
-        finalized.push(mb);
-    }
-    if (skipNotify || finalized.length === 0) return;
-
-    const notifyBlock = _deps.notifyBlock;
-    const engine = _deps.getEngine ? _deps.getEngine() : null;
-    for (let i = 0; i < finalized.length; i++) {
-        const mb = finalized[i];
-        const movedId = getRawBlockId(mb.movedRaw);
-        const isPiston = mb.isSourcePiston || isPistonId(movedId);
-        // Java Edition 1.11+ BlockObserver#onBlockAdded 準拠:
-        // 周囲通知より先に onBlockAdded を実行し、powered=true のまま到着したオブザーバーの誤出力を防ぐ
-        if (!mb.isSourcePiston && BLOCK_TYPES.OBSERVER && movedId === BLOCK_TYPES.OBSERVER) {
-            if (engine && typeof engine.scheduleObserverPulse === "function") {
-                engine.scheduleObserverPulse(mb.x, mb.y, mb.z);
-            }
-        }
-        // Java Edition 1.10 TileEntityPiston#update() 完全準拠:
-        // 1. setBlockState 内の BlockPistonBase#onBlockAdded 相当（到着したピストン自身を周囲通知より先に評価）
-        if (isPiston) {
-            checkPistonIfExtend(mb.x, mb.y, mb.z);
-        }
-        // 2. setBlockState 内の notifyNeighborsRespectDebug 相当（周囲6マスへ通知）
-        if (typeof notifyBlock === "function") {
-            notifyBlock(mb.x, mb.y, mb.z, mb.oldRaw, mb.movedRaw);
-        }
-        // 3. TileEntityPiston#update() 末尾の notifyBlockOfStateChange(pos) 相当（到着ブロック自身の再評価）
-        if (isPiston) {
-            checkPistonIfExtend(mb.x, mb.y, mb.z);
-        } else if (engine && typeof engine.evaluateDevice === "function") {
-            const movedCfg = getBlockConfiguration(movedId);
-            if (movedCfg && movedCfg.redstoneDevice) {
-                engine.evaluateDevice(mb.x, mb.y, mb.z);
-            }
-        }
-    }
-}
-
 function finishMovingBlock(key, skipNotify = false) {
     const mb = _movingBlocks.get(key);
     if (!mb || mb.finished) return false;
-    finishMovingBlockBatch([mb], skipNotify);
+
+    mb.finished = true;
+    _movingBlocks.delete(mb.key);
+    if (skipNotify) return true;
+
+    const notifyBlock = _deps.notifyBlock;
+    const engine = _deps.getEngine ? _deps.getEngine() : null;
+    const movedId = getRawBlockId(mb.movedRaw);
+    const isPiston = mb.isSourcePiston || isPistonId(movedId);
+    // Java Edition 1.11+ BlockObserver#onBlockAdded 準拠:
+    // 周囲通知より先に onBlockAdded を実行し、powered=true のまま到着したオブザーバーの誤出力を防ぐ
+    if (!mb.isSourcePiston && BLOCK_TYPES.OBSERVER && movedId === BLOCK_TYPES.OBSERVER) {
+        if (engine && typeof engine.scheduleObserverPulse === "function") {
+            engine.scheduleObserverPulse(mb.x, mb.y, mb.z);
+        }
+    }
+    // Java Edition 1.10 TileEntityPiston#update() 完全準拠:
+    // 1. setBlockState 内の BlockPistonBase#onBlockAdded 相当（到着したピストン自身を周囲通知より先に評価）
+    if (isPiston) {
+        checkPistonIfExtend(mb.x, mb.y, mb.z);
+    }
+    // 2. setBlockState 内の notifyNeighborsRespectDebug 相当（周囲6マスへ通知）
+    if (typeof notifyBlock === "function") {
+        notifyBlock(mb.x, mb.y, mb.z, mb.oldRaw, mb.movedRaw);
+    }
+    // 3. TileEntityPiston#update() 末尾の notifyBlockOfStateChange(pos) 相当（到着ブロック自身の再評価）
+    if (isPiston) {
+        checkPistonIfExtend(mb.x, mb.y, mb.z);
+    } else if (engine && typeof engine.evaluateDevice === "function") {
+        const movedCfg = getBlockConfiguration(movedId);
+        if (movedCfg && movedCfg.redstoneDevice) {
+            engine.evaluateDevice(mb.x, mb.y, mb.z);
+        }
+    }
     return true;
 }
 
 function queueBlockEvent(x, y, z, action, facingIdx) {
     const bx = x | 0, by = y | 0, bz = z | 0;
-    const evKey = `${bx},${by},${bz},${action},${facingIdx}`;
+    const evKey = encodePistonEventKey(bx, by, bz, action, facingIdx);
     if (_pendingEventKeys.has(evKey)) return;
     _pendingEventKeys.add(evKey);
     _pendingBlockEvents.push(bx, by, bz, action, facingIdx, evKey);
@@ -219,9 +403,11 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
 
     const pistonKey = pistonCoordKey(px, py, pz);
     const toMove = [];
-    const toMoveSet = new Set();
+    const toMoveSet = _resToMoveSet;
+    toMoveSet.clear();
     const toDestroy = [];
-    const toDestroySet = new Set();
+    const toDestroySet = _resToDestroySet;
+    toDestroySet.clear();
 
     const isOwnHead = (k) => (ownHeadKey !== null && k === ownHeadKey);
 
@@ -357,15 +543,14 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
     // 今回追加した手前側の列(offsets個)を衝突先(index)の直前へ移し、逆順適用時に必ず奥側から確定させる
     function reorderListAtCollision(offsets, index) {
         if (offsets <= 0 || index < 0) return;
-        const split = toMove.length - offsets;
+        const len = toMove.length;
+        const split = len - offsets;
         if (index >= split) return;
-        const head = toMove.slice(0, index);
-        const tail = toMove.slice(split);
-        const mid = toMove.slice(index, split);
-        toMove.length = 0;
-        for (let i = 0; i < head.length; i++) toMove.push(head[i]);
-        for (let i = 0; i < tail.length; i++) toMove.push(tail[i]);
-        for (let i = 0; i < mid.length; i++) toMove.push(mid[i]);
+        _reorderTmp.length = 0;
+        for (let i = split; i < len; i++) _reorderTmp.push(toMove[i]);
+        for (let i = split - 1; i >= index; i--) toMove[i + offsets] = toMove[i];
+        for (let i = 0; i < offsets; i++) toMove[index + i] = _reorderTmp[i];
+        _reorderTmp.length = 0;
     }
 
     function addBranchingBlocks(node) {
@@ -415,11 +600,12 @@ function resolvePistonStructure(px, py, pz, facingDx, facingDy, facingDz, extend
 /**
  * 3D 連結移動計画 (toMove / toDestroy) を安全に一括反映し、3D アニメーションと空化通知対象を返す
  */
-function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRaw, setBlock, sourcePistonKey = null) {
+function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRaw, setBlock, sourcePistonKey = null, checkHeadKey = null) {
     const animatedBlocks = [];
     const vacated = [];
     const movedTargets = [];
-    const destKeySet = new Set();
+    const destKeySet = _applyDestKeySet;
+    destKeySet.clear();
 
     // 1. 書き込み前に全移動先の旧状態スナップショットを取得
     const targetSnapshots = new Array(plan.toMove.length);
@@ -434,9 +620,10 @@ function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRa
     }
 
     // 2. 破壊対象（松明・草・レール等）をドロップ処理して空気化
-    let destroyedKeySet = null;
-    if (plan.toDestroy.length > 0) {
-        destroyedKeySet = new Set();
+    const hasDestroyed = plan.toDestroy.length > 0;
+    const destroyedKeySet = _applyDestroyedKeySet;
+    if (hasDestroyed) {
+        destroyedKeySet.clear();
         for (let i = 0; i < plan.toDestroy.length; i++) {
             const d = plan.toDestroy[i];
             destroyedKeySet.add(d.key);
@@ -476,7 +663,7 @@ function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRa
             pushDx, pushDy, pushDz,
             extending, false, false, null, sourcePistonKey
         );
-        if (!destroyedKeySet || !destroyedKeySet.has(snap.tKey)) {
+        if (!hasDestroyed || !destroyedKeySet.has(snap.tKey)) {
             movedTargets.push({
                 x: snap.tx, y: snap.ty, z: snap.tz,
                 oldRaw: snap.oldTargetRaw
@@ -489,7 +676,11 @@ function applyPistonStructureMove(plan, pushDx, pushDy, pushDz, extending, getRa
         });
     }
 
-    return { animatedBlocks, vacated, movedTargets, destKeySet };
+    const headFilledByPull = (checkHeadKey !== null && destKeySet.has(checkHeadKey));
+    destKeySet.clear();
+    if (hasDestroyed) destroyedKeySet.clear();
+
+    return { animatedBlocks, vacated, movedTargets, headFilledByPull };
 }
 
 function checkPistonIfExtend(x, y, z) {
@@ -617,12 +808,12 @@ function executeRetract(x, y, z, id, meta, facingIdx, dx, dy, dz, action, getRaw
         } else {
             const plan = resolvePistonStructure(x, y, z, dx, dy, dz, false, getRaw, hasOwnHead ? headKey : null);
             if (plan && plan.toMove.length > 0) {
-                const res = applyPistonStructureMove(plan, -dx, -dy, -dz, false, getRaw, setBlock, selfKey);
+                const res = applyPistonStructureMove(plan, -dx, -dy, -dz, false, getRaw, setBlock, selfKey, headKey);
                 animatedBlocks = res.animatedBlocks;
                 vacated = res.vacated;
                 movedTargets = res.movedTargets;
                 destroyedList = plan.toDestroy;
-                headFilledByPull = res.destKeySet.has(headKey);
+                headFilledByPull = res.headFilledByPull;
                 if (hasOwnHead && !headFilledByPull) {
                     setBlock(hx, hy, hz, BLOCK_TYPES.SKY, SILENT_WRITE);
                 }
@@ -710,7 +901,6 @@ function executeBlockEvent(x, y, z, action, expectedFacingIdx) {
         if (engine && engine.getPistonSignalAt(x, y, z, dx, dy, dz) <= 0) return;
         executeExtend(x, y, z, id, meta, facingIdx, dx, dy, dz, getRaw, setBlock, notifyBlock);
     } else if ((action === ACTION_CONTRACT || action === ACTION_DROP) && extended) {
-        _pendingContractKeys.delete(pistonCoordKey(x, y, z));
         // Java Edition 1.10.2 BlockPistonBase#eventReceived(id=1) 準拠:
         // 収縮実行直前に再通電されていれば収縮をキャンセルし伸びっぱなしにする
         const engine = getEngine ? getEngine() : null;
@@ -750,6 +940,8 @@ export const PistonEngine = {
 
     isCoordInTransit,
     isCoordMovingBlock,
+    collectMovingCollisionBoxes,
+    intersectsMovingBlockAABB,
 
     getMovingBlockProgress(wx, wy, wz, out = null) {
         if (_movingBlocks.size === 0) return null;
@@ -1057,30 +1249,80 @@ export function createPistonEntityPusher(deps) {
         getItemEntityManager
     } = deps;
 
-    function pushEntitiesOutOfPistonCell(bx, by, bz, dx, dy, dz, isSlimeBlock = false) {
+    let _pBoxMinX = 0, _pBoxMaxX = 0, _pBoxMinY = 0, _pBoxMaxY = 0, _pBoxMinZ = 0, _pBoxMaxZ = 0;
+    let _pDx = 0, _pDy = 0, _pDz = 0;
+    let _pMinX = 0, _pMaxX = 0, _pMinY = 0, _pMaxY = 0, _pMinZ = 0, _pMaxZ = 0;
+    let _pPad = 0.01;
+    let _pIsSlime = false;
+
+    function applySlimeAxisVelocity(cur, dir, speed) {
+        if (!Number.isFinite(cur)) return dir * speed;
+        return dir > 0 ? Math.max(cur, speed) : Math.min(cur, -speed);
+    }
+
+    function computePushAmount(eMinX, eMinY, eMinZ, eMaxX, eMaxY, eMaxZ) {
+        if (eMaxX <= _pMinX || eMinX >= _pMaxX || eMaxY <= _pMinY || eMinY >= _pMaxY || eMaxZ <= _pMinZ || eMinZ >= _pMaxZ) {
+            return 0;
+        }
+        let dist = 0;
+        if (_pDx > 0) dist = (_pBoxMaxX - eMinX) + _pPad;
+        else if (_pDx < 0) dist = (eMaxX - _pBoxMinX) + _pPad;
+        else if (_pDy > 0) dist = (_pBoxMaxY - eMinY) + _pPad;
+        else if (_pDy < 0) dist = (eMaxY - _pBoxMinY) + _pPad;
+        else if (_pDz > 0) dist = (_pBoxMaxZ - eMinZ) + _pPad;
+        else if (_pDz < 0) dist = (eMaxZ - _pBoxMinZ) + _pPad;
+        if (dist <= 0) return 0;
+        const maxPush = (_pDy !== 0) ? 1.01 : 1.62;
+        return Math.min(maxPush, dist);
+    }
+
+    function pushMobInCell(e) {
+        const hw = (e.def && e.def.width ? e.def.width : 0.6) * 0.5;
+        const eh = (e.def && e.def.height ? e.def.height : 1.0);
+        const push = computePushAmount(e.x - hw, e.y, e.z - hw, e.x + hw, e.y + eh, e.z + hw);
+        if (push <= 0) return;
+
+        const nx = e.x + _pDx * push;
+        const ny = e.y + _pDy * push;
+        const nz = e.z + _pDz * push;
+        const footId = getWorldBlockIdLoaded(Math.floor(nx), Math.floor(ny + 0.1), Math.floor(nz));
+        const headId = getWorldBlockIdLoaded(Math.floor(nx), Math.floor(ny + Math.max(0.2, eh - 0.1)), Math.floor(nz));
+        const footCfg = footId > 0 ? blockConfigFastArray[footId] : null;
+        const headCfg = headId > 0 ? blockConfigFastArray[headId] : null;
+        const blocked = (footCfg && footCfg.isOpaqueCube === true) || (headCfg && headCfg.isOpaqueCube === true);
+
+        if (!blocked) {
+            e.x = nx;
+            e.y = ny;
+            e.z = nz;
+            if (_pIsSlime) {
+                if (_pDx !== 0) e.vx = applySlimeAxisVelocity(e.vx, _pDx, 1.0);
+                if (_pDy !== 0) {
+                    e.vy = applySlimeAxisVelocity(e.vy, _pDy, 1.0);
+                    if (_pDy > 0) e.onGround = false;
+                }
+                if (_pDz !== 0) e.vz = applySlimeAxisVelocity(e.vz, _pDz, 1.0);
+                e.fallDistance = 0;
+            } else if (_pDy > 0) {
+                if (Number.isFinite(e.vy) && e.vy < 0) e.vy = 0;
+                e.onGround = true;
+            }
+        }
+    }
+
+    function pushEntitiesOutOfPistonBox(bx, by, bz, minX, minY, minZ, maxX, maxY, maxZ, dx, dy, dz, isSlimeBlock = false) {
         if (dx === 0 && dy === 0 && dz === 0) return;
 
         const eps = 1e-4;
-        const minX = bx + eps, maxX = bx + 1.0 - eps;
-        const minY = by + eps, maxY = by + 1.0 - eps;
-        const minZ = bz + eps, maxZ = bz + 1.0 - eps;
-        const pad = (dy > 0) ? 0.001 : 0.01;
-
-        const computePushAmount = (eMinX, eMinY, eMinZ, eMaxX, eMaxY, eMaxZ) => {
-            if (eMaxX <= minX || eMinX >= maxX || eMaxY <= minY || eMinY >= maxY || eMaxZ <= minZ || eMinZ >= maxZ) {
-                return 0;
-            }
-            let dist = 0;
-            if (dx > 0) dist = (bx + 1.0 - eMinX) + pad;
-            else if (dx < 0) dist = (eMaxX - bx) + pad;
-            else if (dy > 0) dist = (by + 1.0 - eMinY) + pad;
-            else if (dy < 0) dist = (eMaxY - by) + pad;
-            else if (dz > 0) dist = (bz + 1.0 - eMinZ) + pad;
-            else if (dz < 0) dist = (eMaxZ - bz) + pad;
-            if (dist <= 0) return 0;
-            const maxPush = (dy !== 0) ? 1.01 : 1.62;
-            return Math.min(maxPush, dist);
-        };
+        _pBoxMinX = minX; _pBoxMaxX = maxX;
+        _pBoxMinY = minY; _pBoxMaxY = maxY;
+        _pBoxMinZ = minZ; _pBoxMaxZ = maxZ;
+        _pDx = dx; _pDy = dy; _pDz = dz;
+        _pMinX = minX + eps; _pMaxX = maxX - eps;
+        _pMinY = minY + eps; _pMaxY = maxY - eps;
+        _pMinZ = minZ + eps; _pMaxZ = maxZ - eps;
+        _pPad = (dy > 0) ? 0.001 : 0.01;
+        _pIsSlime = isSlimeBlock;
 
         // 1. プレイヤー
         const pl = getPlayer();
@@ -1090,12 +1332,12 @@ export function createPistonEntityPusher(deps) {
             if (push > 0) {
                 pushPlayerByPiston(dx * push, dy * push, dz * push, bx, by, bz);
                 if (isSlimeBlock) {
-                    if (dx !== 0) pl.velocity.x = dx * 1.0;
+                    if (dx !== 0) pl.velocity.x = applySlimeAxisVelocity(pl.velocity.x, dx, 1.0);
                     if (dy !== 0) {
-                        pl.velocity.y = dy * 1.0;
+                        pl.velocity.y = applySlimeAxisVelocity(pl.velocity.y, dy, 1.0);
                         if (dy > 0) pl.onGround = false;
                     }
-                    if (dz !== 0) pl.velocity.z = dz * 1.0;
+                    if (dz !== 0) pl.velocity.z = applySlimeAxisVelocity(pl.velocity.z, dz, 1.0);
                     resetPlayerFallDistance();
                 }
             }
@@ -1104,39 +1346,7 @@ export function createPistonEntityPusher(deps) {
         // 2. 近傍モブ
         const entMgr = getEntityManager();
         if (entMgr) {
-            entMgr.forEachEntityInBox(minX, minY, minZ, maxX, maxY, maxZ, (e) => {
-                const hw = (e.def && e.def.width ? e.def.width : 0.6) * 0.5;
-                const eh = (e.def && e.def.height ? e.def.height : 1.0);
-                const push = computePushAmount(e.x - hw, e.y, e.z - hw, e.x + hw, e.y + eh, e.z + hw);
-                if (push <= 0) return;
-
-                const nx = e.x + dx * push;
-                const ny = e.y + dy * push;
-                const nz = e.z + dz * push;
-                const footId = getWorldBlockIdLoaded(Math.floor(nx), Math.floor(ny + 0.1), Math.floor(nz));
-                const headId = getWorldBlockIdLoaded(Math.floor(nx), Math.floor(ny + Math.max(0.2, eh - 0.1)), Math.floor(nz));
-                const footCfg = footId > 0 ? blockConfigFastArray[footId] : null;
-                const headCfg = headId > 0 ? blockConfigFastArray[headId] : null;
-                const blocked = (footCfg && footCfg.isOpaqueCube === true) || (headCfg && headCfg.isOpaqueCube === true);
-
-                if (!blocked) {
-                    e.x = nx;
-                    e.y = ny;
-                    e.z = nz;
-                    if (isSlimeBlock) {
-                        if (dx !== 0) e.vx = dx * 1.0;
-                        if (dy !== 0) {
-                            e.vy = dy * 1.0;
-                            if (dy > 0) e.onGround = false;
-                        }
-                        if (dz !== 0) e.vz = dz * 1.0;
-                        e.fallDistance = 0;
-                    } else if (dy > 0) {
-                        if (Number.isFinite(e.vy) && e.vy < 0) e.vy = 0;
-                        e.onGround = true;
-                    }
-                }
-            });
+            entMgr.forEachEntityInBox(_pMinX, _pMinY, _pMinZ, _pMaxX, _pMaxY, _pMaxZ, pushMobInCell);
         }
 
         // 3. ドロップアイテム
@@ -1152,9 +1362,9 @@ export function createPistonEntityPusher(deps) {
                 it.y += dy * push;
                 it.z += dz * push;
                 if (isSlimeBlock) {
-                    if (dx !== 0) it.vx = dx * 0.85;
-                    if (dy !== 0) it.vy = dy * 0.85;
-                    if (dz !== 0) it.vz = dz * 0.85;
+                    if (dx !== 0) it.vx = applySlimeAxisVelocity(it.vx, dx, 0.85);
+                    if (dy !== 0) it.vy = applySlimeAxisVelocity(it.vy, dy, 0.85);
+                    if (dz !== 0) it.vz = applySlimeAxisVelocity(it.vz, dz, 0.85);
                 } else if (dy > 0 && Number.isFinite(it.vy) && it.vy < 0) {
                     it.vy = 0;
                 }
@@ -1174,9 +1384,9 @@ export function createPistonEntityPusher(deps) {
                 pr.z += dz * push;
                 if ("inGround" in pr) pr.inGround = false;
                 if (isSlimeBlock) {
-                    if (dx !== 0) pr.vx = dx * 1.0;
-                    if (dy !== 0) pr.vy = dy * 1.0;
-                    if (dz !== 0) pr.vz = dz * 1.0;
+                    if (dx !== 0) pr.vx = applySlimeAxisVelocity(pr.vx, dx, 1.0);
+                    if (dy !== 0) pr.vy = applySlimeAxisVelocity(pr.vy, dy, 1.0);
+                    if (dz !== 0) pr.vz = applySlimeAxisVelocity(pr.vz, dz, 1.0);
                 } else if (dy > 0 && Number.isFinite(pr.vy) && pr.vy < 0) {
                     pr.vy = 0;
                 }
@@ -1190,9 +1400,15 @@ export function createPistonEntityPusher(deps) {
         const dy = mb.dy | 0;
         const dz = mb.dz | 0;
         if (dx === 0 && dy === 0 && dz === 0) return;
+        if (!computeMovingBlockBounds(mb, _mbBoundsOut)) return;
 
         const bId = getRawBlockId(mb.movedRaw);
         const isSlime = !mb.isHead && !!(blockConfigFastArray[bId] && blockConfigFastArray[bId].isSlimeBlock === true);
-        pushEntitiesOutOfPistonCell(mb.x, mb.y, mb.z, dx, dy, dz, isSlime);
+        pushEntitiesOutOfPistonBox(
+            mb.x, mb.y, mb.z,
+            _mbBoundsOut.minX, _mbBoundsOut.minY, _mbBoundsOut.minZ,
+            _mbBoundsOut.maxX, _mbBoundsOut.maxY, _mbBoundsOut.maxZ,
+            dx, dy, dz, isSlime
+        );
     };
 }

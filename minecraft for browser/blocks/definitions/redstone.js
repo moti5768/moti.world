@@ -77,6 +77,53 @@ function pressurePlateBlock(name, holdTicks = 20, options = {}) {
     };
 }
 
+function weightedPressurePlateBlock(name, texture, fallbackTexture, maxWeight, options = {}) {
+    return {
+        name,
+        creativeTab: "redstone",
+        redstoneRole: "pressure_plate",
+        redstoneConductive: false,
+        redstoneConnectsWire: "all",
+        redstoneDevice: true,
+        plateMaxWeight: maxWeight,
+        plateHoldTicks: 10,
+        pistonPushReaction: "destroy",
+        properties: { power: { min: 0, max: 15, default: 0 } },
+        defaultState: { power: 0 },
+        previewState: { power: 0 },
+        placementRule: "default_state",
+        supportRule: "floor_opaque",
+        shapeMode: "raw",
+        transformMask: 0,
+        geometryType: "pressure_plate",
+        selectionPreset: "pressure_plate",
+        textures: { all: texture },
+        fallbackTexture,
+        collision: false,
+        transparent: true,
+        lightOpacity: 0,
+        cullAdjacentFaces: false,
+        screenFill: false,
+        hardness: 0.5,
+        harvestTool: "pickaxe",
+        requiresTool: true,
+        minToolTier: 0,
+        onEntityStep: ({ x, y, z, blockId, state, setState, scheduleTick, countEntities }) => {
+            const curPower = getBlockStateProp(blockId, state, "power") | 0;
+            if (curPower > 0) return;
+            const cnt = typeof countEntities === "function" ? (countEntities(x, y, z) | 0) : 1;
+            if (cnt <= 0) return;
+            const clamped = cnt > maxWeight ? maxWeight : cnt;
+            const nextPower = ((clamped * 15 + maxWeight - 1) / maxWeight) | 0;
+            if (nextPower > 0) {
+                setState(setBlockStateProp(blockId, state, "power", nextPower));
+                scheduleTick(10, "redstone_device", 0, 0);
+            }
+        },
+        ...options
+    };
+}
+
 function repeaterBlock(name, isPowered) {
     return {
         name,
@@ -316,6 +363,18 @@ defineBlocks({
     OAK_BUTTON: buttonBlock("oak_button", 30, { arrowsCanPress: true }),
     STONE_PRESSURE_PLATE: pressurePlateBlock("stone_pressure_plate", 20),
     OAK_PRESSURE_PLATE: pressurePlateBlock("oak_pressure_plate", 20),
+    LIGHT_WEIGHTED_PRESSURE_PLATE: weightedPressurePlateBlock(
+        "light_weighted_pressure_plate",
+        "textures/blocks/gold_block.png",
+        "textures/blocks/gold_ore.png",
+        15
+    ),
+    HEAVY_WEIGHTED_PRESSURE_PLATE: weightedPressurePlateBlock(
+        "heavy_weighted_pressure_plate",
+        "textures/blocks/iron_block.png",
+        "textures/blocks/iron_ore.png",
+        150
+    ),
 
     DAYLIGHT_DETECTOR: {
         name: "daylight_detector",
@@ -669,10 +728,11 @@ defineBlocks({
             north: { bool: true, shift: 2 },
             south: { bool: true, shift: 3 },
             east: { bool: true, shift: 4 },
-            west: { bool: true, shift: 5 }
+            west: { bool: true, shift: 5 },
+            disarmed: { bool: true, shift: 6 }
         },
-        defaultState: { powered: false, attached: false, north: false, south: false, east: false, west: false },
-        previewState: { powered: false, attached: true, north: true, south: true, east: false, west: false },
+        defaultState: { powered: false, attached: false, north: false, south: false, east: false, west: false, disarmed: false },
+        previewState: { powered: false, attached: true, north: true, south: true, east: false, west: false, disarmed: false },
         placementRule: "default_state",
         shapeMode: "raw",
         transformMask: 0,
@@ -696,13 +756,18 @@ defineBlocks({
             const nextMeta = computeTripwireConnections(x, y, z, blockId, state, getRaw);
             return nextMeta !== state ? nextMeta : null;
         },
+        onBeforeBreak: ({ blockId, state, withShears }) => {
+            if (!withShears || getBlockStateProp(blockId, state, "disarmed")) return null;
+            return setBlockStateProp(blockId, state, "disarmed", true);
+        },
         onDestroy: ({ x, y, z, state, withShears, getRaw, setBlock, scheduleTick, notifyRedstone }) => {
             const wasAttached = !!getBlockStateProp(BLOCK_TYPES.TRIPWIRE, state, "attached");
             if (!wasAttached) return;
+            const isDisarmed = !!getBlockStateProp(BLOCK_TYPES.TRIPWIRE, state, "disarmed");
             notifyHooksFromWire(x, y, z, {
                 ignoreX: x,
                 ignoreZ: z,
-                triggeredByBreak: !withShears,
+                triggeredByBreak: !(isDisarmed || withShears),
                 getRaw,
                 setBlock,
                 scheduleTick,
